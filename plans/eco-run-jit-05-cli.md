@@ -7,8 +7,17 @@ updated: 2026-12-15
 
 Part of the series indexed in `plans/eco-run-jit.md`. It applies the master rulings M1, M5, M6,
 M7, M9, M10, M25 (Windows; replaces M11; reversed by M31 U2), M29 (order), M30 (the index is
-authoritative), M31 U2 (`eco run` enabled on Windows) and M33 (the lazy engine). In the order of
-M33b (01, 02, 04, 07, 08, 03, 14, 05, 06, ...) it lands after 03 and 14, and before 06.
+authoritative), M31 U2 (`eco run` enabled on Windows), M33 (the lazy engine), M34 and M35. In the
+order of M34 (01, 02, 04, 07, 08, 15, 03, 14, 05, 06, 09, 10, 11, 12, 13) it lands after 03 and
+14, and before 06.
+
+**Reconciliation (2026-12-15, after 08's revision and 15).** Nothing changes in what `eco run`
+passes: only `-O<n>` about lowering, no `--jit-threads`, `--eager` or 15's `--speculate`; 15's
+`ECO_RUN_SPECULATE`, 08's `ECO_JIT_EAGER` and `ECO_JIT_UNIT_MAX_OPS` reach `eco-run` through the
+inherited environment (15: "05: none"). The names of 03 and 08 cited here are their final ones;
+`runJit` and `eco_native_run_jit` are checked against 08's `EcoRunner::Options` (section "The
+level and 08's options"). The NativeDriver `tuple3` mask finding stays a code bug for the user,
+outside the series (M35q).
 
 **Changes in the lazy rewrite (2026-12-15).** `eco-run` now runs on 08's lazy engine (M32, M33):
 units are lowered on first call on `--jit-threads` compile threads, and `eco-run` has no
@@ -69,13 +78,12 @@ is not verified (`windows-low-priority`).
 ## Depends on / provides
 
 **Uses, from sub-plan 03** (`plans/eco-run-jit-03-host-binary.md`, landed before this plan, on
-08's lazy engine; cited by section and by the lazy contract's section 3.8, since 03 was being
-rewritten on 2026-12-15):
+08's lazy engine with 15's speculation; cited by section, as reconciled on 2026-12-15):
 
 - The CMake target `eco-run`, in ALL, output `$<TARGET_FILE:eco-run>` =
   `build/runtime/src/codegen/eco-run` (03 "Provides to later sub-plans"), defined by
   `runtime/src/jit/EcoRun.cmake`, included at the end of the MLIR half of
-  `runtime/src/codegen/CMakeLists.txt` (03 "CMake", step 4). That directory is added before
+  `runtime/src/codegen/CMakeLists.txt` (03 "CMake", step 3). That directory is added before
   `compiler/` (top-level `CMakeLists.txt:671`, `:691`), so `if(TARGET eco-run)` in
   `compiler/CMakeLists.txt` and later in the top-level file sees it. 03 builds `eco-run` in every
   configuration that builds the MLIR half, static musl included (03 "Goal"), and does not gate it
@@ -83,14 +91,22 @@ rewritten on 2026-12-15):
 - Its command-line rules (03 "Command line"): options only as `--name=value` or `-O0`..`-O3`;
   the first non-dash argument is the MLIR path; `--` ends options; every later argument is the
   guest's; the last occurrence of an option wins. `-O0`..`-O3` is the level of every unit
-  (default 2). `--jit-threads=<n>` (0 automatic) and `--eager` exist (3.8) and this plan passes
-  neither; `--split` and `--parallel-opt` are removed (3.8) and this plan never passes them.
-  `--program-name` non-empty. `--cache-dir=<dir>` and `--no-cache`
-  are accepted and ignored until 11 (M9; 03 test `cache-switches-accepted`). `--delete-input`
-  deletes the file right after it has been read into memory, before lowering (M5; 03 "MLIR input
-  in memory", test `delete-input-after-read`). 03 states that these rules match the argv this plan
-  builds.
-- Exit status 125 and a message starting `eco-run: ` for its own failures (index 3.3).
+  (default 2). `--jit-threads=<n>` (0..256, 0 automatic), `--eager` and `--speculate=off|plan|refs`
+  (15's, added by 03) exist and this plan passes none of them; `--split` and `--parallel-opt`
+  are removed (3.8; unknown options, 125, 03 case `removed-options`) and this plan never passes
+  them. `--program-name` non-empty. `--cache-dir=<dir>` and `--no-cache` are accepted and
+  ignored until 11 (M9; 03 test `cache-switches-accepted`). `--delete-input` deletes the file
+  right after it has been read into memory, before lowering (M5; 03 "The MLIR input and its
+  lifetime", test `delete-input-after-read`). 03 states that these rules match the argv this
+  plan builds (03 "Requirements this plan places on later sub-plans", row 05).
+- The environment `eco-run` reads (03 "Command line"; 08; 15): `ECO_JIT_EAGER=1` (as `--eager`),
+  `ECO_RUN_SPECULATE=off|plan|refs` (any other value: 125 before the guest starts),
+  `ECO_JIT_UNIT_MAX_OPS` (08's unit cap), `ECO_RUN_REPORT_LOWERING=1`. `eco run` sets none of
+  them and passes the environment through (below, "Environment").
+- Exit status 125 and a message starting `eco-run: ` for its own failures, before or after the
+  guest's `main` (index 3.3; 03 "Exit status", SYS_009). 125 can also be the guest's own status;
+  `eco run` needs no ready file to tell them apart (it does not report the status, it is the
+  guest's process).
 
 **Uses, from sub-plan 02** (`plans/eco-run-jit-02-program-start.md`): the guest sees
 `[program-name, guest-arg ...]` as its argv (`eco_set_guest_argv`, 02 'Goal' and 'Final API'), and
@@ -242,8 +258,9 @@ here forbids them):
   (`NativeDriver.cpp:112-114`) therefore says field a kind 3, field b kind 1 and field c kind 0
   (boxed), so `parallelOpt`'s raw value is passed to the allocator as a root and recorded as a
   boxed slot. Three unboxed Ints are `0x15`. This plan's `runJit` does not copy the pattern
-  (step 5 uses `0x10`). The `lowerAndLink` case is reported to the master; by the project's rule
-  it is exposed by a failing test before it is fixed, outside this plan.
+  (step 5 uses `0x10`). The `lowerAndLink` case is a code bug for the user, outside the series
+  (M35q): no plan of the series fixes it, and by the project's rule it is exposed by a failing
+  test before it is fixed.
 - A zero-argument Task kernel: `Eco.Kernel.GC.minorGC` (`eco-kernel-cpp/src/Eco/GC.elm:79`;
   `GC.cpp:61-71` `makeBinding<minorBody>(Elm::alloc::unit())`; export `GCExports.cpp:9-10`; JS
   `Eco/Kernel/GC.js:46-48`). `succeedInt` exists (`TaskBinding.hpp:57`).
@@ -465,11 +482,26 @@ meaning of `--split-codegen=1` ("one partition") has no lazy counterpart. The `r
 first use". `--split-codegen` keeps its existing range (0 or more); the eager draft's upper bound
 of 65536 is dropped with `eco-run --split`.
 
-**Compile threads and eager mode.** `eco run` passes no `--jit-threads`: `eco-run`'s automatic
-count (0, contract 3.5) applies, and no eco setting describes it. It passes no `--eager` either.
-Both can still be chosen for one run through the environment, which reaches `eco-run` unchanged:
-`ECO_JIT_EAGER=1` (contract 3.8) today, and a thread-count variable if the master adds one (open
-question 1). `eco run` gains no flag of its own for either.
+**Compile threads, eager mode and speculation.** `eco run` passes no `--jit-threads`:
+`eco-run`'s automatic count (0: `min(hardware threads, kDefaultJitThreadsCap)`, 08's rule, the cap
+set by 15, M35f) applies, and no eco setting describes it. It passes no `--eager` and no
+`--speculate` either (15: "05: none"). Eager mode and the speculation policy can still be chosen
+for one run through the environment, which reaches `eco-run` unchanged: `ECO_JIT_EAGER=1` (08,
+contract 3.8) and `ECO_RUN_SPECULATE=off|plan|refs` (15, run-only). 08 defines no thread-count
+variable (its variables are `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `ECO_RUN_CODE_SLAB_MB`,
+`ECO_RUNNER_FLAGS`, `ECO_RUN_UNIT_LOG`), so the thread count stays `eco-run`'s default under
+`eco run` (open question 1). `eco run` gains no flag of its own for any of them.
+
+**The level and 08's options.** `runJit` and `eco_native_run_jit` carry exactly one lowering
+setting, the level (`int64_t optLevel` in the kernel export, `int optLevel` in the C ABI, clamped
+to 0-3 and sent as `-O<n>`). That agrees with 08's options for the in-process hosts:
+`EcoRunner::Options` is `{optLevel, jitThreads, eager}` plus 02's `captureOutput` and
+`programThread`, plus 15's `speculate` (08 Design 16, 15 step 5), and `eco::jit::LoadOptions`
+has the same three plus `speculate`. `optLevel` means the same in all three places (the level of
+every unit, 0-3); `jitThreads`, `eager` and `speculate` keep their defaults under `eco run` (0
+automatic, false, the resolved default), as they do in `EcoRunner` when `ECO_RUNNER_FLAGS` is
+empty. No field of `runJit` or `eco_native_run_jit` has to change for 08 or 15; a later flag would
+add a field to `ecoRunArgv`'s input and to the C ABI together (open question 1, option c).
 
 **Environment.** Every `ECO_*` variable reaches `eco-run` and the guest through the inherited
 environment (index 3.2). The heap, GC and backend variables (for example `ECO_GC_THREADS`, nursery
@@ -557,7 +589,7 @@ cannot find eco-run, the program that runs a compiled Elm program. Looked for:
 ```
 
 `-O` is clamped to 0-3; a negative level is left out. No `--split`, `--parallel-opt`,
-`--jit-threads` or `--eager` (above). `--` is always sent, so a guest's `-O3` never reaches `eco-run`'s parser. The MLIR path is
+`--jit-threads`, `--eager` or `--speculate` (above). `--` is always sent, so a guest's `-O3` never reaches `eco-run`'s parser. The MLIR path is
 absolute (the root comes from `dirGetCurrentDirectory`, `Builder/Stuff.elm:187-193`), so it never
 starts with `-`.
 
@@ -1016,7 +1048,7 @@ struct EcoRunRequest {
     std::vector<std::string> guestArgs;
 };
 
-// No --split, --parallel-opt, --jit-threads or --eager: eco-run lowers lazily on its own
+// No --split, --parallel-opt, --jit-threads, --eager or --speculate: eco-run lowers lazily on its own
 // automatic thread count (plans/eco-run-jit-05-cli.md, "Compile threads and eager mode").
 inline std::vector<std::string> ecoRunArgv(const std::string &exe, const EcoRunRequest &r) {
     std::vector<std::string> a{exe};
@@ -1196,7 +1228,7 @@ and both exec modes in the scratch spike `.../jit-series/final/05/t.cpp`; all pa
 | build tree, eco outside | `ecoPath=/opt/eco/bin/eco`, same build path executable | error; message has `not used, this eco is not in it` |
 | prefix is per component | `ecoPath=/b2/eco`, `buildRoot=/b` | not inside |
 | none | nothing executable, eco inside | error lists `$ECO_RUN  (not set)`, the beside path, `the build tree: not there` |
-| argv full | `-O0`, name `src/Main.elm`, cache `/c`, guest `{"--", "-O3", ""}` | exactly `{exe, "-O0", "--program-name=src/Main.elm", "--cache-dir=/c", "--delete-input", mlir, "--", "--", "-O3", ""}`; no element before `--` starts with `--split`, `--parallel-opt`, `--jit-threads` or `--eager` |
+| argv full | `-O0`, name `src/Main.elm`, cache `/c`, guest `{"--", "-O3", ""}` | exactly `{exe, "-O0", "--program-name=src/Main.elm", "--cache-dir=/c", "--delete-input", mlir, "--", "--", "-O3", ""}`; no element before `--` starts with `--split`, `--parallel-opt`, `--jit-threads`, `--eager` or `--speculate` |
 | argv no cache | cache `""` | contains `--no-cache`, no `--cache-dir=` |
 | argv defaults | settings -1, name `""`, `deleteInput=false`, cache `""` | `{exe, "--no-cache", mlir, "--"}` |
 | argv clamps | opt 7 | `-O3` |
@@ -2188,7 +2220,7 @@ the download line, so it asserts only stdout and status.
 | no-cache-argv | same with `--no-cache` | `--no-cache` in place of `--cache-dir=...` |
 | dev-argv | same without `--optimize` | `-O0`; cache dir `.../dev/jit-cache`; MLIR under `.../dev/build/` |
 | settings-precedence | `ECO_OPT_LEVEL=1` → `-O1`; plus flag `-O3` → `-O3` | spy argv |
-| split-ignored | `ECO_RUN=spy.sh ECO_SPLIT_CODEGEN=4 eco run --optimize --parallel-opt=dev --split-codegen=8 src/Args.elm` | status of the spy (0); `$SPY_OUT` has no line starting `--split`, `--parallel-opt`, `--jit-threads` or `--eager` |
+| split-ignored | `ECO_RUN=spy.sh ECO_SPLIT_CODEGEN=4 eco run --optimize --parallel-opt=dev --split-codegen=8 src/Args.elm` | status of the spy (0); `$SPY_OUT` has no line starting `--split`, `--parallel-opt`, `--jit-threads`, `--eager` or `--speculate` |
 | handover-state | `ECO_RUN=spy.sh eco run --optimize src/Hello.elm` from the script, and a baseline `sh -c 'grep -E "^Sig(Blk|Ign):" /proc/$$/status'` run directly by the script | `$SPY_OUT.sig`'s `SigBlk` is 0 and its `SigIgn` equals the baseline's (eco's SIGPIPE ignore is undone, nothing else changed); `$SPY_OUT.fd` lists exactly `0 1 2` |
 | delete-input | after `hello` | no `eco-run-Hello-*.mlir` left in `eco-stuff/<v>/build/` |
 | stale-cleanup | create `eco-run-Hello-1.mlir` with `touch -d '2 days ago'` and `eco-run-Hello-2.mlir` now; run `hello` | `-1` removed, `-2` kept |
@@ -2212,7 +2244,7 @@ SIGTERM; SIGINT cannot end such a job.
       `eco run <elm-file> [flags] [-- <program arguments>]`, the examples and the flags above.
 - [ ] `SplitAtSeparatorTest.elm`, `RunArgsTest.elm` and the new `MakeModeTest` row pass; no
       other elm-test changes result.
-- [ ] `eco run` passes `eco-run` no `--split`, `--parallel-opt`, `--jit-threads` or `--eager`
+- [ ] `eco run` passes `eco-run` no `--split`, `--parallel-opt`, `--jit-threads`, `--eager` or `--speculate`
       (`argv full` unit row, `argv-contract` and `split-ignored` script cases).
 - [ ] The JavaScript `runSupported` twin contains no `process.platform` test (it succeeds on
       every platform); the C++ one refuses only on Windows with `ECO_RUN_WINDOWS=OFF`.
@@ -2295,7 +2327,8 @@ Documents and comments to update:
 | the Windows launcher is unverified (no Windows host here) | a Windows build with the default ON fails to compile, or `eco run` misbehaves on Windows | expected risk of an unverified path (M31 U2, `windows-low-priority`); `win-aot.yml` builds with the default ON, so a compile failure shows there; fix when reported |
 | the known Windows GC-walk defect (M31 U2) | a program run with `eco run` on Windows corrupts its heap under collection | documented by 13 as the first item of the gap list; fixing it is outside the series unless the user adds it; a user can configure `ECO_RUN_WINDOWS=OFF` to refuse `eco run` |
 | the JS twin of `runSupported` and a native `eco` built with `ECO_RUN_WINDOWS=OFF` differ on Windows | Stage 1 on Windows builds the program and stops with `CANNOT RUN` (its `runJit` is a stub), where such a native `eco` refuses before building | intended: the twin follows the default build (ON, M31 U2); the refusal is a property of an OFF native build only; Stage 1 is not an `eco run` host on any platform |
-| a user's `eco-config.json` or environment sets `--split-codegen`/`--parallel-opt` expecting it to change `eco run` | no effect on `eco run` | stated in the `run` help text; `eco-run`'s own knobs are `--jit-threads` and `ECO_JIT_*` (08, 3.8) |
+| a user's `eco-config.json` or environment sets `--split-codegen`/`--parallel-opt` expecting it to change `eco run` | no effect on `eco run` | stated in the `run` help text; `eco-run`'s own knobs are `--jit-threads`, `--eager`, `--speculate` and `ECO_JIT_EAGER`, `ECO_RUN_SPECULATE`, `ECO_JIT_UNIT_MAX_OPS` (03, 08, 15) |
+| a user sets `ECO_RUN_SPECULATE` to a wrong value | `eco run` builds, then `eco-run` exits 125 with `eco-run: ECO_RUN_SPECULATE: expected off, plan or refs, got '<v>'` | intended: `eco-run` owns the variable (15, 03); `eco` does not read it |
 | a guest-oriented `ECO_*` value breaks the compile | `eco` fails before any `eco-run` exists, not with 125 | documented; a guest-only prefix is a possible later change |
 
 ## Contract changes
@@ -2330,9 +2363,9 @@ New in the lazy rewrite (for the index rewrite):
 
 6. **Index 3.2:** `eco run` passes `eco-run` exactly `-O<n>`, `--program-name`, one of
    `--cache-dir`/`--no-cache`, `--delete-input`, the MLIR path, `--` and the guest's arguments;
-   never `--split`/`--parallel-opt` (removed from `eco-run`, contract 3.8), `--jit-threads` or
-   `--eager`. The settings `--split-codegen`/`--parallel-opt` are accepted by `eco run` and
-   ignored. The eager draft's `--split-codegen` upper bound is withdrawn.
+   never `--split`/`--parallel-opt` (removed from `eco-run`, contract 3.8), `--jit-threads`,
+   `--eager` or 15's `--speculate`. The settings `--split-codegen`/`--parallel-opt` are accepted
+   by `eco run` and ignored. The eager draft's `--split-codegen` upper bound is withdrawn.
 7. **Index 3.5:** the kernel export and the C ABI of `runJit` lose `splitCodegen` and
    `parallelOpt` (signatures in "Provides"); 04's weak stand-in follows (it reads no argument).
 8. **Index 3.1 / M31 U2:** the JavaScript twin of `runSupported` succeeds on every platform.
@@ -2343,21 +2376,24 @@ New in the lazy rewrite (for the index rewrite):
 Requirements this plan places on later sub-plans (M29): 06 passes `--program-name` explicitly
 (M6); 13 installs `eco-run` beside `eco` (`eco-run.exe` in the Windows bundle, M31 U2), documents
 the Windows gap list and uses this plan's `ECO_RUN_WINDOWS` and refusal without a gate of its own
-(M25, M30, M31 U2). None on 01, 02, 03 or 04:
+(M25, M30, M31 U2). None on 01, 02, 03, 04, 08 or 15 (all land earlier, M29):
 what 03 must accept (`--cache-dir`, `--no-cache`, `--delete-input` after the read) it already
-does, and 04's weak stand-in is step 4.2 here.
+does, and 04's weak stand-in is step 4.2 here. 15 places none on this plan.
 
 ## Open questions for the master
 
-1. **A thread count for `eco run`.** `eco run` passes no `--jit-threads`, so `eco-run`'s
-   automatic count applies (contract 3.5) and an `eco run` user cannot change it. Options: (a)
-   nothing more (users who need it run `eco-run` by hand); (b) 08 adds an environment variable,
-   for example `ECO_JIT_THREADS`, read by `eco-run` with the meaning of `--jit-threads` (run-only,
-   not keyed by 11, M23), which reaches `eco-run` through `eco run`'s inherited environment with
-   no change here; (c) an `eco run --jit-threads=<n>` flag passed through. Recommendation (b):
-   it mirrors `ECO_JIT_EAGER`, needs nothing from 05, and keeps `eco run`'s flags those of `eco
-   make`. This plan assumes (a) or (b); under (c) step 7 adds the flag to `Terminal.Run.flags`
-   and `ecoRunArgv` gains a `jitThreads` field.
+1. **A thread count for `eco run`.** *Answered by the user on 2026-12-15 (index M36 U14): (a),
+   nothing for now.* `eco run` passes no `--jit-threads`, so `eco-run`'s
+   automatic count applies (contract 3.5, `kDefaultJitThreadsCap`) and an `eco run` user cannot
+   change it. 08's final text defines no thread-count variable, and 15 added only
+   `ECO_RUN_SPECULATE`. Options: (a) nothing more (users who need it run `eco-run` by hand);
+   (b) a later plan adds an environment variable, for example `ECO_RUN_JIT_THREADS` (run-only, so
+   `ECO_RUN_*` by M23, not keyed by 11), read by `eco-run` with the meaning of `--jit-threads`,
+   which reaches `eco-run` through `eco run`'s inherited environment with no change here; (c) an
+   `eco run --jit-threads=<n>` flag passed through. Recommendation (b), owned by 03's driver as an
+   edit of a later plan (13 documents `eco-run`'s knobs). This plan assumes (a) or (b); under (c)
+   step 7 adds the flag to `Terminal.Run.flags` and `ecoRunArgv` and the C ABI gain a
+   `jitThreads` field.
 
 Otherwise none blocking. Settled by rulings: progress (M10), argv[0] (M6), the hand-off file (M5), cache
 switches (M9), Windows (M25, M30, M31 U2), invariant id (M1). The JavaScript `runJit` stays a failing stub;

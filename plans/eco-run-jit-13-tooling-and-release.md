@@ -6,35 +6,56 @@ updated: 2026-12-15
 # `eco run` JIT 13: tooling and release
 
 Part of the series indexed in `plans/eco-run-jit.md`. The lazy-engine contract of 2026-12-15
-(`CONTRACT-LAZY`, master rulings M32 and M33) overrides the index where they disagree. This is
-the **last** plan of the series (M33b order: 01, 02, 04, 07, 08, 03, 14, 05, 06, 09, 10, 11, 12,
+(`CONTRACT-LAZY`, master rulings M32-M35) overrides the index where they disagree. This is the
+**last** plan of the series (M34 order: 01, 02, 04, 07, 08, 15, 03, 14, 05, 06, 09, 10, 11, 12,
 13). It relies on what earlier plans deliver under the contract (listed under "Contract
-changes"), and where it changes code an earlier plan created (08's compile threads, possibly 08's
-resolver trampoline, 09's `EcoJITTypes.h`), the change is one of its own steps (M29), and where an earlier plan already delivers what it needs
-(09's listener types, 05's Windows switch and refusal, 06's unset of `ECO_RUN_REPORT_LOWERING`),
-its step only verifies that. Master rulings applied: M1 and M30 (ids SYS_011
+changes"). Where it changes code an earlier plan created (03's driver, 06's runner and script,
+11's usage text, `LoweringStats.cpp`), the change is one of its own steps (M29); where an earlier
+plan already delivers what it needs (08's listener interface, compile-thread hooks, stub-object
+announcement and resolver frame record; 09's JITLink feed; 15's `currentLoweringReason()`; 05's
+Windows switch and refusal; 06's unset of `ECO_RUN_REPORT_LOWERING`), its step only verifies
+that. Master rulings applied: M1 and M30 (ids SYS_011
 `EcoRunCrashReport`, SYS_012 `EcoRunReleaseBinary`), M12 (report names), M15 and M7 (02's hooks
 and installers), M17 as the index states it (malloc), M19 and M24 (slab, crashes), M21 and M28
 (linker-neutral tooling; debugger names JITLink-only), M22 (owners), M23 (variable prefixes), M25,
 M30 and M31 U2 (Windows: 05's option, default ON; `eco-run.exe` in the Windows bundle; the known
 defect documented), M27 (14's build needs), M29 (order), M31 U4 (the release images use the LLVM
 built without assertions), M33 (the lazy engine: M33c platforms, M33d compile threads, M33e no
-collection in the resolver, M33f publication order, M33g mid-run failures). The review
-(`reviews/13.md`, R13-1 to R13-22) is answered in the text where each finding applies.
+collection in the resolver, M33f publication order, M33g mid-run failures), M34 U9 (speculative
+lowering is built, plan 15), M35d (`ECO_JIT_UNIT_MAX_OPS=0`), M35e (`kEngineSymbols`), M35h
+(`CompileThreadHooks` keep this plan's shape; the speculative label comes from
+`currentLoweringReason()`), M35j (no stub cache kind), M35k (08 owns the listener interface and
+the resolver frame record), M35m (reserved report rows), M35p (debugger default provisional). The
+review (`reviews/13.md`, R13-1 to R13-22) is answered in the text where each finding applies.
 
 **Changes in the lazy rewrite (2026-12-15).** `eco-run` no longer lowers and links the whole
 program before `main`: 08's lazy engine lowers one **unit** (a function plus the callees certain to
 run with it) on a compile thread the first time one of its functions is called, after an up-front
-**stub object** and **data unit** (contract 3.1-3.5). So every tooling event is **incremental**:
+**stub block** and **data unit** (contract 3.1-3.5). So every tooling event is **incremental**:
 the perf map, jitdump, debugger registration and the crash reporter's code map receive one event
-per object (each unit, the stub object, the data unit), delivered on the compile thread that
-links it while the guest runs, before any of its code can run (M33f). The code map now grows
-while the process runs and stays async-signal-safe. The crash report steps through **stubs**
-(no frame) and the **resolver** (a frame record, CFI from 08), and names a crash on a compile
-thread as an internal error with the function being lowered. The lowering report is printed at
-exit with the lazy totals (01's names). The user page documents `--eager`, `--jit-threads`,
-`ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER` and the platform rule M33c. M31 U2 (Windows enabled) and
-U4 (no assertions) stay as they were.
+per object (each unit and the data unit as they link; the stub block once, announced as the
+object `<eco stub object>`), delivered before any of its code can run (M33f). The code map now
+grows while the process runs and stays async-signal-safe. The crash report steps through
+**stubs** (no frame) and the **resolver** (a frame record and CFI, 08 Design 7-8), and names a
+crash on a compile thread as an internal error with the function being lowered. The lowering
+report is printed at exit with the lazy totals (01's names). The user page documents `--eager`,
+`--jit-threads`, `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER` and the platform rule M33c. M31 U2
+(Windows enabled) and U4 (no assertions) stay as they were.
+
+**Reconciliation (2026-12-15, after 08's revision and 15).** Names are 08's, 03's and 15's final
+ones. The listener interface is 08's (`EcoJITTypes.h`: `JitObjectListener::objectLinked`,
+`EcoJITOptions::objectListeners` as raw pointers, `EcoJIT::announceObject`), with no removal
+event; 09 implements the same calls on JITLink. The stub block is bytes, never linked: it reaches
+the listeners only through `announceObject`, so jitdump and gdb registration (link plugins) never
+see it. `CompileThreadHooks` (this plan's shape) is in 08's `EcoJITTypes.h` and 08 calls it, so
+this plan no longer edits 08's compile threads; the resolver's frame record is 08's (Design 8,
+HEAP_102), so the former Step 7 item 6 is dropped. 15's speculative lowering adds: compile
+threads that lower while the guest runs (a crash, that is a signal, there is labelled
+` (speculative)` from 15's `currentLoweringReason()`); compile threads parked for ever by 15's
+`absorbSpeculativeFatal` after an LLVM fatal error in a speculative job (such an error no longer
+ends the run: the unit is lowered again on its first call), which the crash report lists as
+`parked after LLVM error`; `--speculate=off|plan` and `ECO_RUN_SPECULATE` on the user page; and
+five report rows. The debugger default is this plan's proposal, confirmed by the user (index M36 U12).
 
 **Two worlds.** Every step says whether it runs when 09's step 0 was GO (JITLink), NO-GO
 (RuntimeDyld only), or both. Step 0 decides which, from 09's front matter.
@@ -54,7 +75,10 @@ When this plan is done:
 - **Crash reports.** A fatal signal prints a backtrace whose JIT frames carry their function
   names, stepping through stubs and the resolver, then the process ends **by that same signal**
   (M24), before and after the guest starts. A crash on a compile thread (inside LLVM) is reported
-  as an internal error naming the function being lowered. On by default, off with
+  as an internal error naming the function being lowered, marked ` (speculative)` when 15's
+  speculation was lowering it ahead of its first call; compile threads that 15 parked after an
+  LLVM fatal error in a speculative job are listed after the backtrace as `parked after LLVM
+  error`. On by default, off with
   `ECO_RUN_CRASH_REPORT=0`. The report is a declared difference from a native executable.
 - **Lowering report.** Printed by 03 at exit (contract section 4, row 03) with the lazy totals
   01 names (M12). This plan adds no phase; it only keeps the summary and total rows out of the
@@ -68,7 +92,9 @@ When this plan is done:
 - **Version.** `eco-run --version` prints `eco-run ` followed by exactly what `eco --version`
   prints.
 - **Documentation.** The user page `docs/eco-run.md` (including lazy lowering, `--eager`,
-  `--jit-threads`, `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER` and where lazy mode is on, M33c);
+  `--jit-threads`, `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, where lazy mode is on (M33c), 15's
+  speculative lowering with `--speculate` and `ECO_RUN_SPECULATE`, the unit log
+  `ECO_RUN_UNIT_LOG`, and the report rows of 01, 03 and 15);
   `eco run` in the Readme, getting-started,
   options reference, bundle layout, examples' headers, the profiling guide, THEORY.md and the
   backend theory pages; the index and every sub-plan's front matter brought up to date.
@@ -86,10 +112,10 @@ Non-goals:
 - Crash backtraces in native executables. Their behaviour is the parity reference.
 - Developer ID signing and notarisation on macOS (recorded for later, D10).
 - Any change to the lowering report's phases or lazy totals (M12; 01's names, 03's printing).
-- Tiering and speculative background lowering (a later series: contract M32 U8 answer 3, M33k).
-- Any change to the unit plan, the stubs, the slots or the resolver's protocol (08's), except
-  the two small edits to 08's code that Step 7 may make (the compile-thread hooks and, only if
-  08's resolver lacks one, a frame record).
+- Tiering (a later series: contract M32 U8 answer 3; 12 measures it). Speculative background
+  lowering is 15's; this plan documents it and labels a crash during it.
+- Any change to the unit plan, the stub block, the slots, the resolver or its frame record, the
+  compile-thread hooks' call sites or speculation (08's and 15's).
 
 ### Feature table (M21, M28)
 
@@ -111,16 +137,19 @@ GC-walk defect of D11. Every tooling feature above works in both modes: in eager
 `ECO_JIT_EAGER=1`, and forced on macOS and Windows, M33c) the same events arrive, all before
 `main`.
 
-The perf map and the code map are fed by 09's linker-neutral `JitObjectListener` on both linkers.
-09 lands those types and their RuntimeDyld feed in its step 0.7 on either outcome
-(09, Goal, Design 5 "Linker-neutral interface for 11, 12 and 13" and step 0.7); this plan uses them and does not re-implement them (Step 3
-only verifies that they are in the tree). Under the lazy engine a listener's `objectLoaded` runs
-once per object (the stub object and the data unit up front, then each unit when it is first
-needed), on the compile thread that links it, after relocation and before the unit's slots are
-written (M33f: "tooling events delivered (13)" comes before the instruction cache is made
-coherent and the slots are stored); so a listener is called concurrently from several compile
-threads at start-up and in eager mode, and from one at a time during the run. `objectRemoved` is
-never called by `eco-run`: units are never freed (M33f).
+The perf map and the code map are fed by 08's linker-neutral `JitObjectListener` on both linkers
+(08 Design 9 step 4 and Design 11, `EcoJITTypes.h`; M35k: 08 owns the interface, 09 implements it
+on JITLink). This plan uses it and does not re-implement it (Step 3 only verifies it). Under the
+lazy engine a listener's `objectLinked` runs once per object: the stub block (announced with
+`EcoJIT::announceObject` as `<eco stub object>`, on the loading thread, 08 Design 2 step 6) and
+the data unit up front, then each unit (fresh, or from 11's cache) when it is first needed, on
+the compile thread that links it, after relocation and before the unit's slots are written (M33f:
+"tooling events delivered (13)" comes before the slots are stored). Links are serialised (08
+Design 9, `linkMutex_`), so listener calls never overlap one another, in every mode; they may
+overlap a crash handler or a perf reader, which is why the code map is lock-free for readers
+(D2). 15 lowers units ahead on other compile threads, but a held object is linked, and so
+announced, only on its unit's first call (15, Design 2); held objects that are never called are
+never announced. There is no removal event: units are never freed (M33f).
 
 ## Depends on / provides
 
@@ -129,14 +158,15 @@ never called by `eco-run`: units are never freed (M33f).
 | from | interface | use here |
 |---|---|---|
 | 02 | Final API (02, "Depends on / provides: the Final API"), `runtime/src/platform/ProgramStart.hpp`: `eco::initProgramProcess()` (first in `main`; installs no printing handler), `eco::installExitStatistics()` (GC-statistics atexit and signal handlers, replacing without saving the previous actions, `SA_NODEFER`, no `SA_ONSTACK`, nothing without `ENABLE_GC_STATS`, once per process; a host calls it just before `runProgram`; 02, "The statistics handlers, exactly"), `eco::ProgramHooks { context, registerKernelGcRoots, installStackMap, initGlobals, registerEffectManagers, beforeMain, callMain, afterMain, newThread, honourExitMajorGc }` (`bool (*beforeMain)(void *)`, `void (*afterMain)(void *)`, `afterMain` runs after `callMain` returns), `eco::runProgram`; 02's note for 13 (02, "What later sub-plans change in this code (M29)", the 13 bullet) | the two crash-reporter install points (D6) and the per-thread setup in `beforeMain` / `afterMain` |
-| 03 | `runtime/src/jit/EcoRunDriver.{h,cpp}`: `eco::run::Options`, `kHostFailureStatus = 125`, `runTool`, `runLoadedProgram`, `RunContext`, hooks `installStackMap` (or what replaces it: "the engine is ready", contract section 4, row 02), `beforeMain`, `callMain` (03, Design "The driver API" and step 3); the function that sets up 08's lazy engine (`lowerAndLink` in the pre-lazy text; called **the engine set-up** below), the `EcoJITOptions` it passes to 08's engine (called **`engineOptions`** below) and its file-static error mapping to 125 (`failLoad` in the pre-lazy text); the command line of contract 3.8 (`--eager`, `--jit-threads=<n>`, `-O0`..`-O3`, `--report-lowering`, `--verbose`, ...); the lowering report printed at exit (contract section 4, row 03); `versionText()` = `"eco-run " ECO_RUN_VERSION "\nLLVM ..."`; `usageText()`; `ECO_RUN_REPORT_LOWERING`; `LoweringStats::processEpoch()`, `print(os, title)`; `runtime/src/jit/EcoRun.cmake` (library `EcoRunDriver`, target `eco-run`, `_eco_run_version`, 03 step 4); `cmake/EcoMuslAllocator.cmake` with `eco_link_musl_memfuncs_and_allocator(target)`; the size record (03 step 6); the Docker block (03 step 7); `test/eco-run/run-eco-run-tests.sh` (`result`, `run`, `filt_out`, `filt_err`, `$WORK`, `$ROOT`, `$BUILD`, the Stage 1 compile of `test/eco-run/src/*.elm`, case `stack-overflow-parity` and its depth `D`, target `run-eco-run-tests` in `full`; 03, "Tests") | everything this plan extends |
-| 04 | `runtime/src/codegen/JitSymbolTable.h`: `eco::jit::SymbolEntry { name, address }`, `kArchiveSymbols`/`kArchiveSymbolCount`, `kLibcSymbols`/`kLibcSymbolCount`, which also hold `eco_jit_resolve` and the resolver symbols (contract section 4, row 04); the process-symbols JITDylib is an EMPTY bare library and the table is in the main library (CGEN_102 `JitSymbolResolution`); `EcoJIT::echoSessionErrors` | the crash reporter's runtime index (names `eco_jit_resolve` frames); the tooling JITDylib stays out of every link order |
+| 03 | `runtime/src/jit/EcoRunDriver.{h,cpp}`: `eco::run::Options`, `kHostFailureStatus = 125`, `runTool`, `eco::run::PreparedProgram`, `prepareProgram(const Options &, LoweringStats *)` (it fills `eco::jit::LoadOptions lo`, whose `engine` is the `EcoJITOptions` and whose `compileThreadHooks` it leaves at their defaults for this plan, then calls 08's `loadProgram`; on failure `reportPrepareError(o, err)` prints `eco-run: <text>` and the caller exits 125; called **the engine set-up** below), `runPreparedProgram`, hooks `installStackMap` (`linked.stackMapsComplete()`), `beforeMain`, `callMain` (`afterMain` not set by 03) (03, Design "The driver API", steps 2-3); the command line of contract 3.8 plus 15's `--speculate` (`--eager`, `--jit-threads=<n>`, `-O0`..`-O3`, `--report-lowering`, `--verbose`, ...); the lowering report printed at exit by `finishRun` with 21 `eco-run: ` rows (03's ten, 01's six, 15's five; 03, Design "The lowering report at exit", M35m) besides the phase rows `MLIR parse + verify` and `Runtime start`; `versionText()` = `"eco-run " ECO_RUN_VERSION "\nLLVM ..."`; `usageText()`; `ECO_RUN_REPORT_LOWERING`; `LoweringStats::processEpoch()`, `print(os, title)`; its LLVM fatal-error and bad-alloc handlers (they append ` (speculative)` from 15's `currentLoweringReason()`); `runtime/src/jit/EcoRun.cmake` (library `EcoRunDriver`, target `eco-run`, `_eco_run_version`, 03 step 4); `cmake/EcoMuslAllocator.cmake` with `eco_link_musl_memfuncs_and_allocator(target)`; the size record (03 step 6); the Docker block (03 step 7); `test/eco-run/run-eco-run-tests.sh` (`result`, `run`, `filt_out`, `filt_err`, `$WORK`, `$ROOT`, `$BUILD`, the Stage 1 compile of `test/eco-run/src/*.elm`, case `stack-overflow-parity` and its depth `D`, target `run-eco-run-tests` in `full`; 03, "Tests") | everything this plan extends |
+| 04 | `runtime/src/codegen/JitSymbolTable.h`: `eco::jit::SymbolEntry { name, address }`, `kArchiveSymbols`/`kArchiveSymbolCount`, `kLibcSymbols`/`kLibcSymbolCount` and the third group `kEngineSymbols` (04 creates the mechanism; 08's `runtime/src/jit/JitEngineSymbols.cpp` fills it with `eco_jit_resolve` and `__eco_jit_resolver`, M35e); the process-symbols JITDylib is an EMPTY bare library and the table is in the main library (CGEN_102 `JitSymbolResolution`); `EcoJIT::echoSessionErrors` | the crash reporter's runtime index (names `eco_jit_resolve` and `__eco_jit_resolver` frames); the tooling JITDylib stays out of every link order |
 | 05 | `eco_native_run_jit` (`runtime/src/codegen/EcoRunLaunch.cpp`), the sibling lookup (`<currentExecutableDir()>/eco-run`), `ECO_RUN`; the CMake option `ECO_RUN_WINDOWS` (default ON, M31 U2), `kRunUnsupportedOnWindows`, `runUnsupportedHere()`, the kernel `Eco.NativeDriver.runSupported` and the refusal before building of a build with the option OFF (05, Design "Windows (M25, M31 U2)", M25, M30, M31 U2); the Windows spawn-wait-exit launcher (05, Design "Replacing the process: `replaceProcess`"); its notes for the user page (05, Design "Modes and settings", "Environment"; "Invariants and documentation", the note for 13's user page); the run flags (05, Design "Arguments and flags") | install layout; Windows status and bundle (Step 10); the user page |
 | 06 | `test/aot_e2e_main.cpp` (engines `EcoRun`, `Parity`): `ECO_RUN_REPORT_LOWERING` is unset (06, step 4 item 10); no crash-report variable is set: 06 leaves `ECO_RUN_CRASH_REPORT=0` to this plan (06, Design 2 and "Contract changes", requirement 4 on later plans); `test/scripts/check-eco-run-process.sh` (06, step 9 item 2); `run-jit-run-e2e` with `ECO_RUN=<path>`, and the bundle run 06 leaves to this plan (06, Design 12 "Platforms" and "Contract changes", requirement 4 on later plans) | Step 9 turns the report off in the runner and the process script; Step 11 item 9 runs the bundle parity run |
-| 08 (lazy engine) | contract 3.1 (up front: module kept for the run, unit plan, program index, stub object, data unit, init and main units), 3.2 (stub, slot, lazy entry, resolver, `eco_jit_resolve`), 3.3 (units), 3.4 (names `n`, `__eco_body.n`, `__eco_slot.n`), 3.5 (compile threads, `--jit-threads`; listeners called from compile threads), 3.7 (memory), 3.8 (`--eager`, `ECO_JIT_EAGER`, `ECO_JIT_UNIT_MAX_OPS`), M33c (`eco-run: lazy: off (platform)` under `--verbose`), M33f (publication order), M33g (mid-run failure: one `eco-run: ` line naming the function, status 125); from 08's plan: `EcoJIT` on RuntimeDyld, `EcoJITOptions { codeSlabBytes, stackMap, ... }`, `EcoJIT::create`, `codeSlabRange()`, `codeSlabUsedBytes()`, `eco::jit::CodeSlab`, `ECO_RUN_CODE_SLAB_MB` (default 1.5 GiB, at most 2 GiB; slab-full and bad-value messages name it, 125); the program index (names that live for the whole run, contract 3.1 item 2); the function each compile thread runs and the place where it lowers one unit (Step 7's hook sites); the resolver trampoline and its CFI; the `--verbose` line `eco-run: JIT code slab: <used> of <size> bytes, <k> stack map sections` | where `eco-run` passes listeners; Step 6's slab numbers; Step 7's hooks; the user page |
-| 09 | Either outcome, step 0.7: `runtime/src/jit/EcoJITTypes.h` with `JitSymbol`, `JitObject`, `JitObjectListener` (`objectLoaded`, `objectRemoved`), `EcoJITOptions::{objectTransform, objectListeners}`, the RuntimeDyld feed `RTDyldEventsListener`, test `JitObjectEvents/*` (09, Goal, Design 5 and step 0.7). GO only, step 1: `JITLinkerKind`, `EcoJITOptions::{linker, linkPlugins}`, `eco::jit::LinkPluginFactory` (gets `LLJIT &` and the layer), `eco::jit::selectJITLinker` in `EcoJITLink.h` (09, Design 6 "Selecting the linker"), `ECO_JIT_LINKER`, the `--verbose` line `eco-run: JIT linker: <rtdyld\|jitlink>` (09, Design 6 and step 1 item 8); step 7 removes RuntimeDyld on POSIX (09, step 7). The decision is 09's front matter (NO-GO: `status: partial`, `remaining` naming NO-GO at step 0; 09, step 8 item 1) | Steps 0, 3, 4, 5 |
-| 11 | `EcoRunCacheEnv.def` (prefix `ECO_RUN_` is run-only; `ECO_LOWERING_STATS_CSV`, `ECO_LOWERING_TIMELINE` run-only, audited); `check-run-cache-env.py` rules 1-4; per-unit entries (plus the stub object and the data unit) whose hits link through the same engine and `engineOptions` as fresh units, so they reach the same listeners (contract section 4, row 11); its switches, location, costs and reports for the user page | no table edit is needed (D1); user page text |
+| 08 (lazy engine) | contract 3.1-3.8, M33c, M33f, M33g; from 08's plan: `eco::jit::loadProgram`, `LoadOptions { optLevel, jitThreads, eager, engine, compileThreadHooks, ... }`, `LinkedProgram` (`engine->jit()`, `lazyTotals()`, `finishForExit()`) (Design 12); `EcoJIT` on RuntimeDyld with `EcoJITOptions { codeSlabBytes, stackMap, objectListeners }` (`std::vector<JitObjectListener *>`), `EcoJIT::create`, `linkObject` (calls the listeners in Design 9 step 4, for fresh and cached objects), `announceObject` (the stub block), `codeSlab()` (`CodeSlab::freeBytes()`), `codeSlabRange()`, `stackMapSectionCount()` (Design 9, 11); `runtime/src/jit/EcoJITTypes.h`: `JitSymbol { name, address, size, code }`, `JitObject { name, code, data, initArray, symbols }`, `JitObjectListener::objectLinked(const JitObject &)` (no removal event), `CompileThreadHooks { threadStarted, threadEnding, unitBegins(const char *rootFunction), unitEnds }` (this plan's shape, M35h), called by 08's scheduler and `linkAndPublish` (Design 9 step 9, Design 12); the stub block (Design 7: x86-64 stubs `ff 25 <disp32> cc cc`, 8 bytes; lazy entries `mov $i, %r11d; jmp *<resolver cell>`, 16 bytes; reported as one `JitObject` named `<eco stub object>` defining every `n`, `__eco_slot.n`, `__eco_lazy.n`; one CIE and FDE saying the caller's frame); the resolver `__eco_jit_resolver` in the host's text with CFI in the host's `.eh_frame`, and its frame rule (Design 8: the caller's return address at `sp` on entry, then `push %rbp; mov %rsp, %rbp` / `stp x29, x30, [sp, #-16]!; mov x29, sp`, CFI describing the record until it is popped before the final jump; part of HEAP_102); `eco::lowerUnitModule` (`EcoUnitLowering.cpp`, the function a compile thread runs to lower one unit); `kDefaultJitThreadsCap` (8; 15 may raise it); `ECO_RUN_CODE_SLAB_MB` (default 1.5 GiB, at most 2 GiB; the slab-full message names it); `ECO_JIT_UNIT_MAX_OPS` (`0`: one function per unit, M35d), `ECO_JIT_EAGER`, `ECO_RUN_UNIT_LOG` (Design 18); `eco-run: lazy: off (platform)` and `eco-run: pinned units: <k>` under `--verbose` | where `eco-run` passes listeners and hooks; Step 6's slab numbers; the crash walk; the user page |
+| 09 | Either outcome, step 0.6: `EcoJITOptions::objectTransform` and 09's tests `JitObjectEvents/*`; 09 implements 08's listener interface on JITLink (`ObjectEventsPlugin`, M35k; 09's earlier `objectLoaded`/`objectRemoved` and `shared_ptr` vector are mapped to 08's names at its step 0). GO only, step 1: `JITLinkerKind`, `EcoJITOptions::{linker, linkPlugins}`, `eco::jit::LinkPluginFactory` (gets `LLJIT &` and the layer), `eco::jit::selectJITLinker` in `EcoJITLink.h` (09, Design 10 "Selecting the linker"), `ECO_JIT_LINKER`, the `--verbose` line `eco-run: JIT linker: <rtdyld\|jitlink>` (09, step 1 item 8); step 7 removes RuntimeDyld on POSIX (09, step 7). The decision is 09's front matter (NO-GO: `status: partial`, `remaining` naming NO-GO at step 0; 09, step 8 item 1) | Steps 0, 3, 4, 5 |
+| 11 | `EcoRunCacheEnv.def` (prefix `ECO_RUN_` is run-only; `ECO_LOWERING_STATS_CSV`, `ECO_LOWERING_TIMELINE` run-only, audited); `check-run-cache-env.py` rules 1-4; per-unit entries of two kinds, code unit and data unit (no stub kind: the stub block is bytes rebuilt each run, M35j), whose hits link through `linkObject` of the same engine, so they reach the same listeners (08 Design 9 step 4); its switches, location, costs and reports for the user page | no table edit is needed (D1); user page text |
 | 14 | `cmake/EcoPrivateUnwind.cmake` (14, step 4): configure finds `ld.lld` and `llvm-objcopy` (`find_program`, hints `LLVM_INSTALL_PREFIX/bin` and beside the unwinder's prefix) and the archive (`LLVM_LIBUNWIND_LIBRARY` itself when it is a `.a`, as in the musl release, else `libunwind.a` beside it), else `FATAL_ERROR` naming them; it prints `EcoPrivateUnwind: <archive> (public: ...)`; the Stage D configure returns early (14, step 4, its per-flavour table); 14 leaves the release-image tools to this plan (14, "Requirements on later sub-plans", the 13 bullet; step 4's last check); crash backtraces unaffected | Step 11 item 4 (release image check) |
+| 15 | `eco::jit::LowerReason { Start, Eager, Demand, Speculative }` and `eco::jit::currentLoweringReason()` (thread-local, set on a compile thread before `unitBegins` is called and reset after `unitEnds`; `LowerReason` in `EcoJITTypes.h`); `eco::jit::absorbSpeculativeFatal(const char *reason)` (`EcoLazyEngine.h`: on a compile thread running a speculative job it marks the unit speculation-failed and parks the thread for ever, `for (;;) ::pause();`, with no `threadEnding` hook; elsewhere it returns), called first by 03's `fatalLlvmError`; `installDefaultFatalHandlers(prefix)` (`EcoRunner`, `ecoc`; not `eco-run`); `LazyTotals::{specFailed, specFatal}` and 03's `--verbose` exit line `eco-run: speculative lowering failed for <k> units (lowered on first call)`; `--speculate=off\|plan` (03 parses it; `refs` only if 15's step 11 keeps it), `ECO_RUN_SPECULATE` (run-only, M23), `--verbose` line `eco-run: speculate: <policy>` or `eco-run: speculate: off (<reason>)`; the default policy (`plan`, provisional) and `kDefaultJitThreadsCap` set by SP-1/SP-2; the automatic thread count `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`; speculative threads 1..S (S <= available CPUs - 1) niced (+10) after `main`, thread 0 serves first calls and publications; a job starts only above a free-memory floor; the exit wait (`eco_set_before_exit_hook`: speculative jobs stop at a cancellation point before `exit`); the five report rows `eco-run: speculation`, `eco-run: speculative units lowered`, `eco-run: speculative units used`, `eco-run: speculative units unused`, `eco-run: speculation exit wait`; held objects are announced only when linked on a first call (15, Design 2-13, Requirements row 13) | D6 (the label), D8, D12, Step 8 |
 | 01 | `llvm-config --assertion-mode` and `nproc` in every session; reserved phase names; the names of the lazy totals (time to `main`, time to exit, units and functions lowered and their share, lazy pauses: count, total, maximum; contract section 4, row 01) | measurement records; D8; the user page |
 
 ### Provides (for users and the series; no later plan exists)
@@ -144,13 +174,14 @@ never called by `eco-run`: units are never freed (M33f).
 | thing | where | kind |
 |---|---|---|
 | `struct eco::run::ToolingOptions` + `ToolingOptions::fromEnvironment()` | `runtime/src/jit/JitTooling.h` (new) | C++ |
-| `std::shared_ptr<eco::jit::JitObjectListener> eco::run::makeCodeMapListener(const ToolingOptions &)` | same | C++ |
+| `std::unique_ptr<eco::jit::JitObjectListener> eco::run::makeCodeMapListener(const ToolingOptions &)` (the host keeps it for the process's life and passes the raw pointer in `EcoJITOptions::objectListeners`) | same | C++ |
 | `struct eco::run::JitCodeRange { start, end, name, flags }`, `kJitCodeNoFrame`, `const JitCodeRange *eco::run::findJitCode(uint64_t pc)` (async-signal-safe, accepts segments published while it runs), `publishCodeSegment`, `retireCodeSegment` | `runtime/src/jit/JitCodeMap.{h,cpp}` (new, LLVM-free), library `EcoRunCrashReport` | C++ |
 | `std::vector<eco::jit::LinkPluginFactory> eco::run::toolingLinkPlugins(const ToolingOptions &)` | same (JITLink only) | C++ |
 | `class eco::run::GdbJitRegistrationPlugin` | `runtime/src/jit/JitDebugRegistration.{h,cpp}` (new, JITLink only) | C++ |
-| `eco::run::installCrashReporter`, `rearmCrashReporter`, `markGuestStarted`, `enum class CrashThreadKind { Program, Compile }`, `prepareCrashReporterThread(CrashThreadKind)`, `forgetCrashReporterThread`, `noteCrashReporterLowering(const char *)` | `runtime/src/jit/JitCrashReport.{h,cpp}` (new), library `EcoRunCrashReport` | C++ |
-| `struct eco::jit::CompileThreadHooks { threadStarted, threadEnding, unitBegins, unitEnds }` and the field `compileThreadHooks` of the options 08's engine takes | `runtime/src/jit/EcoJITTypes.h` (09's LLVM-free header; Step 7 edits 08's and 09's code, M29) | C++ |
+| `eco::run::installCrashReporter`, `rearmCrashReporter`, `markGuestStarted`, `enum class CrashThreadKind { Program, Compile }`, `prepareCrashReporterThread(CrashThreadKind)`, `forgetCrashReporterThread`, `noteCrashReporterLowering(const char *functionName, bool speculative)`, `noteCrashReporterParked(const char *reason)` | `runtime/src/jit/JitCrashReport.{h,cpp}` (new), library `EcoRunCrashReport` | C++ |
+| the shape of `eco::jit::CompileThreadHooks { threadStarted, threadEnding, unitBegins, unitEnds }` (08 adopted it verbatim in `EcoJITTypes.h` and calls it; M35h) and `crashReporterHooks()` (file-static in `EcoRunDriver.cpp`), set as `LoadOptions::compileThreadHooks` | 08's header; 03's driver (Step 7) | C++ |
 | `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT` | environment | run-only by 11's `ECO_RUN_` prefix (M23) |
+| the `eco-run --verbose` line `eco-run: JIT code slab: <used> of <size> bytes, <k> stack map sections` at exit, only if 03 and 08 print no slab line (Step 6) | `EcoRunDriver.cpp` | text |
 | `cmake/EcoVersion.cmake` (`ECO_VERSION_BASE`, `ECO_VERSION_USER_FACING`) | new | CMake |
 | `test/scripts/report-bundle-sizes.sh` | new | CI |
 | invariant rows SYS_011 `EcoRunCrashReport`, SYS_012 `EcoRunReleaseBinary` | `design_docs/invariants.csv` | M1, M30 |
@@ -415,46 +446,50 @@ ECO_RUN_JITDUMP needs the JITLink linker; this eco-run links with RuntimeDyld; i
 text with `ECO_RUN_DEBUGGER`). The automatic debugger case prints nothing. On RuntimeDyld there is
 no GDB registration at all: LLVM's `createGDBRegistrationListener` is not used (M28, M30).
 
-The settings that change code (`ECO_JIT_*`: `ECO_JIT_FUNCTION_SECTIONS`,
-`ECO_JIT_MAX_SYMBOLS_PER_OBJECT` from 08; `ECO_JIT_LINKER` only on GO; `ECO_JIT_TLS` only if 10
-is GO) are the owning plans'; this plan only documents them (D12).
+The settings that change code (`ECO_JIT_*`: `ECO_JIT_UNIT_MAX_OPS` from 08; `ECO_JIT_LINKER`
+only on GO; `ECO_JIT_TLS` only if 10 is GO) and the other run-only settings of the engine
+(`ECO_JIT_EAGER` (08; `ECO_JIT_` by name but run-only, contract 3.8), `ECO_RUN_UNIT_LOG` (08),
+`ECO_RUN_SPECULATE` (15), `ECO_RUN_CODE_SLAB_MB` (08)) are the owning plans'; this plan only
+documents them (D12). 08 removed `ECO_JIT_FUNCTION_SECTIONS` and
+`ECO_JIT_MAX_SYMBOLS_PER_OBJECT` (08, Contract changes item 6).
 
 ### D2. The code map, fed by `JitObjectListener` (M21, M28), growing during the run
 
 One structure serves the perf map and the crash reporter: `[start, end) -> name` for every JIT
-function, stub and lazy entry. It is a `JitObjectListener` (09 Design 5), so it works on both
-linkers:
+function, stub and lazy entry. It is a `JitObjectListener` (08 Design 11, `EcoJITTypes.h`), so it
+works on both linkers:
 
-- JITLink (GO): 09's `ObjectEventsPlugin` (finalize / deallocation actions).
-- RuntimeDyld: `RTDyldEventsListener` on 08's layer, landed by 09's step 0.7 on either outcome
-  (09 Design 5). Step 3 verifies it is there; this plan carries no copy of it.
+- RuntimeDyld: 08's `EcoJIT::linkObject` calls the listeners itself (Design 9 step 4), from its
+  memory manager's record, not from ORC's listener timing; `announceObject` does the same for
+  the stub block.
+- JITLink (GO): 09's implementation of the same calls (`ObjectEventsPlugin`, M35k).
 
-**Incremental by construction.** The lazy engine links the stub object and the data unit up
-front, then one unit at a time when it is first needed (contract 3.1, 3.2). Each link calls
-`objectLoaded` once, on the compile thread that links it, before the unit's slots are written
-(M33f), so a function's range is in the map before any code can jump to it, and a crash inside a
-unit that was linked a moment earlier is named. In eager mode the same events all arrive before
-`main`. There is no batch at start and no end-of-load step.
+**Incremental by construction.** The lazy engine announces the stub block and links the data
+unit up front, then links one unit at a time when it is first needed (contract 3.1, 3.2). Each
+object reaches `objectLinked` once, before the unit's slots are written (M33f), so a function's
+range is in the map before any code can jump to it, and a crash inside a unit that was linked a
+moment earlier is named. In eager mode the same events all arrive before `main`. There is no
+batch at start and no end-of-load step. Units 15 lowers ahead are announced only when they are
+linked on their first call.
 
 **Names.** A range carries the symbol name the object defines, unchanged, so the crash report,
 the perf map, jitdump and gdb show one name per address: a unit's function body is
-`__eco_body.<n>`, its stub is `<n>` (contract 3.4), local functions keep their names. The user
-page explains the prefix.
+`__eco_body.<n>`, its stub is `<n>`, its lazy entry `__eco_lazy.<n>` (08 Design 7; contract 3.4),
+local functions keep their names. The user page explains the prefixes.
 
 **Which ranges have no frame.** A stub is one indirect jump through its slot, with no frame
-(contract 3.4); a lazy entry only passes the function's index on to the resolver. Neither pushes
-anything, so while the program counter is in one, the return address of the call that entered
-the stub is the word at `sp`. The listener marks every code symbol of the **stub object** with
-`kJitCodeNoFrame`; it recognises the stub object as the object that defines at least one symbol
-starting `__eco_slot.` (contract 3.4 names it). Exception: a resolver trampoline that 08 places in
-the stub object builds a frame record (D6, "Stubs and the resolver"); Step 0 records its symbol
-name(s) and Step 4 lists them in `kFramedStubObjectSymbols`, which keep the default flags.
+(contract 3.4); a lazy entry only loads the function's index into `%r11` (`w17` on arm64) and
+jumps to the resolver (08 Design 7). Neither pushes anything, so while the program counter is in
+one, the return address of the call that entered the stub is the word at `sp`; 08's own CIE and
+FDE for the stub block say the same. The listener marks every code symbol of the **stub
+object** with `kJitCodeNoFrame`; it recognises it by its name `<eco stub object>` (08 Design 7),
+the one object that defines `__eco_slot.` symbols. The stub object holds no framed code: the
+resolver is in `eco-run`'s own text (08 Design 8), named by the runtime index (D6).
 
-**Sizes.** 09's `JitSymbol::size` is 0 when the object gives none (`EcoJITTypes.h`, 09). 08 makes
-the stub object without LLVM code generation (contract 3.4), so its symbols may have no size. A
-code symbol of size 0 gets `end` = the start of the next code symbol of the same object (sorted by
-address), at most `start + 64`; the last one gets `start + 16` (a stub is 6 bytes on x86-64,
-`jmpq *disp(%rip)`; at most 16 on arm64). Sized symbols keep their size.
+**Sizes.** `JitSymbol::size` may be 0 when the object gives none (`EcoJITTypes.h`). A code
+symbol of size 0 gets `end` = the start of the next code symbol of the same object (sorted by
+address), at most `start + 64`; the last one gets `start + 16` (on x86-64 a stub is 8 bytes and a
+lazy entry 16, 08 Design 7; on arm64 16 each). Sized symbols keep their size.
 
 **Representation**, for a reader that may be a signal handler on any thread at any moment while
 compile threads keep adding segments:
@@ -467,7 +502,7 @@ compile threads keep adding segments:
   of BSS) and chunks of `kChunkSize = 4096` segment pointers (32 KiB each) allocated by the writer
   when the first segment of a chunk is published; `std::atomic<size_t> gSegmentCount`. Capacity:
   4,194,304 segments, far above the number of objects one run can link (at most one unit per
-  defined function, about 76,000 for the compiler at the smallest unit size, C5, plus the stub
+  defined function, about 76,000 for the compiler at `ECO_JIT_UNIT_MAX_OPS=0`, C5, plus the stub
   object and the data unit). Past the cap new segments are not recorded and
   `eco-run: warning: crash report code map full` is printed once.
 - **Publish** (writer, under the listener's `std::mutex`): `n = gSegmentCount` (relaxed: only
@@ -481,9 +516,11 @@ compile threads keep adding segments:
   while the scan runs is simply not seen by it (the scan reads the count once). Cost at the cap
   of 76,000 segments: one bounds test each per frame, 128 frames at most, about 10 million tests
   in the worst case, milliseconds, only after a crash.
-- `objectRemoved(key)` clears `live` on that key's segment before the memory is freed (09's
-  contract: "objectRemoved runs before its memory is freed"). `eco-run` never frees a unit (M33f),
-  so this happens only in hosts that destroy an engine (tests). Writers take a `std::mutex`;
+- **No removal event.** 08's interface has none: units are never freed (M33f), and `eco-run`
+  never destroys its engine before the process ends (SYS_009). A host that does destroy an
+  engine (a test) destroys the listener right after it; the listener's destructor calls
+  `retireCodeSegment(key)` for every segment it published, which clears `live`. Writers take a
+  `std::mutex` (08 already serialises links; the mutex keeps the map correct for any host);
   readers never do.
 
 Rejected: one sorted vector replaced per load (a handler could read a freed vector); a lock (a
@@ -496,8 +533,8 @@ gone; at the smallest unit size the compiler alone has more units than that).
 With `ECO_RUN_PERF_MAP=1`, the code-map listener also opens `/tmp/perf-<getpid()>.map` with
 `::open(..., O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)` at its first object, formats each
 object's code ranges as `"%llx %llx %s\n"` (start, size, name) into one buffer and writes it with
-`::write` under its own mutex, so lines of concurrent loads (several compile threads at start-up
-and in eager mode) never interleave. perf looks only in `/tmp`; the file is not deleted (perf
+`::write` under its own mutex (08 serialises links, so calls never overlap today; the mutex keeps
+lines whole for any host). perf looks only in `/tmp`; the file is not deleted (perf
 reads it after the process ended). Lines are written when an object is announced: the stub
 object's and the data unit's before `main`, each unit's when it is first needed, so the map grows
 during the run and is complete when the process ends (perf reads it only then). If a later unit
@@ -518,13 +555,15 @@ A `LinkPluginFactory` (09) that, given `LLJIT &J`:
 
 `EmitUnwindInfo` lets `perf report --call-graph dwarf` unwind JIT frames after `perf inject --jit`.
 The plugin adds its records per link graph, so under the lazy engine one batch of code-load
-records arrives per unit as it links, from a compile thread. Concurrent links are safe: the
-process-side writer `llvm_orc_registerJITLoaderPerfImpl` serialises on a file-static mutex
-(`nm` of `JITLoaderPerf.cpp.o` in `/opt/llvm-mlir/lib/libLLVMOrcTargetProcess.a` shows the local
-`b Mutex` and `b State` and the calls `U pthread_mutex_lock`, `U pthread_mutex_unlock`). The
-stub object and the data unit are linked like any object (contract 3.1 item 3), so under JITLink
-the plugin sees them too; the stub object is made without LLVM code generation and has no unwind
-records of its own, which is right for frame-less stubs. A
+records arrives per unit as it links, from a compile thread. Links are serialised (08 Design 9),
+and the process-side writer `llvm_orc_registerJITLoaderPerfImpl` serialises on a file-static
+mutex anyway (`nm` of `JITLoaderPerf.cpp.o` in `/opt/llvm-mlir/lib/libLLVMOrcTargetProcess.a`
+shows the local `b Mutex` and `b State` and the calls `U pthread_mutex_lock`,
+`U pthread_mutex_unlock`). The data unit links like any object, so the plugin sees it. The stub
+block is bytes 08 writes and never links (08 Design 7), so a link plugin never sees it: jitdump
+has no code-load record for stubs and lazy entries, and `perf report` on the injected file shows
+a sample in a stub as an address. The perf map (D3) names them; use both switches together when
+stub samples matter. A
 failure to create the plugin is an `eco-run` start-up failure (125): the user asked for it; a
 failure while a later unit links is that unit's link failure (M33g, 125). Usage: `perf record -k 1
 -g -- eco run src/Main.elm`; `perf inject --jit -i perf.data -o perf.jit.data`; `perf report -i
@@ -557,16 +596,22 @@ slab under 09; M24 forbids that. So `eco-run` has its own plugin, `GdbJitRegistr
   Slab use is unchanged.
 - **Incremental.** Under the lazy engine each unit is registered when it links, on the compile
   thread that links it, while the mutator waits in the resolver (M33d): `notifyEmitted` runs
-  before the unit's slots are written (M33f), so gdb knows a function before it can run.
-  `gDescriptorMu` serialises concurrent registrations (start-up and eager mode). Under a
+  before the unit's slots are written (M33f), so gdb knows a function before it can run. Links
+  are serialised (08 Design 9); `gDescriptorMu` guards the descriptor in any case. Under a
   debugger every registration is a stop at `__jit_debug_register_code` that gdb handles and
   resumes: a short run registers few units, but `--eager` on the compiler registers thousands
-  (each unit, the stub object, the data unit); Step 6 measures that worst case.
+  (each unit and the data unit); Step 6 measures that worst case. 15's speculative lowering does
+  not add registrations: a unit lowered ahead is linked, and so registered, only on its first
+  call.
+- **The stub block** is never linked, so it is never registered: gdb has no symbol for a stub or
+  lazy entry, and a stop inside one (rare: they are one or two instructions) shows `??` for
+  frame 0. The crash reporter and the perf map name them (D2).
 
-**Default: automatic.** `ECO_RUN_DEBUGGER=1` on, `0` off. Unset: on when the `TracerPid:` line of
-`/proc/self/status` is not `0` at start (read with `::open`/`::read`; `eco run` `execv`s under the
-same tracer). Attaching later (`gdb -p`) needs `ECO_RUN_DEBUGGER=1` at start. Step 6's measurement
-may switch the default to "always on" by its rule.
+**Default: automatic (confirmed by the user, index M36 U12).**
+`ECO_RUN_DEBUGGER=1` on, `0` off. Unset: on when the `TracerPid:` line of `/proc/self/status` is
+not `0` at start (read with `::open`/`::read`; `eco run` `execv`s under the same tracer).
+Attaching later (`gdb -p`) needs `ECO_RUN_DEBUGGER=1` at start. Step 6's measurement may switch
+the default to "always on" by its rule; the user may overrule either.
 
 **macOS**: no plugin (MachO's needs DWARF). `ECO_RUN_DEBUGGER=1` there prints the D1 warning with
 "needs Linux" instead of "needs the JITLink linker".
@@ -612,8 +657,14 @@ enum class CrashThreadKind { Program, Compile };
 void prepareCrashReporterThread(CrashThreadKind kind = CrashThreadKind::Program);
 void forgetCrashReporterThread();
 // On a registered compile thread: the function whose unit it starts lowering (a name that lives
-// for the whole run, from 08's program index), or null when the unit is done.
-void noteCrashReporterLowering(const char *functionName);
+// for the whole run, from 08's program index), or null when the unit is done; `speculative` when
+// 15 lowers the unit ahead of its first call (the report then says so).
+void noteCrashReporterLowering(const char *functionName, bool speculative = false);
+// On a registered compile thread that sub-plan 15 is about to park for ever after an LLVM fatal
+// error in a speculative job (03's fatalLlvmError calls it just before absorbSpeculativeFatal):
+// copies at most 159 bytes of `reason` into the slot and marks it parked. Never undone (a parked
+// thread never runs threadEnding). Not async-signal-safe; never called from the crash handler.
+void noteCrashReporterParked(const char *reason);
 } // namespace eco::run
 #endif
 ```
@@ -624,8 +675,8 @@ void noteCrashReporterLowering(const char *functionName);
 |---|---|
 | first in `main` | `eco::initProgramProcess()` (02; installs no signal handler) |
 | after `parseCommandLine` succeeded and `Help`/`Version` returned | `installCrashReporter(o.programName.c_str())` unless `ECO_RUN_CRASH_REPORT=0` |
-| `runLoadedProgram`, after `eco::installExitStatistics()` (02's Final API: just before `runProgram`, after the up-front set-up succeeded: stub object, data unit, init and main units, contract 3.1) | `rearmCrashReporter()`, then `markGuestStarted()`, then `eco::runProgram` |
-| the engine set-up, where it fills `engineOptions` (before 08's engine starts its compile threads) | `engineOptions.compileThreadHooks = crashReporterHooks()` (Step 7) unless `ECO_RUN_CRASH_REPORT=0`; 08's compile threads then call `prepareCrashReporterThread(CrashThreadKind::Compile)` first, `noteCrashReporterLowering(name)` / `(nullptr)` around each unit, `forgetCrashReporterThread()` last |
+| `runPreparedProgram`, after `eco::installExitStatistics()` (02's Final API: just before `runProgram`, after the up-front set-up succeeded: stub block, data unit, init and main units, contract 3.1) | `rearmCrashReporter()`, then `markGuestStarted()`, then `eco::runProgram` |
+| `prepareProgram`, where it fills `jit::LoadOptions lo` (before `loadProgram` starts 08's compile threads) | `lo.compileThreadHooks = crashReporterHooks()` (Step 7) unless `ECO_RUN_CRASH_REPORT=0`; 08's compile threads then call `prepareCrashReporterThread(CrashThreadKind::Compile)` first, `noteCrashReporterLowering(name, speculative)` / `(nullptr)` around each unit, `forgetCrashReporterThread()` last |
 | `beforeMain` hook, first line | `prepareCrashReporterThread(CrashThreadKind::Program)` |
 | `afterMain` hook (new in `eco-run`) | `forgetCrashReporterThread()` |
 
@@ -635,11 +686,13 @@ void noteCrashReporterLowering(const char *functionName);
 
 **Stacks the walk may read.** A fixed table `gStacks[kMaxStackSlots]` (`kMaxStackSlots = 64`) of
 `{std::atomic<uintptr_t> lo, hi; std::atomic<int> kind; std::atomic<const char *> lowering;
-std::atomic<bool> used}`: slot 0 the main thread (stage 1), slot 1 the program thread
-(`beforeMain`, cleared in `afterMain`), slots 2-63 the compile threads (claimed by a
-compare-and-swap on `used` in `prepareCrashReporterThread`, released in
-`forgetCrashReporterThread`). 62 compile slots exceed 08's default thread cap (at most 8,
-contract 3.5); with a larger `--jit-threads` the threads beyond the slots stay unregistered.
+std::atomic<bool> speculative; std::atomic<bool> parked; char parkedReason[160]; std::atomic<bool>
+used}`: slot 0 the main thread (stage 1), slot 1
+the program thread (`beforeMain`, cleared in `afterMain`), slots 2-63 the compile threads (claimed
+by a compare-and-swap on `used` in `prepareCrashReporterThread`, released in
+`forgetCrashReporterThread`). 62 compile slots exceed the automatic thread cap
+(`kDefaultJitThreadsCap`: 8 in 08 until 15's SP-2 sets it); with a larger `--jit-threads`
+(up to 256, M35f) the threads beyond the slots stay unregistered.
 Bounds: Linux `pthread_getattr_np` + `pthread_attr_getstack` (`lo` = address, `hi = lo + size`);
 macOS `pthread_get_stackaddr_np` (the **top**) and `pthread_get_stacksize_np` (`lo = top - size`).
 These are called at registration, never in the handler. The handler never reads a
@@ -681,9 +734,12 @@ inherited (normally `SIG_DFL`); stage 2's is 02's statistics handler when the bu
    - the stack containing `sp` is a compile thread's (`kind == Compile`): `eco-run: internal
      error: fatal signal <n> (<NAME>) on a JIT compile thread` followed by ` while lowering
      <function>` when its `lowering` pointer is set (the name copied with at most 200 bytes, up to
-     its NUL), and by `; stack overflow` when the overflow test below holds. This covers an LLVM
-     crash or assertion (`SIGABRT`, M33g) while a unit is lowered, before or after the guest
-     started;
+     its NUL), then ` (speculative)` when its `speculative` flag is set, and by `; stack
+     overflow` when the overflow test below holds. This covers an LLVM crash or assertion
+     (`SIGABRT`, M33g) while a unit is lowered, before or after the guest started, on demand or
+     ahead of demand (15's speculative threads lower while the guest runs). An LLVM *fatal error*
+     (not a signal) never reaches this handler: on demand it is 03's 125 line, and on a
+     speculative job 15 parks the thread (step 7b);
    - guest started: `eco-run: <program-name>: fatal signal <n> (<NAME>)` plus `, fault address
      0x<addr>` for SEGV, BUS, ILL, FPE;
    - stack overflow (SEGV or BUS, and `si_addr` within 1 MiB below to 64 KiB above `lo` of the
@@ -711,6 +767,12 @@ inherited (normally `SIG_DFL`); stage 2's is 02's statistics handler when the bu
    `<name>+0x<off> [eco-run, nearest export]` from the runtime index when the nearest preceding
    entry is at most 64 KiB away (the index holds only 04's exported C entry points, so a C++
    internal frame is named after the export before it, R13-13); else `?? `.
+7b. Parked compile threads (15 Design 8): for each compile slot (2-63) whose `parked` flag is set
+   (acquire), one line `eco-run: compile thread <slot>: parked after LLVM error: <parkedReason>`
+   followed by ` (while lowering <function>, speculative)` when its `lowering` pointer is set (it
+   stays set: a parked thread never reaches `unitEnds`). A parked thread waits in a pause loop and
+   is never the crashing thread; the lines say why the run had fewer compile threads and point at
+   a possible held lock (15 Risks row 6).
 8. Return. (Stage-1 handlers run the same code; only the wording of step 4 differs.)
 
 **Async-signal-safety** (checked for every call in steps 1-8): `sigaction`, `raise`, `write` are
@@ -724,33 +786,34 @@ the name pointer, the chunk pointer and the segment pointer). Formatting uses a 
 `pthread_self` or C++ exceptions. `findJitCode` and the index search are loops over published
 arrays.
 
-**Stubs and the resolver** (contract 3.2, 3.4). The walk needs no case for a stub between two
-frames: the caller's `call n` pushes a return address into the caller, the stub only jumps, and
-the callee's frame record links straight to the caller's, so a stub never appears as a return
-address. A stub or lazy entry shows up only as frame 0 (a fault in it, or a signal that arrives
-while the mutator executes the jump); step 6's `kJitCodeNoFrame` rule then takes the caller from
-`sp`. The resolver trampoline (the code a lazy entry jumps to, which saves the argument registers
-and calls `eco_jit_resolve`) is a frame like any other, given two facts about 08's code that
-Step 0 checks in 08's source and records:
+**Stubs and the resolver** (contract 3.2, 3.4; 08 Design 7-8). The walk needs no case for a stub
+between two frames: the caller's `call n` pushes a return address into the caller, the stub only
+jumps, and the callee's frame record links straight to the caller's, so a stub never appears as a
+return address. A stub or lazy entry shows up only as frame 0 (a fault in it, or a signal that
+arrives while the mutator executes the jump); step 6's `kJitCodeNoFrame` rule then takes the
+caller from `sp`. The resolver `__eco_jit_resolver` (08 Design 8, in `eco-run`'s own text, its
+CFI in `eco-run`'s `.eh_frame`) obeys 08's frame rule, part of HEAP_102 and owned by 08 (M35k):
 
-- (R1) at the trampoline's first instruction the word at `sp` is the return address of the call
-  that entered the stub (the lazy entry passes the function index in a register, not on the
-  stack);
-- (R2) the trampoline's first instructions build a standard frame record (x86-64 `push %rbp;
-  mov %rsp, %rbp`; arm64 `stp x29, x30, [sp, #-16]!; mov x29, sp`) before it saves anything else,
-  and its CFI (08) describes that layout, so gdb and libunwind step through it too.
+- on entry the caller's return address is at `sp` (stub and lazy entry only jump; the lazy entry
+  passes the function index in `%r11` / `w17`, never on the stack);
+- its first instructions build a standard frame record (x86-64 `push %rbp; mov %rsp, %rbp`;
+  arm64 `stp x29, x30, [sp, #-16]!; mov x29, sp`), and its CFI describes that record at every
+  instruction until it is popped just before the final indirect jump.
 
-With both, the trampoline's record links to the JIT caller, and the walk passes the resolver as it
-passes any function; a crash at its first instruction is step 6's first-byte rule. If either
-fails, Step 7 item 6 makes the trampoline so (a step of this plan, M29). Frames inside
-`eco_jit_resolve` and the C++ it calls have records only in a build with
-`-DECO_FRAME_POINTERS=ON` (C4); elsewhere the walk may stop there, as in any runtime C++ frame
-(Risks). The mutator is in the resolver only while a unit is lowered (M33d) and no collection
-runs then (M33e), so the resolver frame never meets 14's GC walk (HEAP_101); the crash walk reads
-it only after a crash.
+So the resolver's record links to the JIT caller, and the walk passes the resolver as it passes
+any function; a crash at its first instruction is step 6's first-byte rule (the caller from
+`sp`). A signal inside `eco_jit_resolve` at its first byte gives frame 0 `eco_jit_resolve`, frame
+1 the return address into `__eco_jit_resolver` (from `sp`), then the resolver's record leads to
+the JIT caller. Frames inside the C++ that `eco_jit_resolve` calls have records only in a build
+with `-DECO_FRAME_POINTERS=ON` (C4); elsewhere the walk may stop there, as in any runtime C++
+frame (Risks). Step 0 records 08's resolver source lines that show the rule; if they do not hold,
+08 is incomplete (stop and report; this plan does not edit the resolver). The mutator is in the
+resolver only while a unit is lowered or linked (M33d) and no collection runs then (M33e), so the
+resolver frame never meets 14's GC walk (HEAP_101); the crash walk reads it only after a crash.
 
 **The runtime index**, built in stage 1 (not in the handler): every entry of
-`eco::jit::kArchiveSymbols` and `kLibcSymbols` (04) whose address is non-null, as `(address,
+`eco::jit::kArchiveSymbols`, `kLibcSymbols` and `kEngineSymbols` (04; 08 fills the last with
+`eco_jit_resolve` and `__eco_jit_resolver`, M35e) whose address is non-null, as `(address,
 name)`, sorted by address into a `new[]` array published by an atomic pointer.
 
 **Parity.** The report is a declared difference from a native executable (index 3.7 amendment,
@@ -774,6 +837,18 @@ listener runs inside each object's link, so its time is part of whatever 01 and 
 phase of a unit. Its one change is to the percentage base (C6, R13-4): `LoweringStats::print`
 leaves **summary rows** out of the base and prints `-` in their percentage column; the CSV is
 unchanged and 01 reads it by name. Sub-phases (two leading spaces) stay in the base, as today.
+
+The report's own rows are reserved by 01 (M35m) and listed in 03's table (03, Design "The
+lowering report at exit"): 21 rows, all prefixed `eco-run: `, so all are summary rows here. 03's
+ten are `process start to guest main`, `process start to exit report`, `functions`, `units`,
+`units lowered before main`, `functions lowered before main`, `units lowered after main`,
+`functions lowered after main`, `lazy pauses` and `longest lazy pause`; 01's six are `ops`,
+`ops lowered before main`, `ops lowered after main`, `lazy pauses before main`, `compile threads`
+and `lazy` (each name after the `eco-run: ` prefix). 15's five are `eco-run: speculation` (count = the
+policy), `eco-run: speculative units lowered` (lowering time of speculative jobs, summed over
+threads), `eco-run: speculative units used`, `eco-run: speculative units unused` (the wasted
+lowering time) and `eco-run: speculation exit wait` (15, Design 13). The user page (D12 item 13)
+explains each by the owning plan's text.
 
 What this plan needs from 01's names (01 owns them; contract section 4, row 01, lists the
 quantities, and these are the ones the report and the user page must carry):
@@ -921,9 +996,34 @@ text is written from the owning plans' fixed texts named in brackets:
    the lowering report (section 13), and later calls cost one extra jump. A short run therefore
    lowers only the part of the program it uses. `--eager` (or `ECO_JIT_EAGER=1`) lowers every
    unit before `main`, as a comparison and for timing-sensitive runs; the program behaves the
-   same. `--jit-threads=<n>` sets the threads that lower units (0, the default: as many as the
-   machine has, at most 08's cap). `ECO_JIT_UNIT_MAX_OPS=<n>` caps the size of a unit (a tuning
-   and testing knob; it changes the machine code, so cached objects are keyed by it).
+   same. `--jit-threads=<n>` sets the threads that lower units (0..256; 0, the default: as many
+   as the machine has, at most `kDefaultJitThreadsCap`, the value 15's measurement set).
+   `ECO_JIT_UNIT_MAX_OPS=<n>` caps the size of a unit (a tuning and testing knob; `0` makes every
+   function its own unit; it changes the machine code, so cached objects are keyed by it).
+   `ECO_RUN_UNIT_LOG=<prefix>` writes the unit plan and a timeline of every unit lowered (08's
+   five CSV files `<prefix>.{functions,plan,events,code,objects}.csv`, 08 Design 18, with 15's
+   `spec` and `exit` rows); run-only, for studying pauses.
+4b. *Speculative lowering* (15, Design 2-11). While the program runs, spare compile threads lower
+   units the program has not called yet (lowering only: a unit is linked and its code made
+   reachable only at its first call, on the thread that serves first calls), so later first calls
+   wait less or not at all. `--speculate=off|plan` chooses the policy (`plan`: every unit in plan
+   order; `off`: none), `ECO_RUN_SPECULATE` sets it when no option does (run-only; any other
+   value is a start-up error naming the variable); the default is `plan` (15's measured choice).
+   It is off with `--eager`, with one compile thread (`--jit-threads=1`, or one available CPU) and
+   where lazy mode is off; `eco-run --verbose` prints `eco-run: speculate: <policy>` or
+   `eco-run: speculate: off (<reason>)`. Threads: the automatic `--jit-threads` is the available
+   CPUs (the affinity mask and the cgroup CPU quota) capped at `kDefaultJitThreadsCap`; after
+   `main` one thread serves first calls and up to available CPUs - 1 others speculate. Costs: CPU
+   on those threads (run at a lower priority, nice +10), up to 256 MiB of lowered but not yet
+   linked code held in memory, no new job while free memory (the system's or the cgroup's) is
+   below 1 GiB plus a per-job allowance, and at exit a short wait while running jobs stop at
+   their next cancellation point (the `eco-run: speculation exit wait` row). A unit that fails to
+   lower ahead of time is never reported: it is lowered again when the program first calls it, and
+   only a failure there ends the run (section 5). This includes an LLVM fatal error in a
+   speculative job: that compile thread is parked for ever (it keeps its memory and does no more
+   work, so the run has one compile thread fewer) and the program goes on. `eco-run --verbose`
+   then prints at exit `eco-run: speculative lowering failed for <k> units (lowered on first
+   call)`, and a later crash report lists the parked thread (section 9).
    **Where lazy mode is on (M33c):** Linux x86-64 (glibc and the static musl bundle), by default.
    On macOS arm64 `eco-run` runs eager until the lazy resolver's Mac check passes (08), and on
    Windows it always runs eager in this release; `eco-run --verbose` then prints `eco-run: lazy:
@@ -956,7 +1056,8 @@ text is written from the owning plans' fixed texts named in brackets:
    `eco-run` must stay beside `eco` when the bundle is moved.
 8. *The object cache* (11's texts): where (`eco-stuff/<version>[/<builddir>][/dev]/
    jit-cache`, passed by `eco run` as `--cache-dir`), what is cached (one entry per unit, plus the
-   stub object and the data unit, so an edit re-lowers only the units it touched), what a hit
+   data unit, so an edit re-lowers only the units it touched; the stub block is rebuilt each run,
+   M35j), what a hit
    saves, the 1 GiB cap per
    directory (`ECO_RUN_CACHE_MAX_SIZE`), `eco run --no-cache` (also no front-end caches) and
    `ECO_RUN_CACHE=0` (object cache only), `ECO_RUN_CACHE_REPORT=<file>`, the `--verbose` lines,
@@ -969,7 +1070,10 @@ text is written from the owning plans' fixed texts named in brackets:
    one (and a separate cache entry); the process still ends by its signal, so core dumps and
    shells see the same as for a native executable; `internal error ... before the program
    started` for a crash of `eco-run` itself, and `internal error ... on a JIT compile thread while
-   lowering <function>` for a crash or assertion inside the code generator, at any time.
+   lowering <function>` for a crash or assertion inside the code generator, at any time, with
+   ` (speculative)` when the unit was being lowered ahead of its first call (section 4b); lines
+   `compile thread <k>: parked after LLVM error: ...` for compile threads speculation parked
+   (section 4b).
 10. *The code slab* (08, M19): all JIT code and data of a run live in one reserved address range,
     1.5 GiB by default (address space, not memory; committed as used), at most 2 GiB, set with
     `ECO_RUN_CODE_SLAB_MB`; a program that does not fit fails with 125 and a message naming the
@@ -978,12 +1082,12 @@ text is written from the owning plans' fixed texts named in brackets:
 11. *Environment variables, by prefix* (M23; index 3.5): `ECO_RUN` (which binary); `ECO_RUN_*`,
     settings of `eco-run` that never change code (`ECO_RUN_CACHE`, `ECO_RUN_CACHE_MAX_SIZE`,
     `ECO_RUN_CACHE_REPORT`, `ECO_RUN_CODE_SLAB_MB`, `ECO_RUN_REPORT_LOWERING`,
-    `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`); `ECO_JIT_*`,
-    settings that change the objects or how they link and so are part of the cache key
-    (`ECO_JIT_UNIT_MAX_OPS`, and only where they exist in the build: `ECO_JIT_FUNCTION_SECTIONS`
-    and `ECO_JIT_MAX_SYMBOLS_PER_OBJECT` (08), `ECO_JIT_LINKER` (09 GO), `ECO_JIT_TLS` (10 GO)),
-    with one exception: `ECO_JIT_EAGER=1` (same as `--eager`) changes when units are lowered, not
-    what they are, so it is not part of the key (contract 3.8); the heap and GC prefixes
+    `ECO_RUN_SPECULATE` (15), `ECO_RUN_UNIT_LOG` (08), `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`,
+    `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`); `ECO_JIT_*`, settings that change the objects or
+    how they link and so are part of the cache key (`ECO_JIT_UNIT_MAX_OPS` (08), and only where
+    they exist in the build: `ECO_JIT_LINKER` (09 GO), `ECO_JIT_TLS` (10 GO)), with one exception:
+    `ECO_JIT_EAGER=1` (08; same as `--eager`) changes when units are lowered, not what they are,
+    so it is not part of the key (contract 3.8); the heap and GC prefixes
     `ECO_GC_*`, `ECO_HEAP_*`, `ECO_NURSERY_*`, `ECO_TENURE_*` (as for a native executable, plus
     the diagnostic `ECO_GC_WALK_CHECK`, 14); `ECO_LOWERING_STATS_CSV`, `ECO_FP_LEAF`;
     `JITDUMPDIR` (jitdump only).
@@ -994,8 +1098,12 @@ text is written from the owning plans' fixed texts named in brackets:
 13. *The lowering report*: `--report-lowering`, `ECO_RUN_REPORT_LOWERING=1`, printed when the
     program ends (units are lowered during the run); the CSV; M12's and 01's names: time to
     `main`, time to exit, units and functions lowered and their share of the program, lazy pauses
-    (count, total, longest), the per-phase times summed over all units (D8); summary rows without
-    a percentage. With `--eager` every unit is lowered before `main` and the pause rows are 0.
+    (count, total, longest), the per-phase times summed over all units (D8); 03's rows; 15's five
+    speculation rows (D8); summary rows without a percentage. The switches that change what the
+    rows show: `--eager` / `ECO_JIT_EAGER=1` (every unit lowered before `main`, the pause rows
+    are 0), `--jit-threads`, `--speculate` / `ECO_RUN_SPECULATE` (with `off` the speculation rows
+    are 0), `ECO_JIT_UNIT_MAX_OPS` (more, smaller units: more pauses); `ECO_RUN_UNIT_LOG` gives the
+    same quantities per unit (section 4a).
 14. *Platform support* (index 3.7, M31 U2; one table, correct in both worlds), followed by the
     Windows warning box below:
 
@@ -1020,15 +1128,17 @@ text is written from the owning plans' fixed texts named in brackets:
     warning of section 14); the macOS notarisation note (D10).
 16. *`eco-run` as a tool*: `eco-run [options] <program.mlir> [-- guest-arg ...]`, the options of
     contract 3.8 as 03 implements them (`-O0`..`-O3`, `--jit-threads=<n>`, `--eager`,
-    `--program-name`, `--cache-dir`, `--no-cache`, `--delete-input`, `--ready-file`,
+    `--speculate=off|plan` (15), `--program-name`, `--cache-dir`, `--no-cache`,
+    `--delete-input`, `--ready-file`,
     `--report-lowering`, `--verbose`, `--version`, `--help`; `--jit-threads` replaces the removed
     `--split=<n>` and `--parallel-opt=<n>`, contract 3.8) and index 3.2's rules (values only as `--name=value`, last occurrence wins, `-`
     refused, nothing of its own on stdout or stderr without `--verbose` or a report).
 
 **Help.** `eco-run --help` (03's `usageText()`, already extended by 11 with the cache lines)
 gains an `Environment:` block, one line each for `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`,
-`ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`, `ECO_RUN_CODE_SLAB_MB`, `ECO_JIT_UNIT_MAX_OPS`,
-`ECO_JIT_EAGER` (unless 03's `usageText()` already lists the two, next to `--eager`) and, in the
+`ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`, `ECO_RUN_CODE_SLAB_MB`, `ECO_RUN_UNIT_LOG`,
+`ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER` and `ECO_RUN_SPECULATE` (each unless 03's `usageText()`
+already lists it, next to `--eager` or `--speculate`) and, in the
 GO world, `ECO_JIT_LINKER` (09 leaves that line to this plan, 09, "Provided to later sub-plans", the note below its table), then `See
 docs/eco-run.md.`. `eco run --help` (05) is checked against the page in Step 13.
 
@@ -1061,7 +1171,8 @@ docs/eco-run.md.`. `eco run --help` (05) is checked against the page in Step 13.
     `windows-low-priority`); the user page carries the Windows warning (D12 item 14).
 12. Every variable and flag on `docs/eco-run.md` exists in the code (Step 13's check).
 13. 01's start-up and steady-state numbers for Hello, the mid-size program and the compiler, cold
-    and warm, lazy and `--eager`, with the lazy totals (time to `main`, time to exit, units
+    and warm, lazy (with the default speculation policy, and `--speculate=off`) and `--eager`,
+    with the lazy totals and 15's speculation rows (time to `main`, time to exit, units
     lowered, pauses), each with `llvm-config --assertion-mode` and `nproc`, are in the release
     notes.
     The release image's LLVM prints `OFF` (M31 U4; Step 11 item 9).
@@ -1089,9 +1200,12 @@ the user's explicit go; the steps say where.
 cd /work && { date -I; /opt/llvm-mlir/bin/llvm-config --assertion-mode; nproc
   sed -n '1,6p' plans/eco-run-jit-09-jitlink.md plans/eco-run-jit-10-tls-fast-paths.md
   ls runtime/src/jit/EcoJITTypes.h runtime/src/jit/EcoJITLink.h 2>&1
-  grep -c 'class JitObjectListener' runtime/src/jit/EcoJITTypes.h
+  grep -c 'struct JitObjectListener' runtime/src/jit/EcoJITTypes.h
+  grep -c 'objectLinked' runtime/src/jit/EcoJITTypes.h
+  grep -c 'struct CompileThreadHooks' runtime/src/jit/EcoJITTypes.h
   grep -c 'objectListeners' runtime/src/jit/EcoJIT.h
-  grep -c 'RTDyldEventsListener' runtime/src/jit/EcoJIT.cpp
+  grep -c 'announceObject' runtime/src/jit/EcoJIT.h
+  grep -c 'currentLoweringReason' runtime/src/jit/*.h
   grep -n 'option(ECO_RUN_WINDOWS' CMakeLists.txt
   grep -c 'kRunUnsupportedOnWindows' runtime/src/platform/EcoRunLaunch.hpp
   grep -c 'ECO_RUN_CRASH_REPORT=0' test/aot_e2e_main.cpp test/scripts/check-eco-run-process.sh
@@ -1117,42 +1231,50 @@ Also record whether POSIX still has RuntimeDyld on GO (09's step 7 not yet done)
 exits 37 and prints `JIT linker: rtdyld` while it does; after 09's step 7 it fails with `was
 removed on this platform`. Steps 5 and 8 use this to choose their RuntimeDyld checks.
 
-The listener lines must each be at least 1 (09's step 0.7 landed them on either outcome); if
-not, stop and report that 09's step 0.7 is incomplete (13 does not carry that code). The two
+The six listener, hook and reason lines must each be at least 1 (08 landed the interface and the
+hooks, 15 `currentLoweringReason`); if not, stop and report which of 08 or 15 is incomplete (13
+does not carry that code). The two
 Windows lines must be at least 1 (05's work); otherwise stop and report that 05 is incomplete.
 The last line records the crash-report count before Step 9 (0 expected: 06 leaves it to Step 9). Record the world in "Measurements".
 
-Then the lazy engine's facts this plan builds on (08 landed before 03; contract 3.1-3.5), read
-from 08's code and recorded under "Measurements" with `path:line`:
+Then the lazy engine's facts this plan builds on (08 and 15 landed before 03; contract 3.1-3.5),
+read from their code and recorded under "Measurements" with `path:line`:
 
 ```sh
 cd /work && R=build/runtime/src/codegen/eco-run
-{ $R --verbose test/eco-run/mlir/exit_code.mlir 2>&1 | grep -E 'lazy|JIT code slab'
-  ECO_JIT_EAGER=1 $R --verbose test/eco-run/mlir/exit_code.mlir 2>&1 | grep -E 'lazy|JIT code slab'
-  grep -rn 'eco_jit_resolve' runtime/src/jit runtime/src/codegen --include=*.cpp --include=*.h \
-    --include=*.S --include=*.s | head -20
-  grep -c '"eco_jit_resolve"' build/runtime/src/codegen/*JitSymbol* 2>/dev/null
-  grep -rn '__eco_slot\.' runtime/src/jit runtime/src/codegen | head -10
+{ $R --verbose test/eco-run/mlir/exit_code.mlir 2>&1 | grep -E 'lazy|slab|speculate'
+  ECO_JIT_EAGER=1 $R --verbose test/eco-run/mlir/exit_code.mlir 2>&1 | grep -E 'lazy|slab|speculate'
+  grep -n '__eco_jit_resolver\|eco_jit_resolve\|pushq   %rbp\|movq    %rsp, %rbp\|cfi_' \
+    runtime/src/jit/EcoJitResolver.cpp | head -30
+  grep -n '"eco_jit_resolve"\|"__eco_jit_resolver"' runtime/src/jit/JitEngineSymbols.cpp
+  grep -n '<eco stub object>' runtime/src/jit/EcoStubBlock.cpp runtime/src/jit/EcoLazyEngine.cpp
+  grep -n 'threadStarted\|threadEnding\|unitBegins\|unitEnds' runtime/src/jit/EcoUnitScheduler.cpp \
+    runtime/src/jit/EcoLazyEngine.cpp
+  grep -n 'currentLoweringReason' runtime/src/jit/*.cpp | head
 } 2>&1 | tee /tmp/eco-run-13-step0-lazy.txt
 ```
 
-Record, each with the `path:line` of 08's code that shows it:
+Record, each with the `path:line` of the code that shows it:
 
 1. **The lazy line.** On Linux x86-64 the `--verbose` run shows lazy mode on (no
-   `eco-run: lazy: off`), and `ECO_JIT_EAGER=1` runs and exits 37 too.
-2. **The resolver trampoline** (D6, "Stubs and the resolver"): where it is (in the stub object,
-   or in `eco-run`'s own text, for example a `.S` file), its symbol name(s), and whether (R1) the
-   lazy entry passes the function index in a register, leaving the caller's return address at
-   `sp`, and (R2) its first instructions build a standard frame record that its CFI describes.
-   If the trampoline is in the stub object, its names go into Step 4's
-   `kFramedStubObjectSymbols`. If R1 or R2 fails, Step 7 item 6 applies.
-3. **Stub sizes.** Whether 08 gives the stub object's symbols a size (`.size` in generated
-   assembly, or a size in written bytes); D2's zero-size rule covers either answer.
-4. **The compile threads.** The function each compile thread runs, the place where it starts and
-   ends lowering one unit, and where the root function's name (from the program index, alive for
-   the whole run) is available there: Step 7 item 5's hook sites.
-5. **`eco_jit_resolve` in 04's table** (the count is at least 1), so a frame inside it is named
-   `eco_jit_resolve [eco-run, nearest export]`.
+   `eco-run: lazy: off`), and `ECO_JIT_EAGER=1` runs and exits 37 too. Whether a slab line is
+   printed (03 or 08); without one, Step 6 adds it.
+2. **The resolver** (D6, "Stubs and the resolver"): `__eco_jit_resolver` in
+   `EcoJitResolver.cpp`, its first instructions `pushq %rbp; movq %rsp, %rbp` with the matching
+   CFI, and the lazy entry passing the index in `%r11` (08 Design 7-8). If any of these is false,
+   stop and report that 08 is incomplete (HEAP_102; M35k: the frame record is 08's).
+3. **The stub object** is announced under the name `<eco stub object>`, and whether its
+   `JitSymbol`s carry sizes (D2's zero-size rule covers either answer).
+4. **The hooks.** 08's scheduler calls `threadStarted` first and `threadEnding` last on each
+   compile thread, and `unitBegins(<head name>)` / `unitEnds()` around each unit (08 Design 9
+   step 9, Design 12); 15 sets `currentLoweringReason()` before `unitBegins` is called for a
+   speculative job (15, Design 4). If 15 sets it only after the call, Step 7's hook reads it at
+   `unitBegins` too late: then Step 7 item 5 moves 15's assignment before the call (a one-line
+   edit of 15's code, M29). Also record that 03's `fatalLlvmError` calls
+   `eco::jit::absorbSpeculativeFatal(reason)` first and that a parked thread runs no
+   `threadEnding` (15 Design 8).
+5. **`eco_jit_resolve` and `__eco_jit_resolver` in 04's `kEngineSymbols`**, so a frame inside
+   them is named `[eco-run, nearest export]`.
 
 If item 1 fails (no lazy mode on Linux), stop and report that 08 or 03 is incomplete: this plan
 documents and tests lazy mode but does not build it.
@@ -1226,24 +1348,26 @@ row (or 01's name for the up-front pipeline) has the percentage of the `expected
 0.1; the last line prints 1. Run the first command again with `--eager` (output
 `/tmp/eco-run-13-s2e.txt`): the same rows, with `-` in the same places.
 
-### Step 3. Verify 09's listener interface (both worlds; no code)
+### Step 3. Verify 08's listener interface (both worlds; no code)
 
-09's step 0.7 lands `EcoJITTypes.h` (`JitSymbol`, `JitObject`, `JitObjectListener`),
-`EcoJITOptions::{objectTransform, objectListeners}` and the RuntimeDyld feed
-(`RTDyldEventsListener` in `EcoJIT.cpp`) on either outcome; on GO its step 1 adds the JITLink
-feed (`ObjectEventsPlugin`). This plan only uses them (M28 as resolved by 09: 09 lands first).
+08 lands `EcoJITTypes.h` (`JitSymbol`, `JitObject`, `JitObjectListener::objectLinked`,
+`CompileThreadHooks`), `EcoJITOptions::objectListeners` and the calls from `linkObject` and
+`announceObject` (08 Design 9, 11; M35k); 09 implements the same calls on JITLink on GO, and its
+step 0.6 adds `objectTransform` and the suite `JitObjectEvents`. This plan only uses them.
 
 Check (Step 0's listener lines are already at least 1):
 
 ```sh
-cd /work && build/test/test --filter JitObjectEvents 2>&1 | tee /tmp/eco-run-13-s3.txt
-grep -cE '^(PASS|\[ *OK *\]).*JitObjectEvents' /tmp/eco-run-13-s3.txt
+cd /work && build/test/test --filter JitObjects 2>&1 | tee /tmp/eco-run-13-s3.txt
+build/test/test --filter JitObjectEvents 2>&1 | tee /tmp/eco-run-13-s3-events.txt
+build/test/test --filter JitStub 2>&1 | tee /tmp/eco-run-13-s3-stub.txt
 ```
 
-Expected: no failure, at least one `JitObjectEvents` case ran (09's `rtdyldEvents`, and on GO its
-JITLink twin). Use the pass-line format `build/test/test` prints in this tree (the same file's
-summary line gives the counts). If the filter matches nothing, stop and report: 09's step 0.7 is
-incomplete.
+Expected: no failure in any; `JitObjects` includes 08's "listeners see each object once" case,
+`JitStub` its "a stub's `JitObject` lists every `__eco_slot.*`" case (08, Tests), and
+`JitObjectEvents` 09's cases (on GO also their JITLink twins). Use the pass-line format
+`build/test/test` prints in this tree (each file's summary line gives the counts). If a filter
+matches nothing, stop and report which plan is incomplete.
 
 ### Step 4. `JitTooling`: options, code map, perf map
 
@@ -1259,7 +1383,7 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
    #include <cstdint>
    namespace eco::run {
    // JitCodeRange::flags: the range has no frame of its own (a stub or lazy entry of the lazy
-   // engine's stub object): while pc is in it, the caller's return address is the word at sp.
+   // engine's stub block): while pc is in it, the caller's return address is the word at sp.
    inline constexpr uint32_t kJitCodeNoFrame = 1;
    struct JitCodeRange {
        uint64_t start;
@@ -1275,7 +1399,8 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
    // the object `key`, while readers may be running. Returns false when the table is full. Not
    // async-signal-safe; one writer at a time (callers hold their own mutex).
    bool publishCodeSegment(uint64_t key, const JitCodeRange *ranges, size_t count);
-   // Marks the segment of `key` dead before its memory is freed.
+   // Marks the segment of `key` dead before its memory is freed (a host that destroys an
+   // engine; eco-run never does).
    void retireCodeSegment(uint64_t key);
    }
    #endif
@@ -1286,7 +1411,7 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
    ```cpp
    #ifndef ECO_JIT_TOOLING_H
    #define ECO_JIT_TOOLING_H
-   #include "EcoJIT.h"          // EcoJITOptions, LinkPluginFactory (09), JitObjectListener
+   #include "EcoJIT.h"          // EcoJITOptions, LinkPluginFactory (09); EcoJITTypes.h (08)
    #include "JitCodeMap.h"
    #include <memory>
    #include <vector>
@@ -1301,8 +1426,9 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
        static ToolingOptions fromEnvironment();
    };
    // The listener that keeps the code map (always; the crash reporter reads it) and, with
-   // options.perfMap, writes /tmp/perf-<pid>.map.
-   std::shared_ptr<eco::jit::JitObjectListener> makeCodeMapListener(const ToolingOptions &options);
+   // options.perfMap, writes /tmp/perf-<pid>.map. EcoJITOptions::objectListeners holds raw
+   // pointers (08), so the caller keeps the listener alive at least as long as the engine.
+   std::unique_ptr<eco::jit::JitObjectListener> makeCodeMapListener(const ToolingOptions &options);
    } // namespace eco::run
    #endif
    ```
@@ -1374,17 +1500,16 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
    - `fromEnvironment`: `std::getenv` with exact `"1"`/`"0"` comparisons; the tracer test (Linux
      only) reads `/proc/self/status` with `::open`/`::read` into a 4 KiB buffer and parses the
      `TracerPid:` line (not `ifstream`/`fopen`: 11's check rule 4 counts those).
-   - `class CodeMapListener final : public eco::jit::JitObjectListener`: `objectLoaded` (called
-     on a compile thread, D2) takes the object's symbols with `code`, sorts them by `address`,
+   - `class CodeMapListener final : public eco::jit::JitObjectListener`: `objectLinked` (called
+     once per object, D2) takes the object's symbols with `code`, sorts them by `address`,
      gives each `end = address + size`, or, for `size == 0`, D2's rule (up to the next code
-     symbol, at most 64 bytes; the last one 16); sets `flags = kJitCodeNoFrame` on every range of
-     the stub object (the object defines a symbol starting `__eco_slot.`) except a name in
-     `kFramedStubObjectSymbols` (a `constexpr` array in `JitTooling.cpp`, filled from Step 0
-     item 2: the resolver trampoline's names if 08 put it in the stub object, else empty); copies
-     names into `new char[]` and the ranges into a `new[]` array (never freed); then under `mu_`
-     calls `publishCodeSegment`; on `false` it prints the D2 warning once. With a perf map, it
-     then writes the lines (D3) under `perfMu_`. `objectRemoved(key)`: under `mu_`,
-     `retireCodeSegment(key)` (never called by `eco-run`, whose units are never freed).
+     symbol, at most 64 bytes; the last one 16); sets `flags = kJitCodeNoFrame` on every range
+     of the stub object (`object.name == "<eco stub object>"`, 08 Design 7); copies names into
+     `new char[]` and the ranges into a `new[]` array (never freed); then under `mu_` takes the
+     next key (a counter from 1), records it in `keys_`, and calls `publishCodeSegment`; on
+     `false` it prints the D2 warning once. With a perf map, it then writes the lines (D3) under
+     `perfMu_`. The destructor calls `retireCodeSegment` for every key in `keys_` (D2, "No
+     removal event").
 4. `EcoRun.cmake`: add `JitTooling.cpp` to `EcoRunDriver`'s sources, and the LLVM-free library
    that Step 7 extends:
 
@@ -1398,15 +1523,18 @@ Files: `runtime/src/jit/JitCodeMap.{h,cpp}`, `runtime/src/jit/JitTooling.{h,cpp}
    eco_runtime_asserts(EcoRunCrashReport)
    target_link_libraries(EcoRunDriver PUBLIC EcoRunCrashReport)
    ```
-5. `EcoRunDriver.cpp`: `#include "JitTooling.h"`; a file-static `ToolingOptions gTooling;`; in
-   `runTool`, right after the `Help`/`Version` returns, `gTooling =
-   ToolingOptions::fromEnvironment();`. In the engine set-up, right after the statement that
-   fills `engineOptions` from `Options` and before 08's engine is created (so before the stub
-   object and the data unit link): `engineOptions.objectListeners.push_back(
-   makeCodeMapListener(gTooling));`. Every object of the run then passes the listener: the stub
-   object, the data unit, every unit lowered fresh and every unit loaded from 11's cache (its
-   hits link through the same engine). The listener does not change objects or linking, so 11's
-   key does not see it.
+5. `EcoRunDriver.cpp`: `#include "JitTooling.h"`; a file-static `ToolingOptions gTooling;` and
+   `eco::jit::JitObjectListener *gCodeMap = nullptr;`; in `runTool`, right after the
+   `Help`/`Version` returns, `gTooling = ToolingOptions::fromEnvironment();`. In
+   `prepareProgram`, after 03 fills `jit::LoadOptions lo` and before `loadProgram` (so before
+   the stub block and the data unit): `if (!gCodeMap) gCodeMap =
+   makeCodeMapListener(gTooling).release(); lo.engine.objectListeners.push_back(gCodeMap);`. The
+   listener is never deleted: `eco-run` never destroys its engine before the process ends, and
+   the code map must outlive every reader. Every object of the run then passes the listener:
+   the stub object (`announceObject`), the data unit, every unit lowered fresh, every unit 15
+   lowered ahead (when it links on its first call) and every unit loaded from 11's cache (its
+   hits link through `linkObject`, which calls the listeners, 08 Design 9 step 4). The listener
+   does not change objects or linking, so 11's key does not see it.
 
 Check: build `eco-run`;
 
@@ -1432,7 +1560,7 @@ Files: `runtime/src/jit/JitDebugRegistration.{h,cpp}` (new, GO only), `JitToolin
 **RuntimeDyld-only world** (Step 0): this step only adds to `EcoRunDriver.cpp` the file-static
 `void printLinkerWarnings(const ToolingOptions &t)` (prints D1's warning line once for
 `t.jitdump` and once for `t.debuggerExplicit`; on macOS the debugger line says `needs Linux and
-the JITLink linker`) and, in the engine set-up right after the listener of Step 4,
+the JITLink linker`) and, in `prepareProgram` right after the listener of Step 4,
 `if (gTooling.jitdump || gTooling.debuggerExplicit) printLinkerWarnings(gTooling);`. No LLVM
 debugging library is linked. Its check is the `rtdyld` block below.
 
@@ -1527,23 +1655,26 @@ debugging library is linked. Its check is the `rtdyld` block below.
    Both are `#if defined(__linux__)`; on macOS `debugger`/`jitdump` give the D1/D5 warning.
 5. `EcoRun.cmake`: add `JitDebugRegistration.cpp`; `EcoRunDriver` gains `PUBLIC LLVMOrcDebugging
    LLVMOrcTargetProcess`.
-6. `EcoRunDriver.cpp`, the engine set-up, after the listener (before 08's engine is created):
+6. `EcoRunDriver.cpp`, `prepareProgram`, after the listener (before `loadProgram`):
 
    ```cpp
    if (gTooling.jitdump || gTooling.debugger) {
-       auto kind = eco::jit::selectJITLinker(engineOptions.linker);
-       if (!kind) return failLoad(kind.takeError());       // 03's error mapping, 125
+       auto kind = eco::jit::selectJITLinker(lo.engine.linker);
+       if (!kind) {                                      // 03's error path: the caller exits 125
+           reportPrepareError(o, kind.takeError());
+           return nullptr;
+       }
        if (*kind == eco::jit::JITLinkerKind::JITLink)
-           for (auto &f : toolingLinkPlugins(gTooling)) engineOptions.linkPlugins.push_back(std::move(f));
+           for (auto &f : toolingLinkPlugins(gTooling)) lo.engine.linkPlugins.push_back(std::move(f));
        else
            printLinkerWarnings(gTooling);   // D1's line for jitdump and for debuggerExplicit
    }
    ```
 
-   `failLoad` stands for the engine set-up's file-static error mapping as 03 and 11 leave it
-   (prints `eco-run: <text>`, ends with 125; `failLoad` in the pre-lazy text). `engineOptions` is
-   03's name for the `EcoJITOptions` it passes to 08's engine. The plugins act on every graph the
-   engine links: the stub object, the data unit and each unit as it links (D4, D5).
+   `reportPrepareError` is 03's (it prints `eco-run: <text>`; `prepareProgram` returning null
+   makes `runTool` exit 125; it takes an `llvm::Error`, 03 `EcoRunDriver.cpp`). `lo.engine` is the `EcoJITOptions` `loadProgram` passes to
+   `EcoJIT::create`. The plugins act on every graph the engine links: the data unit and each
+   unit as it links (D4, D5); the stub block is never linked, so they never see it.
    `printLinkerWarnings` is the function of the RuntimeDyld-only paragraph above; on GO it is
    reached only while POSIX still has RuntimeDyld (`ECO_JIT_LINKER=rtdyld` before 09's step 7)
    and on Windows (RuntimeDyld only, 09).
@@ -1582,8 +1713,9 @@ bootstrap; if it is absent, Step 6 is `not evaluated`, the default stays "auto",
 says so). Alone on the machine (no other build or test of ours). Measure once per setting, not
 alternating (the project's measurement rule): first one warm-up run that fills a fresh cache,
 then one run with `ECO_RUN_DEBUGGER=0`, then one with `ECO_RUN_DEBUGGER=1`, each a warm hit. All
-three run with `--eager`, so every unit of the compiler, the stub object and the data unit are
-registered before `main`: the most registrations any run can make (a lazy run registers only the
+three run with `--eager` and `--speculate=off` (speculation is off under `--eager` anyway), so
+every unit of the compiler and the data unit are registered before `main` (the stub block is
+never registered, D5): the most registrations any run can make (a lazy run registers only the
 units it reaches), so the rule below judges the worst case. Nothing runs under a debugger here: the
 measurement is `eco-run`'s own cost (copies, `sh_addr` patching, descriptor updates), not gdb's
 handling of each registration stop.
@@ -1601,22 +1733,25 @@ grep -E '^d[01] |JIT code slab' /tmp/eco-run-13-s6/run.txt
 grep -h 'eco-run: process start to guest main' /tmp/eco-run-13-s6/d0.csv /tmp/eco-run-13-s6/d1.csv
 ```
 
-(The compiler prints its version for `--version` and exits 0.) Record, under "Measurements", the
+(The compiler prints its version for `--version` and exits 0.) **The slab line.** If Step 0 item
+1 found no slab line in `--verbose` output (neither 03 nor 08 prints one), this step first adds it
+to `EcoRunDriver.cpp` (03's file, M29): in `runPreparedProgram`, after `finishForExit()` and
+before the report, under `o.verbose`, with `auto &j = program.linked->engine->jit(); auto [lo, hi] =
+j.codeSlabRange();`, print `eco-run: JIT code slab: <(hi - lo) - j.codeSlab().freeBytes()> of
+<hi - lo> bytes, <j.stackMapSectionCount()> stack map sections`. Record, under "Measurements", the
 start-up (`eco-run: process start to guest main`, or 01's name for time to `main`, from each
 CSV), peak RSS (`%M`), slab use (the
 `JIT code slab:` line), assertion mode and `nproc`. Rule: if the start-up with `=1` is less than
 1.02 x the one with `=0`, **and** its peak RSS less than 1.05 x, **and** the slab use is equal
 (copies are on the heap, D5), the default becomes "always on" (`debugger = true` unless
 `ECO_RUN_DEBUGGER=0`): edit D1, D5, `fromEnvironment` and `docs/eco-run.md`. Otherwise "auto"
-stays. The user may overrule it (index open decision 12).
+stays. The user confirmed the default (index M36 U12).
 
 ### Step 7. The crash reporter
 
 Files: `runtime/src/jit/JitCrashReport.{h,cpp}` (new), `runtime/src/jit/EcoRun.cmake`,
-`runtime/src/jit/EcoRunDriver.cpp`; `runtime/src/jit/EcoJITTypes.h` (09's) and 08's engine
-options and compile-thread code (item 5); 08's resolver trampoline only if Step 0 item 2 found R1
-or R2 false (item 6). Items 5 and 6 change code earlier plans created; they are steps of this plan
-(M29).
+`runtime/src/jit/EcoRunDriver.cpp` (03's); at most one line of 15's code (item 5). 08's
+`EcoJITTypes.h`, scheduler and resolver are only read (M35h, M35k).
 
 1. `JitCrashReport.h` as in D6.
 2. `JitCrashReport.cpp`: includes `JitCrashReport.h`, `JitCodeMap.h`, `JitSymbolTable.h`,
@@ -1627,13 +1762,13 @@ or R2 false (item 6). Items 5 and 6 change code earlier plans created; they are 
    - `constexpr int kSignals[]` (D6); `struct sigaction gPrev[NSIG]`; `std::atomic<bool>
      gGuestStarted, gReporting`; `char gProgramName[256]` (copied with truncation in stage 1);
      `struct StackSlot { std::atomic<uintptr_t> lo{0}, hi{0}; std::atomic<int> kind{0};
-     std::atomic<const char *> lowering{nullptr}; std::atomic<bool> used{false}; void *altStack =
-     nullptr; } gStacks[kMaxStackSlots]` (D6, `kMaxStackSlots = 64`);
+     std::atomic<const char *> lowering{nullptr}; std::atomic<bool> speculative{false};
+     std::atomic<bool> used{false}; void *altStack = nullptr; } gStacks[kMaxStackSlots]` (D6, `kMaxStackSlots = 64`);
      `alignas(16) char gMainAltStack[64 * 1024]`; `thread_local int tSlot = -1` (read only by the
      registering functions, never by the handler).
    - `struct IndexEntry { uintptr_t addr; const char *name; }`;
      `std::atomic<const IndexEntry *> gIndex; std::atomic<size_t> gIndexCount;` built in stage 1
-     from `kArchiveSymbols` and `kLibcSymbols` (D6).
+     from `kArchiveSymbols`, `kLibcSymbols` and `kEngineSymbols` (D6).
    - `struct Line { char buf[512]; size_t n = 0; void str(const char *s); void hex(uint64_t v,
      int minDigits); void dec(uint64_t v); void flush(); }` where `str` copies at most the space
      left and `flush` is `(void)!::write(2, buf, n); n = 0;`.
@@ -1653,8 +1788,11 @@ or R2 false (item 6). Items 5 and 6 change code earlier plans created; they are 
      (unregistered). Then `mmap` 64 KiB, `sigaltstack`, `registerStack(slot, kind)`, `tSlot =
      slot`. `forgetCrashReporterThread`: if `tSlot >= 0`, clear `lo`, `hi`, `lowering`,
      `sigaltstack` with `SS_DISABLE`, `munmap`, release `used`, `tSlot = -1`.
-   - `noteCrashReporterLowering(name)`: if `tSlot >= 2`, `gStacks[tSlot].lowering.store(name,
-     release)`.
+   - `noteCrashReporterLowering(name, speculative)`: if `tSlot >= 2`, store `speculative` then
+     `lowering` (release) for a non-null name, `lowering` then `speculative = false` for null.
+   - `noteCrashReporterParked(reason)`: if `tSlot >= 2`, copy at most 159 bytes of `reason` and a
+     NUL into `parkedReason`, then `parked.store(true, release)`. `forgetCrashReporterThread` and
+     slot reuse never see a parked slot (the thread never ends).
    - `crashHandler(int sig, siginfo_t *si, void *ucv)`: `const int savedErrno = errno;`, D6
      steps 1-8, `errno = savedErrno;` before every return.
 3. `EcoRun.cmake`: `target_sources(EcoRunCrashReport PRIVATE ${_eco_run_dir}/JitCrashReport.cpp)`
@@ -1664,68 +1802,50 @@ or R2 false (item 6). Items 5 and 6 change code earlier plans created; they are 
    - `runTool`, right after the `Help`/`Version` returns:
      `if (gTooling.crashReport) installCrashReporter(o.programName.c_str());` (the
      `fromEnvironment` call moves before it).
-   - `runLoadedProgram`: after `eco::installExitStatistics();` insert
+   - `runPreparedProgram`: after `eco::installExitStatistics();` insert
      `if (gTooling.crashReport) { rearmCrashReporter(); } markGuestStarted();`.
    - `beforeMain`, first line: `if (gTooling.crashReport) prepareCrashReporterThread(CrashThreadKind::Program);`.
    - New hook `void afterMain(void *) { if (gTooling.crashReport) forgetCrashReporterThread(); }`,
      set as `hooks.afterMain` (02 calls it after `callMain` returns).
-   - The engine set-up, next to Step 4's listener: `if (gTooling.crashReport)
-     engineOptions.compileThreadHooks = crashReporterHooks();` where the file-static
+   - `prepareProgram`, next to Step 4's listener (before `loadProgram` starts the compile
+     threads): `if (gTooling.crashReport) lo.compileThreadHooks = crashReporterHooks();` where
+     the file-static
      ```cpp
      eco::jit::CompileThreadHooks crashReporterHooks() {
          eco::jit::CompileThreadHooks h;
          h.threadStarted = [] { prepareCrashReporterThread(CrashThreadKind::Compile); };
          h.threadEnding = [] { forgetCrashReporterThread(); };
-         h.unitBegins = [](const char *rootFunction) { noteCrashReporterLowering(rootFunction); };
+         // 15 sets currentLoweringReason() before calling unitBegins (Step 0 item 4); the
+         // handler never reads a thread_local (D6), so the flag is copied into the slot here.
+         h.unitBegins = [](const char *rootFunction) {
+             noteCrashReporterLowering(rootFunction, eco::jit::currentLoweringReason() ==
+                                                         eco::jit::LowerReason::Speculative);
+         };
          h.unitEnds = [] { noteCrashReporterLowering(nullptr); };
          return h;
      }
      ```
-5. **Compile-thread hooks in 08's engine** (M29). In 09's LLVM-free `runtime/src/jit/EcoJITTypes.h`:
+     `noteCrashReporterLowering(name, speculative)` stores `speculative` into the slot before
+     `lowering` (both release), and `(nullptr)` clears `lowering` first, then `speculative`.
+   - 03's `fatalLlvmError` (M29, 13 lands after 03): just before its call of
+     `eco::jit::absorbSpeculativeFatal(reason)`, insert `if (gTooling.crashReport &&
+     eco::jit::currentLoweringReason() == eco::jit::LowerReason::Speculative)
+     noteCrashReporterParked(reason);`. It only marks this thread's slot (no output, no exit), so
+     `absorbSpeculativeFatal` still runs before anything that could print or end the process; it
+     must come first because `absorbSpeculativeFatal` never returns on such a thread.
+5. **Verify, do not edit, 08's and 15's side** (M35h, M35k). Step 0 items 2 and 4 recorded that
+   `CompileThreadHooks` is in 08's `EcoJITTypes.h` with this plan's shape, that
+   `LoadOptions::compileThreadHooks` reaches 08's scheduler, which calls `threadStarted` first,
+   `threadEnding` last and `unitBegins(<head name>)` / `unitEnds()` around each unit (fresh,
+   eager, start-up or speculative), and that the resolver has 08's frame record. The one
+   permitted edit: if 15 assigns `currentLoweringReason()` after calling `unitBegins`, move the
+   assignment before the call in 15's speculative job (one line in `EcoLazyEngine.cpp` or
+   `EcoSpeculation.cpp`, M29). Hosts other than `eco-run` leave the hooks null, so nothing
+   changes for `EcoRunner`, the stress test or `ecoc -emit=jit`. (The earlier item 6, adding a
+   frame record to the resolver, is dropped: 08 owns it, M35k.)
 
-   ```cpp
-   // Called by the lazy engine on its own compile threads (plans/eco-run-jit-13-tooling-and-release.md
-   // D6). Null members are skipped. They must not call into the engine, allocate on the Elm heap
-   // or block (M33e: the mutator may be parked in the resolver meanwhile).
-   struct CompileThreadHooks {
-       void (*threadStarted)() = nullptr;   // first thing on a new compile thread
-       void (*threadEnding)() = nullptr;    // last thing before it ends
-       void (*unitBegins)(const char *rootFunction) = nullptr;   // a name alive for the run
-       void (*unitEnds)() = nullptr;        // after the unit is published, or failed
-   };
-   ```
-
-   In the options struct 08's engine takes (the one that carries the compile-thread count;
-   `EcoJITOptions` if 08 put it there): `eco::jit::CompileThreadHooks compileThreadHooks;`. In
-   the function each compile thread runs (Step 0 item 4): `threadStarted` first,
-   `threadEnding` last; around the lowering of each unit: `unitBegins(<the unit's root function
-   name from the program index>)` before, `unitEnds()` after publication (M33f) or failure. Hosts
-   other than `eco-run` leave the hooks null, so nothing changes for `EcoRunner`, the stress test
-   or `ecoc -emit=jit`.
-6. **Only if Step 0 item 2 found R1 or R2 false: the resolver trampoline's frame record** (M29).
-   In 08's trampoline (its assembly source or the bytes 08 writes), as the first instructions,
-   before any register is saved:
-
-   ```asm
-   # x86-64 (SysV)                      // arm64
-   pushq %rbp                           //   stp x29, x30, [sp, #-16]!
-   movq  %rsp, %rbp                     //   mov x29, sp
-   ```
-
-   and the matching epilogue before the final jump to the body (`popq %rbp` / `ldp x29, x30, [sp],
-   #16`). Update its CFI to the standard frame-pointer form (`.cfi_def_cfa_offset 16`,
-   `.cfi_offset %rbp, -16`, `.cfi_def_cfa_register %rbp`, and the restoring directives after the
-   epilogue; arm64 the `x29`/`x30` equivalents). If the lazy entry pushes the function index (R1
-   false), change it to pass the index in a scratch register that is not an argument register
-   (`%r11` on x86-64, `x16`/`x17` on arm64) and the trampoline to read it from there. Keep the
-   stack 16-byte aligned at the `call eco_jit_resolve`: the record adds 8 bytes on x86-64, so
-   adjust the trampoline's own stack adjustment by 8 if its pushes no longer sum to an odd
-   multiple of 8 (arm64 pushes 16, nothing to adjust). 08's own resolver tests (contract 3.2)
-   must stay green.
-
-Check: build `eco-run`; Step 8's crash cases. After item 5: `ECO_RUN_CRASH_REPORT=0` and plain
-runs of `run-eco-run-tests` give 03's totals (the hooks change no behaviour). After item 6 (if
-made): 08's resolver tests and Step 8's `crash-in-resolver`.
+Check: build `eco-run`; Step 8's crash cases. With the hooks set, `ECO_RUN_CRASH_REPORT=0` and
+plain runs of `run-eco-run-tests` give 03's totals (the hooks change no behaviour).
 
 ### Step 8. Tests
 
@@ -1774,12 +1894,13 @@ Files: `test/eco-run/run-eco-run-tests.sh` (03's), `test/eco-run/mlir/crash_null
    `SKIP eco-run/<name>: JITLink` when it does (after 09's step 5 the Linux default is JITLink;
    the warning is then Step 5's `ECO_JIT_LINKER=rtdyld` check while that exists). "Lazy" cases
    print `SKIP eco-run/<name>: eager platform` when `R --verbose M/exit_code.mlir` prints
-   `eco-run: lazy: off` (macOS until 08's Mac step, Windows; M33c). `UMIN` is the smallest
-   `ECO_JIT_UNIT_MAX_OPS` value, the one 06's smallest-unit leg uses (08 defines it): with it,
-   every function of `crash_null.mlir` is a unit of its own, so `main`'s calls go through stubs and
-   the units of `Crash_outer` and `Crash_null` are lowered after `main` started. `LOWER_FN` is the
-   name of 08's function that lowers one unit on a compile thread (Step 0 item 4), as gdb's
-   `break` accepts it.
+   `eco-run: lazy: off` (macOS until 08's Mac step, Windows; M33c). `UMIN=0`, the
+   one-function-per-unit value (M35d; 06's leg uses it): with it, every function of
+   `crash_null.mlir` is a unit of its own, so `main`'s calls go through stubs and the units of
+   `Crash_outer` and `Crash_null` are lowered after `main` started. `LOWER_FN` is
+   `eco::lowerUnitModule`, 08's function that lowers one unit on a compile thread. The gdb cases
+   that need one lowering at a known moment set `ECO_RUN_SPECULATE=off`, so that no speculative
+   thread (15) lowers the unit first.
 
 | name | command | asserts | where |
 |---|---|---|---|
@@ -1792,8 +1913,10 @@ Files: `test/eco-run/run-eco-run-tests.sh` (03's), `test/eco-run/mlir/crash_null
 | `crash-null-all-fp` | `ECO_FP_LEAF=0 R -O0 M/crash_null.mlir` | as above, then `[jit]` lines naming `__eco_body.Crash_outer` and `__eco_body.eco_main`, in that order | Linux, macOS |
 | `crash-null-eager` | `ECO_FP_LEAF=0 R --eager -O0 M/crash_null.mlir` | as `crash-null-all-fp` | Linux, macOS |
 | `crash-null-stubs` | `ECO_FP_LEAF=0 ECO_JIT_UNIT_MAX_OPS=$UMIN R -O0 M/crash_null.mlir` | as `crash-null-all-fp`: the calls went through stubs, which leave no frame, and no `[jit stub]` line appears | Linux, lazy |
-| `crash-in-resolver` | `ECO_JIT_UNIT_MAX_OPS=$UMIN gdb -batch -ex 'break eco_jit_resolve' -ex run -ex 'signal SIGSEGV' --args R -O0 M/crash_null.mlir` (the mutator, parked on its first call to an unlowered function, receives SIGSEGV) | the output has the report: first line starts `eco-run: crash_null: fatal signal 11 (SIGSEGV)`; frame 0 names `eco_jit_resolve` with `[eco-run, nearest export]`; in a build configured with `-DECO_FRAME_POINTERS=ON`, also a later `[jit]` line naming `__eco_body.eco_main` (the walk passed the resolver's frame record); gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
-| `crash-compile-thread` | `ECO_JIT_UNIT_MAX_OPS=$UMIN gdb -batch -ex 'break eco_jit_resolve' -ex run -ex delete -ex "break $LOWER_FN" -ex continue -ex 'signal SIGSEGV' --args R -O0 M/crash_null.mlir` (a compile thread, lowering the unit the parked mutator asked for, receives SIGSEGV) | first report line starts `eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering` and names `Crash_outer`; gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
+| `crash-in-resolver` | `ECO_RUN_SPECULATE=off ECO_JIT_UNIT_MAX_OPS=$UMIN gdb -batch -ex 'break *eco_jit_resolve' -ex run -ex 'signal SIGSEGV' --args R -O0 M/crash_null.mlir` (an address breakpoint: the mutator stops at the first byte of `eco_jit_resolve`, entered from the resolver on its first call to an unlowered function, and receives SIGSEGV) | the output has the report: first line starts `eco-run: crash_null: fatal signal 11 (SIGSEGV)`; frame 0 names `eco_jit_resolve`, frame 1 `__eco_jit_resolver`, both with `[eco-run, nearest export]`; then a `[jit]` line naming `__eco_body.eco_main` (the walk passed the resolver's frame record, 08's frame rule); gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
+| `crash-compile-thread` | `ECO_RUN_SPECULATE=off ECO_JIT_UNIT_MAX_OPS=$UMIN gdb -batch -ex 'break eco_jit_resolve' -ex run -ex delete -ex "break $LOWER_FN" -ex continue -ex 'signal SIGSEGV' --args R -O0 M/crash_null.mlir` (a compile thread, lowering the unit the parked mutator asked for, receives SIGSEGV) | first report line starts `eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering`, names `Crash_outer` and has no ` (speculative)`; gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
+| `crash-parked-listed` | `gdb -batch -ex "break $LOWER_FN if (int)eco::jit::currentLoweringReason() == 3" -ex run -ex 'call (void)eco::run::noteCrashReporterParked("injected")' -ex 'signal SIGSEGV' --args R --speculate=plan --jit-threads=2 SleepRun.mlir` (the call only marks the stopped speculative thread's slot, as 03's handler would before 15 parks it; no LLVM fatal error can be provoked without a test hook, M8) | the report has the compile-thread first line ending ` (speculative)`, then after the backtrace a line `eco-run: compile thread <k>: parked after LLVM error: injected (while lowering <f>, speculative)`; gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
+| `crash-compile-thread-speculative` | `gdb -batch -ex "break $LOWER_FN if (int)eco::jit::currentLoweringReason() == 3" -ex run -ex 'signal SIGSEGV' --args R --speculate=plan --jit-threads=2 SleepRun.mlir` (3 is `LowerReason::Speculative`, 15; with `plan` the one speculative thread lowers every unit not yet published while the guest sleeps, so the conditional breakpoint is hit on that thread) | first report line starts `eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering ` and ends ` (speculative)`; gdb reports the program terminated with SIGSEGV | Linux, lazy, gdb |
 | `crash-null-native-parity` | `eco-boot-native -O=0 M/crash_null.mlir -o $WORK/crash_null.exe`; run it | its status equals `crash-null`'s | Linux, macOS |
 | `crash-report-off` | `ECO_RUN_CRASH_REPORT=0 R -O0 M/crash_null.mlir` | same status; no stderr line starting `eco-run:` | Linux, macOS |
 | `crash-no-llvm-handler` | stderr of `crash-null` | neither `PLEASE submit a bug report` nor `Stack dump:` | Linux, macOS |
@@ -1802,7 +1925,7 @@ Files: `test/eco-run/run-eco-run-tests.sh` (03's), `test/eco-run/mlir/crash_null
 | `gdb-names` | `gdb -batch -ex run -ex bt --args R -O0 M/crash_null.mlir` | the `#0` line names `Crash_null` | Linux, JITLink, gdb |
 | `gdb-names-off` | same with `ECO_RUN_DEBUGGER=0` | the `#0` line has `??`, not `Crash_null` | Linux, JITLink, gdb |
 | `version-matches-eco` | `R --version`; `userFacing` of `$BUILD/compiler/version/Compiler/Elm/Version_Build.elm` (`awk '/^userFacing =/ { getline; gsub(/[ "]/, ""); print }'`), which the configure that built `R` wrote; not a bootstrapped `eco` binary, which may be older | first line is `eco-run ` + that string | all |
-| `help-env` | `R --help` | lists `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`, `ECO_RUN_CODE_SLAB_MB`, `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `--eager`, `--jit-threads`; in the GO world also `ECO_JIT_LINKER`; and `docs/eco-run.md` | all |
+| `help-env` | `R --help` | lists `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`, `ECO_RUN_CODE_SLAB_MB`, `ECO_RUN_UNIT_LOG`, `ECO_RUN_SPECULATE`, `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `--eager`, `--jit-threads`, `--speculate`; in the GO world also `ECO_JIT_LINKER`; and `docs/eco-run.md` | all |
 | `lazy-platform-line` | `R --verbose M/exit_code.mlir` | 37; on Linux x86-64 no line `eco-run: lazy: off`; on macOS (until 08's Mac step) the line `eco-run: lazy: off (platform)` (M33c) | Linux, macOS |
 
 `SleepRun.elm` (new, in `test/eco-run/src/`, compiled by 03's helper like the others): a
@@ -2143,7 +2266,8 @@ Files: `docs/eco-run.md` (new), `docs/options.md`, `docs/getting-started.md`, `R
    `runtime/src/jit/` (the list in 08's "Depends on / provides") and `JitTooling.cpp`.
    `native-drivers.md`: a paragraph on `eco-run` (one process per program; the module optimised
    up front; units lowered on first call by compile threads while the program waits; stubs and
-   slots; one code slab; a stack-map section and tooling events per unit; `--eager`).
+   slots; one code slab; a stack-map section and tooling events per unit; `--eager`; 15's
+   speculative lowering on spare compile threads, linked only on first call).
 9. `cmake/LLVMLibunwind.cmake:35`, `:43`: "the JIT registers frames via RtlAddFunctionTable"
    becomes "JIT code registers no unwind data on Windows yet
    (plans/eco-run-jit-13-tooling-and-release.md D11)". `CMakeLists.txt:1371`: the comment says
@@ -2236,7 +2360,8 @@ Check: `grep -ciE 'co-authored-by|claude-session|generated with' /work/commit.tx
 All automatic tests are Step 8's cases in `test/eco-run/run-eco-run-tests.sh` (`run-eco-run-tests`,
 in `full`; which cases run in which world is in Step 8's table) and the CI checks of Steps 11-12.
 This plan adds no C++ unit test: the code map's reader and writer are exercised by `perf-map` and
-the `crash-*` cases, and 09's `JitObjectEvents` suite covers the listener feed (Step 3). Run alone:
+the `crash-*` cases, and 08's `JitObjects`, `JitStub` and 09's `JitObjectEvents` suites cover the
+listener feed (Step 3). Run alone:
 
 ```sh
 cd /work && cmake --build build --target run-eco-run-tests 2>&1 | tee /tmp/eco-run-13-tests.txt
@@ -2247,7 +2372,8 @@ Negative cases: `perf-map-off` (no map without the switch), `crash-report-off` (
 `=0`, same status), `crash-no-llvm-handler` (no LLVM dump), `gdb-names-off` (GO), and
 `jitdump-rtdyld-warns` (RuntimeDyld). Lazy cases (Linux x86-64; skipped on eager platforms):
 `perf-map-lazy` (map lines of units lowered during the run), `crash-null-stubs` (walk through
-stubs), `crash-in-resolver` and `crash-compile-thread` (gdb), `lazy-platform-line`; and
+stubs), `crash-in-resolver`, `crash-compile-thread`, `crash-compile-thread-speculative` and
+`crash-parked-listed` (gdb), `lazy-platform-line`; and
 `crash-null-eager` on every platform.
 
 Manual (once, when Steps 4-5 land; results noted under "Measurements"; perf needs `sudo -n`
@@ -2279,14 +2405,22 @@ before this one).
 - [ ] The lowering report is printed at exit; every summary or total row (`eco-run: ` prefix,
       or 01's list) is out of the stderr table's percentage base and shows `-`, lazy and
       `--eager`; CSV unchanged; no new phase name (Step 2's check).
-- [ ] Step 3: 09's listener interface present and `JitObjectEvents` green; no copy of it here.
+- [ ] Step 3: 08's listener interface present; `JitObjects`, `JitStub` and `JitObjectEvents`
+      green; no copy of it here.
 - [ ] `ECO_RUN_PERF_MAP=1` writes the map with `eco_main` (stub) and `__eco_body.eco_main` in both
       worlds, and lines for units lowered during a lazy run (`perf-map-lazy`); none without it.
 - [ ] The crash report walks through stubs (`crash-null-stubs`) and the resolver
-      (`crash-in-resolver`), lazy and `--eager` (`crash-null-eager`); a crash on a compile
-      thread names the function being lowered (`crash-compile-thread`).
-- [ ] The compile-thread hooks are in 09's `EcoJITTypes.h` and 08's compile threads call them;
-      `run-eco-run-tests` totals unchanged with the report off (Step 7 item 5).
+      (`crash-in-resolver`, frames `eco_jit_resolve`, `__eco_jit_resolver`, then the JIT
+      caller), lazy and `--eager` (`crash-null-eager`); a crash on a compile thread names the
+      function being lowered (`crash-compile-thread`), with ` (speculative)` when 15 was
+      lowering it ahead (`crash-compile-thread-speculative`); a compile thread parked by 15 is
+      listed as `parked after LLVM error` (`crash-parked-listed`).
+- [ ] 08's compile threads call this plan's hooks, set through `LoadOptions::compileThreadHooks`
+      (Step 0 item 4, Step 7 item 5); `run-eco-run-tests` totals unchanged with the report off.
+- [ ] The user page documents `--speculate=off|plan`, `ECO_RUN_SPECULATE`, absorbed speculative
+      failures and parked compile threads, `ECO_RUN_UNIT_LOG`,
+      `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER` and the 21 `eco-run: ` report rows (D12 items 4a,
+      4b, 11, 13).
 - [ ] GO world: jitdump file with `DTiJ`; gdb names `Crash_null`, and `??` with
       `ECO_RUN_DEBUGGER=0`; Step 6's numbers recorded and the default set by its rule (or `not
       evaluated`). RuntimeDyld (either world, where it exists): the warning, status unchanged.
@@ -2324,15 +2458,16 @@ HEAP_082 (heap configuration passes through unchanged), SYS_007 `SpawnNotFork`, 
 tooling library stays out of every link order), JITC_001..003 `JitCache` (run-only variables),
 HEAP_101 `JitFrameWalk` (14: the crash walk is separate and reads only `[sp, hi)`), CGEN_106
 `JitLazyUnits` and HEAP_102 `JitLazyResolve` (08: stubs, slots, publication order, no GC in the
-resolver; the hooks of Step 7 item 5 run inside that order and must not break it), and 09's
-`JitLinkLayer` if GO. No codegen changes, so no CGEN_* or REP_* row changes.
+resolver, the resolver's frame rule; this plan's hooks run inside that order and must not break
+it), 15's `JitSpeculativeLowering` row (speculative threads lower while the guest runs; links stay
+mutator-parked), and 09's `JitLinkLayer` if GO. No codegen changes, so no CGEN_* or REP_* row changes.
 
 Rows to add (ids from the master, M1/M30: SYS_011 and SYS_012, free in `invariants.csv` on
 2026-12-15; descriptions contain no `;`, so each row has the file's six fields
 `id;phase;category;status;description;source`):
 
 ```
-SYS_011;Runtime;EcoRunCrashReport;enforced;ECO-RUN CRASH REPORT (plans/eco-run-jit-13-tooling-and-release.md D6). eco-run installs its fatal-signal handler for SIGSEGV SIGBUS SIGILL SIGFPE SIGABRT (and SIGTRAP on arm64) twice: after its command line is parsed and again right after eco::installExitStatistics, keeping the action found there as the previous one unless it is the reporter itself (so it never chains to itself in builds without GC statistics). The handler first restores the previous action and raises the signal again (pending until it returns), so the process always ends by the same signal, before and after the guest starts, with the same statistics output as a native executable, and 125 is never used for a signal. It is async-signal-safe: it saves and restores errno and calls only sigaction, raise and write, reads the never-freed JIT code map (eco::run::findJitCode) and the runtime index, and walks frame records reading only words in [sp, hi) of a stack registered in advance (main, program and JIT compile threads), taking the caller from the word at sp when the fault is in a lazy-engine stub or at a function's first byte, so stubs, which have no frame, and the resolver trampoline, which builds a standard frame record, are stepped through. A crash on a compile thread is reported as an internal error naming the function being lowered. The JIT code map grows while the program runs (one segment per object, published before the object's slots) and is read without a lock. The report is a declared difference from a native executable, on by default and off with ECO_RUN_CRASH_REPORT=0, which the parity gate sets. eco-run never installs LLVM's signal handlers (no llvm::InitLLVM, PrintStackTraceOnErrorSignal or RemoveFileOnSignal). Pinned by test/eco-run/run-eco-run-tests.sh crash-null, crash-null-native-parity, crash-null-stubs, crash-in-resolver, crash-compile-thread, crash-sent-signal, crash-overflow, crash-report-off, crash-no-llvm-handler.;runtime/src/jit/JitCrashReport.cpp, runtime/src/jit/JitCodeMap.cpp, runtime/src/jit/EcoRunDriver.cpp
+SYS_011;Runtime;EcoRunCrashReport;enforced;ECO-RUN CRASH REPORT (plans/eco-run-jit-13-tooling-and-release.md D6). eco-run installs its fatal-signal handler for SIGSEGV SIGBUS SIGILL SIGFPE SIGABRT (and SIGTRAP on arm64) twice: after its command line is parsed and again right after eco::installExitStatistics, keeping the action found there as the previous one unless it is the reporter itself (so it never chains to itself in builds without GC statistics). The handler first restores the previous action and raises the signal again (pending until it returns), so the process always ends by the same signal, before and after the guest starts, with the same statistics output as a native executable, and 125 is never used for a signal. It is async-signal-safe: it saves and restores errno and calls only sigaction, raise and write, reads the never-freed JIT code map (eco::run::findJitCode) and the runtime index, and walks frame records reading only words in [sp, hi) of a stack registered in advance (main, program and JIT compile threads), taking the caller from the word at sp when the fault is in a lazy-engine stub or at a function's first byte, so stubs, which have no frame, and the resolver (whose frame record is HEAP_102's), are stepped through. A crash on a compile thread is reported as an internal error naming the function being lowered and marked (speculative) when 15 was lowering it ahead of its first call, a flag copied into the thread's slot by the unitBegins hook because the handler reads no thread_local. A compile thread that 15 parked for ever after an LLVM fatal error in a speculative job (absorbSpeculativeFatal, whose call in eco-run's fatal handler is preceded only by noteCrashReporterParked marking the thread's slot) is listed after the backtrace as parked after LLVM error with the reason. The JIT code map grows while the program runs (one segment per object the engine links or announces, published before the object's slots) and is read without a lock. The report is a declared difference from a native executable, on by default and off with ECO_RUN_CRASH_REPORT=0, which the parity gate sets. eco-run never installs LLVM's signal handlers (no llvm::InitLLVM, PrintStackTraceOnErrorSignal or RemoveFileOnSignal). Pinned by test/eco-run/run-eco-run-tests.sh crash-null, crash-null-native-parity, crash-null-stubs, crash-in-resolver, crash-compile-thread, crash-compile-thread-speculative, crash-sent-signal, crash-overflow, crash-report-off, crash-no-llvm-handler.;runtime/src/jit/JitCrashReport.cpp, runtime/src/jit/JitCodeMap.cpp, runtime/src/jit/EcoRunDriver.cpp
 SYS_012;Runtime;EcoRunReleaseBinary;enforced;ECO-RUN IN THE BUNDLES (plans/eco-run-jit-13-tooling-and-release.md D10). bin/eco-run is installed beside bin/eco (install(PROGRAMS), so CPack does not strip it) in the static musl tar, zip and deb and the macOS bundle, and bin/eco-run.exe beside bin/eco.exe in the Windows zip (unverified, master ruling M31 U2). It links the same malloc and memory functions as eco in each flavour (master ruling M17: glibc malloc on glibc builds, jemalloc in the static musl bundle, eco_link_musl_memfuncs_and_allocator), a deliberate difference from a native user executable. The Linux release binary is stripped with --strip-all except __jit_debug_register_code and __jit_debug_descriptor, which gdb needs to find JIT code. JIT debugger copies of objects are heap memory, never the code slab. Pinned by docker/static-build.Dockerfile (NEEDED, symbol, allocator, version and eco run checks), .github/workflows/mac-aot.yml and .github/workflows/win-aot.yml.;runtime/src/jit/EcoRun.cmake, compiler/CMakeLists.txt, docker/static-build.Dockerfile
 ```
 
@@ -2346,9 +2481,10 @@ Documents: D12 and Step 13; comments in `EcoRun.cmake`, `JitCrashReport.h`, `Jit
 | risk | how it shows | what to do |
 |---|---|---|
 | JITLink is slow for compiler-sized programs (C5; with assertions until the rebuild of M31 U4) | 09 NO-GO, or a large link phase per unit or for the stub object | not this plan's: 09's step 0 on the rebuilt LLVM decides; 13 works in both worlds |
-| 08's resolver trampoline has no frame record, or the lazy entry pushes the index (R1/R2 false) | Step 0 item 2; `crash-in-resolver` loses the JIT caller | Step 7 item 6 adds the record (and moves the index to a register); 08's resolver tests must stay green |
+| 08's landed resolver breaks its own frame rule (HEAP_102) | Step 0 item 2; `crash-in-resolver` loses the JIT caller | not this plan's code (M35k): stop and report 08 incomplete |
+| 15 sets `currentLoweringReason()` after `unitBegins` | Step 0 item 4; `crash-compile-thread-speculative` lacks ` (speculative)` | Step 7 item 5 moves the assignment (one line of 15's code, M29) |
 | gdb slows down with thousands of registrations (one per unit, each a stop in `__jit_debug_register_code`) | a lazy run under gdb is slow | registration is off unless a debugger is attached or `ECO_RUN_DEBUGGER=1` (D5); Step 6 measures `eco-run`'s side with `--eager`; documented on the user page |
-| more than 62 compile threads (`--jit-threads` above the slots) | a crash on an unregistered compile thread has frame 0 only and no function name | by design: 08 caps the default at 8; the slot count is one constant |
+| more than 62 compile threads (`--jit-threads` above the slots, up to 256) | a crash on an unregistered compile thread has frame 0 only and no function name; a parked unregistered thread is not listed | by design: the automatic cap is `kDefaultJitThreadsCap` (8 in 08 until 15's SP-2 sets it); the slot count is one constant |
 | 01 names summary or total rows without the `eco-run: ` prefix | percentages shrink (Step 2's check fails) | `isSummaryPhase` lists 01's names (D8) |
 | a crash between a unit's link and its listener call | the frame shows `??` | the listener runs inside the link, before the slots are released (M33f), so the mutator cannot reach that code before it is mapped; only a compile-thread crash inside the link itself is affected, and that report names the function |
 | `crash_null.mlir` rejected by the pipeline | Step 8.1 check | use `DeepRecursionRun` (Step 8.1) |
@@ -2360,7 +2496,8 @@ Documents: D12 and Step 13; comments in `EcoRun.cmake`, `JitCrashReport.h`, `Jit
 | macOS arm64 frame records or ucontext names differ | Step 12's `crash-null-all-fp` fails | fix the register names; worst case frame 0 only on macOS |
 | hardened runtime later blocks JIT memory | `eco run` fails after notarisation work | the entitlement of D10 |
 | jemalloc in `eco-run` (M17) not confirmed by the user | index open decision 2 | switching is one line in 03's function call (`ECO_MUSL_ECO_ALLOCATOR`-like argument) |
-| an earlier plan did not land what this plan verifies (09's listener types, 05's Windows switch and refusal) | Step 0, 3 or 10 check | stop and report which plan is incomplete; this plan carries none of that code |
+| an earlier plan did not land what this plan verifies (08's listener interface, hooks and resolver frame rule; 15's `currentLoweringReason`; 05's Windows switch and refusal) | Step 0, 3 or 10 check | stop and report which plan is incomplete; this plan carries none of that code |
+| jitdump shows stub samples as addresses (the stub block is never linked) | `perf report` on the injected file | documented: add `ECO_RUN_PERF_MAP=1` (D4) |
 | `eco-run.exe` does not build or start on Windows (no Windows host here) | Step 10's CI steps fail | report with the log; the Windows bundle may ship without `eco-run.exe` only by the user's decision (M31 U2 puts it in the bundle) |
 | the known Windows GC-walk defect (D11 item 1) corrupts a user's program | a crash or wrong output under `eco run` on Windows only | documented on the user page with the warning and in the release notes; fixing it is outside the series unless the user adds it |
 | 14's tools missing in the Alpine builder | Step 11 item 4's `RUN` fails | add the Alpine package it names |
@@ -2374,56 +2511,69 @@ None of this plan's own. The index carries this plan's contract: 3.1 (Windows: M
 M33c), 3.8 (`--eager`, `--jit-threads`, `ECO_JIT_EAGER`, `ECO_JIT_UNIT_MAX_OPS`, documented
 here). 06's runs get the report off from Step 9.
 
-Names this plan adds (for index section 3.5): `eco::jit::CompileThreadHooks` (in 09's
-`EcoJITTypes.h`) and the field `compileThreadHooks` on the options of 08's engine;
+Names this plan adds (for index section 3.5): the shape of `eco::jit::CompileThreadHooks` (now in
+08's `EcoJITTypes.h`, set as `LoadOptions::compileThreadHooks`; M35h) and `crashReporterHooks()`;
 `eco::run::CrashThreadKind`, `prepareCrashReporterThread(CrashThreadKind)`,
-`noteCrashReporterLowering`, `findJitCode`, `publishCodeSegment`, `retireCodeSegment`,
-`JitCodeRange` with `flags`, `kJitCodeNoFrame`, `kFramedStubObjectSymbols`, `ToolingOptions`,
-`crashReporterHooks()`; the variables `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`,
-`ECO_RUN_CRASH_REPORT`; invariant rows SYS_011 `EcoRunCrashReport` and SYS_012
-`EcoRunReleaseBinary`.
+`noteCrashReporterLowering(const char *, bool speculative)`, `findJitCode`,
+`publishCodeSegment`, `retireCodeSegment`, `JitCodeRange` with `flags`, `kJitCodeNoFrame`,
+`ToolingOptions`, `makeCodeMapListener`; the variables `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`,
+`ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`; invariant rows SYS_011 `EcoRunCrashReport` and
+SYS_012 `EcoRunReleaseBinary`. `kFramedStubObjectSymbols` is withdrawn (the resolver is in
+`eco-run`'s text, not in the stub object).
 
 What this plan assumes of other plans (each checked by the step named):
 
-- **08** (Step 0 item 2-4, Step 3): the engine calls `objectListeners` once per linked object
-  (stub object, data unit, each unit, fresh or from 11's cache) on the compile thread, after the
-  link and before the unit's slots are released (M33f), and never frees a unit; JITLink
-  `linkPlugins` (GO) act on every graph; symbol names and the program index's function names
-  live for the whole run; the stub object is the one object that defines `__eco_slot.` symbols;
-  the stub object and data unit link through the same `addObject` path as units; the resolver
-  trampoline meets R1 and R2 (else Step 7 item 6 changes it); compile threads run one function
-  with a clear place to call the hooks (Step 7 item 5 edits it); the smallest
-  `ECO_JIT_UNIT_MAX_OPS` value makes every function its own unit.
-- **01**: the lazy totals of contract section 4, row 01, as report rows or lines; summary and total
-  rows start with `eco-run: ` (else `isSummaryPhase` lists them, D8); 01's names are the ones the
-  user page uses.
-- **03**: the report printed at exit; the engine set-up and `engineOptions` as named here;
-  `usageText()` lists `--eager` and `--jit-threads` (this plan adds the `Environment:` lines);
-  `eco-run: lazy: off (platform)` printed with `--verbose` on eager platforms.
-- **04**: `eco_jit_resolve` in `kArchiveSymbols` (Step 0 item 5).
-- **06**: the smallest-unit leg's `ECO_JIT_UNIT_MAX_OPS` value, used as `UMIN` (Step 8).
-- **09**: `JitObjectListener` and `EcoJITTypes.h` as in its step 0.7, extended by Step 7 item 5.
+- **08** (Step 0 items 1-4, Step 3): `linkObject` calls `objectListeners` (`objectLinked`) once
+  per linked object (data unit, each unit, fresh or from 11's cache) on the linking thread,
+  after the link and before the unit's slots are released (M33f), links serialised; the stub
+  block is announced once with `announceObject` as `<eco stub object>`, defining every `n`,
+  `__eco_slot.n`, `__eco_lazy.n`; no unit is freed and there is no removal event; JITLink
+  `linkPlugins` (GO) act on every linked graph; symbol names and the program index's names live
+  for the whole run; the resolver obeys its frame rule (Design 8, HEAP_102); the scheduler calls
+  `CompileThreadHooks` as in Step 7 item 5; `ECO_JIT_UNIT_MAX_OPS=0` makes every function its own
+  unit (M35d); `eco::lowerUnitModule` is the function a compile thread lowers a unit in.
+- **15**: `currentLoweringReason()` and `LowerReason` (Speculative = 3) exist and the reason is set
+  before `unitBegins` (else Step 7 item 5's one-line edit); `absorbSpeculativeFatal` parks a
+  speculative job's thread for ever without `threadEnding`; held objects are announced only when
+  linked (on the demand thread); `--speculate=off|plan`, `ECO_RUN_SPECULATE`, the `--verbose`
+  speculate lines and the five report rows as in 15 Design 11 and 13.
+- **01**: the report rows reserved in M35m, all prefixed `eco-run: ` (else `isSummaryPhase` lists
+  them, D8); 01's names are the ones the user page uses.
+- **03**: `prepareProgram` with `jit::LoadOptions lo` and `reportPrepareError`,
+  `runPreparedProgram`, `finishRun` printing the 21 `eco-run: ` rows at exit; `usageText()` lists
+  `--eager`, `--jit-threads` and `--speculate` (this plan adds the `Environment:` lines);
+  `eco-run: lazy: off (platform)` with `--verbose` on eager platforms; its `fatalLlvmError`
+  calling `absorbSpeculativeFatal` before anything else (Step 7 inserts the crash-slot note just
+  before that call); there is no ` (speculative)` suffix on 03's fatal-error line any more (15).
+- **04**: `eco_jit_resolve` and `__eco_jit_resolver` in the third group `kEngineSymbols` (04's
+  mechanism, filled by 08's `JitEngineSymbols.cpp`, M35e) (Step 0 item 5).
+- **06**: its one-function-per-unit leg uses `ECO_JIT_UNIT_MAX_OPS=0`, this plan's `UMIN`.
+- **09**: implements 08's listener interface on JITLink (M35k); `linkPlugins`, `selectJITLinker`.
+- **11**: hits go through `linkObject`; no stub cache kind (M35j).
 
-The edits of 03's, 06's, 08's, 09's and 11's files (Steps 1, 2, 4, 5, 7, 9, 11) add one struct
-and one field (above) and change no other name or interface any plan uses.
+The edits of 03's, 06's, 11's and (at most one line) 15's files (Steps 1, 2, 4, 5, 6, 7, 9, 11)
+add no name or interface any other plan uses.
+
+**For other plans (reported to the master):** 15's revised text keeps this plan's hook shape
+and sets `currentLoweringReason()` before `unitBegins` (15 Design 4 and 6, M35h): resolved. 15
+asks that `absorbSpeculativeFatal` be the first statement of 03's fatal handler; this plan's
+Step 7 puts one slot note (two stores, no output) before it, the only way a crash report can list
+a parked thread under M35h's fixed hook shape. 09 now uses 08's
+`objectLinked`, raw listener pointers and the announced stub block (M35k): resolved. 09 and this plan expected an `eco-run: JIT code slab: ...` `--verbose` line
+that neither 03 nor 08 prints; Step 6 adds it if still absent.
 
 ## Open questions for the master
 
-1. **The resolver's frame record.** This plan needs 08's resolver trampoline to build a standard
-   frame record and to leave the caller's return address at `sp` (R1, R2, D6). If 08's plan can
-   state both, Step 7 item 6 falls away; otherwise this plan edits 08's trampoline (M29). The
-   master may prefer to put the rule into 08 (one line under its resolver design) so that 13
-   only verifies it.
-2. **Debugger default under lazy lowering.** With "auto" (the default unless Step 6's rule says
-   otherwise), a lazy run under gdb registers each unit as it is lowered, so gdb stops once per
-   unit. Step 6 measures `eco-run`'s own cost; gdb's per-registration cost is not measured here.
-   If the user finds lazy runs under gdb too slow, `--eager` under gdb is the documented
-   workaround (index open decision 12 still applies).
+1. **Debugger default under lazy lowering (answered: the user confirmed it, index M36 U12).** With "auto"
+   (the default unless Step 6's rule says otherwise), a lazy run under gdb registers each unit as
+   it is linked, so gdb stops once per unit. Step 6 measures `eco-run`'s own cost; gdb's
+   per-registration cost is not measured here. If the user finds lazy runs under gdb too slow,
+   `--eager` under gdb is the documented workaround (index open decision 12).
 
-User decisions this plan depends on are the index's open decisions 2 (M17 malloc), 12 (debugger
-default, set by Step 6's rule unless the user overrules) and 13 (bundle size limits, set by D10's
-rule). Open decision 5 (LLVM assertions) is decided: M31 U4. gdb names on RuntimeDyld stay out
-(M28, M30).
+The former question 1 (the resolver's frame record) is answered: 08 owns it (M35k). User
+decisions this plan depends on are the index's open decisions 2 (M17 malloc), 12 (debugger
+default) and 13 (bundle size limits, set by D10's rule). Open decision 5 (LLVM assertions) is
+decided: M31 U4. gdb names on RuntimeDyld stay out (M28, M30).
 
 ## Measurements
 

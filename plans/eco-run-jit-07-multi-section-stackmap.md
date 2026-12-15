@@ -8,10 +8,19 @@ updated: 2026-12-15
 Part of the series indexed in `plans/eco-run-jit.md`. Rulings applied: `MASTER-DECISIONS.md` M1
 (invariant id HEAP_100, row name `StackMapSections`), M2 (the API below), M3 (overlapping and
 interleaved spans must give correct answers), M29 (a plan places requirements only on plans that
-land after it), and the lazy-round contract (`CONTRACT-LAZY.md`): M33b (order **01, 02, 04, 07,
-08, 03, 14, ...**: this plan lands after 01, 02 and 04 and before 08), M33e (no collection while
-the mutator is in the resolver), M33f (publish order of a unit: object linked, then this plan's
-`addSection`, then unwind data, then slots), M33i (data is never lazy).
+land after it), and the lazy-round contract (`CONTRACT-LAZY.md`): M33b as replaced by M34 (order
+**01, 02, 04, 07, 08, 15, 03, 14, ...**: this plan lands after 01, 02 and 04 and before 08), M33e
+(no collection while the mutator is in the resolver), M33f (publish order of a unit; 08 Design 9
+does it as: object linked and relocated with its unwind data registered, then this plan's
+`addSection`, then the tooling events, then the slot stores, so contract item 1 below allows
+unwind registration first), M33i (data is never lazy), M34 (speculative lowering, plan 15, never
+adds a section: only links do), M35 (reconciliation round: the writer lock is a plain leaf lock).
+
+**Reconciliation round (2026-12-15).** Aligned with the revised 08
+(`plans/eco-run-jit-08-lazy-engine.md`): contract item 1 takes 08's wording (unwind registration
+may precede `addSection`); the calls 08 makes are listed with their sites ("What 08 calls");
+teardown is one `removeSections` in `~EcoJIT`; adds are serialised by 08's link lock; 15 changes
+nothing here; open question 1 is closed (M35: plain leaf lock).
 
 **Changes in the lazy rewrite.** The lazy engine (08) adds one section per lazy unit over the whole
 run, thousands for a large program, from compile threads while the mutator is parked in the
@@ -66,7 +75,7 @@ policy for JIT code (units are never freed while a program runs, M33f).
 ## Depends on / provides
 
 **Depends on:** nothing in code (index Part 4: "depends on: none"). Runtime only. It is implemented
-after 01, 02 and 04 (M33b), so the tree it starts from has their changes. One matters here and is
+after 01, 02 and 04 (M33b, M34), so the tree it starts from has their changes. One matters here and is
 not edited by this plan: 02 moved the `parse`/`parseInPlace` calls into
 `eco::ProgramHooks::installStackMap` hook bodies (`plans/eco-run-jit-02-program-start.md`, D6 and
 its hook table: native executables and embedded programs `parseInPlace`, `EcoRunner` and `ecoc`
@@ -102,28 +111,49 @@ that held the section), and an engine with thousands of units removes all of the
 
 **The contract a JIT host (sub-plans 08, 09, 11; any later JIT) must keep** (HEAP_100):
 
-1. Call `addSection` for a unit's stack map section, with the bytes **after relocation**, before any
-   code of that unit can be reached: in M33f's order, after the object is linked and relocated and
-   before its unwind data is registered and before any slot of its functions is stored. Keep the
-   returned id per unit (M2). A unit whose object has no stack map section (the stub object, the
-   data unit, M33i) adds nothing; one whose section has no record may be added and takes part in no
-   lookup.
+1. Call `addSection` for a unit's stack map section, with the bytes **after relocation**, after the
+   object is linked and relocated and before any code of it is reachable, that is before any slot
+   of its functions is stored (M33f). Unwind registration may come first (08 Design 9 registers
+   the FDEs inside the link and adds the section right after it; no thread can tell the order,
+   because nothing points into the unit yet). Keep the returned id per unit (M2). An object with no
+   stack map section (08's data unit, M33i; the stub block is bytes and is never linked) adds
+   nothing; one whose section has no record may be added and takes part in no lookup.
 2. Pass `Ownership::Borrow` only for bytes that stay valid and unchanged until the section is removed
    (the JIT's loaded section memory in the code slab qualifies). Otherwise pass `Ownership::Copy`.
 3. Call `removeSection(s)` before the memory is freed, only when no frame of that code is on any
    thread's stack and the code can never be entered again, and never from a thread that holds a
    `StackMapLookup` (that aborts, it does not hang). Free borrowed bytes only after it returns. A
-   host that frees many units at once (an engine's teardown) uses one `removeSections` call.
+   host that frees many units at once (an engine's teardown) uses one `removeSections` call. A
+   link that fails and gives its memory back (an ORC `ResourceTracker` removed; under JITLink a
+   finalised range returns to the memory manager's free list and may hold a later object) must not
+   have a live section in that memory: 08 adds the section only after the link succeeded, so a
+   tracker it removes never has one. A unit that fails after its section was added (08's ledger
+   or an initialiser) keeps the section and its memory, unreachable, until teardown: legal.
 4. Never replace the set once sections were added: no `parse`/`parseInPlace` afterwards. When this
    plan lands, `EcoRunner` and `ecoc` still call `parse` from their `installStackMap` hook lambdas
    (02 D6), which is correct while they add no section. **Requirement on 08** (lands after this
-   plan): every JIT host 08 moves onto its engine (`EcoRunner`, `ecoc -emit=jit`) must stop calling
-   `parse`; its `installStackMap` hook returns the engine's ready check (02's hook table says the
-   same). **Requirement on 03:** `eco-run`'s `installStackMap` never parses (02's hook table).
+   plan): every JIT host 08 moves onto its engine (`EcoRunner`, `ecoc -emit=jit`) stops calling
+   `parse`; its `installStackMap` hook returns `LinkedProgram::stackMapsComplete()` (08 Design 16;
+   02's hook table says the same), and 08's step 14 deletes the `parse` calls with the IR path.
+   **Requirement on 03:** `eco-run`'s `installStackMap` never parses (02's hook table).
 5. `addSection` may be called from any thread, several at once. It never waits for the mutator: the
    writer lock is never taken by a stack walk, and its grace step waits only for a `lookup()` that is
    between two of its own instructions (Design, "Publishing"). So a compile thread may add a section
-   while the mutator is parked in the resolver (M33e) without any risk of waiting on it.
+   while the mutator is parked in the resolver (M33e) without any risk of waiting on it. (08
+   serialises its links, so one engine adds from one compile thread at a time; the map does not
+   rely on it.)
+
+**What 08 calls, and where** (08 Design 9, 11, 12; checked against 08's text of 2026-12-15):
+
+| call | site in 08 | thread, moment |
+|---|---|---|
+| `addSection(bytes, size, Ownership::Borrow, 0, &error)` | `EcoJIT::linkObject` step 3, from the memory manager's record of the object's `.llvm_stackmaps` (`__llvm_stackmaps` on Mach-O) in slab memory; no section, no call | a compile thread holding the engine's `linkMutex_`; before `loadProgram` returns, or while the mutator is parked |
+| `numSections()` | `EcoJIT::stackMapSectionCount()` (`ecoc -emit=jit` prints `Stack map: <k> sections`) | any thread |
+| `verifySections(&error)` | `LazyEngine::stackMapsComplete()`, 02's `installStackMap` hook, before `initGlobals` | the mutator, once |
+| `removeSections(ids, n)` | `~EcoJIT`, once, with every id the engine added, before the slab is freed | the host thread, after `~LazyEngine` joined the compile threads and the program ended |
+
+08's "Depends on" table names `removeSection`; the call it needs at teardown is `removeSections`
+(one call, item 3). `removeSection` stays available for a single unit.
 
 **Not required for correctness, but for speed (M3):** 08 loads each unit as one block in the code
 slab (`ReserveAlloc=true`, M19), and 09 relies on JITLink's one allocation per graph. Then spans do
@@ -243,8 +273,10 @@ The one reader is `ThreadLocalHeap.cpp:1468-1537` `collectStackRootsFromStackMap
   So a JIT host, which links only those, has no section of its own.
 - **How many sections the lazy engine adds.** One per lazy unit that is lowered (contract 3.3: a
   function plus the callees certain to run with it, up to `ECO_JIT_UNIT_MAX_OPS`), plus none for the
-  stub object and the data unit, which hold no statepoint. The unit plan is 08's, so the count is
-  not known here; its range is. The compiler binary of 2026-12-12 (`eco-compiler-boot-2`,
+  data unit, which holds no statepoint, and none for the stub block, which 08 writes as bytes and
+  never links. 08 measured 6,524 units for Bench's 8,129 functions at its provisional cap
+  (`plans/eco-run-jit-08-lazy-engine.md`, Current state 7); the compiler's count is not known here;
+  its range is. The compiler binary of 2026-12-12 (`eco-compiler-boot-2`,
   34,812,592-byte section) has **67,646 functions** and **231,702 records** in 96 blobs (one per
   EcoSplit partition; every function address 0, a PIE). A run that lowers most of it adds between
   a few thousand sections (large units) and about 67,000 (06's smallest-unit leg, nearly one function
@@ -279,9 +311,12 @@ a previously emitted object is released" (`/opt/llvm-mlir/include/llvm/Execution
 JITEventListener.h:60-62`). The same header says of `notifyObjectLoaded` that "section memory will
 not have been relocated yet" (`:48-50`), while `EcoJIT.cpp:219-221` relies on relocated bytes there.
 The eager draft of 08 settled this by a spike (in this LLVM the ORC RTDyld layer's
-`notifyObjectLoaded` sees relocated stack-map bytes; the header comment is stale). Nothing in this
-plan depends on it: `addSection` takes whatever bytes it is given (contract item 1 says "after
-relocation"), and 08 meets the item where it publishes a unit (M33f).
+`notifyObjectLoaded` sees relocated stack-map bytes; the header comment is stale). The revised 08
+no longer reads the bytes in a listener at all: its memory manager records each section's address
+and size, and `EcoJIT::linkObject` adds the section after the lookup that drives the link has
+returned, so relocations are applied (08 Design 9, "The engine's own order"). Nothing in this
+plan depends on either: `addSection` takes whatever bytes it is given (contract item 1 says
+"after relocation").
 
 ## Design
 
@@ -665,8 +700,9 @@ addSection(data, size, ownership, loadBase, error):
 - **`loadBase`** keeps its meaning per section: added to every function address. JIT callers pass 0,
   because they pass relocated bytes. Unrelocated bytes (an ELF file holds 0 in the function address
   fields) are a caller error the map cannot see; two such sections give duplicates at the first walk
-  that meets one. Today's fallback to file bytes (`EcoJIT.cpp:229-236`) must become an error in
-  sub-plan 08.
+  that meets one. Today's fallback to file bytes (`EcoJIT.cpp:229-236`) goes away with 08's IR
+  path: the revised 08 reads the section from its slab memory through the memory manager's record
+  (08 Design 9).
 - **Several adders at once.** Indexing (step 4) runs in parallel on the adders' threads; the
   publication (step 5) is serialised by `writer`. With 8 threads adding 20,000 sections in random
   address order, all adds took 138 ms; the longest single add, queueing behind other adders' merges
@@ -676,7 +712,8 @@ addSection(data, size, ownership, loadBase, error):
 bytes must stay valid and unchanged until the section is removed and `removeSection(s)` returns, or
 until the next `parse`/`parseInPlace`, or the map's destruction. For the JIT, `Borrow` avoids a
 second copy of each unit's section (35 MB in all for a compiler-sized program); 08 passes `Borrow`
-for the section memory in its code slab, 09 does too.
+for the section memory in its code slab (`EcoJIT::linkObject` step 3), and 09's JITLink branch
+calls the same `linkObject` step.
 
 ### Publishing, grace period, reclaiming
 
@@ -746,12 +783,15 @@ removeSection(id) = removeSections(&id, 1) == 1
 **Who removes.** In `eco-run` nobody, while the program runs: units are never freed (M33f) and the
 engine is never destroyed (M4). Removal is for hosts that free code:
 
-- An engine that is destroyed frees its code. `EcoRunner` runs thousands of programs in one test
-  process, and every engine's sections must leave the map before its memory is freed (with
-  `Borrow` this is a use-after-free otherwise; with `Copy` the map would grow without end, and later
-  code at the same addresses would be duplicates). One `removeSections` per engine.
-- A unit whose link fails after its section was added (08 orders the add after the link, so this
-  should not happen; if 08's order changes, it must remove the section before freeing the memory).
+- An engine that is destroyed frees its code: `EcoRunner` and `ecoc -emit=jit` after their
+  program ran, and 08's unit tests (`JitObjects`, `JitStub`, `JitLazy`), which create several
+  engines in one process. (The JIT E2E suite runs each program in its own child process, 08
+  Current state 1, so one process rarely holds more than one engine; the map does not rely on it.)
+  Every engine's sections must leave the map before its memory is freed (with `Borrow` this is a
+  use-after-free otherwise; with `Copy` the map would grow without end, and later code at the
+  same addresses would be duplicates). One `removeSections` per engine, in `~EcoJIT`.
+- A link that fails gives its memory back without a section (08 adds the section only after a
+  successful link, contract item 3). A unit that fails after the add keeps both until teardown.
 
 ### Replacing everything
 
@@ -853,19 +893,24 @@ draft's, unchanged, and is covered by the tests and by the benchmark's `--interl
 | the mutator (one per process, HEAP_007) | `lookup()`, then `find` per frame | inside its own pause, at every minor, major and cycle start |
 | test harnesses with several mutators (CR-012, test-only) | the same, each on its own stack | their own pauses, possibly at once |
 | GC helpers, mark and background gangs | nothing | (M1 AUDIT 2026-12-11) |
-| the lazy engine (08), up front | `addSection` per unit (init, main, and under `--eager` every unit) | before the guest's `main`, from several compile threads at once |
+| the lazy engine (08), up front | `addSection` per linked unit (the units of `__eco_init_globals` and `eco_main`, the pinned units, and under `--eager` every unit; the data unit has no section) | before `loadProgram` returns, from the compile threads, one link at a time (08's `linkMutex_`) |
 | the lazy engine (08), during the run | `addSection` per unit | from a compile thread, while the mutator is parked in the resolver (M33e), in M33f's order |
-| JIT teardown (`EcoRunner`, `ecoc` after the program ran; 08) | `removeSections` once per engine | after the guest's heap is gone |
+| speculative lowering (15) | nothing | it lowers ahead but links (and so adds) only on demand, while the mutator is parked (15 Design 2) |
+| JIT teardown (`EcoRunner`, `ecoc` after the program ran; 08) | `removeSections` once per engine, in `~EcoJIT` | after the guest's heap is gone and the compile threads joined |
 | `eco-run` (03 on 08) | never removes | units are never freed (M33f) |
 | start-up of native and embedded programs | `parseInPlace` (from `installStackMap` after 02) | the eco thread, before any collection and any JIT |
 
 **Why a walk may use a snapshot older than the newest one.** A frame on the walking thread's stack
-belongs to code that thread entered before the walk began. In the lazy engine the mutator reaches a
-unit's code only through a slot that the compile thread stored with a release store after
-`addSection` returned (M33f), and the mutator reads the slot (an indirect jump through it, or the
-resolver's wake-up, which synchronises with the compile thread) before it runs the code. So the
-snapshot publication happens-before the walk's `lookup()`, whose seq_cst load of `current` sees it
-or a later one. A section added during the walk cannot describe a frame on that stack.
+belongs to code that thread entered before the walk began. In the lazy engine a compile thread
+calls `addSection` before the slot stores and before it marks the unit `Published` under the
+scheduler's mutex (08 Design 9 steps 3, 8, 10), and every unit is linked either before
+`loadProgram` returns (the host waited in `UnitScheduler::runAll`, under the same mutex) or while
+the mutator waits in `UnitScheduler::demand` for it (08 Design 8; 15 keeps this: it publishes only
+on demand). The mutator's return from that wait, or from `loadProgram` and the thread start of
+02's program thread, synchronises with the compile thread, so the snapshot publication
+happens-before any code of the unit runs and before the walk's `lookup()`, whose seq_cst load of
+`current` sees it or a later one. A section added during the walk cannot describe a frame on that
+stack.
 
 **Why nothing waits for the parked mutator (M33e).** While the mutator is parked in the resolver it
 holds no `StackMapLookup` (it is not in a pause) and is not inside `lookup()`. `addSection` takes
@@ -884,8 +929,11 @@ between `entering.fetch_add` and `fetch_sub` inherits a count that never drops, 
 publish in that child spins; a child forked while another thread held a lookup inherits that pin,
 so retired snapshots stay and a removal of a section they name waits forever. HEAP_100 forbids
 `addSection` and `removeSection(s)` in a forked child (HEAP_007: the walking mutator's heap is
-dead in such a child anyway). Registering a fork layer was considered: it would add a lock to M7's
-`LockOrder` model for a case no supported process meets (open question 1).
+dead in such a child anyway). No production path forks (SYS_007: children start with
+`posix_spawn`), and in 08 and 15 every add runs while the mutator is parked or before `main`, so
+the mutator, the one thread that could fork, is never forking while an add runs. Registering a
+fork layer was considered: it would add a lock to M7's `LockOrder` model for a case no supported
+process meets. **Ruled (M35):** the writer lock stays a plain leaf lock, not a `GCFork` layer.
 
 **Memory orders, summarised.** Reader: `entering.fetch_add(seq_cst)`, `current.load(seq_cst)`,
 `pins.fetch_add(relaxed)`, `entering.fetch_sub(release)`, in the parse form `section.ready` acquire;
@@ -1573,7 +1621,7 @@ name). Six `;`-separated fields; no `;` inside a field; the source field lists p
 `, ` as HEAP_098's does:
 
 ```text
-HEAP_100;Runtime_Heap;StackMapSections;tested;STACK MAP SECTIONS (added 2026-MM-DD via plans/eco-run-jit-07-multi-section-stackmap.md). Elm::StackMap holds a set of __LLVM_StackMaps sections, each with its own load base, copied (StackMap::Ownership::Copy) or borrowed (Ownership::Borrow: the bytes stay valid and unchanged until the section is removed, the next parse or parseInPlace, or the map's destruction). Parse and parseInPlace replace the whole set with one section, read only its first header, and leave its index to the first lookup (HEAP_098). AddSection checks the first header and the first blob's function count, rejects malformed input and bytes already added, and indexes the section on the calling thread before publishing it, so no collection pause indexes an added section. Each section's table is sized by its own records. Added sections are kept in two immutable levels, a shared base and a recent level of at most 256 sections that a linear merge folds into the base, so an add costs O(log n) amortized and lookup() builds nothing. Spans of return addresses of different sections may overlap or interleave: lookups stay correct, sections whose spans overlap form a cluster and every member whose span contains an address is probed, so with one section or disjoint spans a frame costs one binary search and one probe. The only fatal condition is one return address with records in two sections: a walk that meets it aborts with '[gc] FATAL: return address ... (HEAP_100)', and verifySections reports every such address without aborting. AddSection, removeSection and removeSections may run on any thread, concurrently with each other (one writer lock, a leaf no GC pause takes) and with lookups: every change publishes an immutable snapshot. A StackMapLookup pins the one snapshot it took for its whole life (one per stack walk), through a three-instruction entering window the writer drains after each publish, so a writer never waits for a mutator that is outside lookup() (a mutator parked in the JIT resolver included). StackMapLookup::find writes nothing, lookup() and the lookup's destructor update the pin count. A retired snapshot is freed only when its pins are 0. A JIT calls addSection for a unit's relocated section before any code of that unit can be reached (before the stores that make its functions reachable), so a walk never meets a frame whose section is missing from its snapshot. Removal returns once no lookup pins a snapshot that names a removed section (lookups taken after it never delay it). Its caller guarantees that no frame of that code is on any stack and that the code cannot be entered again, and may free borrowed bytes once it returns; a host that frees many units removes them with one removeSections call. A thread that holds any StackMapLookup and removes a section aborts (a thread-local count of held lookups, stack-map bookkeeping and not heap state under HEAP_053). A JIT host never calls parse or parseInPlace after adding sections. The writer lock is not a GCFork layer: only JIT hosts take it after start-up, a process must not fork while a thread is inside addSection, removeSection, removeSections, parse or parseInPlace, and a forked child must not add or remove sections.;runtime/src/allocator/StackMap.hpp, runtime/src/allocator/StackMap.cpp, test/allocator/StackMapTest.cpp, benchmarks/stackmap-bench.cpp, HEAP_098
+HEAP_100;Runtime_Heap;StackMapSections;tested;STACK MAP SECTIONS (added 2026-MM-DD via plans/eco-run-jit-07-multi-section-stackmap.md). Elm::StackMap holds a set of __LLVM_StackMaps sections, each with its own load base, copied (StackMap::Ownership::Copy) or borrowed (Ownership::Borrow: the bytes stay valid and unchanged until the section is removed, the next parse or parseInPlace, or the map's destruction). Parse and parseInPlace replace the whole set with one section, read only its first header, and leave its index to the first lookup (HEAP_098). AddSection checks the first header and the first blob's function count, rejects malformed input and bytes already added, and indexes the section on the calling thread before publishing it, so no collection pause indexes an added section. Each section's table is sized by its own records. Added sections are kept in two immutable levels, a shared base and a recent level of at most 256 sections that a linear merge folds into the base, so an add costs O(log n) amortized and lookup() builds nothing. Spans of return addresses of different sections may overlap or interleave: lookups stay correct, sections whose spans overlap form a cluster and every member whose span contains an address is probed, so with one section or disjoint spans a frame costs one binary search and one probe. The only fatal condition is one return address with records in two sections: a walk that meets it aborts with '[gc] FATAL: return address ... (HEAP_100)', and verifySections reports every such address without aborting. AddSection, removeSection and removeSections may run on any thread, concurrently with each other (one writer lock, a leaf no GC pause takes) and with lookups: every change publishes an immutable snapshot. A StackMapLookup pins the one snapshot it took for its whole life (one per stack walk), through a three-instruction entering window the writer drains after each publish, so a writer never waits for a mutator that is outside lookup() (a mutator parked in the JIT resolver included). StackMapLookup::find writes nothing, lookup() and the lookup's destructor update the pin count. A retired snapshot is freed only when its pins are 0. A JIT calls addSection for a unit's relocated section after the link and before any code of that unit can be reached (before the stores that make its functions reachable, its unwind data may be registered first), so a walk never meets a frame whose section is missing from its snapshot, and a link that fails and gives its memory back has added no section. Removal returns once no lookup pins a snapshot that names a removed section (lookups taken after it never delay it). Its caller guarantees that no frame of that code is on any stack and that the code cannot be entered again, and may free borrowed bytes once it returns, and a host that frees many units removes them with one removeSections call. A thread that holds any StackMapLookup and removes a section aborts (a thread-local count of held lookups, stack-map bookkeeping and not heap state under HEAP_053). A JIT host never calls parse or parseInPlace after adding sections. The writer lock is not a GCFork layer: only JIT hosts take it after start-up, a process must not fork while a thread is inside addSection, removeSection, removeSections, parse or parseInPlace, and a forked child must not add or remove sections.;runtime/src/allocator/StackMap.hpp, runtime/src/allocator/StackMap.cpp, test/allocator/StackMapTest.cpp, benchmarks/stackmap-bench.cpp, HEAP_098
 ```
 
 **HEAP_098 amendments** (replace these phrases in its description):
@@ -1601,7 +1649,7 @@ lands; 08 updates them.
 | The binary search costs too much per frame at tens of thousands of sections | the scale row over its threshold, or 14's walk statistic in a lazy compiler run dominated by the map | A page table keyed by `(ra - slab base) >> 16` giving each page's first cluster (the slab is at most 2 GiB, so at most 32,768 entries of 4 bytes, rebuilt for the touched pages at each publish); or a one-entry "last cluster" cache in `StackMapLookup` (private to one walk). Measure before adopting either |
 | The merge pause (linear in the base level) is too long on a mutator's critical path | `add_max_us` over 5,000 at 20,000 sections, or 08's per-unit pause statistic | Lower `kRecentMax` (the merge happens more often, each the same cost) or merge on the writer into a level built outside the lock (the merge reads only immutable levels) and publish it with a second short lock |
 | Spans overlap in practice (a memory manager without one block per unit, or hole reuse) | `--interleave` numbers; slower walks in 08's measurements | Correct either way (M3). 08 loads each unit as one block in the slab (M19); 09 gets one allocation per graph |
-| A host adds a section after code of its unit can be reached (contract item 1 broken) | a frame whose section is not yet in the map: missed roots, heap corruption in tests that collect early | Not this plan's code. 08 adds the section in M33f's order, before the slot stores; 09 from a JITLink finalize allocation action, before the slots are stored |
+| A host adds a section after code of its unit can be reached (contract item 1 broken) | a frame whose section is not yet in the map: missed roots, heap corruption in tests that collect early | Not this plan's code. 08 adds the section in `EcoJIT::linkObject` step 3, after the link and before the slot stores; 09's JITLink branch keeps that same step (it records the section in a link-graph pass and adds it after the lookup returns) |
 | `call_once` does not retry after an exception | a second `lookup()` after a failed parse-form index build hangs | Spike (`/tmp/claude-1000/s/431616078055/scratchpad/jit-series/final/07/once.cpp`, 2026-12-15): clang++ 14 with libstdc++ 12 retries (glibc); a g++ `-fsanitize=thread` build hangs on the retry. So case 17 runs only in `build/test/test` (no TSan), and no TSan run injects a failure. Today's code already relies on the retry (`StackMap.cpp:233-235`). In the add form a failed index build is reported by `addSection` and the section is never published |
 | A stale section (memory freed without removal) and new code at the same addresses | `[gc] FATAL: return address ... in sections a and b` | That is the intended report of a caller bug; fix the caller's teardown path |
 | Removal waits long | teardown slow | It waits only for walks pinned on snapshots naming a removed section, each bounded by one walk; a thread holding a lookup aborts instead of hanging; a teardown removes all its sections in one call |
@@ -1623,12 +1671,16 @@ lands; 08 updates them.
 3. Index 3.6's sentence on sections (added before their code can run, removed only when no frame of
    it can exist, never replaced by `parse` afterwards, HEAP_100) holds; for the lazy engine "before
    their code can run" is M33f's "before the slot stores", and `eco-run` never removes.
+4. **M33f's relative order of "stack map section added" and "unwind data registered" is not
+   observable** (nothing points into the unit before the slot stores), so HEAP_100 item 1 requires
+   only "after relocation, before any code of the unit is reachable". 08 Design 9 registers unwind
+   data first; this plan's text and row say so. The index's statement of M33f should list the two
+   steps as unordered.
 
 ## Open questions for the master
 
-1. **Fork and the writer lock.** Options: (a) a plain leaf lock, not a `GCFork` layer, with the fork
-   limit in HEAP_100; (b) a new `GCFork` layer, which changes `ForkLayer`, M7's `LockOrder` model and
-   its canary pins. **Recommendation: (a)**; the plan assumes it.
+None. (Closed: the writer lock is a plain leaf lock, not a `GCFork` layer, with the fork limit in
+HEAP_100; ruled by the master, M35.)
 
 (The JIT's ownership mode is 08's choice: `Ownership::Borrow` of the loaded section in slab memory.
 Both modes stay supported.)

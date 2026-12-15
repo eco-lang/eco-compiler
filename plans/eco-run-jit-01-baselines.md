@@ -8,10 +8,12 @@ updated: 2026-12-15
 Part of the series indexed in `plans/eco-run-jit.md`. The series contract for the lazy engine
 (master rulings M33a-k, "the contract" below) and the master rulings M9 (cache switches), M12 (the
 lowering report), M13 (the TLS rule), M23 (environment prefixes), M29 (order) and M31 U4 (the LLVM
-images rebuilt without assertions) apply and are written into this plan. This plan is implemented
-FIRST (contract M33b: 01, 02, 04, 07, 08, 03, ...): everything it needs from `eco-run` is a
-requirement on a later plan, and every `eco-run` engine is skipped until sub-plan 03 has built the
-binary on sub-plan 08's lazy engine.
+images rebuilt without assertions) apply and are written into this plan, with M34 (order; sub-plan
+15, speculative lowering, built in this series) and M35 (the reconciliation rulings). This plan is
+implemented FIRST (M34: 01, 02, 04, 07, 08, 15, 03, 14, 05, 06, 09, 10, 11, 12, 13): everything it
+needs from `eco-run` is a requirement on a later plan, and every `eco-run` engine is skipped until
+sub-plan 03 has built the binary on sub-plan 08's lazy engine (the `ecoc-lazy` and `ecoc-eager`
+engines until 08 has given `ecoc` the option `-jit-arg`).
 
 **Changes in the lazy rewrite (2026-12-15).** The engine is now lazy (contract section 3): the
 MLIR pipeline runs up front, and each unit (a function plus the callees certain to run with it) is
@@ -23,8 +25,24 @@ program does real work (the compiler making Hello and making itself; Bench workl
 The lowering report is printed at exit and gains `eco-run: ` rows for counts and pauses. The
 rules are re-based: B-03 (start-up), T-08 (code and lowering against AOT), R-10 (unchanged),
 the series' central claim as LZ-S (lazy wins short runs) and LZ-L (lazy loses little on work),
-and R-12a/R-12b (sub-plan 12's inputs for speculative lowering and hot-code re-lowering). Section D-8 shows what
-the existing histories predict for LZ-L on the compiler: a real risk.
+and R-12b (an input to sub-plan 12's tiering study). Section D-8 shows what the existing histories
+predict for LZ-L on the compiler: a real risk, which sub-plan 15's speculation answers (M34 U9).
+
+**Changes in the reconciliation round (2026-12-15).** Master ruling M35a: this plan owns every
+numeric rule, B-03, T-08, LZ-S, LZ-L, R-10 and the rules SP-1 to SP-4 that sub-plan 15 defines
+(15 Design 11); 03's own B-03 proposal and its 1.25 x long-run proposal are withdrawn. Rule R-12a
+is replaced by 15's SP rules (M35l): `compare.py rules --sp-*` evaluates SP-1 to SP-3 for any
+program in the sessions it is given, from start-up sessions run with `--speculate=<policy>` (15 on
+Bench and Hello through `ecoc-lazy`/`ecoc-eager`, 03 on the compiler, M35r); SP-4 reads the unit
+logs' `spec` column, which exists only once 15 lands, and 15's step 8 adds it, with the `Probe`
+field `out_filter` that makes Bench's `out_sha256` hash only its check columns. 15 has no script
+and no probe of its own (M35s). `compare.py pauses` prints the pause profile R-12a
+used to print. The lowering report reserves 21 `eco-run: `
+rows (M35m: 03's ten, M12's first row among them; this plan's six; 15's five). The engines `ecoc-lazy` and
+`ecoc-eager` (08's measurement through `ecoc -emit=jit -jit-arg`, read from 08's unit log) are in
+this plan's scripts and stay as developer tools after 03 (M35i). `--jit-threads` takes 0..256
+(M35f). Names are 08's final ones (`LazyTotals`, `markMainStarted`, the unit log of 08 Design
+18, `kDefaultJitThreadsCap`).
 
 ## Goal
 
@@ -53,8 +71,9 @@ When this plan is done:
   (`llvm_assertions`, `ON` or `OFF`), and `compare.py` never compares rows of different modes
   (D-9, M31 U4). Before any baseline is recorded, the user rebuilds the LLVM images without
   assertions on the host (step 0, M31 U4).
-- It owns **the lowering report contract** (M12, section "The lowering report"), which 08 records,
-  03 prints and 09, 11 and 13 keep.
+- It owns **the lowering report contract** (M12, section "The lowering report"), which 08 and 15
+  record, 03 prints and 09, 11 and 13 keep, and **every numeric rule of the series** (M35a): its
+  own, and 15's SP-1 to SP-4, recorded through this harness (D-7).
 - The first sessions are recorded: the start-up baseline (short probes and Bench's work probes),
   the TLS probe, and, when a bootstrap of the tree exists, the compiler rows, the TLS self-build
   and the first `compare.py predict`.
@@ -77,21 +96,23 @@ scripts run on Linux only (they use `/proc`, GNU `/usr/bin/time`, `flock`, and f
 
 | interface | where | used by |
 |---|---|---|
-| start-up session | `local-dev/bench-run-history/bin/startup.py [options] <label>` | 03, 05, 08 (through 03), 11, 12 |
-| peak session | `local-dev/bench-run-history/bin/peak.sh [--set S] [--engines E,..] [--cache] <label>` | 03, 10, 12 |
+| start-up session | `local-dev/bench-run-history/bin/startup.py [options] <label>` | 03, 05, 08 (step 13), 11, 15, 12 |
+| peak session | `local-dev/bench-run-history/bin/peak.sh [--set S] [--engines E,..] [--cache] <label>`; its CSV `peak/<machine>/<run-id>.csv` with the columns of D-5 (`engine`, `name`, `ok`, `median_ms`, ...) | 03, 10, 12 (rule (a1) reads `engine,name,ok,median_ms`) |
 | TLS self-build | `local-dev/bench-run-history/bin/tls-selfbuild.sh <label>` (needs a bootstrap) | 10 |
-| rule evaluation | `local-dev/bench-run-history/bin/compare.py rules --startup <id> ...` | 03, 10, 12 |
-| prediction | `compare.py predict --startup <id> [--threads <n>]` (D-8; information only) | master, 08, 12 |
+| rule evaluation | `local-dev/bench-run-history/bin/compare.py rules --startup <id> ...`, with `--lazy-engine`, `--eager-engine` (LZ-S, LZ-L on the `ecoc-*` pair) and `--sp-off`, `--sp-plan`, `--sp-refs` (only while 15's `refs` exists), `--sp-threads` (SP-1 to SP-3 for any program; SP-4 from 15 step 8) | 03, 08, 10, 15 |
+| prediction | `compare.py predict --startup <id> [--threads <n>]` (D-8; information only) | master, 08, 15 |
+| pause profile | `compare.py pauses <run-id>` (information; the profile rule R-12a printed) | 08, 15, 12 |
 | session comparison | `compare.py startup <old> <new>`, `compare.py peak <id> <engine> <base>` | all |
 | workload set | `local-dev/bench-run-history/bin/jit-core.txt` (26 workloads, 4 categories) | 03, 10, 12 |
-| engines | `aot`, `aot-serial`, `aot-profile`, `aot-notls`, `eco-make`, `ecoc-jit` (history), `eco-run`, `eco-run-eager`, `eco-run-cli`, `eco-run-dev-O0`, `eco-run-dev-O2` (D-3, D-5) | all |
-| probes | `hello/run`, `bench/list`, `bench/ep1`, `bench/bt`, `bench/ep`, `compiler/version`, `compiler/help`, `compiler/make-hello`, `compiler/self`; classes `short`, `work-small`, `work-large` (D-2) | 03, 11, 12 |
-| the lowering report contract | section "The lowering report" below (M12) | 03, 08, 09, 11, 13 |
-| rules | B-03, T-08, R-10, LZ-S, LZ-L, R-12a, R-12b (D-7) | 03, 08, 10, 12 |
+| engines | `aot`, `aot-serial`, `aot-profile`, `aot-notls`, `eco-make`, `ecoc-jit` (history), `ecoc-lazy`, `ecoc-eager` (developer tools, M35i), `eco-run`, `eco-run-eager`, `eco-run-cli`, `eco-run-dev-O0`, `eco-run-dev-O2` (D-3, D-5) | all |
+| probes | `hello/run`, `bench/list`, `bench/ep1`, `bench/bt`, `bench/ep`, `compiler/version`, `compiler/help`, `compiler/make-hello`, `compiler/self`; classes `short`, `work-small`, `work-large` (D-2) | 03, 08, 11, 15, 12 |
+| the lowering report contract | section "The lowering report" below (M12) | 03, 08, 09, 11, 13, 15 |
+| rules | B-03, T-08, R-10, LZ-S, LZ-L; SP-1 to SP-4 (defined by 15 Design 11, evaluated by `compare.py rules`; SP-4 added by 15 step 8); R-12b (information for 12) (D-7) | 03, 08, 10, 15, 12 |
+| history conventions | the folder `local-dev/bench-run-history/`; the session lock `<history>/.session.lock` (exclusive `flock`, non-blocking; exit 1 when held); `bin/tree-hash.sh` (16 hex digits); the machine name (`ECO_BENCH_MACHINE` or `<history>/machine-name`); `bin/llvm-assertions.sh`; the load check (1-minute load above 1.0 refused without `--force`) | 12 (`r12.py`), 15 (its sessions are ordinary start-up sessions) |
 | `ECO_RUN` | environment variable naming the `eco-run` binary for the harness | 03 onward |
 | `SELFBUILD_OUT` | environment variable: `selfbuild.sh` records into another machine folder | this plan |
 | `ECO_BENCH_HIST` | environment variable: `compare.py` reads another (scratch) history | this plan |
-| extension points | `startup.py`: `PROGRAMS`, `PROBES`, `Probe`, `LONG_SIZES`, `ENGINES`, `ENGINE_CLASSES`, `COLUMNS`, `report`, `timed`, `timed_reps`, `eco_run_flags`; `compare.py`: `RULE_OPTS`, `rule`, `cmd_rules`, `NotEvaluated`, `need`, `session`, `pairs`, `startup_rows`, `index_row`, and the quiet verdicts `r12a_verdict(o)`, `r12b_verdict(o)` (return a verdict string, raise `NotEvaluated`) | 12 (adds probes, engines or rules additively; the names stay) |
+| extension points | `startup.py`: `PROGRAMS`, `PROBES`, `Probe`, `LONG_SIZES`, `ENGINES`, `ENGINE_CLASSES`, `COLUMNS`, `ECO_RUN_ROWS`, `report`, `unit_log`, `timed`, `timed_reps`, `eco_run_flags`; `compare.py`: `RULE_OPTS`, `rule`, `cmd_rules`, `NotEvaluated`, `need`, `session`, `pairs`, `startup_rows`, `index_row`, and the quiet verdicts `r12b_verdict(o)`, `sp1_verdict(o)` (return a verdict string, raise `NotEvaluated`); `sp4` (a stub that 15 step 8 fills) | 12, 15 (add probes, engines, `Probe` fields such as 15's `out_filter`, or rules additively; the names stay) |
 
 All options of all scripts that take a value accept both `--name value` and `--name=value`.
 
@@ -99,9 +120,12 @@ All options of all scripts that take a value accept both `--name value` and `--n
 
 The harness reads `eco-run`'s phase times, lowered counts and pauses from this report and from
 nothing else of `eco-run`'s output. `--verbose` lines are progress messages (03 owns them), not a
-contract; the harness never parses them. Sub-plan 03's rewrite of 2026-12-15 proposed most of
-the `eco-run: ` rows below ("The lowering report at exit" and "Contract changes" item 2 of
-`plans/eco-run-jit-03-host-binary.md`); this plan adopts them with their spelling and adds six.
+contract; the harness never parses them. The `eco-run: ` rows below come from three plans (M35m):
+sub-plan 03's ten, M12's first row among them ("The lowering report at exit" of
+`plans/eco-run-jit-03-host-binary.md`, which prints all 21); six of this plan; and sub-plan 15's
+five (its Design 13, `plans/eco-run-jit-15-speculative-lowering.md`). The spellings are those
+plans' exactly (checked against 03's table and 15's Design 13 on 2026-12-15). The
+`ecoc-lazy` and `ecoc-eager` engines have no report: they read 08's unit log (D-3, D-4).
 
 1. **When.** `eco-run --report-lowering` (or `ECO_RUN_REPORT_LOWERING=1`; the harness always uses
    the flag) records into one `eco::LoweringStats` for the whole run and prints it once, **at
@@ -122,43 +146,61 @@ the `eco-run: ` rows below ("The lowering report at exit" and "Contract changes"
    | `MLIR parse + verify` | reading and verifying the MLIR (the name of `eco-boot.cpp:800`) | before `main` | `parse_s` |
    | `MLIR lowering pipeline` | the whole-program MLIR pipeline (as `eco-boot.cpp:821`) | before `main` | `mlir_pipeline_s` |
    | `JIT unit plan` | the unit plan and the program index (contract 3.1); optional, 08 decides whether to time it | before `main` | `plan_s` |
-   | `JIT link + load` | all linking, relocation, symbol resolution, eh-frame and stack-map registration of the stub object, the data unit and every unit, whenever linked (03's definition) | whole run | `link_s` |
+   | `JIT link + load` | all linking, relocation, symbol resolution, eh-frame and stack-map registration of the stub object, the data unit and every unit, whenever linked (03's definition; 08 Design 9 times its link steps 1-4 under it, summed over links, from any thread) | whole run | `link_s` |
    | `Runtime start` | 03: from the end of the up-front engine work to `beforeMain`, minus the lazy pauses before `main` | once | `start_s` |
    | any other top-level name not beginning `eco-run: ` | backend work (08 chooses the names) | whole run | summed into `llvm_backend_s` |
 
    Top-level times may be sums over compile threads (work, not elapsed time) and may include
    work done in pauses. Rules read only `to_main_s`, `start_s`, the `eco-run: ` rows and the
-   harness's own clocks, so they do not depend on how 08 splits its backend phases.
-4. **The `eco-run: ` rows.** All are required in every `eco-run` report (with 0 where nothing
+   harness's own clocks, so they do not depend on how 08 splits its backend phases. Indented names
+   are sub-phases and are ignored, except EcoSplit's `  partition ... (sum over workers)` rows,
+   which the unit worker also records (08 Design 5, field `stats`) and which go to `part_cpu_s`
+   and `emit_cpu_s`; so 08's `  JIT link (RuntimeDyld)` and `  JIT publish` (Design 9) stay inside
+   `link_s` and are not counted twice.
+4. **The `eco-run: ` rows.** All 21 are required in every `eco-run` report (with 0 where nothing
    happened). "Units" are the function units of the plan (not the stub object or the data unit);
    "ops" are the operations in the bodies of the defined functions of the up-front LLVM-dialect
-   module, the measure `ECO_JIT_UNIT_MAX_OPS` caps (08 defines it).
+   module, the measure `ECO_JIT_UNIT_MAX_OPS` caps (08 defines it). "Before `main`" means before
+   03's `beforeMain` hook, where 03 snapshots `lazyTotals()` and 08's `markMainStarted()` runs (08
+   Design 12, Requirements row 03). The column "from" names the plan that owns the row and the
+   field it prints (08's `LazyTotals`, 08 Design 12; 15's additions, 15 Design 13; `m` is 03's
+   snapshot at `beforeMain`, `t` the totals at exit).
 
    | row | seconds | calls | columns | from |
    |---|---|---|---|---|
-   | `eco-run: process start to guest main` | from `LoweringStats::processEpoch()` to `beforeMain` | 1 | `to_main_s` | 03 |
+   | `eco-run: process start to guest main` | from `LoweringStats::processEpoch()` to `beforeMain` | 1 | `to_main_s` | M12; 03 |
    | `eco-run: process start to exit report` | from `processEpoch()` to the print | 1 | `report_exit_s` | 03 |
-   | `eco-run: functions` | 0 | functions in the program index | `plan_fns` | 03 |
-   | `eco-run: units` | 0 | units in the plan | `plan_units` | 03 |
-   | `eco-run: ops` | 0 | ops of the program | `plan_ops` | **new** |
-   | `eco-run: units lowered before main` | lowering-plus-link work of those units (sum over threads) | units lowered at `beforeMain` | `units_main`; seconds into `unit_cpu_s` | 03 |
-   | `eco-run: functions lowered before main` | 0 | their functions | `fns_main` | 03 |
-   | `eco-run: ops lowered before main` | 0 | their ops | `ops_main` | **new** |
-   | `eco-run: units lowered after main` | the same work after `beforeMain` | units lowered after it | `units_exit` = before + after; seconds into `unit_cpu_s` | 03 |
-   | `eco-run: functions lowered after main` | 0 | their functions | `fns_exit` = before + after | 03 |
-   | `eco-run: ops lowered after main` | 0 | their ops | `ops_exit` = before + after | **new** |
-   | `eco-run: lazy pauses` | total time the mutator waited in `eco_jit_resolve` | number of waits | `pause_s`, `pauses` | 03 |
-   | `eco-run: lazy pauses before main` | the part of that before `beforeMain` | its waits | `pause_main_s`, `pauses_main` | **new** |
-   | `eco-run: longest lazy pause` | the longest wait | 1, or 0 without a pause | `pause_max_s` | 03 |
-   | `eco-run: compile threads` | 0 | compile threads the run used (`--jit-threads`, resolved) | `jit_threads` | **new** |
-   | `eco-run: lazy` | 0 | 1 if lazy, 0 if eager (`--eager`, `ECO_JIT_EAGER=1`, or the platform rule M33c) | `lazy` | **new** |
+   | `eco-run: functions` | 0 | functions in the program index | `plan_fns` | 03: `t.functions` |
+   | `eco-run: units` | 0 | units in the plan | `plan_units` | 03: `t.units` |
+   | `eco-run: ops` | 0 | ops of the program | `plan_ops` | **01**: `t.opsPlanned` |
+   | `eco-run: units lowered before main` | lowering-plus-link work of those units (sum over threads) | units lowered at `beforeMain` | `units_main`; seconds into `unit_cpu_s` | 03: `m.unitTime`, `m.unitsLowered` |
+   | `eco-run: functions lowered before main` | 0 | their functions | `fns_main` | 03: `m.functionsLowered` |
+   | `eco-run: ops lowered before main` | 0 | their ops | `ops_main` | **01**: `t.opsLoweredBeforeMain` |
+   | `eco-run: units lowered after main` | the same work after `beforeMain` | units lowered after it | `units_exit` = before + after; seconds into `unit_cpu_s` | 03: growth of `unitTime`, `unitsLowered` |
+   | `eco-run: functions lowered after main` | 0 | their functions | `fns_exit` = before + after | 03: growth of `functionsLowered` |
+   | `eco-run: ops lowered after main` | 0 | their ops | `ops_exit` = before + after | **01**: `t.opsLoweredAfterMain` |
+   | `eco-run: lazy pauses` | total time the mutator waited in `eco_jit_resolve` | number of waits | `pause_s`, `pauses` | 03: `t.pauseTotal`, `t.pauses` |
+   | `eco-run: lazy pauses before main` | the part of that before `beforeMain` | its waits | `pause_main_s`, `pauses_main` | **01**: `t.pauseTotalBeforeMain`, `t.pausesBeforeMain` |
+   | `eco-run: longest lazy pause` | the longest wait | 1, or 0 without a pause | `pause_max_s` | 03: `t.pauseMax` |
+   | `eco-run: compile threads` | 0 | compile threads the run used (`--jit-threads`, resolved) | `jit_threads` | **01**: `LinkedProgram::compileThreads` |
+   | `eco-run: lazy` | 0 | 1 if lazy, 0 if eager (`--eager`, `ECO_JIT_EAGER=1`, or the platform rule M33c) | `lazy` | **01**: `LinkedProgram::lazy` |
+   | `eco-run: speculation` | 0 | the resolved policy: 0 off, 1 `plan`, 2 `refs` | `speculate` | 15: `policy` |
+   | `eco-run: speculative units lowered` | lowering work of speculative jobs (sum over threads) | jobs that produced an object | `spec_cpu_s`, `spec_units` | 15: `specNs`, `specLowered` |
+   | `eco-run: speculative units used` | 0 | of those, linked on a first call | `spec_used` | 15: `specUsed` |
+   | `eco-run: speculative units unused` | the part of that work for units not used | `specLowered - specUsed` | `spec_unused_s`, `spec_unused` | 15: `specUnusedNs` |
+   | `eco-run: speculation exit wait` | time `finishForExit` waited for speculative jobs | 1 if it waited, else 0 | `exit_wait_s` | 15: `exitWaitNs` |
+
+   The used speculative units are also counted in the `units lowered` rows (15 Design 13: 08's
+   counts keep their meaning for used units), so `ops_share_exit` is the share of the program a
+   run published, speculated or not.
 
    The harness computes `fns_share_exit = fns_exit / plan_fns` and `ops_share_exit = ops_exit /
    plan_ops`: the **lowered share of the program**.
 5. **Timeline.** With `ECO_LOWERING_TIMELINE` set, each wait in the resolver writes a begin and an
-   end line through `LoweringStats::timelineMark("lazy pause", begin)` (`LoweringStats.h:61-69`;
+   end line through `LoweringStats::timelineMark("lazy pause", begin)` (`LoweringStats.h:60-69`;
    the line is `[timeline] <seconds> <thread id> +lazy pause` or `-lazy pause`, seconds with three
-   decimals, `LoweringStats.cpp:39-46`). The harness's `--pause-timeline` reads them (D-4).
+   decimals, `LoweringStats.cpp:39-46`). 08 writes them in `LazyEngine::resolve` on the mutator,
+   around the wait (08 Design 8). The harness's `--pause-timeline` reads them (D-4).
 6. **The process epoch.** `kProcessEpoch` is file-local today (`LoweringStats.cpp:28-31`, an
    anonymous namespace); 03 adds `eco::LoweringStats::processEpoch()`.
 7. `eco-run` prints the guest's output on its own stdout and nothing of its own on stdout.
@@ -169,26 +211,48 @@ the `eco-run: ` rows below ("The lowering report at exit" and "Contract changes"
 `phase-contract:<problems>` instead of `ok`, and the session exits 1, when the stats CSV is
 missing (`no-report`); when any row of item 4 is missing; when a top-level name begins
 `eco-run: ` and is not one of item 4 (a misspelt row); or, for `eco-run-eager`, when `lazy` is
-not 0, or not every unit was lowered before `main`, or a pause happened. An `eco-run` row with
-`lazy` 0 gets the status `lazy-off` (it would not measure the lazy engine). The AOT engines'
-reports are read leniently: their link names (`Link (clang++ driver)`, `eco-boot.cpp:907`,
-`:1139`; `Link (system ld)`, `EcoNativeDriver.cpp:271`) count as `link_s`.
+not 0, or not every unit was lowered before `main`, or a pause happened, or `speculate` is not 0
+(15: eager turns speculation off). An `eco-run` row with `lazy` 0 gets the status `lazy-off` (it
+would not measure the lazy engine). The AOT engines' reports are read leniently: their link names
+(`Link (clang++ driver)`, `eco-boot.cpp:907`, `:1139`; `Link (system ld)`,
+`EcoNativeDriver.cpp:271`) count as `link_s`.
+
+**The unit log (the `ecoc-*` engines).** `ecoc` prints no report, so the engines `ecoc-lazy` and
+`ecoc-eager` run with `ECO_RUN_UNIT_LOG=<raw>/<tag>.<rep>` and `startup.py`'s `unit_log` reads
+three of the five files of 08 Design 18: `functions.csv` (`index,name,unit,ops`), `plan.csv`
+(first-line keys `units=`, `functions=`; rows `unit,ops,members,refs`) and `events.csv` (first-line
+keys `epoch_monotonic_ns=`, `mode=`, `threads=`, from 15 `speculate=`; rows
+`unit,trigger,requester_tid,request_s,start_s,lowered_s,published_s,released_s,thread,object_bytes,cache`,
+from 15 `,spec`). `code.csv` and `objects.csv` are not read (12 reads `code.csv`; `objects.csv`
+is 08's own). As Design 18 allows, an appended column, an appended first-line key and an unknown
+trigger are ignored. The columns: `to_main_s` from the `main` row (its `released_s`, else its
+`request_s`); a pause per `call:` row, `released_s - request_s`; units before `main` are those of
+`start` and `eager` rows, units at exit add those of `call:` rows; functions and ops by unit from
+`functions.csv`; `unit_cpu_s` sums `published_s - start_s` of those rows; 15's `spec` rows (one
+per speculative job, `spec` `held`, `failed`, `fatal` or `cancelled`), the `spec` column of `call:`
+rows (`none`, `held`, `joined`, `failed`) and the `exit` row give the speculation columns. Log times count from the
+log's epoch (`CLOCK_MONOTONIC`, any value: 08 lets `ecoc` use "now"); the harness takes
+`time.monotonic_ns()` (the same clock on Linux) just before each spawn and shifts every log time by
+the difference, so `to_main_s` and the pauses before the first output are measured from the spawn,
+like `first_output_s`. A missing `events.csv` is `phase-contract:no-unit-log`; a log without a
+`main` row is `phase-contract:no main row`; for `ecoc-eager`, `mode=lazy`, a `call:` row or a
+policy other than `off` is a contract problem; an `ecoc-lazy` row with `mode=eager` is `lazy-off`.
 
 ### Requirements on later sub-plans
 
-This plan lands first (M29), so every requirement below is on a plan that lands after it. The
-other plans are being rewritten in the same round; where 03's rewrite of 2026-12-15 already does
-what is asked, the row says so.
+This plan lands first (M29), so every requirement below is on a plan that lands after it. Where a
+plan's text of the reconciliation round (2026-12-15) already does what is asked, the row says so.
 
 | sub-plan | requirement |
 |---|---|
-| 08 | `LazyTotals` (03's N6) also counts **ops**: of the plan, and lowered (so 03 can print the three ops rows), and the **pauses before `main`** are readable (03 snapshots `lazyTotals()` at `beforeMain`, so a snapshot of `pauses` and `pauseTotal` suffices); each wait in the resolver calls `LoweringStats::timelineMark("lazy pause", true/false)` around the wait, on the mutator; JIT linking is recorded under `JIT link + load` (03's definition); no top-level phase name of 08 begins with `eco-run: `; `--jit-threads` accepts values up to the hardware threads (24 here), so T-08's lowering arm can give eager the threads `aot` uses (03 allows 0..256) |
-| 03 | prints the report as "The lowering report" items 1-6 say (03 does, except the six **new** rows of item 4: `eco-run: ops`, `eco-run: ops lowered before main`, `eco-run: ops lowered after main`, `eco-run: lazy pauses before main`, `eco-run: compile threads`, `eco-run: lazy`); accepts `--eager`, `--jit-threads=<n>`, `-O<n>` (the last `-O` wins), `--cache-dir=<dir>`, `--no-cache` (M9) and `--report-lowering`; `--version` exits 0 (the harness's untimed warm-up exec); builds at `build/runtime/src/codegen/eco-run`; runs step 10's session for 03 and records B-03 (its acceptance) and the first T-08, LZ-S and LZ-L verdicts |
+| 08 | **Met by 08's text:** `LazyTotals` carries `opsPlanned`, `opsLoweredBeforeMain`, `opsLoweredAfterMain`, `pausesBeforeMain`, `pauseTotalBeforeMain` (Design 12); `LazyEngine::resolve` writes `timelineMark("lazy pause", true/false)` around the wait, on the mutator (Design 8); links are timed under `JIT link + load` with indented sub-phases, and no 08 phase begins `eco-run: ` (Design 9); `--jit-threads` takes 0..256 (Design 12, M35f), so T-08's lowering arm can give eager the 24 threads `aot` uses; the unit log keeps the format of Design 18. **Still asked:** (1) the `main` row of `events.csv` carries its time in `request_s` and `released_s` (Design 18 names the row, not the column; `unit_log` reads `released_s`, else `request_s`); (2) `ecoc --help` lists `-jit-arg` (llvm::cl does, `ecoc.cpp:500`), which is how the harness detects the `ecoc-*` engines; (3) step 13.1 finds the engines `ecoc-lazy`, `ecoc-eager` and `compare.py rules --lazy-engine/--eager-engine` already in this plan's scripts (B.2, B.8): 08 checks them against its unit log instead of adding them; its `main_s` is the column `to_main_s` (measured from the spawn, D-4), `units_lowered` is `units_exit`, and step 13.5's steady state is `exit_s - to_main_s`; step 13.4's cap sweep runs `startup.py --unit-max-ops=<cap>` (no rule reads such a session) |
+| 15 | **Met by this plan:** step 8 item 1 (the five rows of 15 Design 13 required in every report, the columns `speculate`, `spec_units`, `spec_used`, `spec_unused`, `spec_cpu_s`, `spec_unused_s`, `exit_wait_s`, and `speculate` 0 on eager rows) is already in B.2; `compare.py rules --sp-off/--sp-plan/--sp-refs/--sp-threads` evaluates SP-1 to SP-3 exactly as 15 Design 11 defines them, for any program in the sessions (the probe sets `SP_SHORT`, `SP_WORK`, `SP_REPORTED`, `SP_Q` of B.8; the engine pair of `--lazy-engine`/`--eager-engine`), with `sp1_verdict` returning 15's verdict (LZ-L first, then Q), so 15's step 8 item 3 needs only SP-4. **Left to 15's step 8** (M29; they read what only 15 writes): the `Probe` field `out_filter` (default `None`; for every `bench/*` probe except `bench/list`, keep only each table row's workload, size and check columns, so `out_sha256` hashes the filtered stdout: Bench prints its times, `examples/benchmarks/src/Bench.elm:620`); `sp4` (B.8's stub) from the unit logs, with `unit_log` reading the `spec` column of `call:` rows and `plan.csv`'s `ops`; synthetic sessions for SP-4 in `selftest.py`. 15 runs its sessions with this plan's `startup.py` and its probes (M35s) |
+| 03 | prints the report as "The lowering report" items 1-6 say: all 21 rows (**met by 03's text**: its table "The lowering report at exit" lists exactly these 21 spellings); accepts `--eager`, `--jit-threads=<n>` (0..256), `-O<n>` (the last `-O` wins), `--speculate=<p>` (15), `--cache-dir=<dir>`, `--no-cache` (M9) and `--report-lowering`; `--version` exits 0 (the harness's untimed warm-up exec); builds at `build/runtime/src/codegen/eco-run`; cites B-03, T-08, LZ-S and LZ-L of D-7 (its own B-03 proposal is withdrawn, M35a) and runs step 10's sessions for 03, which record B-03 (its acceptance), T-08, LZ-S and LZ-L, and SP-1 to SP-4 on the compiler (15's Requirements on 03) through `compare.py rules --sp-off/--sp-plan[/--sp-refs][/--sp-threads]` with `eco-run` and `eco-run-eager` rows in each `--speculate` session (SP-1 (b) is LZ-L) (Contract changes item 9) |
 | 05 | `eco run` writes nothing of its own on stdout (M10); `ECO_RUN`; `--builddir=<name>`, `--local-package`, `--`; the JIT cache under the build dir (M9), so wiping the build dir makes a cold start |
 | 09 | JITLink's link work stays under `JIT link + load`; its step 0 uses its own tool, not this harness |
 | 10 | step 0 runs this plan's sessions 9.3 and 9.5 and reads R-10 (M13); no scripts, bar or folder of its own |
-| 11 | cache work recorded under `JIT link + load` or as sub-phases (11 names them); no default cache in `eco-run`; `ECO_LOWERING_STATS_CSV` and `ECO_LOWERING_TIMELINE` are run-only (outside its key); its switches are `ECO_RUN_*` or `ECO_JIT_*`, which the harness refuses as leaks, so a session chooses the cache only by `--cache-dir` and `--no-cache` |
-| 12 | reads R-12a and R-12b and the columns of D-4; may extend `startup.py` and `compare.py` additively (the names stay) |
+| 11 | cache work recorded under `JIT link + load` or as sub-phases (11 names them); no default cache in `eco-run`; `ECO_LOWERING_STATS_CSV`, `ECO_LOWERING_TIMELINE` and `ECO_RUN_UNIT_LOG` are run-only (outside its key); its switches are `ECO_RUN_*` or `ECO_JIT_*`, which the harness refuses as leaks, so a session chooses the cache only by `--cache-dir` and `--no-cache` |
+| 12 | uses the history conventions of Provides (lock, `tree-hash.sh`, machine name), the peak session with `eco-run-dev-O0` and `eco-run-dev-O2` (its rule (a1) reads the peak CSV's `engine,name,ok,median_ms`) and may print R-12b; R-12a is gone (M35l); may extend `startup.py` and `compare.py` additively (the names stay) |
 | 13 | keeps the report of "The lowering report" in the shipped `eco-run` (names, encoding, timeline marks) and documents it |
 
 ## Current state (verified 2026-12-15)
@@ -322,6 +386,10 @@ Eco_Kernel_Stream_stringToUtf8, Eco_Kernel_Stream_write, Eco_Kernel_System_envir
 Eco_Kernel_System_setExitCode, Eco_System_registerManager_System ]` after compiling the module.
 It is recorded once, in the baseline session, as the row `ecoc-jit` (status `compile-only`): the
 cost of the JIT the series starts from. No rule reads it, and no session after 08 requests it.
+Sub-plan 08 makes `ecoc -emit=jit` a host of its lazy engine, closed world, with `-jit-arg=<s>`
+for the guest's argv and `ECO_RUNNER_FLAGS` for `-O<n>`, `--eager` and `--jit-threads` (08 Design
+16); that `ecoc` is the host of the engines `ecoc-lazy` and `ecoc-eager` (D-3), which 08 measures
+with before `eco-run` exists and which stay as developer tools after 03 (M35i).
 
 ### Indicative numbers of the first draft (2026-12-14, single runs, not re-measured)
 
@@ -379,6 +447,7 @@ local-dev/bench-run-history/
   tls-selfbuild/
     README.md
     <machine>/machine.json  selfbuild.csv  assertions.csv  raw/<run-id>/runs.tar.gz
+  r12/<machine>/            sub-plan 12's sessions (bin/r12.py; not this plan's)
 ```
 
 - **Why a new folder.** `eco run` measures what the other histories do not: the whole path from
@@ -460,15 +529,28 @@ Engines (a row per program, probe, mode and engine):
 | `eco-run` | `eco-run --report-lowering [flags] <mlir> -- <probe>` with `ECO_LOWERING_STATS_CSV`: the lazy engine | all | sub-plan 03 onward; `ECO_RUN`, `--eco-run`, or `build/runtime/src/codegen/eco-run` | yes, when present |
 | `eco-run-eager` | the same plus `--eager`: every unit lowered and linked before `main` (the contract's control mode); the same units, so the same code | all | same | yes, when present |
 | `eco-run-cli` | native `eco run <src> [--optimize] --builddir=cli -- <probe>`; fused, no phases; build dir (and its JIT cache) wiped before each run | short, not the compiler | sub-plan 05 onward | no |
+| `ecoc-lazy` | `ecoc <mlir> -emit=jit [-opt] -jit-arg=<arg>...` with `ECO_RUNNER_FLAGS=<level>` (`-O0` dev, `-O2` optimized, plus the `--eco-run-flags` tokens `ECO_RUNNER_FLAGS` accepts: `-O<n>`, `--jit-threads=<n>`, from 15 `--speculate=<p>`) and `ECO_RUN_UNIT_LOG`: 08's lazy engine in its own host, columns from the unit log ("The lowering report", last paragraph); a developer tool (M35i) | all | sub-plan 08 onward (`ecoc --help` lists `-jit-arg`) | no |
+| `ecoc-eager` | the same with `--eager` in `ECO_RUNNER_FLAGS` | all | same | no |
 
 - Why `aot` lowers with `eco-boot-native` and not with `eco make`: `eco make` reports no phases,
   and the histories already use `eco-boot-native` with the same settings. `eco-make` is kept so
   the real user path has a number when a bootstrap exists.
 - **Threads.** `aot` lowers with one worker per hardware thread (24 here). `eco-run` and
-  `eco-run-eager` use `eco-run`'s default `--jit-threads` (as many as hardware threads, at most a
-  cap 08 sets, "at most 8 by default", contract 3.5): the product's defaults are what LZ-S and
-  LZ-L judge. T-08's lowering arm needs the same thread count on both sides and reads only a
-  session run with `--eco-run-flags=--jit-threads=<cores>` (D-7).
+  `eco-run-eager` use `eco-run`'s default `--jit-threads`: 0, which is `Elm::gc::availableCpus()`
+  (the affinity mask lowered to the cgroup quota; 15 Design 6 replaces 08's
+  `hardware_concurrency()`) capped by `eco::jit::kDefaultJitThreadsCap` (8 in 08, Design 12; 15's
+  rule SP-2 sets the value; M35f). The product's defaults are what LZ-S and LZ-L judge. T-08's lowering arm needs
+  the same thread count on both sides and reads only a session run with
+  `--eco-run-flags=--jit-threads=<cores>` (D-7); `--jit-threads` takes 0..256 (03's
+  `kMaxJitThreads`, M35f).
+- **Speculation** (15). The `eco-run` engines run `eco-run`'s default policy
+  (`kDefaultSpeculatePolicy`, `plan` provisionally, M35s; 15 confirms it by SP-1): LZ-S, LZ-L,
+  B-03 and T-08 judge the product's default, and every one of them refuses a session whose
+  `--eco-run-flags` contain `--speculate=`. Only SP-1, SP-3 and SP-4 read such sessions (D-7). `--eager` turns speculation
+  off (15), which the strict check enforces.
+- **The unit cap.** `--unit-max-ops=<n>` sets `ECO_JIT_UNIT_MAX_OPS` for the `eco-run` and `ecoc-*`
+  engines of one session (08's cap sweep, step 13.4; 0 is one function per unit, M35d). The index
+  records it (`unit_max_ops`) and no rule reads such a session: the rules judge the default cap.
 - **The front end.** Stage 1 (`node compiler/bin/index.js`, `fe_tool=stage1`) without a
   bootstrap, the native `eco` (`fe_tool=eco`) with one; `--fe` forces either. The example
   projects are copied (`elm.json` and `src/`) into the session's `/tmp/eco-startup.*` folder and
@@ -487,7 +569,7 @@ Engines (a row per program, probe, mode and engine):
 
 | metric | column | source |
 |---|---|---|
-| time to `main` | `to_main_s` | report row `eco-run: process start to guest main` (`eco-run` engines only; the AOT executables have no report) |
+| time to `main` | `to_main_s` | report row `eco-run: process start to guest main` (`eco-run` engines); the unit log's `main` row, from the spawn (`ecoc-*` engines); the AOT executables have neither |
 | time to first output | `first_output_s` | the harness's clock: from just before the spawn to the moment the probe's `expect` bytes first appear on its stream (D-2); bytes a driver prints first do not end it |
 | time to exit | `exit_s` | the harness's clock: from the spawn to the process's exit |
 | process time to the report | `report_exit_s` | report row `eco-run: process start to exit report` (a check on `exit_s`) |
@@ -495,8 +577,10 @@ Engines (a row per program, probe, mode and engine):
 | lowered units, functions and ops: program totals, before `main`, at exit; lowered share | `plan_units`, `plan_fns`, `plan_ops`, `units_main`, `fns_main`, `ops_main`, `units_exit`, `fns_exit`, `ops_exit`, `fns_share_exit`, `ops_share_exit` | report rows (item 4) |
 | unit lowering work, all units, all threads | `unit_cpu_s` | seconds of the two `units lowered` rows |
 | lazy pauses: count, total, maximum, before `main` | `pauses`, `pause_s`, `pause_max_s`, `pauses_main`, `pause_main_s` | report rows (item 4) |
-| pause profile; pauses before the first output | `pause_hist` (`a/b/c/d/e`: under 1 ms, 1-10 ms, 10-100 ms, 0.1-1 s, 1 s and over), `pauses_pre_output`, `pause_pre_output_s` | only with `--pause-timeline`: the `lazy pause` timeline lines (item 5), and `first_output_s` |
-| engine mode and threads | `lazy`, `jit_threads` | report rows (item 4) |
+| pause profile; pauses before the first output | `pause_hist` (`a/b/c/d/e`: under 1 ms, 1-10 ms, 10-100 ms, 0.1-1 s, 1 s and over), `pauses_pre_output`, `pause_pre_output_s` | `eco-run` engines only with `--pause-timeline`: the `lazy pause` timeline lines (item 5), and `first_output_s`; `ecoc-*` engines always, from the unit log's `call:` rows |
+| engine mode and threads | `lazy`, `jit_threads` | report rows (item 4); the unit log's first line (`mode=`, `threads=`) |
+| speculation (15): policy; units lowered ahead, used, unused, and their work; the exit wait | `speculate`, `spec_units`, `spec_used`, `spec_unused`, `spec_cpu_s`, `spec_unused_s`, `exit_wait_s` | report rows (item 4); the unit log's `spec` and `exit` rows |
+| the output | `out_sha256` | SHA-256 (16 hex digits) of the probe's stdout followed by the file it must create, if any (compared by SP-1 (a)); from 15's step 8, a probe with an `out_filter` hashes its filtered stdout (Bench: each table row's workload, size and check columns, because Bench prints its times) |
 | AOT lowering | `backend_wall_s`, `backend_rss_kb`; `part_cpu_s`, `emit_cpu_s` | `/usr/bin/time` of `eco-boot-native`; its stats sub-phases (`  partition ... (sum over workers)`) |
 | peak RSS of the running process | `run_rss_kb` | `/usr/bin/time -f %M` (for `eco-run` this includes the JIT and the MLIR module kept for the run, contract 3.7) |
 | share of run time in program code; sampled ops share | `program_share`, `sampled_ops_share`, `samples` | `aot-profile`: `perf script` samples classified by the owners file (D-3) |
@@ -513,26 +597,30 @@ Engines (a row per program, probe, mode and engine):
   `ECO_(MONO|OPT|SPLIT|PARALLEL|INLINE|REPORT|VALIDATE|TLS|LOWERING|HEAP|GC|NURSERY|TENURE|REACH|ALLOC|GCFREE|CAP|RUN_|RUNNER|JIT_)`
   is set: the session measures the defaults. By M23 that covers every `ECO_RUN_*` run setting and
   every `ECO_JIT_*` object setting, the contract's `ECO_JIT_EAGER` and `ECO_JIT_UNIT_MAX_OPS`
-  included (eager is chosen only by the engine `eco-run-eager`). `ECO_RUN` itself, the path of
-  `eco-run`, is allowed. The variables a command needs (`ECO_LOWERING_STATS_CSV`,
-  `ECO_LOWERING_TIMELINE`, `ECO_MLIR_SPLIT_OWNERS`) are set per command.
+  included (eager is chosen only by the engines `eco-run-eager` and `ecoc-eager`), and 15's
+  `ECO_RUN_SPECULATE` (a policy is chosen only by `--eco-run-flags=--speculate=<p>`). `ECO_RUN`
+  itself, the path of `eco-run`, is allowed. The variables a command needs
+  (`ECO_LOWERING_STATS_CSV`, `ECO_LOWERING_TIMELINE`, `ECO_MLIR_SPLIT_OWNERS`, `ECO_RUN_UNIT_LOG`,
+  `ECO_RUNNER_FLAGS`, and with `--unit-max-ops` `ECO_JIT_UNIT_MAX_OPS`) are set per command.
 - **`--pause-timeline`** sets `ECO_LOWERING_TIMELINE=1` for the `eco-run` engines; each row's
   pauses go to `raw/<tag>.pauses.csv` (`begin_s,end_s` from `eco-run`'s process epoch, a few
   milliseconds after the spawn) and give `pause_hist`; the pauses that ended before the first
   output give `pauses_pre_output` and `pause_pre_output_s`. The timeline writes perturb the run,
-  so the index records `pause_timeline=1` and every rule except R-12a refuses such a session.
+  so the index records `pause_timeline=1` and every rule refuses such a session; `compare.py
+  pauses <run-id>` prints the profile of any session (the profile rule R-12a used to print; R-12a
+  is withdrawn, M35l). The `ecoc-*` engines need no timeline: their unit log has every pause.
 
 **One session's CSV** (`startup/<machine>/<run-id>.csv`), one row per program, probe, mode and
 engine: the key `run_id, program, probe, class, mode, engine`; `llvm_assertions`; `fe_tool, mlir,
 mlir_bytes, mlir_sha256, fe_s`; the columns of the table above; `reps, load_1m, status`. Status
 values: `ok`, `compile-only` (`ecoc-jit`), `ran`, `skipped-memory`, `not-split`, `rc=<n>`,
 `build-rc=<n>`, `unexpected-output`, `no-output-file`, `no-samples`, `lazy-off`,
-`phase-contract:<problems>`.
+`phase-contract:<problems>` (for the `ecoc-*` engines also `no-unit-log`).
 
 **The session index** (`startup/<machine>/runs.csv`): `run_id, timestamp, label, machine,
 tree_hash, llvm_assertions, cores, binaries, binary_bytes, dev_native_flags, fe_tool,
-eco_run_flags, programs, probes, modes, engines, pause_timeline, load_1m_start, load_1m_end,
-mem_avail_gib, file`.
+eco_run_flags, unit_max_ops, programs, probes, modes, engines, pause_timeline, load_1m_start,
+load_1m_end, mem_avail_gib, file`.
 
 ### D-5. Peak performance: JIT code against AOT code
 
@@ -596,6 +684,9 @@ Both need a bootstrap of the current tree, which `selfbuild.sh`'s fixed-point ch
 ### D-7. Decision rules
 
 Each rule names the sessions it reads; `compare.py rules` prints its numbers and one verdict.
+This plan owns every numeric rule of the series (M35a): the plans named in the column "for" cite
+these rules and do not restate their numbers. SP-1 to SP-4 are defined in sub-plan 15 (Design 11,
+"The rules") and only recorded and evaluated here; the rows below restate them as 15 defines them.
 
 - **Geomean** is the geometric mean of per-workload ratios of median times.
 - **Same `ok` set.** A comparison of two engines requires that every workload is present on both
@@ -605,20 +696,26 @@ Each rule names the sessions it reads; `compare.py rules` prints its numbers and
   (<reason>)` (M12). It never turns a missing input into GO, NO-GO, PASS or FAIL. A rule whose
   evaluated checks all pass but which lacks the check it exists for (LZ-S and LZ-L without the
   compiler; T-08 with one arm) is `not evaluated`, with the partial results printed.
-- **Cold, untraced sessions.** Every rule reads start-up sessions run without `--cache-dir` (11's
-  warm start is 11's own target) and, except R-12a, without `--pause-timeline`.
+- **Cold, untraced, default sessions.** Every rule reads start-up sessions run without
+  `--cache-dir` (11's warm start is 11's own target), without `--pause-timeline` and without
+  `--unit-max-ops`; and with `eco-run`'s default speculation policy (no `--speculate=` in
+  `--eco-run-flags`), except SP-1, SP-3 and SP-4, which read exactly the sessions of the policy they
+  name, and SP-2, whose sessions may name the default policy.
 - **Rows** are compared only with the row of the same program, probe and mode (D-1), and only
   within one LLVM assertion mode (D-9).
 
 | id | for | rule | evaluated on |
 |---|---|---|---|
-| **B-03** | 03's acceptance (contract row 03: "bound B-03 re-defined with 01") | **PASS** if for every short probe with `ok` `eco-run` and `aot` rows: (1) `eco-run`'s `to_main_s` <= 1.5 x (`aot`'s `parse_s` + `mlir_pipeline_s`) + 0.25 s, **and** (2) `eco-run`'s `first_output_s` <= `aot`'s `backend_wall_s` + `aot`'s `first_output_s` | 03's start-up session (step 10) |
-| **T-08** | 08 (through 03's session) | **PASS** if (run time) the `jit-core` geomean of `eco-run / aot` <= 1.10 with the same `ok` set, **and** (lowering) for each program and mode, `eco-run-eager`'s `to_main_s - start_s` <= 1.10 x `aot`'s `backend_wall_s`, in a session run with `--eco-run-flags=--jit-threads=<cores>` (the threads `aot` uses). Printed for information: `eco-run / aot-notls`, `eco-run-eager / aot`, `JIT link + load` against `aot`'s link, unit work against partition work, and the memory table of contract 3.7 | a peak session with `aot`, `aot-notls`, `eco-run` (and `eco-run-eager`); a start-up session with `--jit-threads=24` |
+| **B-03** | 03's acceptance (contract row 03: "bound B-03 re-defined with 01"; 03 cites it, its own proposal is withdrawn, M35a) | **PASS** if for every short probe with `ok` `eco-run` and `aot` rows: (1) `eco-run`'s `to_main_s` <= 1.5 x (`aot`'s `parse_s` + `mlir_pipeline_s`) + 0.25 s, **and** (2) `eco-run`'s `first_output_s` <= `aot`'s `backend_wall_s` + `aot`'s `first_output_s` | 03's start-up session (step 10) |
+| **T-08** | 08, evaluated in 03's session (M34, 08's contract change 7); 08 records an early warning through `ecoc-eager` (08 Acceptance 6) | **PASS** if (run time) the `jit-core` geomean of `eco-run / aot` <= 1.10 with the same `ok` set, **and** (lowering) for each program and mode, `eco-run-eager`'s `to_main_s - start_s` <= 1.10 x `aot`'s `backend_wall_s`, in a session run with `--eco-run-flags=--jit-threads=<cores>` (the threads `aot` uses). Printed for information: `eco-run / aot-notls`, `eco-run-eager / aot`, `JIT link + load` against `aot`'s link, unit work against partition work, and the memory table of contract 3.7 | a peak session with `aot`, `aot-notls`, `eco-run` (and `eco-run-eager`); a start-up session with `--jit-threads=24` |
 | **R-10** | 10 (TLS fast paths), M13 | unchanged: **GO** if the all-workload geomean of `aot-notls / aot` >= 1.03 (same `ok` set), **or** the TLS-off self-build median wall >= 3 % above the same tree's base self-build. Otherwise **NO-GO**. If the suite is under 1.03 and there is no self-build pair, `not evaluated` | one peak session `--set all --engines aot,aot-notls`; with a bootstrap, `selfbuild.sh --no-build` then `tls-selfbuild.sh`, same tree |
-| **LZ-S** | the series' claim, short side (03 records it) | **PASS** if for every short probe with `ok` lazy and eager rows of the same MLIR, lazy `exit_s` <= bar x eager `exit_s`; bars: compiler 0.60 (dev) and 0.40 (optimized), Bench 0.80, Hello 1.10. `not evaluated` if every evaluated probe passes but there is no compiler row | a default start-up session (cold, default `--jit-threads`) |
-| **LZ-L** | the series' claim, long side (03 records it; 12 re-measures) | **PASS** if for every work probe with `ok` lazy and eager rows, lazy `exit_s` <= 1.10 x eager `exit_s` + 0.25 s. `not evaluated` if all evaluated probes pass but `compiler/self` was not evaluated. Prints per probe the pauses and the serial model (D-8): `ops_share_exit` x `aot`'s `part_cpu_s`, and x `aot-serial`'s `llvm_backend_s` | a start-up session with `--probes=all` |
-| **R-12a** | 12: speculative lowering | **GO** if some work probe's lazy `pause_s` >= 1.0 s **and** >= 10 % of its `exit_s`. Otherwise NO-GO. Prints each work probe's pause profile: count, total, before `main`, longest, `pause_hist`, pauses before the first output, `exit_s - pause_s`, and the eager `exit_s` | a start-up session with `--probes=work`; `--pause-timeline` allowed (for the profile) |
-| **R-12b** | 12: re-lowering hot code at -O2 (tiering) | Dev mode, lazy, -O0 against -O2. Guest work = `exit_s - to_main_s - pause_s`. **GO** if (a) on some work-large probe -O2 code saves >= 1.0 s **and** >= 10 % of the -O0 `exit_s` in guest work, **and** (b) dev at -O2 is slower than 1.05 x dev at -O0 in `exit_s` on some dev probe. (a) without (b): **NO-GO (dev at -O2)**: run dev mode at -O2, no tiering needed. Without (a): **NO-GO**. Printed for information: `aot-profile`'s `program_share` (share of run time in program code at -O0) and the `jit-core` peak gap `eco-run-dev-O0 / eco-run-dev-O2` | two dev start-up sessions, the second with `--eco-run-flags=-O2` (the last `-O` wins); optionally a peak session with both dev engines |
+| **LZ-S** | the series' claim, short side: 08 must pass it on Bench and Hello (08 Acceptance 5, through `ecoc-lazy`/`ecoc-eager`, M35a); 03 records it with the compiler | **PASS** if for every short probe with `ok` lazy and eager rows of the same MLIR, lazy `exit_s` <= bar x eager `exit_s`; bars: compiler 0.60 (dev) and 0.40 (optimized), Bench 0.80, Hello 1.10. `not evaluated` if every evaluated probe passes but there is no compiler row. The pair is `eco-run`/`eco-run-eager`, or with `--lazy-engine=ecoc-lazy --eager-engine=ecoc-eager` 08's pair | a default start-up session (cold, default `--jit-threads`, default policy) |
+| **LZ-L** | the series' claim, long side: recorded by 08 on Bench (08 Acceptance 5), **gated in 15** (15 must make it pass; 08 lands `done` if its own acceptance holds and LZ-L fails, M35a); 03 records it with the compiler | **PASS** if for every work probe with `ok` lazy and eager rows, lazy `exit_s` <= 1.10 x eager `exit_s` + 0.25 s. `not evaluated` if all evaluated probes pass but `compiler/self` was not evaluated. Prints per probe the pauses and the serial model (D-8): `ops_share_exit` x `aot`'s `part_cpu_s`, and x `aot-serial`'s `llvm_backend_s`. Engines as LZ-S | a start-up session with `--probes=all` (default policy) |
+| **SP-1** | 15: the default speculation policy (`kDefaultSpeculatePolicy`; `plan` provisionally, M35s) | 15's rule (Design 11). Sessions: one per policy p in {`off`, `plan`, `refs` only while 15's step 10 experiment exists}, run with `--eco-run-flags=--speculate=<p>`, both modes, lazy and eager engines. For each p other than `off`: (a) every row's status and `out_sha256` equal the `off` row's of the same probe and mode (Bench: the filtered digest, D-4); (b) LZ-L PASS for p's lazy rows against p's eager rows on the work probes (Bench `bench/ep1`, `bench/bt`, `bench/ep`; the compiler `compiler/self`; `compiler/make-hello`'s LZ-L printed, not used, M35r); (c) on the short probes (Hello `hello/run`, Bench `bench/list`; the compiler `compiler/version`, `compiler/help`) `exit_s(p)` <= 1.05 x `exit_s(off)` + 0.05 s. Q(p) = the sum of `exit_s` over both modes and the probes `hello/run`, `bench/list`, `bench/ep1`, `compiler/version`, `compiler/help` present. Verdict: (1) if only one policy passes (a)-(c), it; (2) if both pass, `refs` iff Q(refs) <= 0.97 x Q(plan), else `plan`; (3) if neither passes (b) but `plan` passes (a) and (c), `plan`, and 15's stop rule applies (printed as FAIL); (4) a policy failing (a) is a bug: stop and report (FAIL); otherwise `none`, reported to the master (FAIL) | `compare.py rules --sp-off=<id> --sp-plan=<id> [--sp-refs=<id>]` with the engine pair of `--lazy-engine`/`--eager-engine`. Bench and Hello: 15 step 9 (`ecoc-lazy`, `ecoc-eager`). The compiler: 03 step 5.1 (`eco-run`, `eco-run-eager`); if its verdict differs from 15's, 03 changes the default and records why (15's Requirements on 03) |
+| **SP-2** | 15: the compile-thread cap (`kDefaultJitThreadsCap`) | 15's rule: default policy, optimized mode, one session per T in {8, 16, 24} (each at most `Elm::gc::availableCpus()`) with `--eco-run-flags=--jit-threads=<T>`. E(T) = the sum of `exit_s` over the work probes (Bench `bench/ep1`, `bench/bt`, `bench/ep`; the compiler `compiler/self`). The cap is the smallest T with E(T) <= 1.05 x the smallest E and peak `run_rss_kb` <= 1.5 x T = 8's | `compare.py rules --sp-threads=<id8>,<id16>,<id24>`: 15 step 9 on Bench; 03 on `compiler/self` |
+| **SP-3** | 15: the exit wait | 15's rule: **PASS** if the longest `exit_wait_s` over the lazy rows of the **chosen default policy** (SP-1's verdict when it names one, else `plan`) is at most 0.5 s; on FAIL 15's Risks row 1 fallback applies | the `--sp-plan` or `--sp-refs` session of that policy |
+| **SP-4** | 15: the demand slowdown | 15's rule: from the unit logs of SP-1's sessions, optimized, on `bench/ep1` and `bench/ep` (the compiler: `compiler/self`): μ(p) = Σ(`lowered_s - start_s`) / Σ ops over `call:` rows whose `spec` is `none`, ops from `plan.csv`. **PASS** if μ(default) <= 1.25 x μ(off). On FAIL, S becomes `max(1, (T - 1) / 2)` and SP-4 is measured once more | SP-1's sessions; `compare.py`'s `sp4` is a stub (`not evaluated`) until 15's step 8 fills it, because the `spec` column exists only once 15 lands |
+| **R-12b** | information for 12 (tiering; 12's rules R-12A-dev and R-12A-opt decide, 12's `r12.py`, M35l) | Dev mode, lazy, -O0 against -O2. Guest work = `exit_s - to_main_s - pause_s`. **GO** if (a) on some work-large probe -O2 code saves >= 1.0 s **and** >= 10 % of the -O0 `exit_s` in guest work, **and** (b) dev at -O2 is slower than 1.05 x dev at -O0 in `exit_s` on some dev probe. (a) without (b): **NO-GO (dev at -O2)**: run dev mode at -O2, no tiering needed. Without (a): **NO-GO**. Printed for information: `aot-profile`'s `program_share` (share of run time in program code at -O0) and the `jit-core` peak gap `eco-run-dev-O0 / eco-run-dev-O2` | two dev start-up sessions, the second with `--eco-run-flags=-O2` (the last `-O` wins); optionally a peak session with both dev engines |
 
 **Why these numbers.** The noise bounds they are set against (Current state): one suite session's
 all-workload geomean moves by at most 1.3 %, `jit-core`'s by at most 1.4 %; a single workload by
@@ -632,10 +729,9 @@ regressions of about 5 % (memory `wall-time-tolerance`).
   the compiler's whole lowering by 7.14 %, `lowering-mem-loop.md:249`, and the MLIR stages are
   allocation-heavy) and 0.25 s for the plan, the stub object, the data unit, the start-up units
   and the runtime start (all of Hello's AOT lowering, about 0.165 s, is less). Bars: the
-  compiler 5.11 s (dev) and 5.95 s (optimized), Hello about 0.36 s. (2) is 03's proposal (03,
-  "Bound B-03 for a lazy engine", item 3): from the MLIR file, `eco-run` reaches the first output
-  no later than building and starting the executable. 03's items 1 and 2 (lazy against eager)
-  are LZ-S here.
+  compiler 5.11 s (dev) and 5.95 s (optimized), Hello about 0.36 s. (2) is item 3 of 03's
+  withdrawn proposal: from the MLIR file, `eco-run` reaches the first output no later than
+  building and starting the executable. Its items 1 and 2 (lazy against eager) are LZ-S here.
 - **T-08's run-time arm** is 1.10 on `jit-core`, seven times its 1.4 % noise bound. It now
   includes what laziness costs in the code itself: a call into another unit goes through a stub
   (one indirect jump, contract 3.4) and cannot be inlined across the unit boundary. AOT's EcoSplit
@@ -664,15 +760,18 @@ regressions of about 5 % (memory `wall-time-tolerance`).
 - **LZ-L.** Lazy pays every pause serially on the guest's critical path, while eager lowers
   before `main` with all its threads, so on long runs lazy can lose (D-8). 1.10 x eager is twice
   the user's ~5 % flag and seven times the session noise: a loss a user would notice but call
-  bounded. The 0.25 s keeps sub-second work probes from failing on fixed costs. 03 proposed
-  1.25 x (03, end of "Bound B-03 for a lazy engine"); this plan keeps 1.10 because 1.25 would
-  hide a quarter of a run; the master decides (Open question 3).
-- **R-12a.** Speculative lowering (compile threads lowering units before they are called) can at
-  best hide the pauses. 1.0 s is a wait a user notices; 10 % is twice the user's flag and the
-  margin LZ-L allows, so a GO is a run where speculation could turn an LZ-L failure into a pass.
-  The profile says what kind of speculation would help: many short pauses (predict many callees)
-  or few long ones (smaller units).
-- **R-12b.** AOT code at -O0 is 2.2 x slower than at -O2 (dev history: suite geomean 2.21 over 228
+  bounded. The 0.25 s keeps sub-second work probes from failing on fixed costs. 03's proposal of
+  1.25 x is withdrawn (M35a); 1.25 would hide a quarter of a run. Speculation (15) is the remedy
+  where on-demand lowering alone fails it.
+- **SP-1 to SP-4** are 15's numbers, with 15's reasons (15 Design 11, "Why these numbers"); this
+  plan does not change them. On the compiler, SP-1 (a) compares `out_sha256`, which includes the
+  MLIR file `compiler/make-hello` and `compiler/self` write: the compiler is deterministic and its
+  MLIR names no path (a grep of `build/eco-system-examples/Hello.mlir` for `loc(` and `/work`
+  finds nothing), so equal output means equal behaviour. On Bench raw stdout cannot be compared
+  (it prints its times), so 15's `out_filter` hashes only the check columns (D-4).
+- **R-12a is withdrawn** (M35l): it asked whether speculation could pay, which 15 now builds (M34
+  U9) and judges with SP-1 to SP-4. Its pause profile is `compare.py pauses`.
+- **R-12b** (information for 12). AOT code at -O0 is 2.2 x slower than at -O2 (dev history: suite geomean 2.21 over 228
   workloads, `jit-core` 2.17; the dev-mode compiler's self-build 119-136 s against 62 s), and -O2
   lowering costs about 3.9 times the CPU of -O0 (compiler: 361 against 92 CPU-s). Tiering pays
   only if both gaps survive in a lazy engine: (a) the code gap on a long run, with 1.0 s and
@@ -682,8 +781,8 @@ regressions of about 5 % (memory `wall-time-tolerance`).
   dev mode's level (index open decision D2). `program_share` says how much of a dev run is
   program code at all (the rest is the C++ runtime and kernels, compiled at -O2 in both).
 
-R-12c and later ids of the earlier sub-plan 12 are not defined here; 12 may define rules of its
-own on this harness (Requirements).
+12's rules R-12A-dev and R-12A-opt are 12's (its `r12.py` records its own sessions under this
+history's conventions); R-12c and later ids of the earlier sub-plan 12 are not defined here.
 
 ### D-8. What the existing data predicts for LZ-L
 
@@ -692,7 +791,7 @@ before 08 exists.
 
 **Model.** M = parse + MLIR pipeline; W = EcoSplit's backend work summed over workers (the serial
 cost of lowering everything, approximately; `aot-serial` measures it directly for short probes);
-T = compile threads (default at most 8, contract 3.5); L = link; R = the guest's run time at the
+T = compile threads (default at most `kDefaultJitThreadsCap`, 8 in 08; 15's SP-2 sets the value); L = link; R = the guest's run time at the
 same optimisation level; f = the share of the program's ops a run lowers.
 
 - eager ~ M + W / T + L + R (perfect scaling; `aot` reached 81 % of it at 24 workers: 18.54 s
@@ -717,12 +816,12 @@ passes only if it lowers at most about 15 % of its ops (-O2) or 15-28 % (-O0). M
 runs the parser, canonicaliser, type checker, optimiser, monomorphiser and MLIR generator, so a
 share of 15 % or less is not likely; no measurement of f exists. **Prediction: LZ-L is at risk of
 FAILING on `compiler/make-hello` and `compiler/self` with on-demand lowering alone,** most at -O2;
-the remedy would be speculative lowering (R-12a; 12 measures and designs it, M33k), or a coarser
-unit, or a looser bar. `compare.py predict` replaces the guess by measurement as soon as a
-bootstrap exists (step 9.4): `aot-profile`'s `sampled_ops_share` is a **lower bound** of f (a
-function lowered but never sampled is missed; a unit lowers callees with its function), and the
-table above is recomputed from the same session's rows. Open question 4 asks the master what to
-do with the risk.
+the remedy is speculative lowering, which the user brought into this series as sub-plan 15
+(M34 U9; LZ-L is gated in 15, M35a). `compare.py predict` replaces the guess by measurement as
+soon as a bootstrap exists (step 9.4): `aot-profile`'s `sampled_ops_share` is a **lower bound** of
+f (a function lowered but never sampled is missed; a unit lowers callees with its function), and
+the table above is recomputed from the same session's rows. The model has no speculation term:
+it predicts on-demand lowering alone (`--speculate=off`), the case 15 must improve on.
 
 ### D-9. Platforms and the LLVM assertion mode (master ruling M31 U4)
 
@@ -764,7 +863,7 @@ sessions later plans record.
    `set(LLVM_ENABLE_ASSERTIONS ON)` (`:184`) and `set(LLVM_ABI_BREAKING_CHECKS WITH_ASSERTS)`
    (`:176`). The macOS and Windows LLVM builds already have them off
    (`experiments/mac-llvm-build/build.sh:72`, `experiments/win-llvm-build/build.ps1:77`).
-   1. **The edits (DONE 2026-12-15; the rebuild, items 2-3, is still the user's)** (the only place each Linux build sets the mode; a grep of the repo for
+   1. **The edits (DONE 2026-12-15; items 2-4, the rebuild, its check and what it changes, stay the user's)** (the only place each Linux build sets the mode; a grep of the repo for
       `LLVM_ENABLE_ASSERTIONS` finds no other eco LLVM build, only the vendored `julia/` tree):
       - `docker/llvm-debian.Dockerfile:58`: `      -DLLVM_ENABLE_ASSERTIONS=ON \` becomes
         `      -DLLVM_ENABLE_ASSERTIONS=OFF \`;
@@ -820,7 +919,7 @@ sessions later plans record.
    - Seed the indexes:
      ```sh
      H=local-dev/bench-run-history
-     echo run_id,timestamp,label,machine,tree_hash,llvm_assertions,cores,binaries,binary_bytes,dev_native_flags,fe_tool,eco_run_flags,programs,probes,modes,engines,pause_timeline,load_1m_start,load_1m_end,mem_avail_gib,file > $H/startup/devbox-xeon6/runs.csv
+     echo run_id,timestamp,label,machine,tree_hash,llvm_assertions,cores,binaries,binary_bytes,dev_native_flags,fe_tool,eco_run_flags,unit_max_ops,programs,probes,modes,engines,pause_timeline,load_1m_start,load_1m_end,mem_avail_gib,file > $H/startup/devbox-xeon6/runs.csv
      echo run_id,timestamp,label,tree_hash,llvm_assertions,machine,engines,set,warmup,runs,mlir_sha256,eco_boot_native,eco_run,load_1m,engine_loads,cache,file > $H/peak/devbox-xeon6/runs.csv
      echo run_id,wall_s,pcb_s,mono_s,representation_s,mlir_codegen_s,gc_s,minor_gc,major_gc,promoted_mib,max_rss_kb > $H/tls-selfbuild/devbox-xeon6/selfbuild.csv
      echo run_id,llvm_assertions > $H/tls-selfbuild/devbox-xeon6/assertions.csv
@@ -839,8 +938,12 @@ sessions later plans record.
    **Check 1, the pure functions** (no binary needed): `local-dev/bench-run-history/bin/selftest.py
    2>&1 | tee /tmp/eco-run-selftest.txt` prints `selftest: startup.py ok` and `selftest:
    compare.py ok` and exits 0. It checks `report` on a lazy, an eager, a misspelt and an AOT
-   report, `pause_timeline`, `pause_hist`, `profile_shares`, `program_symbol`, `select_probes`
-   and `eco_run_flags` (part 1), and the verdicts of step 6 (part 2).
+   report (all 21 rows; an eager report with speculation on is flagged), `unit_log` on a synthetic
+   unit log of 08's format with 15's `spec`, `exit` rows and an unknown trigger (columns from the
+   spawn, pauses, shares, speculation; an eager log with a `call:` row and a missing log flagged),
+   `pause_timeline`, `pause_hist`, `profile_shares`, `program_symbol`, `select_probes` and
+   `eco_run_flags` (part 1), and the verdicts of step 6 (part 2). (Run on 2026-12-15 against
+   this appendix in a scratch folder: both parts ok.)
    **Check 2, a smoke session** (about 30 s, into a scratch history so nothing is recorded):
    ```sh
    S=/tmp/eco-run-hist-check; rm -rf $S; mkdir -p $S/startup/devbox-xeon6 $S/peak/devbox-xeon6
@@ -895,7 +998,9 @@ sessions later plans record.
    - session `s1` (dev; compiler, Hello; lazy, eager, `aot`, `aot-serial`, `aot-profile` rows):
      B-03 FAIL (Hello's first output 0.205 s against `aot`'s 0.165 + 0.008 s; the compiler PASSes
      at 4.10 s to `main` against a bar of 5.11 s); LZ-S PASS (compiler 0.28, Hello 1.05); LZ-L
-     FAIL (make-hello 1.765, self 1.250); R-12a GO; R-12b, R-10 and T-08 `not evaluated`; exit 1;
+     FAIL (make-hello 1.765, self 1.250); no R-12a line; R-12b, R-10, T-08, SP-1, SP-2, SP-3 and
+     SP-4 `not evaluated`; exit 1; `pauses s5` prints `compiler/self/dev/eco-run: exit 190.00 s,
+     pauses 9000 (50.00 s = 26.3 %` with the buckets `1/2/3/4/0` and the eager 152.000 s;
    - `s3` (`s1` run with `--jit-threads=24`): T-08's lowering arm FAIL (ratio 1.71);
    - `s1` with `--startup-o2=s2`: R-12b GO (self saves 80.9 s of guest work, 42.6 %; version
      -O2/-O0 1.19);
@@ -903,8 +1008,21 @@ sessions later plans record.
      sets differ on `binary-trees`);
    - `s4` (`s1` with `OFF` in every row) given with `s1`: `compare.py: LLVM assertion modes
      differ: --startup s1 ON, --startup-o2 s4 OFF; ...`, exit 1, before any rule;
-   - `s5` (`s1` recorded with `pause_timeline=1`): every start-up rule `not evaluated` except
-     R-12a (GO); `predict --startup=s5` exits 1;
+   - `s5` (`s1` recorded with `pause_timeline=1`): every start-up rule `not evaluated` (pause
+     timeline); `predict --startup=s5` exits 1; `s6` (`--unit-max-ops=0`) and `sp0`
+     (`--speculate=off`): B-03, LZ-S and LZ-L `not evaluated`, naming the cap or the policy;
+   - `--lazy-engine=eco-run-eager --eager-engine=eco-run` on `s1`: LZ-S compares the swapped pair
+     (`lazy 15.000 s, eager 4.200 s`);
+   - SP sessions `sp0`, `spp`, `spr` (compiler, both modes, `eco-run` and `eco-run-eager` rows;
+     `off`, `plan`, `refs`) and `t8`, `t16`, `t24` (`--jit-threads=<T>`, default policy): SP-1
+     `default: refs` (`plan` fails (c) on `compiler/version`, 1.200 s against a bar of 1.10 s;
+     (b) `compiler/self` 150 s against eager 150 s holds; `compiler/make-hello` printed as
+     "reported, not used"), SP-2 `cap: 16` (E = 150, 120, 118 s; RSS 6, 8, 10 GiB), SP-3 PASS on
+     `refs`'s rows (0.300 s), SP-4 `not evaluated`, exit 0; with `spr2` (refs whose
+     `compiler/make-hello` output differs): SP-1 `default: bug: refs ...` with an "(a) FAIL"
+     line, exit 1; `--sp-off=sp0 --sp-plan=spp2` (plan only, exit waits 0.7 s): SP-1 `default:
+     plan`, SP-3 FAIL, exit 1; `spp3` (plan whose `compiler/self` misses LZ-L): SP-1 `default:
+     plan (stop rule ...)`; `--sp-off` naming a `plan` session: SP-1 `not evaluated`;
    - `predict --startup=s1`: `compiler/self/dev`: eager about 151.2 s at 8 threads, lazy at least
      160.2 s, ratio at least 1.06.
 
@@ -965,16 +1083,19 @@ sessions later plans record.
 
     | sub-plan | sessions | rules |
     |---|---|---|
-    | 03 | `startup.py --probes=all l03` (default engines now include `eco-run` and `eco-run-eager`); `startup.py --probes=short --eco-run-flags=--jit-threads=24 l03-threads`; `ECO_RUN=/work/build/runtime/src/codegen/eco-run peak.sh --engines=eco-run,eco-run-eager l03-peak` compared with 9.3's `aot`/`aot-notls` (`--base-run`) or a fresh `--engines=aot,aot-notls,eco-run,eco-run-eager` | B-03 (03's acceptance), T-08, LZ-S, LZ-L (recorded by 03; T-08 is 08's bar measured in 03's session) |
+    | 08 | step 13: `startup.py --programs=hello,bench --probes=hello/run,bench/list,bench/ep1,bench/ep --modes=dev,optimized --engines=aot,ecoc-lazy,ecoc-eager l08`, then `compare.py rules --lazy-engine=ecoc-lazy --eager-engine=ecoc-eager --startup=<l08>`; the cap sweep with `--unit-max-ops=<cap> --engines=ecoc-lazy` (one session per cap; read with `compare.py startup`, no rule) | LZ-S (08 must pass on Bench and Hello), LZ-L (recorded; gated in 15), T-08's early warning (`ecoc-eager`'s `exit_s - to_main_s` against `aot`'s `exit_s` on `bench/ep`) |
+    | 15 | step 0: `startup.py --programs=hello,bench --probes=hello/run,bench/list,bench/ep1,bench/bt,bench/ep --modes=dev,optimized --engines=ecoc-lazy,ecoc-eager s15-pre`; step 9: the same with `--eco-run-flags=--speculate=<p>` for p in `off`, `plan` (`s15-<p>`; step 10 adds `refs` only as its experiment), then `compare.py rules --lazy-engine=ecoc-lazy --eager-engine=ecoc-eager --sp-off=s15-off --sp-plan=s15-plan --startup=s15-plan`; SP-2: `--programs=bench --probes=bench/ep1,bench/bt,bench/ep --modes=optimized --engines=ecoc-lazy --eco-run-flags=--jit-threads=<T> s15-t<T>` for T in 8, 16, 24 and `--sp-threads=s15-t8,s15-t16,s15-t24` | SP-1 to SP-4 on Bench and Hello; LZ-L gated on `bench/ep1`, `bench/bt`, `bench/ep` and LZ-S on `hello/run`, `bench/list` (15 Acceptance 5, M35s) |
+    | 03 | SP on the compiler (03 step 5.1): `startup.py --programs=compiler --probes=all --engines=eco-run,eco-run-eager --eco-run-flags=--speculate=<p> l03-spec-<p>` for p in `off`, `plan` (and `refs` only if 15's step 11 kept it), then `compare.py rules --sp-off=<id> --sp-plan=<id> [--sp-refs=<id>]`; optionally, memory allowing, `startup.py --programs=compiler --probes=compiler/self --modes=optimized --engines=eco-run --eco-run-flags=--jit-threads=<T> l03-t<T>` for T in 8, 16, 24 and `--sp-threads=<id8>,<id16>,<id24>`. Then, with the defaults that left: `startup.py --probes=all l03` (default engines now include `eco-run` and `eco-run-eager`); `startup.py --probes=short --eco-run-flags=--jit-threads=24 l03-threads`; `ECO_RUN=/work/build/runtime/src/codegen/eco-run peak.sh --engines=eco-run,eco-run-eager l03-peak` compared with 9.3's `aot`/`aot-notls` (`--base-run`) or a fresh `--engines=aot,aot-notls,eco-run,eco-run-eager` | SP-1, SP-3, SP-4 (and SP-2) on the compiler (SP-1's work probe `compiler/self`; `compiler/make-hello`'s LZ-L reported, not used, M35r); a verdict different from 15's changes 15's default and is recorded (15's Requirements on 03); then B-03 (03's acceptance), T-08, LZ-S, LZ-L (T-08 is 08's bar measured in 03's session) |
     | 05 | `startup.py --engines=eco-run-cli,eco-run <label>` | the user path end to end, cold |
     | 10 | step 0 (M13): 9.3 on the day's tree, and with a bootstrap 9.5; `compare.py rules` | R-10 |
     | 11 | `startup.py --engines=eco-run` cold, and again with `--eco-run-flags=--cache-dir=/tmp/<fresh>` (warm); `peak.sh --cache` | 11's own warm-start targets |
-    | 12 | `startup.py --modes=dev --probes=all --engines=eco-run,eco-run-eager,aot-profile r12`; the same with `--eco-run-flags=-O2` and `--engines=eco-run`; `startup.py --probes=work --engines=eco-run --pause-timeline r12-pauses`; optionally `peak.sh --engines=eco-run-dev-O0,eco-run-dev-O2` | R-12a, R-12b; LZ-L again |
+    | 12 | its own `r12.py` sessions (12's step 4), under this history's lock, tree hash and machine name; the peak session `peak.sh --engines=eco-run-dev-O0,eco-run-dev-O2` its rule (a1) reads; optionally `startup.py --modes=dev --probes=all --engines=eco-run,eco-run-eager,aot-profile r12` and the same with `--eco-run-flags=-O2` for R-12b | 12's R-12A-dev, R-12A-opt (12's); R-12b (information) |
 
     Before 03 has built `eco-run`, no `eco-run` engine runs: `startup.py` leaves both out of its
     default engines when `build/runtime/src/codegen/eco-run` is absent, `peak.sh` leaves them out
     unless `ECO_RUN` names an executable, and naming them without the binary exits 2 before
-    anything runs. The rules that read `eco-run` rows then print `not evaluated`.
+    anything runs. The rules that read `eco-run` rows then print `not evaluated`. The same holds
+    for `ecoc-lazy` and `ecoc-eager` until `ecoc --help` lists `-jit-arg` (08 step 12).
 
 11. **Close the plan.** When step 9's sessions are recorded:
     - front matter: `status: done` and `updated: <day>`, or `status: partial`, `updated: <day>` and
@@ -1017,14 +1138,15 @@ No product code, so no test target. The scripts are checked by:
 
 | check | command | asserts |
 |---|---|---|
-| self-test | `bin/selftest.py` (step 3) | `report` maps every reserved row, computes the shares and unit work, flags a missing row, a misspelt `eco-run: ` row, an eager run that reports lazy or lowers after `main`, and is lenient for AOT reports; the timeline and profile parsers; and every verdict listed in step 6, exit statuses included |
+| self-test | `bin/selftest.py` (step 3) | `report` maps all 21 reserved rows, computes the shares and unit work, flags a missing row, a misspelt `eco-run: ` row, an eager run that reports lazy, lowers after `main` or speculates, ignores indented sub-phases such as `  JIT link (RuntimeDyld)`, and is lenient for AOT reports; `unit_log` on 08's format with 15's additions; the timeline and profile parsers; and every verdict listed in step 6 (SP-1 to SP-4 and `pauses` included), exit statuses included |
 | start-up smoke | step 3, check 2 | 6 rows, statuses `ok`/`compile-only`, CSV, tarball and index row in the scratch history, the tree's `eco-stuff` unchanged |
 | work probe and profile | step 3, check 3 | `ok` rows; `samples` > 0; shares in [0, 1] |
 | peak smoke | step 5 | 4 rows, equal MLIR hashes, the `eco_bump_state` counts, `examples/benchmarks/build/` untouched |
-| negative: environment | `ECO_HEAP_CONFIG=x startup.py --hist=$S --programs=hello x`; `ECO_RUN_CACHE=0 peak.sh --hist=$S --engines=aot x`; `ECO_JIT_EAGER=1 startup.py --hist=$S --programs=hello x` | each exits 2 with "unset these first ...", records nothing |
+| negative: environment | `ECO_HEAP_CONFIG=x startup.py --hist=$S --programs=hello x`; `ECO_RUN_CACHE=0 peak.sh --hist=$S --engines=aot x`; `ECO_JIT_EAGER=1 startup.py --hist=$S --programs=hello x`; `ECO_RUN_SPECULATE=plan startup.py --hist=$S --programs=hello x` | each exits 2 with "unset these first ...", records nothing |
 | negative: load | `startup.py --hist=$S x` at load above 1.0 without `--force` | exits 1, records nothing |
 | negative: engine | `peak.sh --hist=$S --engines=aot,eco-run x` without `ECO_RUN` | exits 2 "needs ECO_RUN" before running `aot` |
-| negative: missing binary | `startup.py --hist=$S --engines=eco-make x` without a bootstrap; `startup.py --hist=$S --engines=eco-run-eager x` without `eco-run` | exit 2 naming the binary |
+| negative: missing binary | `startup.py --hist=$S --engines=eco-make x` without a bootstrap; `startup.py --hist=$S --engines=eco-run-eager x` without `eco-run`; `startup.py --hist=$S --engines=ecoc-lazy x` before 08 | exit 2 naming the binary (for `ecoc-lazy`: "needs ecoc -jit-arg") |
+| negative: unit cap | `startup.py --hist=$S --unit-max-ops=x x` | exit 2 "--unit-max-ops needs a number" |
 | negative: probes | `startup.py --hist=$S --probes=bench/bt x` before step 4; `--probes=nope` | exit 2 ("not calibrated"; "unknown probe") |
 | negative: lock | `flock $S/.session.lock sleep 30 &` then `startup.py --hist=$S --force x` | exits 1 "another session" |
 | assertion mode | step 2; `selftest.py` | `ON`/`OFF` or exit 2; mixed sessions refused with exit 1 |
@@ -1050,7 +1172,8 @@ Existing suites are unaffected; no gate runs. Each check runs once with its outp
       "Results".
 - [ ] Either the compiler rows, `predict`'s output and the TLS self-build are recorded, or the plan
       is `partial` with that as `remaining`.
-- [ ] No `eco-run` engine ran (none exists yet); nothing in the harness requires one.
+- [ ] No `eco-run` or `ecoc-lazy`/`ecoc-eager` engine ran (none exists yet); nothing in the
+      harness requires one.
 - [ ] Step 11: front matter and the index row updated. Step 12: `/work/commit.txt` holds the
       message, with no attribution trailer.
 
@@ -1067,7 +1190,9 @@ Existing suites are unaffected; no gate runs. Each check runs once with its outp
 
 | risk | shows as | what to do |
 |---|---|---|
-| LZ-L fails on the compiler's work probes (D-8) | `compare.py rules` LZ-L FAIL in 03's session | not a harness problem: the verdict goes to the master (Open question 4); R-12a's profile says whether speculation would help |
+| LZ-L fails on the compiler's work probes (D-8) | `compare.py rules` LZ-L FAIL in 03's session | not a harness problem: 15's policy and thread cap (SP-1, SP-2 on the compiler) are the levers; `compare.py pauses` gives the pause profile; the verdict goes to the master |
+| SP-1 (a) fails on the compiler although behaviour is equal | `out_sha256` differs between the `off` and a policy session (for example a compiler message that names a time) | look at the two rows' raw `.out` files and the output MLIR in the tarballs; if the difference is not behaviour, hash only the output file for that probe (a `Probe` field) and say so in the plan |
+| The unit log's format moves (08, 15) | `ecoc-*` rows `phase-contract:...` or columns empty | Design 18's extension rule keeps old readers working; a renamed column is a defect of the engine plan, fixed there |
 | `aot-profile` misses lowered-but-cold functions | `sampled_ops_share` lower than the lazy `ops_share_exit` | intended: it is a lower bound; `predict` says so; 03's session gives the real share |
 | `perf` cannot resolve the executable's symbols (stripped, or a `perf`/kernel mismatch) | `samples` 0, status `no-samples` | drop `aot-profile` from that session and say so; the rules read it only for information |
 | Stage 1's front-end time is not the native front end's | `fe_s`, `ttfo_s`, `total_s` dominated by node | compare `fe_s` only within one `fe_tool`; rules never read `fe_s` |
@@ -1091,28 +1216,41 @@ Changes to the index and the contract that this plan makes or needs (the master 
    `main`'s return and on the guest's `exit(n)`, not for a failure before `main`, a 125 after it
    or a crash; title `eco-run lowering stats`. Agreed with 03's rewrite.
 2. **Report names** (index 3.5 should list them): top-level `JIT unit plan` (new, optional); the
-   `eco-run: ` rows of "The lowering report" item 4, of which 03 proposed ten and this plan
-   adds six: `eco-run: ops`, `eco-run: ops lowered before main`, `eco-run: ops lowered after
-   main`, `eco-run: lazy pauses before main`, `eco-run: compile threads`, `eco-run: lazy` (the
-   last two replace, for the harness, 03's `--verbose` mode lines). The timeline mark `lazy
-   pause`. Counts go in the `calls` column (03's `recordTotal`), so there is no new CSV
-   section.
+   21 `eco-run: ` rows of "The lowering report" item 4 (M35m): 03's ten, this plan's six
+   (`eco-run: ops`, `eco-run: ops lowered before main`, `eco-run: ops lowered after main`,
+   `eco-run: lazy pauses before main`, `eco-run: compile threads`, `eco-run: lazy`; the last two
+   replace, for the harness, 03's `--verbose` mode lines) and 15's five (`eco-run: speculation`,
+   `eco-run: speculative units lowered`, `eco-run: speculative units used`, `eco-run: speculative
+   units unused`, `eco-run: speculation exit wait`). The timeline mark `lazy pause`. Counts go in
+   the `calls` column (03's `recordTotal`), so there is no new CSV section.
 3. **The strict reading changes**: the earlier `CONTRACT_SUSPECT` word test is withdrawn (03
    noted it would have flagged its own rows); instead every `eco-run: ` row is required and a
    misspelt one is an error. Backend phase names are free.
 4. **B-03 is re-defined** (contract row 03): M14's bound is replaced by D-7's two-part bound, which
-   includes 03's item 3; 03's items 1 and 2 become LZ-S.
-5. **New rules LZ-S and LZ-L** (the series' central claim) and **re-defined R-12a and R-12b**
-   (speculative lowering; tiering), D-7. The earlier sub-plan 12's R-12c and later are not
-   defined by this plan.
+   includes item 3 of 03's withdrawn proposal; its items 1 and 2 became LZ-S (M35a).
+5. **New rules LZ-S and LZ-L** (the series' central claim), D-7; **R-12a withdrawn** for 15's
+   SP-1 to SP-4, which this plan records and evaluates (`compare.py rules --sp-*` for any program:
+   Bench and Hello in 15's step 9, the compiler in 03; SP-4 filled by 15's step 8) without
+   changing their numbers (M35a, M35l, M35r); **R-12b** kept as
+   information for 12, whose R-12A-dev and R-12A-opt decide. Index 3.5 should list `compare.py
+   pauses` and the options `--lazy-engine`, `--eager-engine`, `--sp-off`, `--sp-plan`,
+   `--sp-refs`, `--sp-threads`.
 6. **T-08's lowering arm** now compares eager `eco-run` (to `main` minus runtime start) with
-   `aot`'s whole lowering wall at the same thread count; it needs 08 to let `--jit-threads` reach
-   the hardware threads (03 already accepts 0..256).
-7. **Engines and probes** (index 3.5): engines `eco-run-eager`, `aot-profile`, `eco-run-cli`;
+   `aot`'s whole lowering wall at the same thread count; `--jit-threads` takes 0..256 (M35f), so it
+   can.
+7. **Engines and probes** (index 3.5): engines `eco-run-eager`, `aot-profile`, `eco-run-cli`, and
+   the developer tools `ecoc-lazy` and `ecoc-eager` (M35i; read from 08's unit log); the option
+   `startup.py --unit-max-ops`; the index column `unit_max_ops`; the row column `out_sha256`;
    probe classes `short`, `work-small`, `work-large` and the nine probes of D-2.
 8. **Contract 3.7** (peak RSS on the compiler at -O0 and -O2, lazy and `--eager`): measured by
    the `compiler/version` and `compiler/self` rows of both modes; printed by T-08 as information,
    with no bar (the contract gives none).
+9. **SP rules: one tool** (M35r). `compare.py rules --sp-off/--sp-plan[/--sp-refs]/--sp-threads`
+   evaluates 15's SP-1 to SP-3 for every program in the sessions it is given, with 15's probe sets
+   (Design 11) and the engine pair of `--lazy-engine`/`--eager-engine`; 15's step 8 adds SP-4 and
+   the `Probe` field `out_filter`. 03 step 5.1 calls it on the compiler; 15 adds no script of its
+   own and no probe. SP-1's long side is LZ-L on
+   `compiler/self` only (`compiler/make-hello` reported), as M35r settles.
 
 ## Open questions for the master
 
@@ -1125,15 +1263,13 @@ Changes to the index and the contract that this plan makes or needs (the master 
    R-10 can come out GO but not NO-GO, and D-8's risk stays a prediction. The index carries this as
    open decision 9 for the user.
 3. **The LZ bars are product judgements.** LZ-S: 0.60 / 0.40 (compiler), 0.80 (Bench), 1.10
-   (Hello). LZ-L: 1.10 x eager + 0.25 s (03 proposed 1.25 x). Recommendation: these values;
-   the user may prefer others.
-4. **NEW: LZ-L is at risk for compiler-sized real work** (D-8): with serial on-demand lowering the
-   compiler passes only if a run lowers at most about 15 % of its ops (-O2) or 15-28 % (-O0).
-   Options: (a) let measurement decide (`predict` at the first bootstrap, LZ-L in 03's session),
-   and bring speculation forward only on a FAIL; (b) plan speculative lowering into this series
-   now (12 builds rather than only designs); (c) relax LZ-L for `compiler/*` probes.
-   Recommendation (a), with `predict` run as soon as a bootstrap exists, before 08 is built:
-   then a likely FAIL is known before the engine work starts.
+   (Hello). LZ-L: 1.10 x eager + 0.25 s (03's 1.25 x is withdrawn, M35a). Recommendation: these
+   values; the user may prefer others.
+4. **Closed (M34 U9):** LZ-L's risk on compiler-sized work (D-8) is answered by sub-plan 15's
+   speculation, and LZ-L is gated in 15 (M35a). `predict` at the first bootstrap still shows the
+   on-demand-only case.
+5. **Closed (M35r):** the SP rules on the compiler are `compare.py rules --sp-*` (Contract changes
+   item 9).
 
 ---
 
@@ -1164,10 +1300,12 @@ key; `bin/compare.py` compares only rows of the same program, probe, mode and en
 Every row records `llvm_assertions` (`ON` or `OFF`, from `bin/llvm-assertions.sh`), and
 `bin/compare.py` refuses sessions of different modes.
 
-**Decision rules.** `bin/compare.py rules` evaluates B-03, T-08, R-10, LZ-S, LZ-L, R-12a and
-R-12b of the plan (D-7) from the sessions named on its command line. A rule with a missing input
+**Decision rules.** `bin/compare.py rules` evaluates B-03, T-08, R-10, LZ-S, LZ-L, R-12b
+(information for sub-plan 12) and sub-plan 15's SP-1 to SP-4 (D-7; SP-4 once 15 has landed) from
+the sessions named on its command line, for the compiler and for Bench alike. A rule with a missing input
 says `not evaluated`; a comparison whose two engines do not have the same `ok` workloads FAILS.
-`bin/compare.py predict` shows what AOT rows predict for the lazy engine (D-8).
+`bin/compare.py predict` shows what AOT rows predict for the lazy engine (D-8);
+`bin/compare.py pauses <run-id>` prints a session's lazy pause profile.
 
 **Run one session at a time** (the scripts lock `.session.lock`), on an idle machine, never beside
 a run of the other histories, a build or a test. **`local-dev/` is git-ignored,** so this history
@@ -1214,13 +1352,17 @@ default); work-small `bench/ep1`, `compiler/make-hello`; work-large `bench/bt`, 
   `build/runtime/src/codegen/eco-run`): the lazy engine. Cold: eco-run has no default cache. With
   `--eco-run-flags=--cache-dir=<fresh /tmp dir>` one untimed run fills the cache first (warm);
 - `eco-run-eager`: the same with `--eager`;
-- `eco-run-cli`: the native `eco run`, end to end, cold (sub-plan 05 onward, `--engines` only).
+- `eco-run-cli`: the native `eco run`, end to end, cold (sub-plan 05 onward, `--engines` only);
+- `ecoc-lazy`, `ecoc-eager`: `ecoc -emit=jit -jit-arg=...` on sub-plan 08's engine, lazy and
+  eager, columns from its unit log (`ECO_RUN_UNIT_LOG`); developer tools, `--engines` only.
 
 First output is the moment the probe's stream first contains its expected text. Commands that take
 under 2 s run 5 times (median). Each binary is exec'd once untimed first. The example projects are
 copied to /tmp; the front end gets a fresh `--builddir` per run (project cold, packages warm); the
 compiler's MLIR is the bootstrap's (optimized) or made untimed (dev). `--pause-timeline` records
-every lazy pause (`raw/<tag>.pauses.csv`) and perturbs the timings: rule R-12a only.
+every lazy pause (`raw/<tag>.pauses.csv`) and perturbs the timings: no rule reads such a session
+(`bin/compare.py pauses` prints its profile). `--unit-max-ops N` sets `ECO_JIT_UNIT_MAX_OPS` for
+the JIT engines; no rule reads such a session either.
 
 **Columns** of `<run-id>.csv`: plan D-4; the eco-run columns come from the lowering report the
 plan defines ("The lowering report"). An eco-run row whose report breaks that contract has status
@@ -1275,7 +1417,12 @@ baseline is the self-build history's session of the same tree, taken just before
 
 Each script is given whole. B.2, B.7, B.8 and B.11 are new or rewritten for the lazy engine and
 were checked on 2026-12-15 (`python3 -m py_compile`, `bash -n`, and `selftest.py`, which passed);
-B.1, B.3-B.6, B.9 and B.10 are unchanged from the plan's first version.
+B.1, B.3-B.6, B.9 and B.10 are unchanged from the plan's first version. B.2, B.8 and B.11 were
+changed again in the reconciliation round (21 report rows; `unit_log` and the `ecoc-*` engines;
+`--unit-max-ops`; `out_sha256`; `--lazy-engine`/`--eager-engine`; SP-1 to SP-3 as 15 Design 11
+defines them for any program, and the SP-4 stub; `pauses` in place of R-12a) and checked again the
+same day: `py_compile` and `selftest.py`, both parts ok,
+with its temporary folder moved to a scratch folder for the run.
 
 ### B.1 `bin/tree-hash.sh`
 
@@ -1302,8 +1449,8 @@ find compiler/src compiler/scripts runtime/src elm-kernel-cpp eco-kernel-cpp sys
 """startup.py: one start-up session of the eco-run history (startup/README.md).
 
 usage: startup.py [--force] [--programs P,..] [--probes Q,..] [--modes M,..] [--engines E,..]
-                  [--fe stage1|eco] [--eco-run PATH] [--eco-run-flags FLAGS] [--compiler-ecoc]
-                  [--pause-timeline] [--keep] [--hist DIR] <label>
+                  [--fe stage1|eco] [--eco-run PATH] [--eco-run-flags FLAGS] [--unit-max-ops N]
+                  [--compiler-ecoc] [--pause-timeline] [--keep] [--hist DIR] <label>
 Every option that takes a value accepts both `--name value` and `--name=value`.
 
 For each program and mode it makes the program's MLIR once with the front end (timed), then runs
@@ -1340,12 +1487,22 @@ every command's output in startup/<machine>/raw/<run-id>.tar.gz.
             eco-run-eager  the same with --eager: every unit lowered and linked before main
             eco-run-cli  native `eco run` end to end (sub-plan 05 onward); short probes; its build
                          dir, and the JIT cache under it, is wiped before each run: a cold start
+            ecoc-lazy    developer tool (sub-plan 08 onward; master ruling M35i): ecoc <mlir>
+                         -emit=jit [-opt] -jit-arg=<arg>... with ECO_RUNNER_FLAGS=<level> and
+                         ECO_RUN_UNIT_LOG; its columns come from the unit log (plan 08 Design 18),
+                         not from a lowering report
+            ecoc-eager   the same with --eager in ECO_RUNNER_FLAGS
 Default engines: aot and aot-serial, plus eco-make, eco-run and eco-run-eager when their binaries
-exist. aot-profile, ecoc-jit and eco-run-cli run only when named.
+exist. aot-profile, ecoc-jit, eco-run-cli, ecoc-lazy and ecoc-eager run only when named.
+  --eco-run-flags   options for the eco-run engines; the ecoc engines get those of them that
+                    ECO_RUNNER_FLAGS accepts (-O<n>, --jit-threads=<n>, --speculate=<p>)
+  --unit-max-ops N  ECO_JIT_UNIT_MAX_OPS=N for the eco-run and ecoc engines (0: one function per
+                    unit). Not the default, so no rule reads such a session
   --pause-timeline  eco-run engines run with ECO_LOWERING_TIMELINE=1: every lazy pause's begin and
                     end go to raw/<tag>.pauses.csv and give the columns pause_hist,
-                    pauses_pre_output and pause_pre_output_s. The writes perturb the timings: such a session feeds R-12a
-                    only (compare.py refuses it for the other rules)
+                    pauses_pre_output and pause_pre_output_s. The writes perturb the timings: no
+                    rule reads such a session; `compare.py pauses <run-id>` prints its profile.
+                    (The ecoc engines get the same columns from the unit log, unperturbed.)
 """
 import collections, csv, datetime, fcntl, glob, hashlib, os, re, selectors, shutil, statistics
 import subprocess, sys, tarfile, tempfile, time
@@ -1402,10 +1559,12 @@ PROBES = {
                                 None, "out", "compiler-project", "{tmp}/self.mlir", 12),
 }
 CLASSES = ("short", "work-small", "work-large")
-ENGINES = ("aot", "aot-serial", "aot-profile", "eco-make", "ecoc-jit", "eco-run", "eco-run-eager", "eco-run-cli")
+ENGINES = ("aot", "aot-serial", "aot-profile", "eco-make", "ecoc-jit", "eco-run", "eco-run-eager", "eco-run-cli",
+           "ecoc-lazy", "ecoc-eager")
 ENGINE_CLASSES = {"aot": CLASSES, "aot-serial": ("short",), "aot-profile": ("work-small", "work-large"),
                   "eco-make": ("short",), "ecoc-jit": ("short",), "eco-run": CLASSES, "eco-run-eager": CLASSES,
-                  "eco-run-cli": ("short",)}
+                  "eco-run-cli": ("short",), "ecoc-lazy": CLASSES, "ecoc-eager": CLASSES}
+ECOC_ENGINES = ("ecoc-lazy", "ecoc-eager")
 SERIAL_MIN_GIB = {"compiler": 10}   # aot-serial lowers the whole program as one module
 COLUMNS = ["run_id", "program", "probe", "class", "mode", "engine", "llvm_assertions", "fe_tool", "mlir",
            "mlir_bytes", "mlir_sha256", "fe_s",
@@ -1416,11 +1575,12 @@ COLUMNS = ["run_id", "program", "probe", "class", "mode", "engine", "llvm_assert
            "units_exit", "fns_exit", "ops_exit", "fns_share_exit", "ops_share_exit", "unit_cpu_s",
            "pauses", "pause_s", "pause_max_s", "pauses_main", "pause_main_s",
            "pause_hist", "pauses_pre_output", "pause_pre_output_s",
+           "speculate", "spec_units", "spec_used", "spec_unused", "spec_cpu_s", "spec_unused_s", "exit_wait_s",
            "program_share", "sampled_ops_share", "samples",
-           "reps", "load_1m", "status"]
+           "out_sha256", "reps", "load_1m", "status"]
 INDEX = ["run_id", "timestamp", "label", "machine", "tree_hash", "llvm_assertions", "cores", "binaries",
-         "binary_bytes", "dev_native_flags", "fe_tool", "eco_run_flags", "programs", "probes", "modes",
-         "engines", "pause_timeline", "load_1m_start", "load_1m_end", "mem_avail_gib", "file"]
+         "binary_bytes", "dev_native_flags", "fe_tool", "eco_run_flags", "unit_max_ops", "programs", "probes",
+         "modes", "engines", "pause_timeline", "load_1m_start", "load_1m_end", "mem_avail_gib", "file"]
 # ---- The lowering report (plans/eco-run-jit-01-baselines.md, "The lowering report") ----
 # Reserved top-level phases whose seconds go to a column (summed if recorded more than once).
 TIMES = {"MLIR parse + verify": "parse_s", "MLIR lowering pipeline": "mlir_pipeline_s",
@@ -1429,6 +1589,7 @@ TIMES = {"MLIR parse + verify": "parse_s", "MLIR lowering pipeline": "mlir_pipel
 AOT_LINK = {"Link (clang++ driver)", "Link (system ld)"}
 # The `eco-run: ` rows: name -> (column of the seconds or None, column of the calls or None). Every
 # one is required in an eco-run report; any other top-level name beginning `eco-run: ` is an error.
+# 21 rows: sub-plan 03's ten (M12's first one among them), this plan's six, sub-plan 15's five (M35m).
 ECO_RUN_ROWS = {
     "eco-run: process start to guest main": ("to_main_s", None),
     "eco-run: process start to exit report": ("report_exit_s", None),
@@ -1446,7 +1607,15 @@ ECO_RUN_ROWS = {
     "eco-run: longest lazy pause": ("pause_max_s", None),
     "eco-run: compile threads": (None, "jit_threads"),
     "eco-run: lazy": (None, "lazy"),
+    "eco-run: speculation": (None, "speculate"),
+    "eco-run: speculative units lowered": ("spec_cpu_s", "spec_units"),
+    "eco-run: speculative units used": (None, "spec_used"),
+    "eco-run: speculative units unused": ("spec_unused_s", "spec_unused"),
+    "eco-run: speculation exit wait": ("exit_wait_s", None),
 }
+# ECO_RUNNER_FLAGS tokens (plan 08 applyLoadFlags; --speculate from plan 15) the ecoc engines accept.
+RUNNER_FLAG = re.compile(r"-O[0-3]|--jit-threads=\d+|--speculate=\w+")
+SPECULATE = {"off": 0, "plan": 1, "refs": 2}   # the `speculate` column (plan 15 LazyTotals::policy)
 SUBPHASES = {"  partition emit (sum over workers)": "emit_cpu_s"}
 PARTITION_WORK = re.compile(r"^  partition .* \(sum over workers\)$")   # summed into part_cpu_s
 # Pause-length buckets of pause_hist (from the timeline): upper bounds in seconds.
@@ -1454,7 +1623,7 @@ PAUSE_BUCKETS = (0.001, 0.010, 0.100, 1.0)
 TIMELINE = re.compile(rb"^\[timeline\] ([0-9.]+) \d+ ([+-])lazy pause$", re.M)
 REPEAT_UNDER_S = 2.0   # a timed command whose first run is shorter is run REPS times; the median is kept
 REPS = 5
-VALUE_OPTS = ("programs", "probes", "modes", "engines", "fe", "eco-run", "eco-run-flags", "hist")
+VALUE_OPTS = ("programs", "probes", "modes", "engines", "fe", "eco-run", "eco-run-flags", "unit-max-ops", "hist")
 FLAG_OPTS = ("force", "compiler-ecoc", "pause-timeline", "keep")
 # Settings that change what is compiled, how, the heap, or the JIT; the session measures defaults.
 # ECO_RUN_* are eco-run's run settings, ECO_JIT_* change its objects or linking (master ruling M23;
@@ -1489,9 +1658,11 @@ def mem_avail_gib():
 
 
 class Run:
-    """One timed execution: wall to first output, wall to exit, peak RSS, rc, output."""
-    def __init__(self, first, wall, rss, rc, out, err):
+    """One timed execution: wall to first output, wall to exit, peak RSS, rc, output, and the
+    CLOCK_MONOTONIC nanoseconds just before the spawn (to place a unit log's times)."""
+    def __init__(self, first, wall, rss, rc, out, err, t0_ns=0):
         self.first, self.wall, self.rss, self.rc, self.out, self.err = first, wall, rss, rc, out, err
+        self.t0_ns = t0_ns
 
 
 def timed(cmd, cwd, env, raw, tag, expect=None, stream="out"):
@@ -1506,6 +1677,7 @@ def timed(cmd, cwd, env, raw, tag, expect=None, stream="out"):
     full = ["/usr/bin/time", "-f", "%M", "-o", rssf] + cmd
     out, err = bytearray(), bytearray()
     watch = out if stream == "out" else err
+    t0_ns = time.monotonic_ns()   # CLOCK_MONOTONIC on Linux, the unit log's clock
     t0 = time.perf_counter()
     p = subprocess.Popen(full, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1532,7 +1704,7 @@ def timed(cmd, cwd, env, raw, tag, expect=None, stream="out"):
         rss = int(open(rssf).read().strip().splitlines()[-1])
     except (OSError, ValueError, IndexError):
         rss = None
-    return Run(first, wall, rss, rc, bytes(out), bytes(err))
+    return Run(first, wall, rss, rc, bytes(out), bytes(err), t0_ns)
 
 
 def timed_reps(cmd, cwd, env_for, raw, tag, expect=None, stream="out", before=None):
@@ -1552,7 +1724,7 @@ def timed_reps(cmd, cwd, env_for, raw, tag, expect=None, stream="out", before=No
     mid = runs[k]
     firsts = [r.first for r in runs if r.first is not None]
     first = statistics.median(firsts) if len(firsts) == len(runs) else None
-    return Run(first, mid.wall, mid.rss, mid.rc, mid.out, mid.err), len(runs), k
+    return Run(first, mid.wall, mid.rss, mid.rc, mid.out, mid.err, mid.t0_ns), len(runs), k
 
 
 def report(stats_csv, engine=None):
@@ -1616,6 +1788,99 @@ def report(stats_csv, engine=None):
             problems.append("eager run reports lazy 1")
         elif cols["units_main"] != cols["plan_units"] or cols["units_exit"] != cols["plan_units"] or cols["pauses"]:
             problems.append("eager run did not lower every unit before main")
+        elif cols["speculate"] != 0:
+            problems.append("eager run reports speculation")
+    return cols, problems
+
+
+def unit_log(prefix, t0_ns, first_output_s=None, engine="ecoc-lazy"):
+    """The ecoc engines' columns, from the unit log ECO_RUN_UNIT_LOG=<prefix> (plan 08 Design 18,
+    with plan 15 Design 12's additions) instead of a lowering report. Reads <prefix>.functions.csv
+    (index,name,unit,ops), <prefix>.plan.csv (a `# ...` first line, then unit,ops,members,refs) and
+    <prefix>.events.csv (a `# ...` first line with epoch_monotonic_ns, mode, threads and from plan 15
+    speculate; then unit,trigger,requester_tid,request_s,start_s,lowered_s,published_s,released_s,
+    thread,object_bytes,cache and from 15 spec). code.csv and objects.csv are not read. As Design 18
+    allows, columns appended to a row, keys appended to a first line and unknown triggers are
+    ignored. Log times are seconds since the log's epoch; `t0_ns` is CLOCK_MONOTONIC just before the
+    spawn, so log time t is t + (epoch - t0_ns) / 1e9 seconds after the spawn, the harness's own
+    origin. A pause is a `call:` row, released_s - request_s. Returns (cols, problems)."""
+    def first_line_keys(line):
+        return dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
+
+    def table(path):
+        with open(path) as f:
+            head = first_line_keys(f.readline())
+            return head, list(csv.DictReader(f))
+    ev = prefix + ".events.csv"
+    if not os.path.exists(ev):
+        return {}, ["no-unit-log"]
+    head, rows = table(ev)
+    plan_head, plan = table(prefix + ".plan.csv") if os.path.exists(prefix + ".plan.csv") else ({}, [])
+    per_unit = {}   # unit -> [functions, ops]
+    if os.path.exists(prefix + ".functions.csv"):
+        for r in csv.DictReader(open(prefix + ".functions.csv")):
+            u = per_unit.setdefault(int(r["unit"]), [0, 0])
+            u[0] += 1
+            u[1] += int(r.get("ops") or 0)
+    off = (int(head.get("epoch_monotonic_ns", "0")) - t0_ns) / 1e9
+
+    def at(r, *cs):   # the first non-empty of the columns, as seconds after the spawn
+        for c in cs:
+            if r.get(c) not in (None, ""):
+                return float(r[c]) + off
+        return None
+    cols, problems = {}, []
+    main = [r for r in rows if r["trigger"] == "main"]
+    calls = [r for r in rows if r["trigger"].startswith("call:")]
+    up_front = {int(r["unit"]) for r in rows if r["trigger"] in ("start", "eager") and int(r["unit"]) >= 0}
+    demanded = {int(r["unit"]) for r in calls}
+    lowered = up_front | demanded
+    t_main = at(main[0], "released_s", "request_s") if main else None
+    if t_main is None:
+        problems.append("no main row")
+    pauses = [(at(r, "request_s"), at(r, "released_s")) for r in calls]
+    pauses = [(b, e) for b, e in pauses if b is not None and e is not None]
+    cols.update(to_main_s=t_main, lazy=1 if head.get("mode") == "lazy" else 0,
+                jit_threads=int(head["threads"]) if head.get("threads", "").isdigit() else None,
+                plan_units=int(plan_head.get("units", len(plan))),
+                plan_fns=int(plan_head.get("functions", sum(n for n, _ in per_unit.values()))),
+                plan_ops=sum(int(r.get("ops") or 0) for r in plan) or sum(o for _, o in per_unit.values()),
+                units_main=len(up_front), units_exit=len(lowered),
+                fns_main=sum(per_unit.get(u, (0, 0))[0] for u in up_front),
+                fns_exit=sum(per_unit.get(u, (0, 0))[0] for u in lowered),
+                ops_main=sum(per_unit.get(u, (0, 0))[1] for u in up_front),
+                ops_exit=sum(per_unit.get(u, (0, 0))[1] for u in lowered),
+                unit_cpu_s=sum(at(r, "published_s", "lowered_s") - at(r, "start_s") for r in rows
+                               if (r["trigger"] in ("start", "eager") or r["trigger"].startswith("call:"))
+                               and at(r, "start_s") is not None and at(r, "published_s", "lowered_s") is not None),
+                pauses=len(pauses), pause_s=sum(e - b for b, e in pauses),
+                pause_max_s=max((e - b for b, e in pauses), default=0.0), pause_hist=pause_hist(pauses),
+                pauses_main=sum(1 for b, _ in pauses if t_main is not None and b < t_main),
+                pause_main_s=sum(e - b for b, e in pauses if t_main is not None and b < t_main))
+    if cols["plan_fns"]:
+        cols["fns_share_exit"] = cols["fns_exit"] / cols["plan_fns"]
+    if cols["plan_ops"]:
+        cols["ops_share_exit"] = cols["ops_exit"] / cols["plan_ops"]
+    if first_output_s is not None:
+        pre = [(b, e) for b, e in pauses if e <= first_output_s]
+        cols.update(pauses_pre_output=len(pre), pause_pre_output_s=sum(e - b for b, e in pre))
+    # Plan 15: `spec` rows (a speculative job ended), `exit` rows (finishForExit waited), `spec` column.
+    spec = [r for r in rows if r["trigger"] == "spec" and r.get("spec") == "held"]   # jobs that produced a held unit
+    used = {int(r["unit"]) for r in calls if r.get("spec") in ("held", "joined")}
+    work = lambda r: at(r, "lowered_s") - at(r, "start_s")
+    cols.update(speculate=SPECULATE.get(head.get("speculate", "off"), 0), spec_units=len(spec),
+                spec_used=len(used), spec_unused=len(spec) - len(used),
+                spec_cpu_s=sum(work(r) for r in spec),
+                spec_unused_s=sum(work(r) for r in spec if int(r["unit"]) not in used),
+                exit_wait_s=max((at(r, "released_s") - at(r, "request_s") for r in rows if r["trigger"] == "exit"),
+                                default=0.0))
+    if engine == "ecoc-eager":
+        if cols["lazy"] != 0:
+            problems.append("eager run reports lazy")
+        elif calls:
+            problems.append("eager run lowered after main")
+        elif cols["speculate"] != 0:
+            problems.append("eager run reports speculation")
     return cols, problems
 
 
@@ -1738,7 +2003,7 @@ def select_probes(spec, programs):
 
 def parse_args(argv):
     opt = {"force": False, "programs": None, "probes": "short", "modes": "dev,optimized", "engines": None,
-           "fe": None, "eco-run": os.environ.get("ECO_RUN") or None, "eco-run-flags": "",
+           "fe": None, "eco-run": os.environ.get("ECO_RUN") or None, "eco-run-flags": "", "unit-max-ops": "",
            "compiler-ecoc": False, "pause-timeline": False, "keep": False, "hist": HIST_DEFAULT}
     label, args = None, list(argv)
     while args:
@@ -1797,6 +2062,10 @@ def main():
     for m in modes:
         if m not in ("dev", "optimized"):
             die(f"unknown mode {m}")
+    if opt["unit-max-ops"] and not opt["unit-max-ops"].isdigit():
+        die(f"--unit-max-ops needs a number, not {opt['unit-max-ops']}")
+    # ecoc -jit-arg (the guest's argv) exists from sub-plan 08 on; llvm::cl lists it in --help.
+    ecoc_jit = b"jit-arg" in subprocess.run([ECOC, "--help"], capture_output=True).stdout
     for e in engines:
         if e not in ENGINES:
             die(f"unknown engine {e}")
@@ -1804,6 +2073,8 @@ def main():
             die(f"engine {e} needs {ECO_NATIVE}")
         if e in ("eco-run", "eco-run-eager") and not (eco_run and os.access(eco_run, os.X_OK)):
             die(f"engine {e}: no eco-run at {eco_run or ECO_RUN_DEFAULT}; pass --eco-run PATH or set ECO_RUN")
+        if e in ECOC_ENGINES and not ecoc_jit:
+            die(f"engine {e} needs ecoc -jit-arg (sub-plan 08): {ECOC} --help does not list it")
         if e == "aot-profile" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
             die("engine aot-profile needs passwordless sudo for perf")
     leak = [k for k in os.environ if LEAK.match(k)]
@@ -1837,7 +2108,7 @@ def main():
     # Warm the page cache: each large binary is exec'd once, untimed, so no row pays its page-in.
     for e, b in (("aot", BACKEND), ("aot-serial", BACKEND), ("aot-profile", BACKEND), ("ecoc-jit", ECOC),
                  ("eco-run", eco_run), ("eco-run-eager", eco_run), ("eco-make", ECO_NATIVE),
-                 ("eco-run-cli", ECO_NATIVE)):
+                 ("eco-run-cli", ECO_NATIVE), ("ecoc-lazy", ECOC), ("ecoc-eager", ECOC)):
         if e in engines and b:
             subprocess.run([b, "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1943,8 +2214,10 @@ def main():
                     return "ok" if os.path.exists(check) else "no-output-file"
                 return "ok" if p.expect in (run.out if p.stream == "out" else run.err) else "unexpected-output"
 
-            def run_probes(engine, exe_argv, extra_cols, env_for=plain, stats_for=None):
-                """Runs every probe of this program that `engine` runs; one row each."""
+            def run_probes(engine, exe_argv, extra_cols, env_for=plain, read=None, argf=lambda a: a):
+                """Runs every probe of this program that `engine` runs; one row each. With `read`,
+                env_for(tag) gives run i's environment and read(tag, i, run) the engine's columns and
+                contract problems from the median run i; argf spells each probe argument."""
                 for pkey in mine:
                     p = PROBES[pkey]
                     if p.cls not in ENGINE_CLASSES[engine]:
@@ -1954,17 +2227,22 @@ def main():
                         continue
                     tag = f"{key}.{pkey[1]}.{engine}"
                     args, cwd, before, check = prepared(pkey, tag)
-                    cmd = exe_argv + args
+                    cmd = exe_argv + [argf(a) for a in args]
                     if engine in ("eco-run", "eco-run-eager") and "--cache-dir=" in opt["eco-run-flags"]:
                         before()   # a warm-start row (sub-plan 11): one untimed run fills the cache first
                         timed(cmd, cwd, os.environ.copy(), raw, tag + ".fill", p.expect, p.stream)
-                    r, n, k = timed_reps(cmd, cwd, env_for(tag) if stats_for else env_for, raw, tag,
+                    r, n, k = timed_reps(cmd, cwd, env_for(tag) if read else env_for, raw, tag,
                                          p.expect, p.stream, before)
-                    cols, problems = report(stats_for(tag, k), engine) if stats_for else ({}, [])
+                    cols, problems = read(tag, k, r) if read else ({}, [])
                     status = probe_status(pkey, r, check)
+                    # The output digest: stdout, and the file the probe must create (SP-1 (a) compares it).
+                    h = hashlib.sha256(r.out)
+                    if check and os.path.exists(check):
+                        h.update(open(check, "rb").read())
+                    cols["out_sha256"] = h.hexdigest()[:16]
                     if status == "ok" and problems:
                         status = "phase-contract:" + "|".join(problems)
-                    if status == "ok" and engine == "eco-run" and cols.get("lazy") == 0:
+                    if status == "ok" and engine in ("eco-run", "ecoc-lazy") and cols.get("lazy") == 0:
                         status = "lazy-off"
                     if opt["pause-timeline"] and engine in ("eco-run", "eco-run-eager"):
                         pauses, npre, spre = pause_timeline(r.err, r.first)
@@ -2073,12 +2351,34 @@ def main():
                             e = dict(os.environ, ECO_LOWERING_STATS_CSV=stats(t, i))
                             if opt["pause-timeline"]:
                                 e["ECO_LOWERING_TIMELINE"] = "1"
+                            if opt["unit-max-ops"]:
+                                e["ECO_JIT_UNIT_MAX_OPS"] = opt["unit-max-ops"]
                             return e
                         return f
                     argv = [eco_run, "--report-lowering"] + eco_run_flags(mode, devflags) \
                         + opt["eco-run-flags"].split() + (["--eager"] if engine == "eco-run-eager" else []) \
                         + [mlir, "--"]
-                    run_probes(engine, argv, {}, env_for, stats)
+                    run_probes(engine, argv, {}, env_for, lambda t, i, r, e=engine: report(stats(t, i), e))
+                elif engine in ECOC_ENGINES:
+                    # Plan 08 Design 16: ecoc -emit=jit runs the lazy engine with ECO_RUNNER_FLAGS;
+                    # -jit-arg gives the guest its argv. The level is given explicitly (-opt agrees).
+                    log = lambda t, i: os.path.join(raw, f"{t}.{i}")
+                    level = eco_run_flags(mode, devflags)
+                    if not any(f.startswith("-O") for f in level):
+                        level = level + ["-O2"]
+                    runner = level + [f for f in opt["eco-run-flags"].split() if RUNNER_FLAG.fullmatch(f)] \
+                        + (["--eager"] if engine == "ecoc-eager" else [])
+                    def env_for(t):
+                        def f(i):
+                            e = dict(os.environ, ECO_RUNNER_FLAGS=" ".join(runner), ECO_RUN_UNIT_LOG=log(t, i))
+                            if opt["unit-max-ops"]:
+                                e["ECO_JIT_UNIT_MAX_OPS"] = opt["unit-max-ops"]
+                            return e
+                        return f
+                    argv = [ECOC, mlir, "-emit=jit"] + (["-opt"] if mode == "optimized" else [])
+                    run_probes(engine, argv, {}, env_for,
+                               lambda t, i, r, e=engine: unit_log(log(t, i), r.t0_ns, r.first, e),
+                               lambda a: "-jit-arg=" + a)
                 elif engine == "eco-run-cli":
                     if prog == "compiler":
                         continue
@@ -2116,6 +2416,7 @@ def main():
             "binaries": " ".join(f"{n}:{sha16(p)}" for n, p in present),
             "binary_bytes": " ".join(f"{n}:{os.path.getsize(p)}" for n, p in present),
             "dev_native_flags": " ".join(devflags), "fe_tool": fe_tool, "eco_run_flags": opt["eco-run-flags"],
+            "unit_max_ops": opt["unit-max-ops"],
             "programs": " ".join(programs), "probes": " ".join("/".join(k) for k in probes),
             "modes": " ".join(modes), "engines": " ".join(engines),
             "pause_timeline": 1 if opt["pause-timeline"] else 0,
@@ -2445,10 +2746,22 @@ if has eco-run-dev-O0 && has eco-run-dev-O2; then cmp eco-run-dev-O0 eco-run-dev
       `ok` on one side only.
   compare.py rules [--startup <id>] [--startup-o2 <id>] [--peak <id>] [--peak-tls <id>]
                    [--peak-dev <id>] [--selfbuild-base <id>] [--selfbuild-tls <id>]
+                   [--lazy-engine E] [--eager-engine E]
+                   [--sp-off <id>] [--sp-plan <id>] [--sp-refs <id>] [--sp-threads <id>,<id>,..]
       Evaluates the decision rules of plans/eco-run-jit-01-baselines.md ("Decision rules") on the
-      sessions given. Each rule prints its numbers and one verdict: GO / NO-GO, PASS / FAIL, or
-      "not evaluated" when an input it needs is missing (a session, a row, a value). A missing input
-      never decides a rule. Options take `--name value` or `--name=value`.
+      sessions given. Each rule prints its numbers and one verdict: GO / NO-GO, PASS / FAIL, a
+      choice (SP-1, SP-2), or "not evaluated" when an input it needs is missing (a session, a row, a
+      value). A missing input never decides a rule. Options take `--name value` or `--name=value`.
+      --lazy-engine/--eager-engine (default eco-run, eco-run-eager) choose the pair LZ-S and LZ-L
+      read (ecoc-lazy, ecoc-eager: sub-plan 08's measurement). --sp-*: sub-plan 15's rules SP-1 to
+      SP-4 (15 Design 11) for any program in the sessions, from start-up sessions run with
+      --eco-run-flags=--speculate=<p> (--sp-refs only while 15's refs exists; for SP-2 with
+      --jit-threads=<T> and the default policy) through the --lazy-engine/--eager-engine pair;
+      SP-4 is "not evaluated" until sub-plan 15 step 8 fills it.
+  compare.py pauses <run-id>
+      The lazy pause profile of every work probe's eco-run, ecoc-lazy row of a start-up session
+      (count, total, before main, longest, buckets, before the first output): information, no
+      verdict; reads a --pause-timeline session too.
   compare.py predict --startup <id> [--threads <n>]
       What the AOT rows of a session predict for the lazy engine on its work probes (D-8): not a
       rule, no verdict. Needs aot and aot-profile rows of the same work probe and mode (and uses
@@ -2468,13 +2781,24 @@ MACHINE = os.environ.get("ECO_BENCH_MACHINE") or open(os.path.join(HIST, "machin
 SELFBUILD_BASE = os.path.join(HIST, "..", "bench-history", "selfbuild", MACHINE, "selfbuild.csv")
 SELFBUILD_TLS = os.path.join(HIST, "tls-selfbuild", MACHINE, "selfbuild.csv")
 SELFBUILD_ASSERTIONS = os.path.join(HIST, "tls-selfbuild", MACHINE, "assertions.csv")   # D-9, both arms
-RULE_OPTS = ("startup", "startup-o2", "peak", "peak-tls", "peak-dev", "selfbuild-base", "selfbuild-tls")
+RULE_OPTS = ("startup", "startup-o2", "peak", "peak-tls", "peak-dev", "selfbuild-base", "selfbuild-tls",
+             "lazy-engine", "eager-engine", "sp-off", "sp-plan", "sp-refs", "sp-threads")
 # LZ-S bars: lazy exit / eager exit on the short probes, by program and mode (D-7).
 LZS_BARS = {("compiler", "dev"): 0.60, ("compiler", "optimized"): 0.40,
             ("bench", "dev"): 0.80, ("bench", "optimized"): 0.80,
             ("hello", "dev"): 1.10, ("hello", "optimized"): 1.10}
 LZL_RATIO, LZL_SLACK_S = 1.10, 0.25   # LZ-L: lazy exit <= 1.10 x eager exit + 0.25 s on every work probe
 WORK = ("work-small", "work-large")
+# Sub-plan 15's rules SP-1 to SP-4 (15 Design 11), for any program in the sessions (M35r; 03 applies
+# them to the compiler, 15 step 9 to Bench and Hello through ecoc-lazy/ecoc-eager):
+SP_SHORT = (("hello", "run"), ("bench", "list"), ("compiler", "version"), ("compiler", "help"))   # SP-1 (c)
+SP_WORK = (("bench", "ep1"), ("bench", "bt"), ("bench", "ep"), ("compiler", "self"))   # SP-1 (b), SP-2's E(T)
+SP_REPORTED = (("compiler", "make-hello"),)   # LZ-L printed, not used (M35r)
+SP_Q = (("hello", "run"), ("bench", "list"), ("bench", "ep1"), ("compiler", "version"), ("compiler", "help"))
+SP_EXIT, SP_EXIT_SLACK_S, SP_REFS_GAIN = 1.05, 0.05, 0.97
+SP2_EXIT, SP2_RSS = 1.05, 1.5
+SP3_WAIT_S = 0.5
+SP_DEFAULT = "plan"   # 15's provisional kDefaultSpeculatePolicy (M35s), used by SP-3 until SP-1 decides
 
 FAILED = []   # rules or comparisons that printed FAIL; the exit status is 1 when any did
 
@@ -2679,9 +3003,17 @@ def rule(title, fn, o):
         print(f"  => not evaluated ({e})")
 
 
-def session(o, k, timeline_ok=False):
-    """A start-up session given as --<k>, checked: cache off (no --cache-dir in eco_run_flags), and
-    without the pause timeline unless `timeline_ok`. Returns (rows, index row)."""
+def speculate_flag(ix):
+    """The policy a session's --eco-run-flags chose with --speculate=<p> (the last wins), or None."""
+    ps = [f.split("=", 1)[1] for f in ix.get("eco_run_flags", "").split() if f.startswith("--speculate=")]
+    return ps[-1] if ps else None
+
+
+def session(o, k, policy=None):
+    """A start-up session given as --<k>, checked: cache off (no --cache-dir in eco_run_flags), no
+    pause timeline, the default unit cap (no --unit-max-ops), and the speculation policy: the
+    default (no --speculate=) unless `policy` names the one the session must have chosen ("*": any,
+    for SP-2, whose sessions may name the default policy explicitly). Returns (rows, index row)."""
     if not o.get(k):
         raise NotEvaluated(f"needs --{k}")
     ix = index_row("startup", o[k])
@@ -2689,8 +3021,13 @@ def session(o, k, timeline_ok=False):
         raise NotEvaluated(f"{o[k]} not in startup runs.csv")
     if "--cache-dir" in ix.get("eco_run_flags", ""):
         raise NotEvaluated(f"{o[k]} ran eco-run with a cache directory ({ix['eco_run_flags']})")
-    if ix.get("pause_timeline") == "1" and not timeline_ok:
+    if ix.get("pause_timeline") == "1":
         raise NotEvaluated(f"{o[k]} ran with the pause timeline (timings perturbed)")
+    if ix.get("unit_max_ops"):
+        raise NotEvaluated(f"{o[k]} ran with ECO_JIT_UNIT_MAX_OPS={ix['unit_max_ops']}, not the default unit cap")
+    if policy != "*" and speculate_flag(ix) != policy:
+        raise NotEvaluated(f"{o[k]} ran with --speculate={speculate_flag(ix) or '<default>'}"
+                           f", this rule needs {'--speculate=' + policy if policy else 'the default policy'}")
     return startup_rows(o[k]), ix
 
 
@@ -2817,10 +3154,15 @@ def t08(o):
         print("  => PASS")
 
 
+def lz_engines(o):
+    return o.get("lazy-engine") or "eco-run", o.get("eager-engine") or "eco-run-eager"
+
+
 def lzs(o):
     rows, _ = session(o, "startup")
     results, compiler = [], False
-    for (p, q, m), lazy, eager in pairs(rows, "eco-run", "eco-run-eager", ("short",)):
+    le, ee = lz_engines(o)
+    for (p, q, m), lazy, eager in pairs(rows, le, ee, ("short",)):
         try:
             (tl,) = need(lazy, "exit_s")
             (te,) = need(eager, "exit_s")
@@ -2839,7 +3181,7 @@ def lzs(o):
               f" {f3(fnum(lazy.get('ops_share_exit')))}; pauses {lazy.get('pauses')} ({f3(fnum(lazy.get('pause_s')))} s)"
               f" => {'PASS' if ok else 'FAIL'}")
     if not results:
-        raise NotEvaluated("no short probe with ok eco-run and eco-run-eager rows")
+        raise NotEvaluated(f"no short probe with ok {le} and {ee} rows")
     if not all(results):
         print("  => FAIL")
         FAILED.append("LZ-S")
@@ -2852,7 +3194,8 @@ def lzs(o):
 def lzl(o):
     rows, _ = session(o, "startup")
     results, self_seen = [], False
-    for (p, q, m), lazy, eager in pairs(rows, "eco-run", "eco-run-eager", WORK):
+    le, ee = lz_engines(o)
+    for (p, q, m), lazy, eager in pairs(rows, le, ee, WORK):
         try:
             (tl,) = need(lazy, "exit_s")
             (te,) = need(eager, "exit_s")
@@ -2877,7 +3220,7 @@ def lzl(o):
               f" {f3(fnum(lazy.get('pause_max_s')))} s), lowered ops {f3(f)}; serial model of the pauses: "
               + ("; ".join(pred) or "no aot rows"))
     if not results:
-        raise NotEvaluated("no work probe with ok eco-run and eco-run-eager rows")
+        raise NotEvaluated(f"no work probe with ok {le} and {ee} rows")
     if not all(results):
         print("  => FAIL")
         FAILED.append("LZ-L")
@@ -2887,37 +3230,31 @@ def lzl(o):
         print("  => PASS")
 
 
-def r12a_verdict(o, say=lambda line: None):
-    """R-12a's verdict, "GO" or "NO-GO"; raises NotEvaluated. `say` receives the lines that show the
-    numbers (r12a passes print; a later rule that only needs the verdict passes nothing)."""
-    rows, _ = session(o, "startup", timeline_ok=True)
-    go, seen = False, 0
+def cmd_pauses(run_id):
+    """The lazy pause profile of a start-up session's work probes (information; formerly printed by
+    rule R-12a, which master ruling M35l replaced by sub-plan 15's SP rules). Reads any session, a
+    --pause-timeline one included (its pause_hist and before-first-output columns)."""
+    rows = startup_rows(run_id)
+    seen = 0
     for (p, q, m, e), r in sorted(rows.items()):
-        if e != "eco-run" or r["class"] not in WORK:
+        if e not in ("eco-run", "ecoc-lazy") or r["class"] not in WORK:
             continue
-        try:
-            t, ps = need(r, "exit_s", "pause_s")
-        except NotEvaluated as x:
-            say(f"  {p}/{q}/{m}: {x}")
+        t, ps = fnum(r.get("exit_s")), fnum(r.get("pause_s"))
+        if r["status"] != "ok" or t is None or ps is None:
+            print(f"{p}/{q}/{m}/{e}: status {r['status']}, no pause data")
             continue
         seen += 1
-        hit = ps >= 1.0 and ps >= 0.10 * t
-        go |= hit
-        g = rows.get((p, q, m, "eco-run-eager"))
+        g = rows.get((p, q, m, "eco-run-eager" if e == "eco-run" else "ecoc-eager"))
         pre = r.get("pauses_pre_output")
-        say(f"  {p}/{q}/{m}: exit {t:.2f} s, pauses {r.get('pauses')} ({ps:.2f} s = {100 * ps / t:.1f} %; before main"
-            f" {r.get('pauses_main')}; max {f3(fnum(r.get('pause_max_s')))} s; buckets <1ms/1-10/10-100/0.1-1s/>=1s"
-            f" {r.get('pause_hist')}" + (f"; before first output {pre} ({f3(fnum(r.get('pause_pre_output_s')))} s)"
-                                          if pre else "")
-            + f"); exit without pauses {t - ps:.2f} s; --eager {f3(fnum(g.get('exit_s')) if g else None)} s"
-            + (" <= qualifies" if hit else ""))
+        print(f"{p}/{q}/{m}/{e}: exit {t:.2f} s, pauses {r.get('pauses')} ({ps:.2f} s = {100 * ps / t:.1f} %; before"
+              f" main {r.get('pauses_main')}; max {f3(fnum(r.get('pause_max_s')))} s; buckets <1ms/1-10/10-100/"
+              f"0.1-1s/>=1s {r.get('pause_hist') or 'n/a'}"
+              + (f"; before first output {pre} ({f3(fnum(r.get('pause_pre_output_s')))} s)" if pre else "")
+              + f"); exit without pauses {t - ps:.2f} s; eager {f3(fnum(g.get('exit_s')) if g else None)} s;"
+              f" speculation {r.get('speculate') or 'n/a'}, units {r.get('spec_units') or 0} lowered ahead,"
+              f" {r.get('spec_used') or 0} used")
     if not seen:
-        raise NotEvaluated("no ok eco-run row of a work probe")
-    return "GO" if go else "NO-GO"
-
-
-def r12a(o):
-    print(f"  => {r12a_verdict(o, print)}")
+        die(f"pauses: {run_id} has no ok eco-run or ecoc-lazy row of a work probe")
 
 
 def r12b_verdict(o, say=lambda line: None):
@@ -2973,18 +3310,157 @@ def r12b(o):
     print(f"  => {r12b_verdict(o, print)}")
 
 
+def sp_rows(o, policy):
+    rows, _ = session(o, f"sp-{policy}", policy)
+    return rows
+
+
+def sp1_verdict(o, say=lambda line: None):
+    """SP-1 (sub-plan 15 Design 11): the default speculation policy, from sessions run with
+    --speculate=off, plan and (only while 15's `refs` exists) refs, through the engine pair LZ-L
+    reads (--lazy-engine/--eager-engine). Returns "plan" or "refs"; "plan (stop rule)" when no policy
+    passes (b) but plan passes (a) and (c); "bug: <p> output differs from off's" when (a) fails;
+    "none" otherwise."""
+    le, ee = lz_engines(o)
+    pols = ["plan"] + (["refs"] if o.get("sp-refs") else [])
+    s = {p: sp_rows(o, p) for p in ["off"] + pols}
+    res, q = {}, {}
+    for p in pols:
+        ok = {"a": True, "b": True, "c": True}
+        seen_b = seen_c = False
+        q[p] = 0.0
+        for (prog, probe, m, e), off in sorted(s["off"].items()):
+            if e not in (le, ee) or (prog, probe) not in SP_SHORT + SP_WORK + SP_REPORTED:
+                continue
+            what = f"{prog}/{probe}/{m}" + ("" if e == le else f" ({e})")
+            r = s[p].get((prog, probe, m, e))
+            if r is None:
+                raise NotEvaluated(f"no {e} row {what} in --sp-{p}")
+            if off["status"] != "ok" or not off.get("out_sha256"):
+                raise NotEvaluated(f"--sp-off {what} has status {off['status']}")
+            if r["status"] != off["status"] or r.get("out_sha256") != off["out_sha256"]:
+                ok["a"] = False
+                say(f"  {p} {what}: (a) FAIL: status {r['status']}, output {r.get('out_sha256')} against off's"
+                    f" {off['out_sha256']}")
+                continue
+            if e != le:   # (b) and (c) read the lazy rows; the eager rows only (a)
+                continue
+            (t,) = need(r, "exit_s")
+            if (prog, probe) in SP_Q:
+                q[p] += t
+            if (prog, probe) in SP_SHORT:
+                (t0,) = need(off, "exit_s")
+                hold = t <= SP_EXIT * t0 + SP_EXIT_SLACK_S
+                seen_c, ok["c"] = True, ok["c"] and hold
+                say(f"  {p} {what}: (c) exit {t:.3f} s against off's {t0:.3f} s (bar {SP_EXIT} x off +"
+                    f" {SP_EXIT_SLACK_S} s) {'holds' if hold else 'FAILS'}")
+            else:
+                (te,) = need(s[p].get((prog, probe, m, ee)), "exit_s")
+                hold = t <= LZL_RATIO * te + LZL_SLACK_S
+                used = (prog, probe) in SP_WORK
+                if used:
+                    seen_b, ok["b"] = True, ok["b"] and hold
+                say(f"  {p} {what}: (b) LZ-L lazy {t:.2f} s against eager {te:.2f} s (bar {LZL_RATIO} x eager +"
+                    f" {LZL_SLACK_S} s) {'holds' if hold else 'FAILS'}{'' if used else ' (reported, not used)'}")
+        if not seen_b or not seen_c:
+            raise NotEvaluated(f"--sp-{p}: needs a work probe with {le} and {ee} rows and a short probe"
+                               f" (sets of 15 Design 11)")
+        res[p] = ok
+        say(f"  {p}: (a) {'holds' if ok['a'] else 'FAILS'}, (b) {'holds' if ok['b'] else 'FAILS'},"
+            f" (c) {'holds' if ok['c'] else 'FAILS'}; Q = {q[p]:.3f} s")
+    bad = [p for p in pols if not res[p]["a"]]
+    if bad:
+        FAILED.append("SP-1")
+        return f"bug: {', '.join(bad)} output differs from off's (stop and report)"
+    passing = [p for p in pols if all(res[p].values())]
+    if len(passing) == 1:
+        return passing[0]
+    if len(passing) == 2:
+        say(f"  Q(refs) {q['refs']:.3f} s against {SP_REFS_GAIN} x Q(plan) = {SP_REFS_GAIN * q['plan']:.3f} s")
+        return "refs" if q["refs"] <= SP_REFS_GAIN * q["plan"] else "plan"
+    if not any(res[p]["b"] for p in pols) and res["plan"]["c"]:
+        FAILED.append("SP-1")
+        return "plan (stop rule: no policy passes LZ-L)"
+    FAILED.append("SP-1")
+    return "none (report to the master)"
+
+
+def sp1(o):
+    print(f"  => default: {sp1_verdict(o, print)}")
+
+
+def sp2(o):
+    """SP-2 (sub-plan 15): the compile-thread cap, from the optimized work probes (SP_WORK) of sessions
+    run with --jit-threads=<T> and the default policy (absent, or named with --speculate=<default>)."""
+    if not o.get("sp-threads"):
+        raise NotEvaluated("needs --sp-threads <id>,<id>,.. (sessions with --eco-run-flags=--jit-threads=<T>)")
+    le, _ = lz_engines(o)
+    got, probes = {}, None
+    for run in o["sp-threads"].split(","):
+        rows, ix = session({"x": run}, "x", "*")
+        ts = [f.split("=", 1)[1] for f in ix.get("eco_run_flags", "").split() if f.startswith("--jit-threads=")]
+        if not ts or not ts[-1].isdigit():
+            raise NotEvaluated(f"{run} did not pass --jit-threads=<T>")
+        here = sorted(k for k in SP_WORK if (k[0], k[1], "optimized", le) in rows)
+        if not here or (probes is not None and here != probes):
+            raise NotEvaluated(f"{run}: needs the same optimized work probes with {le} rows in every session")
+        probes = here
+        vals = [need(rows[(p, q, "optimized", le)], "exit_s", "run_rss_kb") for p, q in here]
+        t, rss = sum(v[0] for v in vals), max(v[1] for v in vals)
+        got[int(ts[-1])] = (t, rss)
+        print(f"  T = {ts[-1]}: E = {t:.2f} s over {', '.join(p + '/' + q for p, q in here)}, peak RSS"
+              f" {rss / (1 << 20):.2f} GiB ({run}, policy {speculate_flag(ix) or 'default'})")
+    if 8 not in got:
+        raise NotEvaluated("needs a session with --jit-threads=8 (the RSS reference)")
+    best = min(t for t, _ in got.values())
+    cap = min(T for T, (t, rss) in got.items() if t <= SP2_EXIT * best and rss <= SP2_RSS * got[8][1])
+    print(f"  best E {best:.2f} s; the smallest T within {SP2_EXIT} x of it and {SP2_RSS} x T = 8's peak RSS")
+    print(f"  => cap: {cap}")
+
+
+def sp3(o):
+    """SP-3 (sub-plan 15): the longest exit wait over the rows of the chosen default policy (SP-1's
+    verdict when it names one, else 15's provisional default) is at most 0.5 s."""
+    try:
+        v = sp1_verdict(o)
+    except NotEvaluated:
+        v = SP_DEFAULT
+    policy = v if v in ("plan", "refs") else SP_DEFAULT
+    rows, _ = session(o, f"sp-{policy}", policy)
+    le, _ = lz_engines(o)
+    waits = [(fnum(r.get("exit_wait_s")), f"{p}/{q}/{m}") for (p, q, m, e), r in sorted(rows.items())
+             if e == le and r["status"] == "ok" and (fnum(r.get("speculate")) or 0) > 0
+             and fnum(r.get("exit_wait_s")) is not None]
+    if not waits:
+        raise NotEvaluated(f"--sp-{policy} has no ok {le} rows that speculated")
+    w, where = max(waits)
+    ok = w <= SP3_WAIT_S
+    print(f"  policy {policy}: longest exit wait {w:.3f} s at {where}, over {len(waits)} rows (bar {SP3_WAIT_S} s)")
+    print("  => " + ("PASS" if ok else "FAIL"))
+    if not ok:
+        FAILED.append("SP-3")
+
+
+def sp4(o):
+    """SP-4 (sub-plan 15): the demand thread's slowdown, from the unit logs' `spec` column; sub-plan 15
+    step 8 adds it (the unit log has no `spec` column before 15)."""
+    raise NotEvaluated("needs the unit logs' spec column (sub-plan 15 step 8 adds SP-4)")
+
+
 def session_modes(o):
     """(what, mode) for every start-up and peak session given to `rules` whose mode can be read; a
     session that cannot be read is left to the rule that needs it (`not evaluated`)."""
     out = []
-    for k in ("startup", "startup-o2", "peak", "peak-tls", "peak-dev"):
-        if o.get(k):
-            try:
-                rows = (startup_rows(o[k]).values() if k.startswith("startup")
-                        else [r for e in peak_rows(o[k]).values() for r in e.values()])
-                out.append((f"--{k} {o[k]}", assertion_mode(rows, o[k])))
-            except NotEvaluated:
-                pass
+    given = [(k, o[k]) for k in ("startup", "startup-o2", "peak", "peak-tls", "peak-dev", "sp-off", "sp-plan",
+                                 "sp-refs") if o.get(k)]
+    given += [("sp-threads", run) for run in (o.get("sp-threads") or "").split(",") if run]
+    for k, run in given:
+        try:
+            rows = ([r for e in peak_rows(run).values() for r in e.values()] if k.startswith("peak")
+                    else startup_rows(run).values())
+            out.append((f"--{k} {run}", assertion_mode(rows, run)))
+        except NotEvaluated:
+            pass
     return out
 
 
@@ -2999,10 +3475,16 @@ def cmd_rules(o):
     rule("LZ-S lazy wins short runs: lazy exit <= bar x eager exit (compiler 0.60 dev / 0.40 optimized,"
          " bench 0.80, hello 1.10)", lzs, o)
     rule("LZ-L lazy loses little on work: lazy exit <= 1.10 x eager exit + 0.25 s, every work probe", lzl, o)
-    rule("R-12a speculative lowering (sub-plan 12): GO if some work probe's lazy pauses are >= 1.0 s and"
-         " >= 10 % of its exit", r12a, o)
-    rule("R-12b re-lowering hot code (sub-plan 12): GO if -O2 code saves >= 1.0 s and >= 10 % of a long dev"
-         " run's -O0 exit, unless dev at -O2 is no worse (<= 1.05) on every dev probe", r12b, o)
+    rule("R-12b re-lowering hot code (information for sub-plan 12, whose R-12A rules decide): GO if -O2 code"
+         " saves >= 1.0 s and >= 10 % of a long dev run's -O0 exit, unless dev at -O2 is no worse (<= 1.05) on"
+         " every dev probe", r12b, o)
+    rule("SP-1 speculation policy (sub-plan 15): a policy passes if (a) outputs equal off's, (b) LZ-L holds on the"
+         " work probes and (c) short exits <= 1.05 x off + 0.05 s, at -O0 and -O2; refs only if Q(refs) <= 0.97 x"
+         " Q(plan)", sp1, o)
+    rule("SP-2 compile-thread cap (sub-plan 15, work probes, optimized): the smallest T with E(T) <= 1.05 x the"
+         " best and peak RSS <= 1.5 x T = 8's", sp2, o)
+    rule("SP-3 exit wait (sub-plan 15): the longest exit wait of the chosen default policy <= 0.5 s", sp3, o)
+    rule("SP-4 demand slowdown (sub-plan 15): mu(default) <= 1.25 x mu(off) from the unit logs", sp4, o)
 
 
 def cmd_predict(o):
@@ -3050,6 +3532,8 @@ def main():
             elif len(a) != 4:
                 die(__doc__)
             cmd_peak(a[1], a[2], a[3], base_run)
+        elif a[0] == "pauses" and len(a) == 2:
+            cmd_pauses(a[1])
         elif a[0] in ("rules", "predict"):
             o, rest = {}, a[1:]
             allowed = RULE_OPTS if a[0] == "rules" else ("startup", "threads")
@@ -3201,6 +3685,12 @@ phase,eco-run: lazy pauses before main,0.01,2
 phase,eco-run: longest lazy pause,0.09,1
 phase,eco-run: compile threads,0,8
 phase,eco-run: lazy,0,1
+phase,eco-run: speculation,0,1
+phase,eco-run: speculative units lowered,0.7,12
+phase,eco-run: speculative units used,0,9
+phase,eco-run: speculative units unused,0.2,3
+phase,eco-run: speculation exit wait,0.04,1
+phase,  JIT link (RuntimeDyld),0.25,41
 phase,  some engine detail,9,9
 pass,foo,1,1
 """
@@ -3212,7 +3702,8 @@ want = {"parse_s": 0.72, "mlir_pipeline_s": 2.52, "plan_s": 0.05, "llvm_backend_
         "plan_ops": 1000000, "units_main": 10, "fns_main": 30, "ops_main": 20000, "units_exit": 40,
         "fns_exit": 200, "ops_exit": 100000, "fns_share_exit": 0.01, "ops_share_exit": 0.1, "unit_cpu_s": 2.0,
         "pauses": 30, "pause_s": 0.5, "pauses_main": 2, "pause_main_s": 0.01, "pause_max_s": 0.09,
-        "jit_threads": 8, "lazy": 1}
+        "jit_threads": 8, "lazy": 1, "speculate": 1, "spec_units": 12, "spec_cpu_s": 0.7, "spec_used": 9,
+        "spec_unused": 3, "spec_unused_s": 0.2, "exit_wait_s": 0.04}
 check("lazy report columns", all(abs(cols.get(k, -1) - v) < 1e-9 for k, v in want.items()))
 bad = write("bad.csv", "\n".join(l for l in LAZY.splitlines() if "ops lowered after" not in l)
             .replace("eco-run: units,0", "eco-run: unitz,0") + "\n")
@@ -3227,6 +3718,9 @@ eager = write("eager.csv", LAZY.replace("eco-run: lazy,0,1", "eco-run: lazy,0,0"
               .replace("units lowered before main,0.4,10", "units lowered before main,2.0,8000")
               .replace("units lowered after main,1.6,30", "units lowered after main,0,0")
               .replace("eco-run: lazy pauses,0.5,30", "eco-run: lazy pauses,0,0"))
+check("eager run reporting speculation flagged",
+      S.report(eager, "eco-run-eager")[1] == ["eager run reports speculation"])
+eager = write("eager.csv", open(eager).read().replace("eco-run: speculation,0,1", "eco-run: speculation,0,0"))
 check("a correct eager report passes", S.report(eager, "eco-run-eager")[1] == [])
 AOT = """section,name,seconds,calls
 phase,MLIR parse + verify,0.72,1
@@ -3248,6 +3742,32 @@ err = (b"[timeline] 4.300 7 +lazy pause\n[timeline] 4.310 7 -lazy pause\nguest t
        b"[timeline] 5.000 7 +lazy pause\n[timeline] 5.500 7 -lazy pause\n")
 pauses, npre, spre = S.pause_timeline(err, 4.5)
 check("pause timeline", pauses == [(4.3, 4.31), (5.0, 5.5)] and npre == 1 and abs(spre - 0.01) < 1e-9)
+# The unit log of the ecoc engines (plan 08 Design 18 with plan 15's spec/exit rows and spec column).
+write("u.functions.csv", "index,name,unit,ops\n0,eco_main,0,10\n1,f,0,5\n2,g,1,20\n3,h,2,40\n")
+write("u.plan.csv", "# eco-run unit plan v1 plan_hash=abc units=3 functions=4 max_ops=4096\n"
+      "unit,ops,members,refs\n0,15,0 1,1\n1,20,2,\n2,40,3,\n")
+write("u.events.csv", "# eco-run unit events v1 epoch_monotonic_ns=1000000000 level=2 mode=lazy threads=8"
+      " plan_hash=abc speculate=plan spec_threads=7\n"
+      "unit,trigger,requester_tid,request_s,start_s,lowered_s,published_s,released_s,thread,object_bytes,cache,spec\n"
+      "0,start,,0.100000,0.100000,0.150000,0.160000,,0,1000,none,none\n"
+      "-1,main,77,0.200000,,,,0.200000,,,,none\n"
+      "1,call:2,77,0.300000,0.300000,0.340000,0.350000,0.350000,1,2000,none,none\n"
+      "2,spec,,0.250000,0.260000,0.400000,,,2,3000,none,held\n"
+      "2,call:3,77,0.500000,0.260000,0.400000,0.515000,0.520000,2,3000,none,held\n"
+      "9,somefuturetrigger,,0.6,,,,,,,,\n"
+      "-4,exit,77,0.900000,,,,0.950000,3,0,,exit\n")
+cols, problems = S.unit_log(os.path.join(TMP, "u"), 900_000_000, 0.55)
+want = {"to_main_s": 0.3, "lazy": 1, "jit_threads": 8, "plan_units": 3, "plan_fns": 4, "plan_ops": 75,
+        "units_main": 1, "units_exit": 3, "fns_main": 2, "fns_exit": 4, "ops_main": 15, "ops_exit": 75,
+        "ops_share_exit": 1.0, "unit_cpu_s": 0.365, "pauses": 2, "pause_s": 0.07, "pause_max_s": 0.05,
+        "pauses_main": 0, "pause_main_s": 0, "pauses_pre_output": 1, "pause_pre_output_s": 0.05,
+        "speculate": 1, "spec_units": 1, "spec_used": 1, "spec_unused": 0, "spec_cpu_s": 0.14,
+        "spec_unused_s": 0, "exit_wait_s": 0.05}
+check("unit log columns", problems == [] and cols.get("pause_hist") == "0/0/2/0/0"
+      and all(abs(cols.get(k, -1) - v) < 1e-6 for k, v in want.items()))
+check("unit log of an eager run that lowered after main flagged",
+      S.unit_log(os.path.join(TMP, "u"), 0, None, "ecoc-eager")[1] == ["eager run reports lazy"])
+check("no unit log", S.unit_log(os.path.join(TMP, "none"), 0) == ({}, ["no-unit-log"]))
 check("pause histogram", S.pause_hist([(0, 0.0005), (1, 1.002), (2, 2.05), (3, 3.5), (4, 5.5), (6, 6.0001)])
       == "2/1/1/1/1")
 names = {"Main_main": 10, "List_map": 30, "Dict_get": 60}
@@ -3271,7 +3791,7 @@ os.makedirs(os.path.join(H, "peak", "m"))
 write("hist/machine-name", "m\n")
 
 
-def session(run, rows, flags="", timeline=0):
+def session(run, rows, flags="", timeline=0, unit_max_ops=""):
     with open(f"{H}/startup/m/{run}.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=S.COLUMNS, lineterminator="\n")
         w.writeheader()
@@ -3283,7 +3803,8 @@ def session(run, rows, flags="", timeline=0):
         w = csv.DictWriter(f, fieldnames=S.INDEX, lineterminator="\n")
         if new:
             w.writeheader()
-        w.writerow({"run_id": run, "tree_hash": "x", "cores": 24, "eco_run_flags": flags, "pause_timeline": timeline})
+        w.writerow({"run_id": run, "tree_hash": "x", "cores": 24, "eco_run_flags": flags, "pause_timeline": timeline,
+                    "unit_max_ops": unit_max_ops})
 
 
 def row(run, prog, probe, cls, mode, engine, **kw):
@@ -3330,6 +3851,35 @@ session("s2", rows("s2", self_o0=(120.0, 5.0, 60.0), version_o0=(5.0, 4.9, 0.3))
 session("s3", rows("s3"), flags="--jit-threads=24")
 session("s4", rows("s4", mode="OFF"))
 session("s5", rows("s5"), timeline=1)
+session("s6", rows("s6"), unit_max_ops="0")
+
+
+def sp(run, policy, short, work, wait, outs=None, threads=None, self_rss=None, eager=(17.0, 150.0)):
+    """A compiler session for sub-plan 15's rules: short = (version, help) exits; work = (make-hello, self)
+    exits of eco-run, eager = theirs of eco-run-eager; the same at both levels."""
+    out = []
+    for m in ("dev", "optimized"):
+        for (probe, cls), t in zip((("version", "short"), ("help", "short"), ("make-hello", "work-small"),
+                                    ("self", "work-large")), short + work):
+            out.append(row(run, "compiler", probe, cls, m, "eco-run", exit_s=t, pause_s=0.1,
+                           out_sha256=(outs or {}).get(probe, probe), speculate={"off": 0, "plan": 1, "refs": 2}[policy],
+                           exit_wait_s=wait, run_rss_kb=self_rss))
+        for (probe, cls), t in zip((("make-hello", "work-small"), ("self", "work-large")), eager):
+            out.append(row(run, "compiler", probe, cls, m, "eco-run-eager", exit_s=t, speculate=0,
+                           out_sha256=probe, run_rss_kb=self_rss))
+    flags = ("" if threads else f"--speculate={policy}") + (f" --jit-threads={threads}" if threads else "")
+    session(run, out, flags=flags.strip())
+
+
+sp("sp0", "off", (1.0, 1.0), (30.0, 190.0), 0)
+sp("spp", "plan", (1.2, 1.0), (12.0, 150.0), 0.2)
+sp("spp2", "plan", (1.0, 1.0), (12.0, 150.0), 0.7)
+sp("spp3", "plan", (1.0, 1.0), (12.0, 200.0), 0.2)
+sp("spr", "refs", (1.08, 1.0), (12.0, 150.0), 0.3)
+sp("spr2", "refs", (1.08, 1.0), (12.0, 150.0), 0.3, outs={"make-hello": "other"})
+sp("t8", "plan", (1.0, 1.0), (12.0, 150.0), 0.3, threads=8, self_rss=6 << 20)
+sp("t16", "plan", (1.0, 1.0), (12.0, 120.0), 0.3, threads=16, self_rss=8 << 20)
+sp("t24", "plan", (1.0, 1.0), (12.0, 118.0), 0.3, threads=24, self_rss=10 << 20)
 write("hist/peak/m/p1.csv", """engine,name,size,ok,median_ms,mean_ms,fastest_ms,times_ms,peak_mib,llvm_assertions
 aot,fib,1,true,100,,,,,ON
 aot,binary-trees,1,true,100,,,,,ON
@@ -3365,8 +3915,9 @@ v = verdicts(out)
 check("s1: B-03 FAIL on Hello", v.get("B-03") == "FAIL" and "to main 4.100 s" in out and "= 5.110 s" in out)
 check("s1: LZ-S PASS", v.get("LZ-S") == "PASS" and "ratio 0.28" in out and "ratio 1.05" in out)
 check("s1: LZ-L FAIL", v.get("LZ-L") == "FAIL" and "ratio 1.765" in out and "ratio 1.250" in out)
-check("s1: R-12a GO", v.get("R-12a") == "GO")
-check("s1: not evaluated", all(v.get(k, "").startswith("not evaluated") for k in ("R-10", "T-08", "R-12b")))
+check("s1: no R-12a", "R-12a" not in out)
+check("s1: not evaluated", all(v.get(k, "").startswith("not evaluated")
+                               for k in ("R-10", "T-08", "R-12b", "SP-1", "SP-2", "SP-3", "SP-4")))
 check("s1: exit 1", rc == 1)
 rc, out = compare("rules", "--startup", "s3")
 check("s3: T-08 lowering FAIL", verdicts(out).get("T-08") == "FAIL" and "ratio 1.71 (bar 1.10)" in out)
@@ -3384,8 +3935,38 @@ rc, out = compare("startup", "s1", "s4")
 check("startup s1 s4 refused", rc == 1 and "assertion modes differ" in out)
 rc, out = compare("rules", "--startup=s5")
 v = verdicts(out)
-check("s5: timeline session feeds R-12a only", v.get("R-12a") == "GO" and all(
+check("s5: a timeline session feeds no rule", all(
     "pause timeline" in v.get(k, "") for k in ("B-03", "T-08", "LZ-S", "LZ-L", "R-12b")))
+rc, out = compare("pauses", "s5")
+check("pauses s5", rc == 0 and "compiler/self/dev/eco-run: exit 190.00 s, pauses 9000 (50.00 s = 26.3 %" in out
+      and "buckets <1ms/1-10/10-100/0.1-1s/>=1s 1/2/3/4/0" in out and "eager 152.000 s" in out)
+v = verdicts(compare("rules", "--startup=s6")[1])
+check("s6: a session with a unit cap feeds no rule", all("ECO_JIT_UNIT_MAX_OPS=0" in v.get(k, "")
+                                                          for k in ("B-03", "LZ-S", "LZ-L")))
+v = verdicts(compare("rules", "--startup=sp0")[1])
+check("sp0: a --speculate session is not the default policy", "--speculate=off" in v.get("LZ-S", ""))
+rc, out = compare("rules", "--startup=s1", "--lazy-engine=eco-run-eager", "--eager-engine=eco-run")
+check("--lazy-engine and --eager-engine", "lazy 15.000 s, eager 4.200 s" in out)
+rc, out = compare("rules", "--sp-off=sp0", "--sp-plan=spp", "--sp-refs=spr", "--sp-threads=t8,t16,t24")
+v = verdicts(out)
+check("SP-1 default refs", v.get("SP-1") == "default: refs" and "plan compiler/version/dev: (c) exit 1.200 s" in out
+      and "FAILS" in out and "(b) LZ-L lazy 12.00 s against eager 17.00 s" in out and "(reported, not used)" in out)
+check("SP-2 cap 16", v.get("SP-2") == "cap: 16")
+check("SP-3 PASS on the chosen policy", v.get("SP-3") == "PASS" and "policy refs: longest exit wait 0.300 s" in out)
+check("SP-4 not evaluated before 15", v.get("SP-4", "").startswith("not evaluated"))
+check("SP rules exit 0", rc == 0)
+rc, out = compare("rules", "--sp-off=sp0", "--sp-plan=spp", "--sp-refs=spr2")
+v = verdicts(out)
+check("SP-1 output differs: a bug", v.get("SP-1", "").startswith("default: bug: refs") and "(a) FAIL" in out
+      and rc == 1)
+rc, out = compare("rules", "--sp-off=sp0", "--sp-plan=spp2")
+v = verdicts(out)
+check("SP-1 plan alone; SP-3 FAIL", v.get("SP-1") == "default: plan" and v.get("SP-3") == "FAIL" and rc == 1)
+v = verdicts(compare("rules", "--sp-off=sp0", "--sp-plan=spp3")[1])
+check("SP-1 no policy passes LZ-L: plan, stop rule", v.get("SP-1", "").startswith("default: plan (stop rule"))
+rc, out = compare("rules", "--sp-off=spp", "--sp-plan=spp", "--sp-refs=spr")
+check("SP-1 wrong policy session", verdicts(out).get("SP-1", "").startswith("not evaluated")
+      and "--speculate=plan, this rule needs --speculate=off" in out)
 rc, out = compare("predict", "--startup=s5")
 check("predict refuses a timeline session", rc == 1)
 rc, out = compare("predict", "--startup=s1")
