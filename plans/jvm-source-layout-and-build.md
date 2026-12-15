@@ -9,17 +9,37 @@ The JVM backend landed (rebased onto master on 2026-12-15) with its Java code in
 `jvm/`, while the native backend keeps its kernels in `elm-kernel-cpp/`, `eco-kernel-cpp/`,
 `system-kernel-cpp/` and `experimental-kernel-cpp/` and its runtime in `runtime/`. This plan:
 
-1. renames the kernel folders to drop `-cpp` (they hold C++, JavaScript and Elm, and will hold Java);
+1. renames the four kernel folders to drop `-cpp` (they hold C++, JavaScript and Elm, and will hold Java);
 2. moves the JVM's Java runtime under `runtime/` and each Java kernel into the kernel folder of the
    package it implements, so that every kernel's native, JS and JVM implementations sit together;
-3. restructures the CMake build so that the native and the JVM backends can each be configured and
+3. renames the Java packages to match the new locations (`eco.runtime.*` for the runtime,
+   `eco.kernel.<elm|eco|system|experimental>.*` for the kernels), with the lowering bound to them;
+4. restructures the CMake build so that the native and the JVM backends can each be configured and
    built without the other;
-4. defines the build and gate targets of each backend;
-5. reduces the project to one JDK (the pinned Temurin 27), used by the JVM backend and the TLA+ tools.
+5. defines the build and gate targets of each backend;
+6. reduces the project to one JDK (the pinned Temurin 27), used by the JVM backend and the TLA+ tools.
 
-Nothing here changes generated code, a Java package name, a class name, a kernel symbol or an output
-path inside `build/`. Every step is a move or a build change and is checked by identity where it can be
-(same `eco-runtime.jar` entries, same MLIR, same jars), and by the gates otherwise.
+Native generated code, kernel symbols and output paths inside `build/` do not change. JVM generated code
+changes only in the names of the kernel and runtime classes it references (step 5). Every step is
+checked by identity where it can be (same native MLIR, same `eco-runtime.jar` entries for the pure move,
+the same bytecode modulo the package map for the repackaging), and by the gates otherwise.
+
+## Decisions (user, 2026-12-15)
+
+- **D1. Rename all four kernel folders:** `elm-kernel-cpp/` -> `elm-kernel/`, `eco-kernel-cpp/` ->
+  `eco-kernel/`, `system-kernel-cpp/` -> `system-kernel/`, `experimental-kernel-cpp/` ->
+  `experimental-kernel/`.
+- **D2. References:** rewrite every reference in code, build files, scripts, CI, docs, everything under
+  `design_docs/` (including `invariants.csv` and `design_docs/jvm-backend/`), and every plan whose status
+  is `not-started` or `partial`. Plans whose status is `done`, `superseded` or `abandoned` stay as
+  written: they record what was true when they were finished.
+- **D3. Repackage the Java code to reflect its new location** (package scheme below). The kernel
+  binding in `JvmSymbols.cpp`, the class names the lowering emits, the twin table, the box-census rules
+  and allow-list, and every test that names a class follow.
+- **D4. The native `eco` keeps `.jar` output** when both backends are configured (it force-links the
+  JVM driver). The `release` preset turns the JVM backend off until a release ships it.
+- **D5. One JDK, Temurin 27** (the `deps/versions.env` pin) for the JVM backend and the TLA+ tools: the
+  TLA+ check below (TLC quick tier and every Apalache row on 27) holds.
 
 ## Current state (measured 2026-12-15)
 
@@ -48,6 +68,23 @@ the native runtime or kernels. It is added from `runtime/src/codegen/CMakeLists.
 `ECO_JVM_BACKEND`, and the eco dialect is defined in that same file, next to all of the native
 backend's passes and drivers.
 
+**How the lowering names Java classes today.**
+- `JvmSymbols.cpp` `kernelBindingRules()`: `Elm_Kernel_<M>_<f>` -> `eco/kernel/elm/<M>.<f>`;
+  `Eco_Kernel_<M>_<f>` -> `eco/kernel/eco/<M>.<f>` for all three eco packages ("their module names are
+  disjoint, so one package serves them all"); `Eco_System_registerManager_<Home>` ->
+  `eco/kernel/eco/Managers.registerManager_<Home>`. `test/scripts/jvm-check-kernel-abi.sh` carries the
+  same table.
+- Fixed class names in the lowering: `EcoToJvmHash.cpp` (`eco/kernel/eco/{HashOps,ValueHash,FNV}`),
+  `EcoToJvmArray.cpp`, `EcoToJvmSpan.cpp`, `EcoToJvmString.cpp` (`eco/kernel/elm/...`) and 41 references to
+  `eco/runtime/...`.
+- Other names held as strings: `eco/kernel/eco/System.java` (`Class.forName("eco.kernel.io.stream.Streams")`),
+  the box census (`jvm/tools/boxcensus/.../Rules.java`, `Scan.java`: the `eco/kernel/` prefix marks a
+  kernel class "KJ", everything else "RJ"; `eco/kernel/eco/ValueHash` special-cased),
+  `KernelTwins.java` (scans classes under `eco/kernel/` only), `design_docs/jvm-backend/box-allowlist.md`,
+  `test/scripts/{jvm-check-kernel-abi.sh,check-jvm-array-access.sh,jvm-box-census-static.py,jvm-e2e/*.js}`,
+  `test/jvm/dialect/kernel-twins*.{tsv,mlir}`, `test/jvm/dialect/hash-ops.mlir`,
+  `test/jvm/lowering/{kernel-binding,hash}.mlir`.
+
 **Coupling today.**
 - `ECO_JVM_BACKEND` (default ON on Linux) adds the JVM targets, and `eco` and `eco-quick` then
   force-link `EcoJvmDriverStatic` (so `eco make --output=x.jar` lowers in process). A native build on
@@ -72,56 +109,81 @@ package probe (`share/eco/kernel/eco-kernel-cpp`, so the install layout), docs a
 
 No other image (`static-*`, `llvm-*`, `genmc`) and no CI workflow installs Java.
 
-## Decisions to confirm
+## Package scheme (D3)
 
-- **D1. Kernel folder names:** `elm-kernel/`, `eco-kernel/`, `system-kernel/` and, for consistency,
-  `experimental-kernel/` (the user named the first three; the fourth has the same mix of Elm, JS and
-  C++). *Recommended: all four.*
-- **D2. Plans and history:** rewrite every reference in code, build files, scripts, CI, docs,
-  `design_docs/` and plans whose status is not `done`/`superseded`/`abandoned`; leave finished plans as
-  written (they record what was true then). *Recommended.*
-- **D3. Java package names stay** (`eco.runtime.*`, `eco.kernel.elm.*`, `eco.kernel.eco.*`,
-  `eco.kernel.platform.*`, `eco.kernel.io.*`), even where a file moves to a folder whose name suggests
-  another package (for example `eco.kernel.platform` under `runtime/`). Renaming packages changes
-  `JvmSymbols.cpp`, the twin table and every generated jar; it can be a follow-up. *Recommended.*
-- **D4. The native `eco` keeps `.jar` output** when both backends are configured (it force-links the JVM
-  driver), and the `release` preset turns the JVM backend off until a release ships it. *Recommended;
-  the alternative is a separate `eco` without the JVM driver, at the cost of a second link line.*
-- **D5. One JDK, Temurin 27** (the `deps/versions.env` pin) for the JVM backend and the TLA+ tools: the
-  TLA+ check below (TLC quick tier and every Apalache row on 27) holds.
+The rule: a class's package is named after the folder it lives in. The runtime is `eco.runtime.*`;
+a kernel folder `<name>-kernel/` holds `eco.kernel.<name>.*`.
+
+| Java source root | package(s) | classes |
+|---|---|---|
+| `runtime/jvm/src/` | `eco.runtime`, `eco.runtime.shape` (unchanged) | the runtime (307) |
+| | `eco.runtime` (was `eco.kernel.eco`) | `ValueHash`, `HashOps` (no name clash: the runtime has only `HashSlot`) |
+| | `eco.runtime.platform` (was `eco.kernel.platform`) | scheduler, managers' machinery, ports, flags, event loop (18) |
+| `elm-kernel/jvm/src/` | `eco.kernel.elm`, `eco.kernel.elm.{bytes,json,regex,time,http,html}` (unchanged) | elm/* kernels (64) |
+| `eco-kernel/jvm/src/` | `eco.kernel.eco` (unchanged) | `Crash`, `GC`, `Hash`, `MVar`, `NativeDriver` |
+| `system-kernel/jvm/src/` | `eco.kernel.system` (was `eco.kernel.eco`) | `Bitmap`, `ChildProcess`, `Dom`, `FileSystem`, `FNV`, `HttpServer`, `HttpStream`, `SeqDictTrie`, `Socket`, `Stream`, `System`, `Terminal`, `Tls`, `WebSocket`, `Hashed`, `Managers` |
+| | `eco.kernel.system.io`, `eco.kernel.system.io.*` (was `eco.kernel.io.*`) | the service layer (92) |
+| `experimental-kernel/jvm/src/` | `eco.kernel.experimental`, `eco.kernel.experimental.dynamic` (was `eco.kernel.eco`, `eco.kernel.eco.dynamic`) | `Dynamic`, `JsonAuto`, the `dynamic` helpers |
+
+Every `eco.kernel.eco` class was assigned by the package whose Elm or JS declares its
+`Eco.Kernel.<Name>` module (checked 2026-12-15). The four without one are assigned by their native
+counterpart: `ValueHash`/`HashOps` serve generated code and port `runtime/src/allocator/ValueHash.cpp`;
+`Hashed` is eco/system's `Hash.Hashed`; `Managers` are eco/system's effect managers
+(natively `system-kernel-cpp/src/eco-system/*Manager.cpp`).
+
+`Shapes.java` builds `"eco.runtime.shape." + name` and `Ports.java` loads port-host classes by the
+name the host gives; neither prefix changes. The test sources follow the classes they test:
+`HashOpsTest` -> `eco.runtime`, `ManagersTest` -> `eco.kernel.system`, `eco.kernel.io.stream` tests ->
+`eco.kernel.system.io.stream`, `NativeHashOrderTest` -> `eco.runtime.platform`. The test-only packages
+(`kernel`, `runtime`, `eco.program.*`, `hosts`) keep their names.
+
+**Binding.** `Eco_Kernel_<M>` no longer maps to one package. `kernelBindingRules()` gets a module table:
+`{Crash, GC, Hash, MVar, NativeDriver}` -> `eco/kernel/eco/`, `{Dynamic, JsonAuto}` ->
+`eco/kernel/experimental/`, every eco/system module -> `eco/kernel/system/`, listed explicitly. A module in
+no row is a lowering error, as an unmatched prefix is today, so a new kernel module cannot silently land
+in the wrong package. `Eco_System_registerManager_` binds `eco/kernel/system/Managers`.
+`jvm-check-kernel-abi.sh` carries the same table, and a new check compares the table with the jar: every
+kernel class under `eco/kernel/{eco,system,experimental}/` that has a static method named by an
+`Eco_Kernel_` symbol is in the row of its own package, and every row names a class that exists.
+
+**What else follows the scheme.**
+- `EcoToJvmHash.cpp`: `eco/runtime/HashOps`, `eco/runtime/ValueHash`, `eco/kernel/system/FNV`.
+- `System.java`: `Class.forName("eco.kernel.system.io.stream.Streams")`.
+- `KernelTwins.java`: unchanged prefix (`eco/kernel/`), so the twin rows of moved kernel classes keep
+  being generated; the platform classes and `ValueHash`/`HashOps` had no twin rows and have none now.
+- Box census: `Rules.java` classifies by prefix (`eco/kernel/` "KJ", else "RJ"), so `eco.runtime.platform`,
+  `ValueHash` and `HashOps` become "RJ" (runtime Java), which they are. The `ValueHash` special case and
+  the allow-list rows that name these classes (`design_docs/jvm-backend/box-allowlist.md`) are updated in
+  the same change, and `jvm-e2e-forbid` shows whether any allowed box moved category.
+- Fixtures and scripts: the files listed under "How the lowering names Java classes today".
 
 ## Target layout
 
-| from | to | why there |
-|---|---|---|
-| `jvm/runtime/src/eco/runtime/**` | `runtime/jvm/src/eco/runtime/**` | the runtime; `runtime/src/` stays the native C++ runtime |
-| `jvm/runtime/tools/gen_shapes.py` | `runtime/jvm/tools/` | |
-| `jvm/kernel/src/eco/kernel/platform/**` | `runtime/jvm/src/eco/kernel/platform/**` | natively the scheduler, ports, timers and managers' machinery are `runtime/src/platform/` |
-| `jvm/kernel/src/eco/kernel/eco/{ValueHash,HashOps}.java` | `runtime/jvm/src/eco/kernel/eco/` | generated code calls them; natively `runtime/src/allocator/ValueHash.cpp` |
-| `jvm/kernel/tools/KernelTwins.java` | `runtime/jvm/tools/` | builds the twin table of the whole jar |
-| `jvm/kernel/src/eco/kernel/elm/**` | `elm-kernel/jvm/src/eco/kernel/elm/**` | elm/* kernels (`elm-kernel-cpp/src/{core,bytes,json,regex,time,http,...}`) |
-| `jvm/kernel/tools/{gen_case_tables.py,gen_regex_tables.py,regex_tables_dump.cpp}` | `elm-kernel/jvm/tools/` | they generate elm/core and elm/regex data |
-| `jvm/kernel/src/eco/kernel/eco/{Crash,GC,Hash,MVar,NativeDriver}.java` | `eco-kernel/jvm/src/eco/kernel/eco/` | declared by eco/kernel (`Eco.Kernel.*` in `eco-kernel-cpp/src`) |
-| `jvm/kernel/src/eco/kernel/eco/{Bitmap,ChildProcess,Dom,FileSystem,FNV,HttpServer,HttpStream,SeqDictTrie,Socket,Stream,System,Terminal,Tls,WebSocket}.java` | `system-kernel/jvm/src/eco/kernel/eco/` | declared by eco/system |
-| `jvm/kernel/src/eco/kernel/eco/{Hashed,Managers}.java` | `system-kernel/jvm/src/eco/kernel/eco/` | eco/system's `Hash.Hashed`; its effect managers (natively `system-kernel-cpp/src/eco-system/*Manager.cpp`) |
-| `jvm/kernel/src/eco/kernel/io/**` | `system-kernel/jvm/src/eco/kernel/io/**` | natively `system-kernel-cpp/src/eco-system/Core` and the service folders |
-| `jvm/kernel/src/eco/kernel/eco/{Dynamic,JsonAuto}.java`, `eco/dynamic/**` | `experimental-kernel/jvm/src/eco/kernel/eco/**` | eco/experimental |
-| `jvm/test/**` | `test/jvm/selftest/**` (`hosts/` -> `test/jvm/hosts/`) | beside `test/jvm/{lowering,dialect,classfile}`, as native kernel tests sit in `test/` |
-| `jvm/tools/boxcensus/` | `test/jvm/tools/boxcensus/` | a test agent |
-| `jvm/bootstrap/CMakeLists.txt` | `compiler/cmake/JvmBootstrap.cmake` | beside the native `bootstrap` target in `compiler/CMakeLists.txt` |
-| `jvm/CMakeLists.txt` | `cmake/EcoJvm.cmake` + `runtime/jvm/CMakeLists.txt` + `test/jvm/CMakeLists.txt` | see Build |
-| `jvm/README.md`, `jvm/kernel/README.md` | `runtime/jvm/README.md`, `docs/jvm-backend.md` | |
-| `runtime/src/codegen/jvm/**` (C++) | stays | JVM code generation, the sibling of the native code generation in `runtime/src/codegen/` |
-| eco dialect: `runtime/src/codegen/{Ops.td,Eco*Ops.td,EcoDialect.*,EcoOps.*}` | `runtime/src/codegen/dialect/` (own `CMakeLists.txt`) | shared by both backends; lets a JVM-only build configure the dialect without the native passes |
+| from | to |
+|---|---|
+| `jvm/runtime/src/eco/runtime/**` | `runtime/jvm/src/eco/runtime/**` |
+| `jvm/runtime/tools/gen_shapes.py` | `runtime/jvm/tools/` |
+| `jvm/kernel/src/eco/kernel/platform/**` | `runtime/jvm/src/eco/runtime/platform/**` |
+| `jvm/kernel/src/eco/kernel/eco/{ValueHash,HashOps}.java` | `runtime/jvm/src/eco/runtime/` |
+| `jvm/kernel/tools/KernelTwins.java` | `runtime/jvm/tools/` (builds the twin table of the whole jar) |
+| `jvm/kernel/src/eco/kernel/elm/**` | `elm-kernel/jvm/src/eco/kernel/elm/**` |
+| `jvm/kernel/tools/{gen_case_tables.py,gen_regex_tables.py,regex_tables_dump.cpp}` | `elm-kernel/jvm/tools/` |
+| `jvm/kernel/src/eco/kernel/eco/{Crash,GC,Hash,MVar,NativeDriver}.java` | `eco-kernel/jvm/src/eco/kernel/eco/` |
+| `jvm/kernel/src/eco/kernel/eco/{Bitmap,...,WebSocket,Hashed,Managers}.java` | `system-kernel/jvm/src/eco/kernel/system/` |
+| `jvm/kernel/src/eco/kernel/io/**` | `system-kernel/jvm/src/eco/kernel/system/io/**` |
+| `jvm/kernel/src/eco/kernel/eco/{Dynamic,JsonAuto}.java`, `eco/dynamic/**` | `experimental-kernel/jvm/src/eco/kernel/experimental/**` |
+| `jvm/test/**` | `test/jvm/selftest/**` (package folders per the scheme); `hosts/` -> `test/jvm/hosts/` |
+| `jvm/tools/boxcensus/` | `test/jvm/tools/boxcensus/` (a test agent) |
+| `jvm/bootstrap/CMakeLists.txt` | `compiler/cmake/JvmBootstrap.cmake` (beside the native `bootstrap` target) |
+| `jvm/CMakeLists.txt` | `cmake/EcoJvm.cmake` + `runtime/jvm/CMakeLists.txt` + `test/jvm/CMakeLists.txt` (see Build) |
+| `jvm/README.md`, `jvm/kernel/README.md` | `runtime/jvm/README.md`, `docs/jvm-backend.md` |
+| `runtime/src/codegen/jvm/**` (C++) | stays: JVM code generation, the sibling of the native code generation |
+| eco dialect: `runtime/src/codegen/{Ops.td,Eco*Ops.td,EcoDialect.*,EcoOps.*}` | `runtime/src/codegen/dialect/` (own `CMakeLists.txt`): shared by both backends |
 
 `jvm/` is then gone. Each kernel folder has the same shape: `elm.json` + `src/` (Elm, JS, C++), and
 `jvm/src/` (Java source root, package folders inside) + `jvm/tools/` where needed. Java sources stay out
-of `src/` so that the Elm package source directory (which is copied into `~/.eco` as a local package)
-does not carry them.
-
-**Unmapped today:** every `eco.kernel.eco` class was assigned by the package whose Elm or JS declares its
-`Eco.Kernel.<Name>` module (checked 2026-12-15); the four without one (`Hashed`, `HashOps`, `ValueHash`,
-`Managers`) are assigned in the table by their native counterpart.
+of `src/` so that the Elm package source directory (copied into `~/.eco` as a local package) does not
+carry them.
 
 ## Build
 
@@ -129,26 +191,26 @@ does not carry them.
 - `ECO_NATIVE_BACKEND` (new, default ON): the native runtime, native kernels' C++ libraries, the
   native passes and drivers, `eco`, `eco-quick`, `ecoc`, the native gates.
 - `ECO_JVM_BACKEND` (exists, default ON on Linux): the JDK, the Java jar, the C++ JVM lowering,
-  `eco-jvmc`, the JVM gates.
+  `eco-jvmc`, the JVM gates; with `ECO_NATIVE_BACKEND` also on, `eco` links the JVM driver (D4).
 - Both need the eco dialect (MLIR install) and, for a front end, Stage 1 (`node` + stock `elm`), which
   stays unconditional unless `ECO_FRONTEND_ONLY`.
 - Presets: `build` (both, as today), new `jvm` (native OFF, JVM ON), new `native` (JVM OFF);
   `release` gets `ECO_JVM_BACKEND=OFF` (D4).
 
 **CMake is the right tool for the Java side too.** The jar is a handful of custom commands (`javac` with
-an `@argfile`, `jar`, the twin-table step) over the pinned JDK, with no third-party library; Gradle or
+an `@argfile`, `jar`, the twin-table step) over the pinned JDK, with no third-party library. Gradle or
 Maven would add a second build system, a network dependency and a second idea of "up to date" for
 targets that C++ targets and gates depend on (`eco` links a driver that embeds the jar's path; the E2E
-targets need the jar, `eco-jvmc` and Stage 1 together). Keep the existing approach and only make it
-span the new folders:
+targets need the jar, `eco-jvmc` and Stage 1 together). Keep the existing approach and make it span the
+new folders:
 
 - `cmake/EcoJvm.cmake`: `eco_jvm_add_sources(<root>)` appends a Java source root to a global property
   (`ECO_JVM_SOURCE_ROOTS`); the `_eco_jvm_argfile` helper and the `javac` flags move here.
 - Each kernel folder's `CMakeLists.txt` calls `eco_jvm_add_sources(${CMAKE_CURRENT_SOURCE_DIR}/jvm/src)`
   under `ECO_JVM_BACKEND`, and keeps its C++ libraries under `ECO_NATIVE_BACKEND`.
 - `runtime/jvm/CMakeLists.txt`, added after the kernel folders, adds its own root, globs every root
-  (`CONFIGURE_DEPENDS`, sorted) and defines `jvm-runtime`/`jvm-kernel-twins` exactly as
-  `jvm/CMakeLists.txt` does today; the jar stays `build/jvm/eco-runtime.jar` (`ECO_JVM_RUNTIME_JAR`).
+  (`CONFIGURE_DEPENDS`, sorted) and defines `jvm-runtime`/`jvm-kernel-twins` as `jvm/CMakeLists.txt`
+  does today; the jar stays `build/jvm/eco-runtime.jar` (`ECO_JVM_RUNTIME_JAR`).
 - `test/jvm/CMakeLists.txt`: `jvm-selftest`, `jvm-box-census`.
 - `runtime/src/codegen/CMakeLists.txt`: `add_subdirectory(dialect)` always; the native part under
   `ECO_NATIVE_BACKEND`; `add_subdirectory(jvm)` under `ECO_JVM_BACKEND`.
@@ -162,7 +224,7 @@ JDK (fetched or `ECO_JDK_HOME`); it compiles no native runtime, kernel or LLVM c
 
 | target | backend | what |
 |---|---|---|
-| `eco` | native | the unified native compiler (with `.jar` output when the JVM backend is configured, D4) |
+| `eco` | native | the unified native compiler, with `.jar` output when the JVM backend is configured (D4) |
 | `eco-jvm` (new umbrella) | JVM | everything a jar build needs from the JS-hosted front end: `guida`, `eco-jvmc`, `jvm-runtime` |
 | `eco-jar` (rename of `eco-compiler-jar`) | JVM | the compiler itself as a jar (bootstrap J1b) |
 | `check` / `full` / `bootstrap` | native | unchanged; `full`'s `ECO_FULL_JVM` stays available |
@@ -190,45 +252,7 @@ at `/opt/jdk-<JDK_FEATURE>`:
 - Hosts outside the image (macOS, Windows): the JVM backend fetches the pin as today; the TLA+ tools
   take any Java 21+ on `PATH` (documented, not enforced).
 
-**Evidence (2026-12-15):** see "TLA+ on Java 27" below. If Apalache 0.62.2 could not run on 27, the
-fallback is to keep one JDK *pin* per purpose but install only the newer one and leave Apalache's deep
-rows on a documented `APALACHE_JAVA`; the plan would say so rather than pin two JDKs silently.
-
-## Steps
-
-Each step builds, passes its checks and is committed on its own (message in `commit.txt`, GITSTYLE.md).
-
-1. **Kernel folder rename** (D1, D2). `git mv` the four folders; a script rewrites the paths in every
-   file of D2's set (CMake, scripts, CI path filters, `Builder.Stuff`'s bundled-package probe and the
-   install rules, `benchmarks/lss-loop-snap.sh`, docs). Check: configure from scratch, `full`,
-   `elm-tests`, `bootstrap`, the JS E2E runner; an installed tree (`--target package`) still finds its
-   bundled packages; `grep -r -- '-kernel-cpp'` finds only finished plans.
-2. **Eco dialect into `runtime/src/codegen/dialect/`.** Move the `.td` files and `EcoDialect`/`EcoOps`
-   sources, give them their own `CMakeLists.txt`; no content change. Check: `ecoc` and `eco-jvmc` build;
-   MLIR of a fixed program byte-identical.
-3. **`ECO_NATIVE_BACKEND` and the presets.** Gate the native parts; add `jvm` and `native` presets and
-   `release`'s `ECO_JVM_BACKEND=OFF`. Check: fresh `--preset jvm` configure and `eco-jvm` build compile no
-   `runtime/src/allocator` or kernel C++; fresh `--preset native` builds `eco` without `EcoJvmDriverStatic`
-   and `eco make --output=x.jar` reports that the JVM backend is not built; `--preset build` unchanged.
-4. **Java moves** (D3). `git mv` per the layout table; `cmake/EcoJvm.cmake`, the kernel folders'
-   `eco_jvm_add_sources`, `runtime/jvm/CMakeLists.txt`. Check: `eco-runtime.jar` has the same entries with
-   the same bytes as before the move (compare sorted `unzip -Z1` lists and each entry's SHA-256; the jar
-   already fixes entry dates), `kernel-twins.tsv` identical, `jvm-selftest`.
-5. **Tests, tools and bootstrap moves.** `jvm/test` -> `test/jvm/selftest`, hosts, box census, the
-   bootstrap targets; delete `jvm/`. Check: `check-jvm`, `jvm-e2e-full`, `jvm-box-census`.
-6. **Targets.** `eco-jvm`, `eco-jar`, `check-jvm`, `full-jvm`, `bootstrap-jvm`; docs. Check: each target
-   from a fresh `jvm` preset tree; `full-jvm` green.
-7. **One JDK.** Dockerfile as above; rebuild the dev image. Check in the new image: `java -version` is
-   27; `tla-check` (quick tier) and `tla-check-deep` (deep tier, TLC and Apalache) green; `jvm-jdk`
-   resolves `ECO_JDK_HOME` without a download.
-8. **Rewrite remaining references.** `design_docs/jvm-backend/*`, `design_docs/theory/*`,
-   `invariants.csv` rows that cite `jvm/...` paths, comments in `runtime/src/codegen/jvm/*.cpp` (262 files
-   cite `jvm/runtime/...` or `jvm/kernel/...`). Check: `grep -rE 'jvm/(runtime|kernel|test|tools|bootstrap)/'`
-   finds only finished plans; TLA canary unaffected (no allocator file changes).
-
-Final gates (on the user's go): `full`, `bootstrap`, `full-jvm`, `bootstrap-jvm`, `tla-check`.
-
-## TLA+ on Java 27
+### TLA+ on Java 27
 
 Run on 2026-12-15 in the current dev image with the pinned JDK (`build/toolchain/jdk`, Temurin
 27.0.1.1+4) first on `PATH`, against TLC 1.8.0 and Apalache 0.62.2:
@@ -241,12 +265,65 @@ Run on 2026-12-15 in the current dev image with the pinned JDK (`build/toolchain
   covers Java 24+).
 
 So the TLA+ tools need nothing but `java` 27 on `PATH`, and D5 holds. The deep tier's 61 TLC rows were not
-run here (TLC passed every quick row on 27); step 7 runs `tla-check-deep` in the rebuilt image.
+run here (TLC passed every quick row on 27); step 8 runs `tla-check-deep` in the rebuilt image.
+
+## Steps
+
+Each step builds, passes its checks and is committed on its own (message in `commit.txt`, GITSTYLE.md).
+
+1. **Kernel folder rename** (D1, D2). `git mv` the four folders; a script rewrites the paths in every
+   file of D2's set (CMake, scripts, CI path filters, `Builder.Stuff`'s bundled-package probe and the
+   install rules, `benchmarks/lss-loop-snap.sh`, docs, `design_docs/`, open plans). Check: configure from
+   scratch, `full`, `elm-tests`, `bootstrap`, the JS E2E runner; an installed tree (`--target package`)
+   still finds its bundled packages; `grep -r -- '-kernel-cpp'` finds only finished plans.
+2. **Eco dialect into `runtime/src/codegen/dialect/`.** Move the `.td` files and `EcoDialect`/`EcoOps`
+   sources, give them their own `CMakeLists.txt`; no content change. Check: `ecoc` and `eco-jvmc` build;
+   MLIR of a fixed program byte-identical.
+3. **`ECO_NATIVE_BACKEND` and the presets.** Gate the native parts; add `jvm` and `native` presets and
+   `release`'s `ECO_JVM_BACKEND=OFF`. Check: fresh `--preset jvm` configure and `eco-jvm` build compile no
+   `runtime/src/allocator` or kernel C++; fresh `--preset native` builds `eco` without `EcoJvmDriverStatic`
+   and `eco make --output=x.jar` reports that the JVM backend is not built; `--preset build` unchanged.
+4. **Java moves, packages unchanged.** `git mv` the Java sources into the new source roots, keeping each
+   file's package for now (so the package folders under each root are the old ones); `cmake/EcoJvm.cmake`,
+   the kernel folders' `eco_jvm_add_sources`, `runtime/jvm/CMakeLists.txt`. Check: `eco-runtime.jar` has
+   the same entries with the same bytes as before (sorted `unzip -Z1` lists and each entry's SHA-256; the
+   jar already fixes entry dates), `kernel-twins.tsv` identical, `jvm-selftest`.
+5. **Repackage** (D3). Move each file into its package folder of the scheme, rewrite `package` and
+   `import` lines and the string references (`System.java`, box census, `KernelTwins.java` if needed);
+   the module table in `JvmSymbols.cpp` and `jvm-check-kernel-abi.sh`; the fixed names in
+   `EcoToJvmHash.cpp`; fixtures, scripts, the twin-table fixtures and the box allow-list; the new
+   table-against-jar check. Check, by identity modulo the package map: `javap -c -p -constants` of every
+   class of the old and the new `eco-runtime.jar`, with the old listing passed through the map
+   (`eco/kernel/io/` -> `eco/kernel/system/io/`, ...), are identical; a program corpus lowered by the old and
+   the new `eco-jvmc` gives jars whose `javap` listings are identical through the same map. Then
+   `jvm-selftest`, `jvm-lowering-test`, `jvm-dialect-test`, `jvm-e2e-full`, `jvm-e2e-forbid`.
+6. **Tests, tools and bootstrap moves.** `jvm/test` -> `test/jvm/selftest`, hosts, box census, the
+   bootstrap targets; delete `jvm/`. Check: `check-jvm`, `jvm-e2e-full`, `jvm-box-census`.
+7. **Targets.** `eco-jvm`, `eco-jar`, `check-jvm`, `full-jvm`, `bootstrap-jvm`; docs. Check: each target
+   from a fresh `jvm` preset tree; `full-jvm` green.
+8. **One JDK.** Dockerfile as above; rebuild the dev image. Check in the new image: `java -version` is
+   27; `tla-check` (quick tier) and `tla-check-deep` (deep tier, TLC and Apalache) green; `jvm-jdk`
+   resolves `ECO_JDK_HOME` without a download.
+9. **Rewrite remaining references** (D2). `design_docs/jvm-backend/*`, `design_docs/theory/*`,
+   `invariants.csv` rows that cite `jvm/...` paths or Java packages, comments in
+   `runtime/src/codegen/jvm/*.cpp` (262 files cite `jvm/runtime/...` or `jvm/kernel/...`), open plans.
+   Check: `grep -rE 'jvm/(runtime|kernel|test|tools|bootstrap)/'` and
+   `grep -rE 'eco[./]kernel[./](io|platform)|kernel/eco/(ValueHash|HashOps|Managers|Hashed|Dynamic|JsonAuto)'`
+   find only finished plans; TLA canary unaffected (no allocator file changes).
+
+Final gates (on the user's go): `full`, `bootstrap`, `full-jvm`, `bootstrap-jvm`, `tla-check`.
 
 ## Risks
 
 - **Stale local-package copies.** `~/.eco/<ver>/packages/eco/{kernel,system,experimental}` are copies
   taken once; after the rename, remove them (and the `*artifacts.dat` files) before the first gate.
+- **Stale JVM test outputs.** The JVM E2E runner keeps compiled `.mlir` and lowered jars under
+  `build/test-jvm/`; the jars are re-lowered when `eco-jvmc` changes (its key holds `eco-jvmc`'s path and
+  mtime), but run the step-5 gates from a wiped `build/test-jvm/jars/` anyway, since an old jar would
+  reference the old packages.
+- **Port hosts named by class.** `Ports.java` loads a host class by name; test and user hosts that
+  implement a moved interface (`eco.kernel.platform.PortHost` -> `eco.runtime.platform.PortHost`) must be
+  recompiled; `test/jvm/hosts/TestHosts.java` and `test/scripts/jvm-e2e/hosts.js` change in step 5.
 - **CMake globs at configure time:** a moved Java file is seen only after a reconfigure
   (`CONFIGURE_DEPENDS` covers the build; a fresh tree is used for each step's check anyway).
 - **Install layout change** (`share/eco/kernel/eco-kernel-cpp` -> `.../eco-kernel`): a released `eco`

@@ -121,9 +121,12 @@ test("a profile key set the other way in eco-config.json is a warning, not an er
   assert.match(r.out + r.err, /JVM LOWERING ERROR/);
 });
 
+// The MLIR builds here are optimized (`--optimize --debug`, as every test build is; CLAUDE.md), so
+// they use the build dir itself, like the jar build's settings (Make.settingsMode); a dev-mode build
+// would keep its modules in eco-stuff/<v>/dev instead.
 test("a jar build has its own build dir and leaves the default one's cache alone", () => {
   const p = project("builddir");
-  const first = make(p, ["src/AddTest.elm", "--output=app.mlir"]);
+  const first = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--output=app.mlir"]);
   assert.strictEqual(first.status, 0, first.out + first.err);
   const stuff = stuffDir(p);
   const snapshot = () => Object.fromEntries(fs.readdirSync(stuff)
@@ -133,7 +136,7 @@ test("a jar build has its own build dir and leaves the default one's cache alone
   assert.ok(Object.keys(before).length > 0, "the default build wrote module artifacts");
   make(p, ["src/AddTest.elm", "--output=app.jar"], NO_JVMC, isolatedGuida());
   assert.ok(fs.existsSync(path.join(stuff, "jvm")), "the jar build used eco-stuff/<v>/jvm");
-  const again = make(p, ["src/AddTest.elm", "--output=app.mlir"]);
+  const again = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--output=app.mlir"]);
   assert.strictEqual(again.status, 0, again.out + again.err);
   assert.deepStrictEqual(snapshot(), before, "the default build dir's modules were not rebuilt");
 });
@@ -176,7 +179,7 @@ test("building the jar twice gives the same bytes", jvmOnly, () => {
 
 test("the jar equals eco-jvmc on the MLIR of the profile file", jvmOnly, () => {
   const { proj, jar } = builtJar();
-  const r = make(proj, ["src/AddTest.elm", "--output=prof.mlir", "--config=" + PROFILE, "--builddir=prof"]);
+  const r = make(proj, ["src/AddTest.elm", "--optimize", "--debug", "--output=prof.mlir", "--config=" + PROFILE, "--builddir=prof"]);
   assert.strictEqual(r.status, 0, r.out + r.err);
   const t = spawnSync(JVMC, [path.join(proj, "prof.mlir"), "-o", path.join(proj, "tool.jar"),
     "--bundle-runtime", RUNTIME_JAR], { encoding: "utf8" });

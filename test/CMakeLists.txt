@@ -610,7 +610,6 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
         USES_TERMINAL
         COMMENT "Running the JVM backend's stress tier (stress-elm, -n 10 -m 50)"
     )
-    set(_eco_jvm_e2e_targets jvm-e2e jvm-e2e-full jvm-e2e-stress jvm-e2e-compile jvm-e2e-forbid)
     add_custom_target(jvm-e2e-forbid
         COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --stress-flags n=10,m=50,seed=1 --box-forbid
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -623,13 +622,15 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
         USES_TERMINAL
         COMMENT "Compiling the JVM E2E corpus (tiers e2e and stress; only what is stale)"
     )
+    # The deferred call runs in the top-level directory's scope, so the target list is spelled
+    # here rather than read from a variable set in this directory (which it would not see).
     function(_eco_jvm_e2e_deps)
+        set(_eco_jvm_e2e_targets jvm-e2e jvm-e2e-full jvm-e2e-stress jvm-e2e-compile jvm-e2e-forbid)
         foreach(_t eco-jvmc jvm-runtime jvm-jdk guida ecoc jvm-box-census)
             if(TARGET ${_t})
+                # jvm-box-census too: the runner enforces the `-- BOXES:` tests by default
+                # (--enforce-boxes), which needs the agent on every run, not only in forbid mode.
                 foreach(_e ${_eco_jvm_e2e_targets})
-                    if(_t STREQUAL "jvm-box-census" AND NOT _e STREQUAL "jvm-e2e-forbid")
-                        continue()
-                    endif()
                     if(NOT _e STREQUAL "jvm-e2e-compile" OR _t STREQUAL "guida" OR _t STREQUAL "ecoc")
                         add_dependencies(${_e} ${_t})
                     endif()
