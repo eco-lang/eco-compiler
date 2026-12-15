@@ -970,7 +970,7 @@ HPtr Elm_Kernel_Parser_isAsciiCode(int64_t code, int64_t offset, HPtr str);
 /// Implements kernel `Regex.never`.
 HPtr Elm_Kernel_Regex_never();
 /// Implements kernel `Regex.infinity`.
-double Elm_Kernel_Regex_infinity();
+int64_t Elm_Kernel_Regex_infinity();
 /// Implements kernel `Regex.fromStringWith`.
 HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern);
 /// Implements kernel `Regex.contains`.

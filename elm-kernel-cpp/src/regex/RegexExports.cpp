@@ -308,9 +308,11 @@ HPtr Elm_Kernel_Regex_never() {
     }
 }
 
-double Elm_Kernel_Regex_infinity() {
-    // Returns a double positive infinity, Elm's count for "every match".
-    return std::numeric_limits<double>::infinity();
+int64_t Elm_Kernel_Regex_infinity() {
+    // Returns the largest Int, Elm's count for "every match". elm/regex passes it as the Int count
+    // of findAtMost, splitAtMost and replaceAtMost, so compiled code calls this as returning i64;
+    // a double result came back in the wrong register and the count was garbage (0 on arm64).
+    return std::numeric_limits<int64_t>::max();
 }
 
 HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern) {
