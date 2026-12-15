@@ -4,7 +4,7 @@ import eco.runtime.ElmChar;
 import eco.runtime.Record;
 
 /**
- * A hand-written instance of the generated-class contract (design_docs/jvm-backend/shapes.md,
+ * A hand-written instance of the generated-class contract (design_docs/jvm-backend/values-and-shapes.md §2,
  * "Generated classes") for the layout key R:DCOO: what sub-plan 08 emits as
  * eco/program/shapes/RecordDCO2. Used by eco.runtime.ShapeClassesTest.
  */

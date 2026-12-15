@@ -18,7 +18,7 @@ import kernel.support.TypedFn;
 /**
  * Sub-plan 04 (plans/jvm-phase4-04-kernel-callbacks.md): every higher-order kernel gives the same result
  * with a callback of the kinds it holds (its typed entry is taken: {@link TypedFn#typedHits}, no boxed
- * call), with a callback of other kinds (the base entries' fallback, closures.md §2) and with a callback
+ * call), with a callback of other kinds (the base entries' fallback, closures-and-calls.md §4) and with a callback
  * that has only boxed entries ({@link Closure#ofFn1}); and the expected value is spelled out.
  */
 public final class CallbackKindsTest {

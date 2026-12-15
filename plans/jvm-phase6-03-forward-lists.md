@@ -6,7 +6,7 @@ updated: 2026-12-14
 # JVM phase 6 — 03: forward list construction
 
 Parent: [jvm-phase6-00-master.md](jvm-phase6-00-master.md) (K5, K6). Research:
-`design_docs/jvm-backend/research6/R3-list-take-drop.md` (§3 where the time goes, §6 prototype and
+`design_docs/jvm-backend/strings-bytes-lists.md §6.1` (§3 where the time goes, §6 prototype and
 memory-model argument, §8 the other list rows, §9 ranking) and `R3-method/` (`patch-min/`,
 `patch-forward/`, harnesses).
 
@@ -33,7 +33,7 @@ before step B, so it lands even if step B is held.
 
 ### Step B: forward construction (K5)
 
-- `Cons.tail` becomes non-final. Rule (new invariant, amending JVM_REP_004 and `shapes.md` §1.2): *a
+- `Cons.tail` becomes non-final. Rule (new invariant, amending JVM_REP_004 and `design_docs/jvm-backend/values-and-shapes.md §2` §1.2): *a
   cell's tail is written only by the runtime builder that allocated it, only before that builder
   returns the list, and never after the cell is reachable from Elm code.* The memory model is safe
   because JVM_SCHED_002 keeps Elm values on the eco thread and the completion queue gives the
@@ -71,7 +71,7 @@ a gain; otherwise record it as not done.
   representation gap), list-append at most 3.5x, list-indexed-map, list-map-cons, cb-list-accessor at
   most 1.2x; list-foldr and list-reverse not slower; no list row slower by more than 10% (A/B).
 - Self-compile not slower (the compiler builds lists through these templates; expect a gain).
-- Invariants: JVM_REP_004 amended; new row for the tail-write rule and its guard; `shapes.md` §1.2.
+- Invariants: JVM_REP_004 amended; new row for the tail-write rule and its guard; `design_docs/jvm-backend/values-and-shapes.md §2` §1.2.
 - Master gates (plan 05) pass.
 
 ## As built (2026-12-14)
@@ -114,7 +114,7 @@ the current tree:
   1023-1025, 3000); take/takeCopy/kernel take/drop/append (both)/concat (both)/map (boxed, Int result,
   identity)/indexedMap/filter/map2/map3/foldr, ListBuilder and FoldrBuilder; elements, cell classes,
   Empty ends, sharing, unchanged inputs, callback order. 14,685 checks.
-- Staged doc edits: `shapes.md` (phase-6 amendment, §1 item 2, §4), invariants (JVM_REP_004 amended,
+- Staged doc edits: `design_docs/jvm-backend/values-and-shapes.md §2` (phase-6 amendment, §1 item 2, §4), invariants (JVM_REP_004 amended,
   new JVM_REP_010), the guard line in `docs/testing.md` and `docs/jvm-backend.md`.
 
 Gates, with a scratch stand-in for the requested eco-jvmc (installed eco-jvmc + a class-file rewrite
@@ -154,7 +154,7 @@ overall in its B half (list-length, which this change does not touch, 92 → 97)
 
 Applied P6-01's `EcoToJvmList.cpp` diff (foldr allocates `eco.runtime.FoldrBuilder`; checked to apply
 to the current tree, result identical to P6-01's file) and the staged sources, `ListBuilderTest`, the
-guard, `invariants.py` (JVM_REP_004 amended, JVM_REP_010 added), `docs.py` and the `shapes.md` edits.
+guard, `invariants.py` (JVM_REP_004 amended, JVM_REP_010 added), `docs.py` and the `design_docs/jvm-backend/values-and-shapes.md §2` edits.
 Built privately first (eco-jvmc from the tree with /work/build's other objects, runtime jar as
 `jvm-runtime` does), then gated under `flock /tmp/jvm2/heavy.lock`:
 

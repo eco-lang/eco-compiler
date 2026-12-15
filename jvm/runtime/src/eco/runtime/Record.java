@@ -7,14 +7,14 @@ package eco.runtime;
  * published.
  *
  * <p>The abstract base of the record classes (master plan F5, F7, F8, F9;
- * design_docs/jvm-backend/shapes.md): {@link GenericRecord} ({@code Object[]}-backed, the fallback) and
+ * design_docs/jvm-backend/values-and-shapes.md §2): {@link GenericRecord} ({@code Object[]}-backed, the fallback) and
  * the per-program classes {@code eco/program/shapes/Record<layout>} with typed fields, registered with
  * {@link Shapes#register}. Java code reads a record through the accessor API ({@link #arity},
  * {@link #kind}, {@link #get}, {@link #getLong}, {@link #getDouble}, {@link #getChar}) and builds one with
  * {@link Shapes#record}.
  */
 public abstract class Record implements Shape {
-    /** For the subclasses: the generated classes (shapes.md "Generated classes") and GenericRecord. */
+    /** For the subclasses: the generated classes (values-and-shapes.md §2 "Generated classes") and GenericRecord. */
     protected Record() {}
 
     /** The number of fields. */

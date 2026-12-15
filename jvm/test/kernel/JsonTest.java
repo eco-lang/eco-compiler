@@ -474,7 +474,7 @@ public final class JsonTest {
             }
             Object r = decode(Json.decodeArray(INT), sb.append(']').toString());
             Custom a = (Custom) payload(r);
-            // The leaves and the tail of an Int array are long[] JsArrays (JsArrays; arrays.md), read raw.
+            // The leaves and the tail of an Int array are long[] JsArrays (JsArrays; values-and-shapes.md §7), read raw.
             boolean good = a.tag() == 0 && (Long) a.get(0) == n && JsArrays.length(a.get(3)) == n % 32
                     && (n % 32 == 0 || JsArrays.kind(a.get(3)) == Shapes.KIND_INT);
             // Walk the tree in order and check every element.

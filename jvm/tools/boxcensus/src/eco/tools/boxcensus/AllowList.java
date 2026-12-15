@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  * must match the whole string. One pattern per line; blank lines and text from {@code #} on are ignored.
  *
  * <p>From a Markdown file ({@code .md}) only the lines inside fenced blocks whose info string is
- * {@code box-allowlist <section>} are read ({@code design_docs/jvm-backend/box-allowlist.md} keeps the
+ * {@code box-allowlist <section>} are read ({@code test/jvm/box-allowlist.md} keeps the
  * reasons and the list together); a file name may end in {@code #<section>} (default {@code runtime}).
  */
 public final class AllowList {

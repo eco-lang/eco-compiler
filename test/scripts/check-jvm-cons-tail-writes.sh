@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the write-before-publication rule of a list cell's tail (JVM phase 6 K5,
-# plans/jvm-phase6-03-forward-lists.md; invariant JVM_REP_010; design_docs/jvm-backend/shapes.md §1.2).
+# plans/jvm-phase6-03-forward-lists.md; invariant JVM_REP_010; design_docs/jvm-backend/values-and-shapes.md §2.2).
 # eco.runtime.Cons.tail is not final so that the runtime's list builders can make a result first to last:
 # each new cell is made with an empty tail and linked from its predecessor before the list is returned.
 # A cell's tail is written only by the runtime builder that allocated it, only before that builder returns

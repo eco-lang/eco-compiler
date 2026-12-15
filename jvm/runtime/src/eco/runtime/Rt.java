@@ -81,7 +81,7 @@ public final class Rt {
     public static int getTag(Object v) {
         // The generic class first: an instanceof of the final class is one klass compare, while one of
         // the abstract base is a supertype-display load (measured +5% on BenchDictInt without it,
-        // shapes.md §9). Generated code reads Custom.tag directly where it knows it has a Custom.
+        // values-and-shapes.md §9). Generated code reads Custom.tag directly where it knows it has a Custom.
         if (v instanceof GenericCustom g) {
             return g.tag;
         }

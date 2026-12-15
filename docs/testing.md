@@ -170,13 +170,13 @@ The E2E runner is `test/scripts/run-jvm-e2e.js` (`--tier`, `--suite`,
 through its own port of `test/CheckPatterns.hpp`, plus `-- SKIP-JVM: <reason>`,
 which only it reads. It runs every `-- BOXES: n` test under the JVM box census
 and enforces the bound, with one difference from native: boxes of four causes
-with no typed form on the JVM (`design_docs/jvm-backend/box-allowlist.md`) are
+with no typed form on the JVM (`test/jvm/box-allowlist.md`) are
 not counted ([jvm-backend.md](jvm-backend.md), "Counting boxes"). The fixture runner is `test/scripts/run-jvm-fixtures.js`;
 its manifest `test/jvm/fixtures-manifest.tsv` must have a row for every
 `.mlir` file (`--self-test` checks it).
 
 `--strings-check` runs every selected program with the String check mode on
-(`-Deco.strings.check`, see `design_docs/jvm-backend/strings.md`): a program
+(`-Deco.strings.check`, see `design_docs/jvm-backend/strings-bytes-lists.md §1`): a program
 that uses a `java.lang.String` as an Elm value fails with class `strings`, and
 the summary and `<report>.strings.tsv` list the sites. The phase gates run the
 `e2e` and `stress` tiers with it:

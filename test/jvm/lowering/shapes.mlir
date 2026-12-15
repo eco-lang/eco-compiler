@@ -1,4 +1,4 @@
-// Typed shapes (design_docs/jvm-backend/shapes.md, plans/jvm-phase3-08-shape-lowering.md): a record
+// Typed shapes (design_docs/jvm-backend/values-and-shapes.md §2, plans/jvm-phase3-08-shape-lowering.md): a record
 // R:JDCO, a constructor C:JDC, pairs T2:JD, triples T3:DCO and lists of Char and Float, built from
 // primitives and projected through their `layout` (JVM_CGEN_009) back to primitives, with no boxing
 // at any typed site (test/jvm/dialect/shapes.mlir counts the Rt.box*/unbox* calls). The record and

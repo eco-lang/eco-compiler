@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * String search through a cached {@code java.lang.String} copy ("view") of a long haystack (JVM
- * phase 6, decision K3; design_docs/jvm-backend/strings.md "Search views"; JVM_STR_010).
+ * phase 6, decision K3; design_docs/jvm-backend/strings-bytes-lists.md §1 "Search views"; JVM_STR_010).
  *
  * <p>Native filters 64 positions a step on the needle's first and last units with AVX2
  * (StringOps.hpp:906-990, StringOps.cpp:1773-1860). Plain Java has no such filter: C2 widens bytes

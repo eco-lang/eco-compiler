@@ -5,7 +5,7 @@ import runtime.support.T;
 
 /**
  * The generic apply over closure classes shaped as the compiler generates them
- * (design_docs/jvm-backend/closures.md §4): under-, exact and over-saturation, stages, captures, self
+ * (design_docs/jvm-backend/closures-and-calls.md §6): under-, exact and over-saturation, stages, captures, self
  * capture, kernel closures, exceptions, a long over-application chain.
  */
 public final class ClosureTest {

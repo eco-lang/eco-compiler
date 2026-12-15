@@ -4,7 +4,7 @@ Date: 2026-12-13/14. Branch: eco-to-jvm. Research only: no source was changed.
 
 ## The question
 
-`design_docs/jvm-backend/benchmarks-native-vs-jvm.md` (section (c)) lists ten compute benchmarks
+the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history) (section (c)) lists ten compute benchmarks
 that run 3-7x faster on eco's JVM backend than on eco's native backend. Its "likely cause" column
 was not profiled. This report finds out what the JVM compiles those workloads down to, what native
 executes instead, and which techniques explain the gap.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the chunk-view rules of JVM lists (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md; invariants
-# JVM_REP_004, JVM_SHAPE_001, JVM_SHAPE_004; design_docs/jvm-backend/shapes.md §1). A chunk view
+# JVM_REP_004, JVM_SHAPE_001, JVM_SHAPE_004; design_docs/jvm-backend/values-and-shapes.md §2.2). A chunk view
 # (eco.runtime.shape.ChunkJ/ChunkD/ChunkC/ChunkO) is a subclass of its kind's cell class (ConsJ ...), so
 # code that tests a cell's exact class would misread a view, and views must come from one place:
 #

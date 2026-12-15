@@ -20,7 +20,7 @@ import java.util.function.Supplier;
 
 /**
  * The connection side of {@code Http.Server.upgradeRequest} (native HttpUpgrade.cpp), for the WebSocket kernel's
- * contract (design_docs/jvm-backend/ws-transport-contract.md §2): on HTTP/1.1 the whole connection leaves HTTP and
+ * contract (design_docs/jvm-backend/kernels-and-platform.md §4.3): on HTTP/1.1 the whole connection leaves HTTP and
  * becomes a {@link WsTransport}; on HTTP/2 the extended CONNECT stream is offered as an {@link H2PendingUpgrade}
  * whose accepted stream is an {@link H2Tunnel}. Calls from the WebSocket side hop onto the reactor.
  */

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """jvm-box-census-static.py: the static box census of generated JVM code (plans/jvm-phase4-01-box-census.md;
-from research4 RB-method/census_static.py, RB-boxing.md section 2).
+from the phase-4 boxing research; design_docs/jvm-backend/values-and-shapes.md §8).
 
 Counts every primitive box and unbox in the SSA-form `jvm` dialect (`eco-jvmc X.mlir --emit=jvm-mlir`) of
   - the corpus: every program of <build>/test-jvm/corpus/jvm/<suite>/<Test>.mlir whose .status is `ok`
@@ -14,12 +14,12 @@ Usage: jvm-box-census-static.py [--corpus DIR] [--m1 FILE|none] [--m1-eco FILE] 
                                 [--jobs N] [--cache DIR] [--out PREFIX] [--allowlist FILE[#section]|none]
   --out PREFIX     PREFIX.tsv (label direction code cause kind count), PREFIX.patterns.tsv (the source
                    functions behind each cause), PREFIX.summary.txt; default <build>/test-jvm/box-census-static
-  --kernel-twins   the kernel twin table the lowering uses (design_docs/jvm-backend/kernel-twins.md): a
+  --kernel-twins   the kernel twin table the lowering uses (design_docs/jvm-backend/closures-and-calls.md §14): a
                    runtime jar holding META-INF/eco/kernel-twins.tsv, a .tsv, or none; default
                    <build>/jvm/eco-runtime.jar (its table, or none). Its sha256 is part of the cache stamp
   --cache DIR      lowered .jvm.mlir files, reused while newer than their input and lowered by the same
                    eco-jvmc; default <build>/test-jvm/box-census-static.cache
-  --allowlist      default <repo>/design_docs/jvm-backend/box-allowlist.md#static: glob patterns over
+  --allowlist      default <repo>/test/jvm/box-allowlist.md#static: glob patterns over
                    "<direction> <code> <cause>" (e.g. "box W1 *"), one per line, # comments; in a .md file only
                    the lines of fenced blocks with the info string `box-allowlist <section>`
 Exit status: 0 when every non-zero count is allow-listed, 1 otherwise (each one is listed), 2 on an error.
@@ -70,7 +70,7 @@ Classification rules (first rule that matches wins):
                          than 255 parameter slots) or from a wide generic object's array
    O2 runtime-result[m]  result of another eco/runtime/* method
    X2 other
-The closure rules name phase 4's closure ABI (design_docs/jvm-backend/closures.md). Closure.resultJ/D/C
+The closure rules name phase 4's closure ABI (design_docs/jvm-backend/closures-and-calls.md). Closure.resultJ/D/C
 count as unboxes (the boxed result of a boxed entry, taken raw).
 """
 import re

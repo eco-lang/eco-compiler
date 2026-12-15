@@ -5,7 +5,7 @@ import java.util.ArrayList;
 /**
  * The {@code eco.list.*} template ops (runtime/src/codegen/EcoListOps.td) over plain {@link Cons} /
  * {@link Empty} lists. The JVM profile turns {@code list.chunks} on so that the compiler emits these
- * templates (design_docs/jvm-backend/profile.md): List.map then calls its callback first element first,
+ * templates (design_docs/jvm-backend/README.md §2): List.map then calls its callback first element first,
  * as eco does natively (SPAN_014/SPAN_015). Every method reproduces the callback order, short-circuiting
  * and sharing of the native expansion
  * (runtime/src/codegen/Passes/EcoSpanTemplate.cpp), which is what Debug.log and {@code eco.value.eq}'s
@@ -13,7 +13,7 @@ import java.util.ArrayList;
  *
  * <p>The callback is applied through its typed entries with the kinds in hand (a typed cell's head raw,
  * an accumulator in its kind, a result in the kind the first call showed: see "Callbacks" below;
- * {@link Closure#apply} for three or more lists; closures.md). When the op names a {@code callee}, that
+ * {@link Closure#apply} for three or more lists; closures-and-calls.md). When the op names a {@code callee}, that
  * is the function the closure calls with its captures, so applying the closure is the same call.
  *
  * <p>Chunk views (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md S2; {@link ListChunk}): every walker
@@ -45,7 +45,7 @@ public final class ListOps {
     // of the head's kind; a result whose kind is not known in advance is taken boxed from the first call
     // and, when it is an Int, Float or Char, the following calls ask for that kind raw (every result of
     // one callback has one type, and a Long is only ever an Int, D4). Any entry is correct on any
-    // closure (closures.md §2); the choice only decides where a box is made, if at all.
+    // closure (closures-and-calls.md §4); the choice only decides where a box is made, if at all.
 
     /** {@code f} on the head of {@code c}, the result boxed. */
     public static Object applyO(Closure f, Cons c) {

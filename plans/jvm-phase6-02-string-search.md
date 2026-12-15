@@ -6,7 +6,7 @@ updated: 2026-12-14
 # JVM phase 6 — 02: string search on the JDK's memchr
 
 Parent: [jvm-phase6-00-master.md](jvm-phase6-00-master.md) (K3, K4). Research:
-`design_docs/jvm-backend/research6/R1-string-search.md` (§2 native's AVX2 first+last filter, §3 the
+`design_docs/jvm-backend/strings-bytes-lists.md §4` (§2 native's AVX2 first+last filter, §3 the
 JVM kernel, §5 routes measured, §7 ranking) and `R1-method/` (`EStrs-view-search.diff` is a working
 start; `R1Fuzz.java` the differential harness; `data/` the raw figures).
 
@@ -75,7 +75,7 @@ needle lengths; searching rope leaves in place.
   html-scan rows not slower; the `|zzz|` case at most 2x its normal rate.
 - Peak RSS of the string-search workloads recorded; the self-compile not slower (the compiler searches
   strings: check `EStrs.indexOf`'s share in the JFR run).
-- Invariant row beside JVM_STR_003 for the view thresholds and its lifetime rule; `strings.md`
+- Invariant row beside JVM_STR_003 for the view thresholds and its lifetime rule; `design_docs/jvm-backend/strings-bytes-lists.md §1`
   section.
 - Master gates (plan 05) pass.
 
@@ -84,7 +84,7 @@ needle lengths; searching rope leaves in place.
 Agent P6-02. Code: `jvm/runtime/src/eco/runtime/EStrView.java` (new), `EStrs.java` (`indexOf` hook,
 `search`, `firedBytes/Chars`, `pairBytes/Chars`, `noPair`), `EStr.java` (field `view`); self-test
 `jvm/test/eco/runtime/StringSearchTest.java`; invariant JVM_STR_010 (after JVM_STR_003);
-`design_docs/jvm-backend/strings.md` section 13. Scratch, harnesses and raw data: `/tmp/jvm6/P6-02/`.
+`design_docs/jvm-backend/strings-bytes-lists.md §1` section 13. Scratch, harnesses and raw data: `/tmp/jvm6/P6-02/`.
 
 **Where the view lives: a field on `EStr`, decided by measurement.**
 
@@ -118,7 +118,7 @@ unchanged (all-`a` `aaab` 42 µs, digits 43 / 55 µs). Raw: `adv-new3.txt`, `pbr
 `EStrView.indexOf` 51.
 
 **Benchmarks** (run-rows.sh protocol, 3 processes, steady 20/15; run started at load 1.18;
-`/tmp/jvm6/P6-02/rows-new/`; against `design_docs/jvm-backend/benchmarks-native-vs-jvm/phase6-baseline/`;
+`/tmp/jvm6/P6-02/rows-new/`; against the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history);
 the run used the first build, with fixed 256-position pair blocks, which no benchmark row reaches):
 
 | row | baseline JVM/native | after | JVM ms (min) before -> after |

@@ -1,7 +1,0 @@
-list-take-drop native=12 jvm-default=103 jvm-steady=101
-r3-take-chunked native=19 jvm-default=153 jvm-steady=155
-r3-take-cells native=19 jvm-default=164 jvm-steady=164
-r3-drop-cells native=5 jvm-default=51 jvm-steady=51
-r3-drop-chunked native=5 jvm-default=51 jvm-steady=51
-r3-sum-chunked native=9 jvm-default=54 jvm-steady=54
-r3-sum-cells native=9 jvm-default=54 jvm-steady=55

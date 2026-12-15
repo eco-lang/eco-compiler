@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import kernel.support.KT;
 
 /**
- * eco.kernel.elm.JsArray on typed storage (phase 4 G10, design_docs/jvm-backend/arrays.md): an Int
+ * eco.kernel.elm.JsArray on typed storage (phase 4 G10, design_docs/jvm-backend/values-and-shapes.md §7): an Int
  * array is a {@code long[]}, a Float array a {@code double[]}, a Char array an {@code int[]}, every other
  * array an {@code Object[]}; the empty array is one shared zero-length {@code Object[]} (not Empty).
  * Every kernel and typed variant against every kind: the result's class (canonicity, also through

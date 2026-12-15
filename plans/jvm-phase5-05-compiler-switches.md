@@ -31,7 +31,7 @@ Switches exist, default output proven unchanged, and each requested flip is in w
 Built in `compiler/src/Compiler/Config.elm` and `GenerateMlir/Intrinsics.elm`: `stringTemplates`
 (`Maybe Bool`, following `spanIntrinsics` unless set, token `stmpl=1`/`stmpl=0` only when it differs),
 String `++` as `eco.string.append` with spans off, and `valueEqTypes` (token `veqty=1` only when on, the
-operands' type-table id as `type_id`). The three profile flips are in (`profile.md` §4e-§4g):
+operands' type-table id as `type_id`). The three profile flips are in (`design_docs/jvm-backend/strings-bytes-lists.md §4` §4e-§4g):
 `hashIntrinsic` + `hashedSpine` + `arrayTemplates`, then `stringTemplates`, then `valueEqTypes`. Default
 output and settings hash unchanged (H15); native `elm-tests` and `full` passed at the end of the phase.
 Invariant JVM_PROFILE_002.

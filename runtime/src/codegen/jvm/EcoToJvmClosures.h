@@ -1,6 +1,6 @@
 //===- EcoToJvmClosures.h - closure classes and closure sites (eco -> jvm) ---===//
 //
-// design_docs/jvm-backend/closures.md is the contract (plans/jvm-phase4-03-closure-lowering.md;
+// design_docs/jvm-backend/closures-and-calls.md is the contract (plans/jvm-phase4-03-closure-lowering.md;
 // master plan G1-G7). A closure is an instance of a subclass of the abstract eco.runtime.Closure:
 //
 //   * one final class per closure *key* (target symbol, captures, self-capture slots, group sibling
@@ -50,14 +50,14 @@
 
 namespace eco::jvm::closures {
 
-// The program's typed entries: at most this many signatures (closures.md §3.2), of at most this many
+// The program's typed entries: at most this many signatures (closures-and-calls.md §5.4), of at most this many
 // parameters (a site of five to eight arguments with a program signature calls its typed entry instead
 // of Closure.apply).
 constexpr size_t MaxProgramEntries = 32;
 constexpr size_t MaxProgramEntryArity = 8;
 // A capture-free closure of at most this stage arity is one shared object (HEAP_033).
 constexpr size_t MaxSharedArity = 20;
-// A class name built from a symbol longer than this is cut (closures.md §4.1).
+// A class name built from a symbol longer than this is cut (closures-and-calls.md §6.1).
 constexpr size_t MaxNameBytes = 200;
 constexpr size_t CutNameBytes = 180;
 
@@ -81,7 +81,7 @@ std::string entryDesc(const std::string &sig);
 std::string boxedEntryDesc(size_t n);
 
 /**
- * One generated class per closure key (closures.md §4).
+ * One generated class per closure key (closures-and-calls.md §6).
  */
 struct ClosureClass {
     std::string name;              // Internal name.
@@ -103,7 +103,7 @@ struct ClosureClass {
 };
 
 /**
- * The abstract base class of every target class with one capture layout (closures.md §4.2): it
+ * The abstract base class of every target class with one capture layout (closures-and-calls.md §6.2): it
  * holds the captures c0..c<n-1> at their JVM types, so that a stamped site, whose stamp proves the
  * layout `_capture_abi` (not the closure's class: AbiCloning stamps a layout group's
  * representative), reads them by position, as natively.
@@ -120,7 +120,7 @@ struct CapsClass {
 };
 
 /**
- * A typed partial application class K~p<k> (closures.md §5.2).
+ * A typed partial application class K~p<k> (closures-and-calls.md §7.2).
  */
 struct PapClass {
     std::string name;     // Internal name.
@@ -155,7 +155,7 @@ struct Trace {
 std::optional<Trace> traceDef(mlir::Value v);
 
 /**
- * How an eco.papExtend (or an indirect eco.call) is lowered (closures.md §6).
+ * How an eco.papExtend (or an indirect eco.call) is lowered (closures-and-calls.md §8).
  */
 enum class SiteForm {
     Entry,       // The entry choice by the site's SSA kinds.
@@ -181,7 +181,7 @@ struct SitePlan {
 };
 
 /**
- * How an eco.project.closure is lowered (closures.md §8).
+ * How an eco.project.closure is lowered (closures-and-calls.md §10).
  */
 struct ProjectPlan {
     enum Kind { Traced, Lambda, Held } kind = Held;

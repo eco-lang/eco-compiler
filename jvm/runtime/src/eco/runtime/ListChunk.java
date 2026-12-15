@@ -1,7 +1,7 @@
 package eco.runtime;
 
 /**
- * A chunk view (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md; design_docs/jvm-backend/shapes.md
+ * A chunk view (JVM phase 6 K7, plans/jvm-phase6-04-chunked-lists.md; design_docs/jvm-backend/values-and-shapes.md §2
  * §1): a list node that is a {@link Cons} (the cell class of its kind: {@code eco.runtime.shape.ChunkJ}
  * extends {@code ConsJ}, and likewise {@code ChunkD}, {@code ChunkC}, {@code ChunkO}) and views the run
  * of elements {@code backing[offset(), end())} of an immutable typed array, followed by the list

@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import kernel.support.KT;
 
 /**
- * The platform services of plans/jvm-phase2-02-platform.md (design_docs/jvm-backend/platform.md):
+ * The platform services of plans/jvm-phase2-02-platform.md (design_docs/jvm-backend/kernels-and-platform.md §2):
  * holds and the loop's exit rule, cross-thread {@code post} under load, service work and its errors,
  * {@code Tasks.blocking}/{@code Tasks.binding} with kill, callback timers, effect-manager dispatch in
  * the native (libstdc++ unordered_map) order, {@code KeyedSubs} diffing, ports round trips through an

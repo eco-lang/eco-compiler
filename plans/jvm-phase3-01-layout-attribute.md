@@ -5,7 +5,7 @@ updated: 2026-12-13
 
 # JVM phase 3 — 01: `layout` on projection ops
 
-Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F5, F6). Research: `RA-shapes.md` §1.
+Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F5, F6). Research: `design_docs/jvm-backend/values-and-shapes.md` §3.1
 
 ## Goal
 
@@ -49,6 +49,6 @@ Attribute `layout` (optional `DenseI8ArrayAttr`, printed `<layout = [1, 0]>`) on
 `eco.project.record/custom/tuple2/tuple3`, verified (`EcoOps.cpp` `verifyProjectionLayout`,
 JVM_CGEN_009); no constructor tag (classes keyed by kinds, F5; construct ops already carry
 everything the class key needs). Switch `projectionLayouts` (default off, token `playout=1` only
-when on, on in the profile). Neutrality, completeness and gates: design_docs/jvm-backend/profile.md
+when on, on in the profile). Neutrality, completeness and gates: design_docs/jvm-backend/README.md §2
 §4c. Checker: `test/scripts/jvm-check-projection-layouts.sh`.
 

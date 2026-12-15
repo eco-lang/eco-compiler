@@ -1,9 +1,0 @@
-orig dot-field median=120 min=119 check=365760000
-proto dot-field median=124 min=121 check=365760000
-orig dot-inst median=103 min=102 check=365760000
-orig dot-field median=122 min=118 check=365760000
-proto dot-field median=118 min=114 check=365760000
-orig dot-inst median=103 min=102 check=365760000
-orig dot-field median=118 min=118 check=365760000
-proto dot-field median=121 min=115 check=365760000
-orig dot-inst median=103 min=102 check=365760000

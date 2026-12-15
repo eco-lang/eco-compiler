@@ -6,7 +6,7 @@ updated: 2026-12-12
 # JVM backend 07 — JVM E2E runner
 
 Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md). Needs: 01, 02 (manifest, profile),
-a working `eco-jvmc` (05 M1). Research: `R2-e2e.md` §1, §3, §7; `R4-handoff-build.md` §8;
+a working `eco-jvmc` (05 M1). Research: `design_docs/jvm-backend/README.md` §7.1, §5.1; `design_docs/jvm-backend/README.md` §5.1;
 theory `verification/program-tests.md`.
 
 ## Goal

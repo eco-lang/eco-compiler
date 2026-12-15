@@ -1,14 +1,14 @@
 ---
 status: partial
 updated: 2026-12-15
-remaining: "Plans 01-03 and 05 done; plan 04 partial. After the P6-06 regression fixes (phase6-report.md §9): T-CHUNK misses accepted by the user (list-take-drop 2.83x, list-length 46 ms vs native 0); T-NOREG still missed for word-freq (+18%, appears only with --enable-native-access, cause a JIT outcome, see plans/jvm-pure-java-kernels.md) and levenshtein (47 ms vs baseline 39); rows slower only at default warm-up not investigated (user decision). sexpr, fannkuch-redux and the fixtures-manifest gate are fixed."
+remaining: "Plans 01-03 and 05 done; plan 04 partial. After the P6-06 regression fixes (design_docs/jvm-backend/strings-bytes-lists.md §4): T-CHUNK misses accepted by the user (list-take-drop 2.83x, list-length 46 ms vs native 0); T-NOREG still missed for word-freq (+18%, appears only with --enable-native-access, cause a JIT outcome, see plans/jvm-pure-java-kernels.md) and levenshtein (47 ms vs baseline 39); rows slower only at default warm-up not investigated (user decision). sexpr, fannkuch-redux and the fixtures-manifest gate are fixed."
 ---
 
 # JVM phase 6 — master plan: bytes fusion, string search, forward lists, chunked lists
 
 Phase 5 brought the JVM backend to a geometric mean of 1.02x native over the 229-workload benchmark
 suite (steady state), but ten workloads stayed far behind. Research 6
-(`design_docs/jvm-backend/research6/`, README plus R1-R4) explained each one and measured a prototype
+(`design_docs/jvm-backend/README.md §7`, README plus R1-R4) explained each one and measured a prototype
 for its fix. This phase builds those fixes.
 
 ## What the user asked for
@@ -114,7 +114,7 @@ typed-equality fallback from phase 5.
 
 All five sub-plans ran in the planned order. Final tools: eco-jvmc `6f6af570…`, runtime jar `483e3e29…`; the
 bootstrap reaches its fixed point with them (M1 == M2, jar1 == jar2 == jar3, 34,790,128 bytes). Full record:
-`design_docs/jvm-backend/phase6-report.md`; benchmarks: `benchmarks-native-vs-jvm.md`, section "Phase 6".
+`design_docs/jvm-backend/README.md §6.6`; benchmarks: the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history), section "Phase 6".
 
 | Id | Result |
 |---|---|

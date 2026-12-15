@@ -2,7 +2,7 @@
 //
 // JVM phase 5 H14 stage 2 (plans/jvm-phase5-09-equality.md). Under the compiler switch
 // `valueEqTypes` every eco.value.eq carries `type_id`, a type-table id of the type both operands
-// have (design_docs/jvm-backend/profile.md §4d). For such a site the lowering calls
+// have (design_docs/jvm-backend/README.md §2.4). For such a site the lowering calls
 //
 //   * Rt.stringEq for a String;
 //   * a generated static method <pkg>Eq.eq$<id>(Object,Object)Z for a type it can specialise;

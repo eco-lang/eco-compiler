@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 3 — 04: the bridge and the byte-identity gate
 
 Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F4). Needs 03. Research:
-`RB-jvm-dialect.md` §3.
+`design_docs/jvm-backend/lowering.md` §2
 
 ## Work
 

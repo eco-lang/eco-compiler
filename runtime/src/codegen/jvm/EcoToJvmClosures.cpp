@@ -1,6 +1,6 @@
 //===- EcoToJvmClosures.cpp - closure classes and closure sites ----------------===//
 //
-// See EcoToJvmClosures.h and design_docs/jvm-backend/closures.md.
+// See EcoToJvmClosures.h and design_docs/jvm-backend/closures-and-calls.md.
 //
 //===----------------------------------------------------------------------===//
 
@@ -400,7 +400,7 @@ bool allBoxed(const std::string &sig) {
 }
 
 const std::vector<std::string> &runtimeSet() {
-    // Closure.TYPED_ENTRIES, in its declaration order (closures.md §3.1).
+    // Closure.TYPED_ENTRIES, in its declaration order (closures-and-calls.md §5.2).
     static const std::vector<std::string> r = {
         "O_J",  "O_D",  "O_C",  "J_O",  "J_J",  "J_D",  "J_C",  "D_O",  "D_J",  "D_D",  "D_C",
         "C_O",  "C_J",  "C_D",  "C_C",  "CC_C", "CD_D", "CJ_J", "CO_O", "DC_C", "DD_D", "DJ_J",

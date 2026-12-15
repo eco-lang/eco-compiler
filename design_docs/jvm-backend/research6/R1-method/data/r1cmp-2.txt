@@ -1,8 +1,0 @@
-flat current           contains   277207 ns/round  indexes   289020 ns/round  [      768   109202   110686    56550 |    85978    58315    81003    63724]
-utf8 current           contains   246033 ns/round  indexes   268973 ns/round  [     1006    98333    98991    47702 |    80437    54692    76819    57026]
-flat vector-api        contains   376088 ns/round  indexes   498004 ns/round  [      935   129217   127762   118175 |   125139   124770   125304   122791]
-utf8 vector-api        contains   188490 ns/round  indexes   245067 ns/round  [      472    62231    65849    59938 |    64470    59636    60746    60215]
-flat jdk-indexOf       contains   972668 ns/round  indexes   381335 ns/round  [      738    92515    92631   786785 |    98287    93368    95959    93720]
-utf8 jdk-indexOf       contains   955398 ns/round  indexes   383393 ns/round  [      730    91565    92140   770962 |    98193    96162    95596    93442]
-flat vector-api-kernel contains   177563 ns/round  indexes   250011 ns/round  [      465    62986    64040    50072 |    74011    54624    66868    54508]
-utf8 vector-api-kernel contains   228676 ns/round  indexes   230382 ns/round  [      625    84863    83769    59419 |    48350    53784    73934    54314]

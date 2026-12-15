@@ -5,7 +5,7 @@ updated: 2026-12-12
 
 # JVM backend 01 — toolchain: pinned JDK 27, layout, CMake targets
 
-Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md). Research: `R4-handoff-build.md` §5–6.
+Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md). Research: `design_docs/jvm-backend/README.md` §3.3.
 
 ## Goal
 
@@ -33,7 +33,7 @@ major-71 classes.
    pinned Temurin 27 under `/opt/jdk-27` and sets `ECO_JDK_HOME`. Leave the existing TLA Java 21
    layer alone. Do not edit `.github/workflows` (ask the user first; see memory).
 4. **Layout.** Create `jvm/runtime/src`, `jvm/kernel/src`, `jvm/test`, each with a short
-   `README.md` naming its owner sub-plan, and a top-level `jvm/CMakeLists.txt` added from the
+   `design_docs/jvm-backend/strings-bytes-lists.md §4` naming its owner sub-plan, and a top-level `jvm/CMakeLists.txt` added from the
    root `CMakeLists.txt` under `ECO_JVM_BACKEND`.
 5. **Targets** (in `jvm/CMakeLists.txt`):
    - `jvm-runtime`: `javac --release 27 -Xlint:all -Werror -d build/jvm/classes` over

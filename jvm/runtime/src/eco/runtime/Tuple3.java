@@ -2,7 +2,7 @@ package eco.runtime;
 
 /**
  * A triple {@code (a, b, c)} (D4). Immutable once published. The abstract base of the triple classes
- * (master plan F5, F8; design_docs/jvm-backend/shapes.md): the fixed family
+ * (master plan F5, F8; design_docs/jvm-backend/values-and-shapes.md §2): the fixed family
  * {@code eco.runtime.shape.Tuple3xyz}, each letter O, J, D or C.
  *
  * <p>Java code reads a triple through the accessor API ({@link #arity}, {@link #kind}, {@link #get},

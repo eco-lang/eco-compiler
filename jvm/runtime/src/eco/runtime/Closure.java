@@ -4,7 +4,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * An Elm function value (G1, G2; design_docs/jvm-backend/closures.md, the contract). Every closure is an
+ * An Elm function value (G1, G2; design_docs/jvm-backend/closures-and-calls.md, the contract). Every closure is an
  * instance of a subclass: a class generated for its target (one per closure target, forwarding to the
  * target's static method), a typed or generic partial application ({@link Pap}), a kernel's closure
  * ({@link Of1}..{@link Of4}, {@link #compose}).
@@ -29,7 +29,7 @@ import java.util.List;
  * a call site needs no guard: dispatch to the override is the guard.
  *
  * <p>A closure is immutable once published, except that a generated group sibling's sibling fields are
- * written after allocation and before it escapes (closures.md §4.6), as is a self slot of a capture-layout
+ * written after allocation and before it escapes (closures-and-calls.md §6.7), as is a self slot of a capture-layout
  * class (§4.2, §4.5). Equality is identity ({@link Structural}: functions are never equal unless
  * identical), and every closure prints as {@code <function>}.
  */
@@ -158,7 +158,7 @@ public abstract class Closure {
     /**
      * The number of arguments partial application has applied to this closure's target (captures are
      * not counted): 0 here, {@link Pap} and typed PAP classes override it. The slow path of
-     * {@code eco.project.closure} on a partial application (closures.md §8).
+     * {@code eco.project.closure} on a partial application (closures-and-calls.md §10).
      */
     public int heldCount() {
         return 0;
@@ -169,7 +169,7 @@ public abstract class Closure {
         throw new IndexOutOfBoundsException("closure holds no argument " + i);
     }
 
-    // --- Typed entries: the runtime set R (closures.md §3.1); here box, call the boxed entry, unbox ------
+    // --- Typed entries: the runtime set R (closures-and-calls.md §5.2); here box, call the boxed entry, unbox ------
     // (A two-argument entry on a closure of stage arity 1 applies the stages one at a time through their
     // typed entries instead.)
 
@@ -1265,7 +1265,7 @@ public abstract class Closure {
 
     /**
      * A kernel closure of stage arity 1: a subclass overrides {@link #call1}, and a typed entry too when
-     * it takes or returns a raw value (closures.md §11).
+     * it takes or returns a raw value (closures-and-calls.md §11).
      */
     public abstract static class Of1 extends Closure {
         protected Of1() {

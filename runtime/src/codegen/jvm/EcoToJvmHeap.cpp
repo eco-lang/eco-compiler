@@ -1,6 +1,6 @@
 //===- EcoToJvmHeap.cpp - Heap objects, boxing, strings, lists, debug ---------===//
 //
-// Heap objects follow design_docs/jvm-backend/shapes.md (EcoToJvmShapes.h): a
+// Heap objects follow design_docs/jvm-backend/values-and-shapes.md §2 (EcoToJvmShapes.h): a
 // narrow record or constructor is an instance of its layout's generated class
 // (fields typed by slot kind, built with `new` + its constructor, read with
 // `checkcast` + `getfield`); tuples and list cells are the runtime's fixed
@@ -331,7 +331,7 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             cb.getField(cls, "f" + std::to_string(i), shapes::descOf(letters[i]));
             toResult(letters[i]);
         } else {
-            // Wide (shapes.md §6), or no layout: the base accessor of the slot's kind.
+            // Wide (values-and-shapes.md §2.6), or no layout: the base accessor of the slot's kind.
             const char *base = record ? rt::Record : rt::Custom;
             char l = letters.empty() ? by_result : letters[i];
             cb.checkcast(base);
@@ -362,7 +362,7 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
             toResult(by_result);
         }
     } else if (n == "eco.project.list_head") {
-        // The cell's class from the result type (shapes.md §3.2).
+        // The cell's class from the result type (values-and-shapes.md §3.1).
         std::string cls = shapes::consClass(by_result);
         push(op->getOperand(0));
         cb.checkcast(cls);
@@ -381,7 +381,7 @@ bool FunctionConverter::emitProjection(mlir::Operation *op) {
 namespace {
 
 // The kind type `id` of the module's eco.type_table names when it is the Primitive Int, Float or Char
-// (type-table-format.md: `types` row `id kind prim`, kind 0 Primitive, prim 0 Int, 1 Float, 2 Char; a row
+// (lowering.md §5: `types` row `id kind prim`, kind 0 Primitive, prim 0 Int, 1 Float, 2 Char; a row
 // of fewer than 3 integers reads as Primitive Int, as natively); otherwise none.
 std::optional<SsaKind> primitiveTypeId(mlir::Operation *op, int64_t id) {
     auto module = op->getParentOfType<mlir::ModuleOp>();
@@ -488,7 +488,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
         }
         std::string letters = shapes::operandLetters(op);
         if (letters.empty() || letters.size() > shapes::MaxTypedArity) {
-            // Wide (shapes.md §6): boxed slots through the factory, as kernels build.
+            // Wide (values-and-shapes.md §2.6): boxed slots through the factory, as kernels build.
             if (!record) {
                 cb.iconst(static_cast<i32>(tag.getInt()));
             }
@@ -631,7 +631,7 @@ bool FunctionConverter::lowerHeapOp(mlir::Operation *op, bool &handled) {
             std::optional<SsaKind> vk = ssaKind(value.getType());
             // A boxed value whose type id is the Primitive Int, Float or Char IS one (the type table is
             // the program's, kinds are canonical: D4): unboxed here, printed raw. A kernel call whose
-            // result feeds it then takes its result twin (jvm-peephole, kernel-twins.md §4).
+            // result feeds it then takes its result twin (jvm-peephole, closures-and-calls.md §14.5).
             std::optional<SsaKind> by_id;
             if (vk == SsaKind::Ref) {
                 by_id = primitiveTypeId(op, ids[1]);

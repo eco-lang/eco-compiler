@@ -7,7 +7,7 @@ remaining: "Verify `eco make --output=x.jar` on a full-bootstrap `eco` (run-eco-
 # JVM phase 2 — 08: `eco make --output=x.jar`
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (T-DRIVER, E9, E10, E11). Needs 01.
-Research: `RD-driver-bootstrap.md` part A (every file to touch, with the analogous native code).
+Research: `design_docs/jvm-backend/README.md §7.4` part A (every file to touch, with the analogous native code).
 
 ## Work
 

@@ -10,11 +10,11 @@ Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md).
 1. Invariants: closures (G1–G6), typed entries and the base fallback, PAPs, kernel callbacks,
    fixed families, arrays by kind, kernel twins, the census and allow-list, BOXES enforcement;
    rewrite JVM_CLOSURE_001/002 and whatever else the phase made false.
-2. Theory and docs: `backend/jvm-backend.md`, `closures-and-calls.md` (a JVM section),
-   `value-representation.md`, `docs/jvm-backend.md`, the READMEs, `shapes.md`, `closures.md`.
+2. Theory and docs: `backend/jvm-backend.md`, `design_docs/jvm-backend/closures-and-calls.md` (a JVM section),
+   `value-representation.md`, `docs/jvm-backend.md`, the READMEs, `design_docs/jvm-backend/values-and-shapes.md §2`, `design_docs/jvm-backend/closures-and-calls.md`.
 3. Native regression (`elm-tests`, `full` with `ECO_HOME` unset), then every JVM gate and
    `jvm-bootstrap` once on the final tree. Never beside a heavy JVM job.
-4. Plan front matter and as-built notes; `phase4-report.md` complete with what remains boxed and
+4. Plan front matter and as-built notes; `design_docs/jvm-backend/strings-bytes-lists.md §4` complete with what remains boxed and
    why.
 
 ## As built (2026-12-13)
@@ -30,11 +30,11 @@ Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md).
    callbacks, `resultKind`), JVM_SHAPE_005 (fixed small classes, typed factories, `SlotRow`), JVM_REP_009 (state
    holders), JVM_KERN_005 (kernel twins), JVM_TEST_005 (census, `-- BOXES:` on the JVM, the allow-list).
 2. **Theory and docs**: `theory/backend/jvm-backend.md` (representation, shapes, closures and calls rewritten;
-   kernels, census, examples, references, a documented-difference row), `closures-and-calls.md` (an "On the JVM"
+   kernels, census, examples, references, a documented-difference row), `design_docs/jvm-backend/closures-and-calls.md` (an "On the JVM"
    section), `value-representation.md` (its JVM section), `verification/codegen-tests.md`; `docs/jvm-backend.md`
    (heap and calls, "Counting boxes", targets, options, the worked example regenerated on the final tools),
    `docs/testing.md`, `docs/build-targets.md`; READMEs `jvm/`, `jvm/runtime/`, `jvm/kernel/`,
-   `runtime/src/codegen/jvm/`, its `dialect/`, `jvm/tools/boxcensus/`; design docs `closures.md` (R 78),
-   `arrays.md` §5, `box-allowlist.md` (`RJ SlotRow` closed), `mlir-fixtures.md`. THEORY.md needed no change.
+   `runtime/src/codegen/jvm/`, its `dialect/`, `jvm/tools/boxcensus/`; design docs `design_docs/jvm-backend/closures-and-calls.md` (R 78),
+   `design_docs/jvm-backend/values-and-shapes.md §7` §5, `test/jvm/box-allowlist.md` (`RJ SlotRow` closed), `design_docs/jvm-backend/lowering.md §6`. THEORY.md needed no change.
 3. **Native regression and gates**: all passed (report §7). 4. **Plans and report**: front matter on all eleven
    `jvm-phase4-*.md`, the master's as-built note, report §7.

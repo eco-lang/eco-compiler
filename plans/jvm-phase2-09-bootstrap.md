@@ -6,9 +6,9 @@ updated: 2026-12-13
 # JVM phase 2 — 09: compiler self-build on the JVM
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (T-BOOT, E6, E9). Needs 01, 02, the
-kernels in `RD-compiler-kernels.tsv` (bytes, json, regex, time, eco/kernel, System, Terminal,
+kernels in `design_docs/jvm-backend/README.md` §7.4 (bytes, json, regex, time, eco/kernel, System, Terminal,
 FNV, Stream, FileSystem, HttpStream stub), and 08's JVM-host driver. Research:
-`RD-driver-bootstrap.md` part B (chain, experiment numbers, determinism risks).
+`design_docs/jvm-backend/README.md §7.4` part B (chain, experiment numbers, determinism risks).
 
 ## Chain
 
@@ -26,7 +26,7 @@ stack size via `eco.stack.mb`, `-XX:-DontCompileHugeMethods`.
 
 ## Work
 
-1. Kernel ABI check against `RD-compiler-kernels.tsv`: every (symbol, descriptor) resolves.
+1. Kernel ABI check against `design_docs/jvm-backend/README.md` §7.4: every (symbol, descriptor) resolves.
 2. Get `compiler1.jar --help`/`--version` running, then a hello-world compile, then the smoke
    set. Each mismatch against the JS-hosted output is a determinism bug: find the kernel or
    runtime cause (hash values, float bits, directory order, string comparison, Dict order,
@@ -63,7 +63,7 @@ default / profile / jar): 114/114 byte-identical (9:31, JOBS=4); the caches the 
 a test are identical too. No determinism bug was found: no Java change was needed. Hermeticity: the
 private ECO_HOME's `registry.dat` is touched just before each compile, so the registry refresh
 (Normal policy, 30 minutes) never contacts the package server. Kernel census
-`compiler-kernels-jvm-profile.tsv` regenerated from M1: 134 kernels, ABI 134/134.
+`design_docs/jvm-backend/README.md` §5.5 regenerated from M1: 134 kernels, ABI 134/134.
 
 Files: `test/scripts/jvm-bootstrap.sh`, `test/scripts/jvm-bootstrap-smoke.sh`,
 `test/jvm/bootstrap-smoke.tsv`, `jvm/bootstrap/CMakeLists.txt` (included from `jvm/CMakeLists.txt`),

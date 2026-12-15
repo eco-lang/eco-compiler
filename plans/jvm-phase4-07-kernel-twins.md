@@ -29,7 +29,7 @@ The C++ track owner (peephole, table), with the 04 owner writing the Java twins.
 
 ## Java side, delivered by the 04 owner (2026-12-13)
 
-Contract: design_docs/jvm-backend/kernel-twins.md (naming `m$<P>_<R>`, semantics, table format,
+Contract: design_docs/jvm-backend/closures-and-calls.md §14 (naming `m$<P>_<R>`, semantics, table format,
 selection rule). Generator jvm/kernel/tools/KernelTwins.java (ClassFile API, deterministic, exit 1 on a
 malformed twin). 21 twins: `String.foldl/foldr`, `JsArray.foldl/foldr` `$OJO_J/$ODO_D/$OCO_C`;
 `FNV.hash$J_J/$D_J/$C_J`; `FNV.value$O_J/$O_D/$O_C`; `JsArray.unsafeGet_Int$JO_J/$JO_D/$JO_C`.
@@ -38,10 +38,10 @@ the C++ owner (peephole, table wiring).
 
 ## Outcome (2026-12-13)
 
-The contract is `design_docs/jvm-backend/kernel-twins.md` (§6: how the table reaches the lowering).
+The contract is `design_docs/jvm-backend/closures-and-calls.md §14` (§6: how the table reaches the lowering).
 C++: the twin rewrite in `runtime/src/codegen/jvm/dialect/JvmPeephole.{h,cpp}` (with chains),
 `eco-jvmc --kernel-twins`, the bundled runtime's table by default (`EcoJvmDriver.cpp`); the table is
 the resource `META-INF/eco/kernel-twins.tsv` of `eco-runtime.jar` (`jvm/CMakeLists.txt`); runners and
 the static census pass it; `jvm-check-kernel-abi.sh` checks its rows. Java (sub-plan 04's owner): 21
-twins and `KernelTwinsTest`. Census and timings: `phase4-report.md`.
+twins and `KernelTwinsTest`. Census and timings: `design_docs/jvm-backend/strings-bytes-lists.md §4`.
 

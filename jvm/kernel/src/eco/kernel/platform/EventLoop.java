@@ -21,7 +21,7 @@ import java.util.function.Consumer;
  * Elm's scheduler on the JVM: the run queue, the stepper, timers, holds, the completion inbox and
  * the event loop (runtime/src/platform/Scheduler.cpp and TimerService.cpp; design_docs/theory/
  * runtime/scheduler-and-services.md; the kernel author's guide is
- * design_docs/jvm-backend/platform.md). A port of the native scheduler's observable behaviour,
+ * design_docs/jvm-backend/kernels-and-platform.md §2). A port of the native scheduler's observable behaviour,
  * step for step, so that {@code Debug.log} output comes out in the native order.
  *
  * <p><b>Threads (E4).</b> One thread, the <em>eco thread</em>, runs the Elm program and is the only

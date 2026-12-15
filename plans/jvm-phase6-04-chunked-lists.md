@@ -1,13 +1,13 @@
 ---
 status: partial
 updated: 2026-12-15
-remaining: "Done-when misses after S5 (List.range producer): list-take-drop 2.83x native (target 1.5x) and list-length 46 ms against native 0 ms (target 2x); the ListSpans `cells` input (foldl (::) in a template callback) stays cells; the rejected generic cons-accumulator rewrite reached 10 ms / 0 ms, it also chunked other accumulators such as List.takeReverse, at the costs listed in As built. Docs: profile.md §2.1 unchanged by S5. (R4 §A.6 native doc corrections: done at plan 05.)"
+remaining: "Done-when misses after S5 (List.range producer): list-take-drop 2.83x native (target 1.5x) and list-length 46 ms against native 0 ms (target 2x); the ListSpans `cells` input (foldl (::) in a template callback) stays cells; the rejected generic cons-accumulator rewrite reached 10 ms / 0 ms, it also chunked other accumulators such as List.takeReverse, at the costs listed in As built. Docs: design_docs/jvm-backend/strings-bytes-lists.md §4 unchanged by S5. (R4 §A.6 native doc corrections: done at plan 05.)"
 ---
 
 # JVM phase 6 — 04: chunked lists on the JVM
 
 Parent: [jvm-phase6-00-master.md](jvm-phase6-00-master.md) (K7). Research:
-`design_docs/jvm-backend/research6/R4-chunked-lists.md` (Part A native as built, B.2 designs, B.3
+`design_docs/jvm-backend/strings-bytes-lists.md §6.2` (Part A native as built, B.2 designs, B.3
 prototype and measurements, B.4 staged route, risks, invariants, tests) and `R4-method/` (prototype
 runtime, `Rewrite.java` class-file rewrite, `harness/Equiv.java` equivalence harness, drivers, raw
 results). Starts after plan 03 step B (it needs the non-final `Cons.tail`).
@@ -128,8 +128,8 @@ arm (the S4 request) landed with it.
 - Forced-chunk E2E and stress byte-identical; box census unchanged.
 - Invariants: JVM_REP_004 (views, the null-tail rule), JVM_LIST_001 (the JVM chunk rule),
   JVM_SHAPE_004 and its guard, new JVM twins of HEAP_037 (immutable views over typed backings, `::`
-  makes a cell, map family returns cells) and HEAP_039 (boundaries are not identity); `shapes.md` §1,
-  §3, §4; `profile.md` §2.1 (`list.chunks` now also means chunks on the JVM). Native files: none.
+  makes a cell, map family returns cells) and HEAP_039 (boundaries are not identity); `design_docs/jvm-backend/values-and-shapes.md §2` §1,
+  §3, §4; `design_docs/jvm-backend/strings-bytes-lists.md §4` §2.1 (`list.chunks` now also means chunks on the JVM). Native files: none.
 - Correct the six doc/code disagreements R4 §A.6 lists (native docs), with the native owner's review.
 
 ## As built (2026-12-14): S1, S2 and S3 landed together
@@ -196,7 +196,7 @@ installed eco-jvmc `30c97492d3d3b2481c5cd837dee1878d`. The user approved the two
 (ListBuilderTest `classes()` checks `isInstance`, since a producer's copy is a chunk view of the cell's kind;
 ChunkEquivTest expects typed chunk views from producers and cells from the map family) and chose to install now,
 accepting the costs below. Landed with it: JVM_LIST_001 (invariants-S4.txt), JVM_LIST_003/004 producer and
-forced-mode text, profile.md §2.1, shapes.md. After landing: jvm-selftest (tree tests) passed, ChunkEquivTest
+forced-mode text, design_docs/jvm-backend/strings-bytes-lists.md §4, design_docs/jvm-backend/values-and-shapes.md §2. After landing: jvm-selftest (tree tests) passed, ChunkEquivTest
 355,607 checks and ListBuilderTest 14,685 checks with no failures; the four guards are OK.
 
 - **Producers.** `eco.runtime.ChunkBuilder` (forward and reverse writers; elements classified by value, an Int only in
@@ -273,7 +273,7 @@ the gated private build `b1aa98a3…`), eco-runtime.jar `483e3e29a7e9d26bbceb3b2
 scratch jar). Files: `EcoToJvmEquality.cpp`, `EcoToJvmHeap.cpp`, `EcoToJvmList.cpp` (lowerListRangeBody),
 `EcoToJvmFunction.{h,cpp}`, `ChunkBuilder.java` (`range`, `RANGE_CELLS`), new `jvm/test/runtime/ChunkBuilderRangeTest.java`,
 fixtures `test/jvm/{lowering,dialect}/list-range.mlir`; invariants JVM_CGEN_013 (new), JVM_EQ_002, JVM_REP_004,
-JVM_LIST_001, JVM_LIST_003; shapes.md; codegen README.
+JVM_LIST_001, JVM_LIST_003; design_docs/jvm-backend/values-and-shapes.md §2; codegen README.
 
 - **Equality chunk arm (S4's request).** The generated `Eq.eq$N` list loop null-tests both tail fields after the head
   compare and hands a pair in which either node is a chunk view whose run continues to `Structural.equal` (run against
@@ -340,7 +340,7 @@ List.takeReverse). So plan 04 stays partial.
 
 ## As built (2026-12-15): regression fixes (P6-06)
 
-The phase 6 final run (phase6-report.md §4) found sexpr, levenshtein, fannkuch-redux and word-freq slower than the
+The phase 6 final run (design_docs/jvm-backend/strings-bytes-lists.md §4) found sexpr, levenshtein, fannkuch-redux and word-freq slower than the
 phase 6 baseline. The user decided: very short lists as cells; keep chunk arms from taking a method over the
 8,000-byte JIT limit (after a first strip-the-arms version, by outlining the templates); investigate word-freq;
 keep S5 as built. Installed: eco-jvmc `10ab650e5506af05363524b5e4fa7d70`, eco-runtime.jar `9717ae0d336532a3794fd896fb2eaa7c` (gated private builds `4abdff74…` and
@@ -402,7 +402,7 @@ keep S5 as built. Installed: eco-jvmc `10ab650e5506af05363524b5e4fa7d70`, eco-ru
   reverse on the new runtime gives the same 42), list-foldr 101 → 102, list-length 46 → 46, list-map-cons 44/48 →
   44/44, list-indexed-map 23/25 → 22/22, cb-list-accessor 90/91 → 89/91, list-short 29/30 → 30/30, nqueens 150/151 →
   150/152, list-map 14/20 → 14/14, sort 131/136 → 130/134. sexpr 5 rounds: outlining 70, the stripped variant 71,
-  the pre-S1 jar 65 (phase 6 baseline 74). Whole suite (N=1, `benchmarks-native-vs-jvm/phase6-p606/`) against
+  the pre-S1 jar 65 (phase 6 baseline 74). Whole suite (N=1, the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history)) against
   phase6-final: every row more than 10% slower A/B-checked (3 then 5 alternating processes), none beyond its spread.
 - **Self-compile** (3 alternating runs each, heavy lock, start load < 1.5, foreign ≤ 0.23 cores): **J2 (front end)**
   71.81 s median (70.86-72.17; phase 6 final 72.71), **J2jar (full)** 76.69 s (76.21-77.26; phase 6 final 76.93).

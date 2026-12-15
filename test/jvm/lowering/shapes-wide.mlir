@@ -1,4 +1,4 @@
-// A wide record and constructor (126 slots: more than Shapes.MAX_TYPED_ARITY = 125, shapes.md §6):
+// A wide record and constructor (126 slots: more than Shapes.MAX_TYPED_ARITY = 125, values-and-shapes.md §2.6):
 // no generated class; built through Rt.record / Rt.custom with boxed slots (a GenericRecord /
 // GenericCustom) and projected, with a `layout`, through the base accessors getLong / getDouble /
 // getChar / get of the slot's kind. A projection without `layout` (a hand-written fixture) reads

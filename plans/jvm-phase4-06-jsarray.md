@@ -5,7 +5,7 @@ updated: 2026-12-13
 
 # JVM phase 4 — 06: arrays by kind
 
-Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G10). Research: `RB-boxing.md` §4a.
+Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G10). Research: `design_docs/jvm-backend/values-and-shapes.md` §7
 
 ## Work
 
@@ -31,8 +31,8 @@ One agent on the Java track.
 
 ## As built (close-out, 2026-12-13)
 
-Done as planned; contract `design_docs/jvm-backend/arrays.md`, invariant JVM_REP_005. What this plan's front
+Done as planned; contract `design_docs/jvm-backend/values-and-shapes.md §7`, invariant JVM_REP_005. What this plan's front
 matter left open is closed: the `jvm-bootstrap` fixed point with the typed arrays held at sub-plan 07's run and at
-the final run (`phase4-report.md` §4.5, §6.1) and again at the close-out; the boundary boxes went with sub-plans 04
+the final run (`design_docs/jvm-backend/strings-bytes-lists.md §4` §4.5, §6.1) and again at the close-out; the boundary boxes went with sub-plans 04
 (typed callback entries) and 07 (`unsafeGet_Int$JO_J/D/C`): `KJ elm.JsArray` and `RJ JsArrays` are 0 on the E2E
 tier at the final run (§6.2).

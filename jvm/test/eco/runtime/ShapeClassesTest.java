@@ -26,7 +26,7 @@ import java.util.List;
 import runtime.support.T;
 
 /**
- * The shape hierarchy (sub-plan jvm-phase3-07; design_docs/jvm-backend/shapes.md): the fixed families,
+ * The shape hierarchy (sub-plan jvm-phase3-07; design_docs/jvm-backend/values-and-shapes.md §2): the fixed families,
  * the registry and factory with hand-written classes that follow the generated-class contract
  * (jvm/test/eco/program/shapes/support), and the generic walkers over both representations. Every value
  * is built twice, generic (GenericRecord/GenericCustom; tuples and list cells are always the fixed
@@ -481,7 +481,7 @@ public final class ShapeClassesTest {
 
     /**
      * Every record and constructor layout of 1 to 3 slots (84 + 84): the fixed class
-     * eco.runtime.shape.Record/Custom&lt;RLE&gt; has the generated-class member contract (shapes.md §5.2)
+     * eco.runtime.shape.Record/Custom&lt;RLE&gt; has the generated-class member contract (values-and-shapes.md §2.4)
      * and the factory builds it when no program class is registered; it behaves exactly like the generic
      * class (printer, typed printer slot, equality both ways, ordering, hash, getTag, accessors,
      * exceptions); a registered program class of the layout wins over it, for the varargs and for the
@@ -572,7 +572,7 @@ public final class ShapeClassesTest {
         String key = (rec ? "R:" : "C:") + l;
         String name = "eco.runtime.shape." + (rec ? "Record" : "Custom") + rle(l);
         Class<?> cls = Class.forName(name);
-        // The member contract of a generated class (shapes.md §5.2). A record class is final; a constructor
+        // The member contract of a generated class (values-and-shapes.md §2.4). A record class is final; a constructor
         // class is not (JVM phase 5 H10: a program's hash-slotted eco/program/shapes/Custom<RLE>$H extends it).
         boolean contract = java.lang.reflect.Modifier.isFinal(cls.getModifiers()) == rec
                 && java.lang.reflect.Modifier.isPublic(cls.getModifiers())

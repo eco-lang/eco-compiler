@@ -29,8 +29,8 @@ Phase-1 decisions D1–D11 and phase-2 decisions E1–E12 hold unless a decision
 | 09 | [jvm-phase3-09-gates-and-measure.md](jvm-phase3-09-gates-and-measure.md) | Burn-down of every gate, benchmarks, bootstrap |
 | 10 | [jvm-phase3-10-close-out.md](jvm-phase3-10-close-out.md) | Invariants, theory, docs, native regression |
 
-Research: `design_docs/jvm-backend/research3/RA-shapes.md` (layout facts, statistics, Java
-inventory, baseline benchmarks in `RA-method/`), `RB-jvm-dialect.md` (dialect design, validated
+Research: `design_docs/jvm-backend/values-and-shapes.md §5.1` (layout facts, statistics, Java
+inventory, baseline benchmarks in `design_docs/jvm-backend/values-and-shapes.md §5.1`), `design_docs/jvm-backend/lowering.md §2` (dialect design, validated
 mini-dialect, migration steps).
 
 ## Requirements (from the user, 2026-12-13)
@@ -110,7 +110,7 @@ and need a calling-convention phase of their own. `JsArray` stays `Object[]`. Bo
 `jvm-bootstrap` must reach its fixed point after the switch-over and again after shapes.
 
 **F12. Measure.** The three micro-benchmarks and the compiler allocation profile in
-`research3/RA-method/` are re-run after shapes land. The report states the change in time and
+`design_docs/jvm-backend/values-and-shapes.md §5.1` are re-run after shapes land. The report states the change in time and
 allocated bytes for each; no target number is promised in advance.
 
 ## Order
@@ -154,10 +154,10 @@ Regression gates, all of which must hold at each step that changes generated cod
 
 Phase 3 is done. The backend lowers eco → `jvm` dialect (SSA form) → per class `jvm-peephole` →
 `jvm-stackify` → verify → emitter → jar, and records, constructors, tuples and list cells are instances
-of per-layout classes with primitive fields. Measurements: `design_docs/jvm-backend/phase3-report.md`.
+of per-layout classes with primitive fields. Measurements: `design_docs/jvm-backend/README.md §6.3`.
 Docs: `design_docs/theory/backend/jvm-backend.md`, `docs/jvm-backend.md`,
 `runtime/src/codegen/jvm/README.md`, `runtime/src/codegen/jvm/dialect/README.md`,
-`design_docs/jvm-backend/shapes.md`.
+`design_docs/jvm-backend/values-and-shapes.md §2`.
 
 ### Decisions as realised
 
@@ -191,7 +191,7 @@ Docs: `design_docs/theory/backend/jvm-backend.md`, `docs/jvm-backend.md`,
    its fixed point (M1 == M2, jar1 == jar2 == jar3).
 5. **Done.** Report §5 (allocation by class, 06 → 08 → final), §6 (benchmarks), §3, §4, §7.
 6. **Done.** `elm-tests` and native `full` passed at the close-out (report §12); default MLIR
-   byte-identical on 40 programs (plan 01, profile.md §4c), and `full` ran the shared
+   byte-identical on 40 programs (plan 01, design_docs/jvm-backend/strings-bytes-lists.md §4), and `full` ran the shared
    `EcoCaseDispatch.h` and the eight `project_layout_*` fixtures natively.
 7. **Done.** Invariants (JVM_CGEN_002/005/007 reworded, JVM_CGEN_001/LIST_001/TEST_004 corrected,
    JVM_CGEN_010, JVM_DIALECT_001–006, JVM_SHAPE_003/004, JVM_LIST_002 added), theory, docs and front

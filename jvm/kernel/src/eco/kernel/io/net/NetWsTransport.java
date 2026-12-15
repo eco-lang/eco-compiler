@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 
 /**
- * A {@link Conn} handed to WebSocket code as a {@link WsTransport} (design_docs/jvm-backend/ws-transport-contract.md
+ * A {@link Conn} handed to WebSocket code as a {@link WsTransport} (design_docs/jvm-backend/kernels-and-platform.md §4.2
  * §1, §3, §4): the protocol that replaces a connection's faces after {@link #takeOverForUpgrade} (native
  * WebSocket.cpp:322-375, the {@code UpgradeReadProtocol} hand-off) or that a dial installs ({@link #connect}).
  * Inbound bytes go to the attached {@link WsTransport.Receiver} on the reactor thread, one call at a time and in

@@ -6,7 +6,7 @@ updated: 2026-12-14
 # JVM phase 6 — 01: bytes encoder fusion on the JVM
 
 Parent: [jvm-phase6-00-master.md](jvm-phase6-00-master.md) (K1, K2). Research:
-`design_docs/jvm-backend/research6/R2-bytes-frame.md` (§2 native fusion, §4 prototype A1/A2,
+`design_docs/jvm-backend/strings-bytes-lists.md §5` (§2 native fusion, §4 prototype A1/A2,
 §5 op-by-op lowering, §9 ranking) and `R2-method/` (the A1 rewrite script, the `R2span` helpers, the
 hand-written `Fused.java` lowering, MLIR excerpts).
 
@@ -173,7 +173,7 @@ private build dir).** The 14 suites that use elm/bytes (1,812 tests, e2e and str
 **Flip (2026-12-14, after the user approved the one-value edit of the `ConfigJvmProfileTest` copy).**
 One step: `"enabled": true` in `test/jvm/eco-jvm-profile.json` and in the copy in
 `compiler/tests/Compiler/ConfigJvmProfileTest.elm`, `ProfileSetting "bytesFusion.enabled" True` in
-`Config.jvmProfile`; JVM_PROFILE_001 and `profile.md` (§2 table, §3, §4h) updated.
+`Config.jvmProfile`; JVM_PROFILE_001 and `design_docs/jvm-backend/strings-bytes-lists.md §4` (§2 table, §3, §4h) updated.
 
 **Bootstrap with fusion on** (shadow profile, `jvm-bootstrap.sh stage1 jar1 stage2 verify`, installed
 eco-jvmc, under the heavy lock): the compiler fuses 8 encoders (`span.alloc` 8, `encoder_width`/`write`
@@ -183,7 +183,7 @@ eco-jvmc, under the heavy lock): the compiler fuses 8 encoders (`span.alloc` 8, 
 until the flip.
 
 **Benchmarks** (run-rows.sh protocol, 3 processes, against
-`design_docs/jvm-backend/benchmarks-native-vs-jvm/phase6-baseline/results.json`; JVM steady medians).
+the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history); JVM steady medians).
 Fused bench jar = Bench.elm compiled with the fusion-on profile through the baseline guida.js, lowered
 by the new eco-jvmc (the six encoders of R2 fuse). Clean rerun (load.log max 1.55):
 

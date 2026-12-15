@@ -6,7 +6,7 @@ Driven by test/scripts/jvm-compile-corpus.sh (plans/jvm-backend-02-profile-and-c
   jvm_corpus.py candidates        print "suite<TAB>test" for every test to compile
   jvm_corpus.py configs <dir>     write jvm.json, default.json and the one-switch variants v-*.json
   jvm_corpus.py sample            print the 30-test sample for the variant comparison
-  jvm_corpus.py analyse           write test/jvm/manifest.tsv and design_docs/jvm-backend/census/*.tsv
+  jvm_corpus.py analyse           write test/jvm/manifest.tsv and test/jvm/census/*.tsv
   jvm_corpus.py manifest          rewrite test/jvm/manifest.tsv (v2) from the suites' registration,
                                   keeping each test's G1/G2 gate from the current manifest
   jvm_corpus.py suites            print the suites of test/CMakeLists.txt ELM_TEST_PACKAGES
@@ -37,10 +37,10 @@ import sys
 REPO = os.environ.get('REPO', os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 BUILD = os.environ.get('BUILD', os.path.join(REPO, 'build'))
 OUT = os.environ.get('OUT', os.path.join(BUILD, 'test-jvm'))
-R2_TSV = os.path.join(REPO, 'design_docs/jvm-backend/research/R2-test-classification.tsv')
+R2_TSV = os.path.join(REPO, 'test/jvm/e2e-classification.tsv')
 PROFILE = os.path.join(REPO, 'test/jvm/eco-jvm-profile.json')
 MANIFEST = os.path.join(REPO, 'test/jvm/manifest.tsv')
-CENSUS_DIR = os.path.join(REPO, 'design_docs/jvm-backend/census')
+CENSUS_DIR = os.path.join(REPO, 'test/jvm/census')
 
 # Suites the `test` binary registers (test/CMakeLists.txt ELM_TEST_PACKAGES minus stress-elm,
 # which the separate `stress-test` binary runs).

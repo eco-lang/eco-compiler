@@ -15,7 +15,7 @@
 // -- XFAIL-BOXES line".
 //
 // JVM difference (phase 4, ruled by the coordinator): the bound applies to the boxes OUTSIDE the
-// run-time allow-list (design_docs/jvm-backend/box-allowlist.md, its `box-allowlist runtime` block:
+// run-time allow-list (test/jvm/box-allowlist.md, its `box-allowlist runtime` block:
 // causes the JVM cannot avoid, each justified there; the same list forbid mode uses). The agent marks
 // each site with the pattern that allows it (the census's `allowed` column, filled whenever it is
 // given `allow=`); the verdict counts the rest. The summary shows both numbers and flags a test that

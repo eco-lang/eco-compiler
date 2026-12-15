@@ -11,7 +11,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * Elm ports on the JVM: the registry the compiler's {@code @__eco_register_ports} preamble fills, the
  * effect manager of each port, and the host API ({@link PortHost}). A port of the native
- * runtime/src/platform/PortRuntime.cpp (PORT_*), design_docs/jvm-backend/platform.md "Ports".
+ * runtime/src/platform/PortRuntime.cpp (PORT_*), design_docs/jvm-backend/kernels-and-platform.md §2 "Ports".
  *
  * <p>Each port is its own effect manager, keyed by the bare port name (PortRuntime.cpp:377-405):
  * an outgoing port's commands are its payloads, delivered to its subscribers last first (PORT_005,

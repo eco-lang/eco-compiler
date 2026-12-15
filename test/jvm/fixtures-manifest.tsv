@@ -1,10 +1,10 @@
 # test/jvm/fixtures-manifest.tsv — every .mlir fixture under test/codegen, test/span-codegen,
 # test/jvm/lowering, test/jvm/dialect and test/max, and whether it runs on the JVM backend
-# (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/mlir-fixtures.md). Read by
+# (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/lowering.md §6). Read by
 # test/scripts/run-jvm-fixtures.js (target jvm-fixtures), whose --self-test fails when a file has no
 # row, a row has no file, or a row disagrees with its file's RUN lines. Columns and reasons:
 # test/scripts/jvm-fixtures/manifest.js. Seeded 2026-12-12 from
-# design_docs/jvm-backend/research2/RC-mlir-tests.tsv (tier column) and re-measured with eco-jvmc.
+# design_docs/jvm-backend/lowering.md §6.2 (tier column) and re-measured with eco-jvmc.
 suite	file	kind	subkind	tier	status	reason	runs	emits	note
 codegen	aggregate_boundary_unboxed_ok.mlir	C	ir-shape	d-native	out	native-ir	-	llvm	
 codegen	allocate_closure_funcptr.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)

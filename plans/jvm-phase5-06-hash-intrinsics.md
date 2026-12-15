@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-13
-remaining: "ValueHash is about 4.1 s of the self-compile against the 2 s target (phase5-report.md 3.2); no work planned"
+remaining: "ValueHash is about 4.1 s of the self-compile against the 2 s target (design_docs/jvm-backend/strings-bytes-lists.md §4 3.2); no work planned"
 ---
 
 # JVM phase 5 — 06: hash intrinsics
@@ -44,4 +44,4 @@ constructor classes are all non-final.
 
 Not met: the "done when" target of `ValueHash` under 2 s of the self-compile. `ValueHash` is 5.81% of the
 final JFR run (about 4.1 s) and hashing as a whole 7.92% (about 5.6 s), unchanged from the first run
-(`phase5-report.md` §3.2). No further work is planned in phase 5.
+(`design_docs/jvm-backend/strings-bytes-lists.md §4` §3.2). No further work is planned in phase 5.

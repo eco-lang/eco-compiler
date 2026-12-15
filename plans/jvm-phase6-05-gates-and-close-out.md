@@ -23,7 +23,7 @@ runs:
 
 ## Gates (each run once, results recorded)
 
-As phase 5 (`phase5-report.md` §"Gates"): JVM E2E full tier with `--strings-check --box-census`
+As phase 5 (`design_docs/jvm-backend/strings-bytes-lists.md §4` §"Gates"): JVM E2E full tier with `--strings-check --box-census`
 (1,913 / 6 skip / 0 fail), stress 115, forbid tier, fixtures and their self-tests, runner self-test,
 Java self-tests (62 + the new ones), classfile/dialect/lowering suites, jar driver, kernel ABI
 (G1/G2/workers/compiler census), both access guards plus the new tail-write guard (plan 03) and any
@@ -34,24 +34,24 @@ bootstrap smoke, `jvm-bootstrap` fixed point, native `elm-tests` and `full` with
 ## Measurement
 
 - The whole suite (229 workloads) native vs JVM, steady and default warm-up, on the final tree; the
-  rows of this phase with N = 3 processes. Update `design_docs/jvm-backend/benchmarks-native-vs-jvm.md`
+  rows of this phase with N = 3 processes. Update the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history)
   with a "Phase 6" section (before → after per row, category geomeans, the >10% slower list with A/B
   checks, peak RSS of the string-search and list rows).
 - Cold self-compile three times (median), JFR split, warm compile; compare with phase 5's 74.2 s.
-- Report: `design_docs/jvm-backend/phase6-report.md` with every target from the master plan, met or
+- Report: `design_docs/jvm-backend/README.md §6.6` with every target from the master plan, met or
   not, and the numbers.
 
 ## Close-out
 
-Invariants (rows named in each sub-plan, plus corrections found), docs (`strings.md`, `shapes.md`,
-`docs/jvm-backend.md`, theory page, `profile.md` §3 for the bytes fusion flip, a `lists.md` or
-`shapes.md` section for plan 04's chunks), plan front matter and "As built" on every
+Invariants (rows named in each sub-plan, plus corrections found), docs (`design_docs/jvm-backend/strings-bytes-lists.md §1`, `design_docs/jvm-backend/values-and-shapes.md §2`,
+`docs/jvm-backend.md`, theory page, `design_docs/jvm-backend/strings-bytes-lists.md §4` §3 for the bytes fusion flip, a `lists.md` or
+`design_docs/jvm-backend/values-and-shapes.md §2` section for plan 04's chunks), plan front matter and "As built" on every
 `jvm-phase6-*` plan, and a list for the user: differences from native, not done, open decisions.
 
 ## As built (2026-12-15, agent P6-05)
 
-Scratch and raw data: `/tmp/jvm6/P6-05/`. Report: `design_docs/jvm-backend/phase6-report.md`. Benchmarks:
-`benchmarks-native-vs-jvm.md` "Phase 6" and `benchmarks-native-vs-jvm/phase6-final/`.
+Scratch and raw data: `/tmp/jvm6/P6-05/`. Report: `design_docs/jvm-backend/README.md §6.6`. Benchmarks:
+the native-vs-JVM benchmark results (removed from design_docs/ on 2026-12-15; in git history).
 
 **K8 (benchmark hygiene).** `run.mjs --processes N` (wave 0) is used throughout. `Bench.elm` now prints each
 run's samples (`samplesMs`, in run order, outside the timed region), which `run.mjs` keeps per process. The
@@ -81,7 +81,7 @@ baseline (46 → 30, 134 → 89).
 
 **Close-out.**
 - `test/jvm/jvm_corpus.py` `PROFILE_FLIP` gains `bytesFusion: {enabled: false}`, as every earlier flip added its
-  key (profile.md §4h notes it).
+  key (design_docs/jvm-backend/strings-bytes-lists.md §4 notes it).
 - P6-02's peak-RSS increase on the repeated-search rows (split-utf8 366 → 973 MiB, rope-tiny-leaves 370 → 948)
   recorded as G1 heap sizing (live heap unchanged) in the benchmarks document.
 - R4 §A.6's corrections: `plans/chunked-list-representation.md` status lines, HEAP_037 (scan range `[hd, size)`),
@@ -89,7 +89,7 @@ baseline (46 → 30, 134 → 89).
   comment and the `RuntimeExports.cpp` header comments (comments only, same line counts), ListSpans.
 - Docs: `docs/jvm-backend.md` (lists bullet, String search, `-Deco.lists.*` properties, new self-tests,
   forced-chunk tiers), the theory page (profile paragraph, span family layer, lists and chunk views, String
-  search, the `List.range` difference row), `profile.md` §4h. `strings.md` §13 and `shapes.md` were already
+  search, the `List.range` difference row), `design_docs/jvm-backend/strings-bytes-lists.md §4` §4h. `design_docs/jvm-backend/strings-bytes-lists.md §1` §13 and `design_docs/jvm-backend/values-and-shapes.md §2` were already
   written by plans 02-04 and checked.
 - Plan 04 stays partial (its `remaining` updated for the R4 corrections).
 

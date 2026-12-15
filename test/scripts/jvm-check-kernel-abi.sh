@@ -17,11 +17,11 @@
 # true, false, null gets `_` appended, as JvmSymbols does (Eco_Kernel_MVar_new -> MVar.new_).
 #
 # The census TSV has a header line and the columns symbol, programs, signatures (each
-# "(args) -> result (count)"; several may share the field), ... (design_docs/jvm-backend/census/
-# *-kernels.tsv, design_docs/jvm-backend/research2/compiler-kernels-jvm-profile.tsv).
+# "(args) -> result (count)"; several may share the field), ... (test/jvm/census
+# *-kernels.tsv, design_docs/jvm-backend/README.md §7).
 #
 # Usage: test/scripts/jvm-check-kernel-abi.sh [census.tsv] [classpath]
-#   census.tsv  default design_docs/jvm-backend/census/G1-kernels.tsv
+#   census.tsv  default test/jvm/census/G1-kernels.tsv
 #   classpath   a jar or class directory; default $ECO_JVM_CLASSPATH, else build/jvm/eco-runtime.jar
 #   JAVAP       default build/toolchain/jdk/bin/javap
 # Prints each missing or mismatched method and exits 1 if there is any; exits 0 when all resolve.
@@ -31,7 +31,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CENSUS="${1:-$ROOT/design_docs/jvm-backend/census/G1-kernels.tsv}"
+CENSUS="${1:-$ROOT/test/jvm/census/G1-kernels.tsv}"
 CP="${2:-${ECO_JVM_CLASSPATH:-$ROOT/build/jvm/eco-runtime.jar}}"
 JAVAP="${JAVAP:-$ROOT/build/toolchain/jdk/bin/javap}"
 
@@ -152,7 +152,7 @@ done < "$tmp/expected"
 
 echo "jvm-check-kernel-abi: $((total - missing))/$total (symbol, signature) pairs resolve ($CENSUS against $CP)"
 
-# 4. The kernel twin table (design_docs/jvm-backend/kernel-twins.md): every row's original and twin
+# 4. The kernel twin table (design_docs/jvm-backend/closures-and-calls.md §14): every row's original and twin
 #    are public static methods of its class with those descriptors (the table is the runtime jar's
 #    META-INF/eco/kernel-twins.tsv; KERNEL_TWINS=<file> checks another one against $CP).
 twins_bad=0

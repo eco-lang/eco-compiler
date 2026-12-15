@@ -1,5 +1,5 @@
 // Instruction patterns of the phase-3 lowering (before phase 4's closure classes; the eco -> jvm
-// conversion no longer emits the closure ones: closures.md §12), kept as stack-form encodings of
+// conversion no longer emits the closure ones: closures-and-calls.md §12), kept as stack-form encodings of
 // common shapes with JDK classes standing in for eco.runtime: a CAF thunk with its memo prologue
 // (getstatic; ifnull; getstatic; areturn) and epilogue (dup; putstatic), members in IR order (the
 // `~caf` field before its method, a static field before the method that fills it), a method that

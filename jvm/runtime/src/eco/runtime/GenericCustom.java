@@ -1,7 +1,7 @@
 package eco.runtime;
 
 /**
- * The fallback constructor class: the fields boxed in an {@code Object[]} (shapes.md "Generic
+ * The fallback constructor class: the fields boxed in an {@code Object[]} (values-and-shapes.md §2 "Generic
  * classes"). {@link Shapes#custom} builds one when the program registered no class for the values'
  * layout (F9), and always for layouts wider than {@link Shapes#MAX_TYPED_ARITY} slots. A slot's kind is
  * the kind of the value's runtime class ({@link Shapes#kindOf}), which is the program's layout under F7.

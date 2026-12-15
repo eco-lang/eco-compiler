@@ -6,7 +6,7 @@ updated: 2026-12-12
 # JVM backend 04 — C++ class-file and jar writer
 
 Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md) (D1, D6, D7). Research:
-`R4-handoff-build.md` §2, §7. Specification: JVMS (Java SE 27), chapter 4.
+`design_docs/jvm-backend/README.md` §1.2, §7.2 Specification: JVMS (Java SE 27), chapter 4.
 
 ## Goal
 

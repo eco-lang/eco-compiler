@@ -3,7 +3,7 @@ package eco.runtime;
 /**
  * The one place where a kernel boxes an Int, Float or Char to pass it to a callback of three or more
  * arguments: such an application takes its arguments in one {@code Object[]} ({@link Closure#apply}),
- * because the runtime set of typed entries stops at two arguments (closures.md §3.1). The box census
+ * because the runtime set of typed entries stops at two arguments (closures-and-calls.md §5.2). The box census
  * attributes a box made here to cause K3 (allow-listed: one box per primitive argument per call; the
  * removal route is typed entries of three or more arguments). Nothing else may call these.
  */

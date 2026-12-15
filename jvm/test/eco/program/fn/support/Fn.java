@@ -4,7 +4,7 @@ import eco.runtime.Closure;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the per-program base class (design_docs/jvm-backend/closures.md §3.2):
+ * A hand-written instance of the per-program base class (design_docs/jvm-backend/closures-and-calls.md §5.4):
  * what sub-plan 03 emits as {@code eco/program/Fn} for a program whose own typed signatures are
  * {@code JJJ_J} and {@code OOJ_O}. Every closure class of the program extends it. Used by
  * eco.runtime.ClosureClassesTest.

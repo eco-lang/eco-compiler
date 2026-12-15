@@ -43,7 +43,7 @@ public final class FNV {
         return ValueHash.hash(value);
     }
 
-    /** Twin of {@link #hash} for an Int (kernel-twins.md): {@code eco_hash_i64}, the hash of the boxed Int. */
+    /** Twin of {@link #hash} for an Int (closures-and-calls.md §14): {@code eco_hash_i64}, the hash of the boxed Int. */
     public static long hash$J_J(long value) {
         return ValueHash.hashInt(value);
     }
@@ -92,7 +92,7 @@ public final class FNV {
         return ((Hashed) hashedValue).value();
     }
 
-    /** Twin of {@link #value} with an Int result (kernel-twins.md): the held Long, raw. */
+    /** Twin of {@link #value} with an Int result (closures-and-calls.md §14): the held Long, raw. */
     public static long value$O_J(Object hashedValue) {
         Hashed h = (Hashed) hashedValue;
         return h.kind == Shapes.KIND_INT ? h.bits : ((Long) h.value()).longValue();

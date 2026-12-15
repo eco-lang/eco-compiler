@@ -73,7 +73,7 @@ Status bundleRuntime(JarWriter &jar, const std::string &runtime_jar) {
 // The resource name of the kernel twin table inside a runtime jar.
 constexpr const char *TwinsResource = "META-INF/eco/kernel-twins.tsv";
 
-// Loads the kernel twin table of `job` (kernel-twins.md §3): from --kernel-twins (a TSV, or a jar with
+// Loads the kernel twin table of `job` (closures-and-calls.md §14.4): from --kernel-twins (a TSV, or a jar with
 // the resource), else from the bundled runtime jar when it holds the resource; nullptr when none.
 Result<std::shared_ptr<const ir::KernelTwinTable>> loadTwins(const JarJob &job) {
     std::string src = job.kernel_twins;

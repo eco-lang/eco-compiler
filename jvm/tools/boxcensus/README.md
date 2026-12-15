@@ -7,8 +7,8 @@ the measure of JVM phase 4 (`plans/jvm-phase4-00-master.md`, decision G14;
 `ECO_FORBID_PRIMITIVE_BOXES` (`runtime/src/allocator/BoxPolicy.hpp`, REP_BOX_002).
 
 It changes nothing in the tree: the classes are rewritten as they load, and program output is
-unchanged (the compiler's output is byte-identical with and without it). It grew out of research4's
-`RB-method/agent/BoxCensusAgent.java`.
+unchanged (the compiler's output is byte-identical with and without it). It grew out of the phase-4 boxing research's
+prototype agent (`design_docs/jvm-backend/values-and-shapes.md` §8).
 
 Build: `flock /tmp/jvm/cmake.lock cmake --build build --target jvm-box-census` →
 `build/jvm/eco-box-census.jar`. It needs only the JDK (it names no runtime class at compile time).
@@ -84,7 +84,7 @@ Decided once per site, when its class is rewritten (`Rules.java` has the rules i
 | `KJ <pkg.Class>` | kernel | `eco/kernel/**`, by class (`elm.bytes.Reads`, `elm.Scheduler`, `io.stream.StreamTable`); the site row has the method and line |
 | `RJ <Class>` | runtime | the rest of `eco/runtime/**` |
 
-The closure rules name phase 4's closure ABI (design_docs/jvm-backend/closures.md: closure classes in
+The closure rules name phase 4's closure ABI (design_docs/jvm-backend/closures-and-calls.md: closure classes in
 `eco/program/fn/**`, the program's `eco/program/Fn`, the runtime's `Closure` entries); a change of that
 ABI changes `Rules.invokeCause` and `Rules.cause`.
 
@@ -94,7 +94,7 @@ Glob patterns (`*` any text, `?` one character, whole-string match) over
 `"<cause> @ <class>.<method>"`, e.g. `W1 * @ *` or `KJ * @ eco.kernel.elm.Debug.*`; one per line,
 `#` starts a comment. From a Markdown file only the lines of fenced blocks whose info string is
 `box-allowlist <section>` count (default section `runtime`): the project's list, with each entry's
-reason, is `design_docs/jvm-backend/box-allowlist.md`.
+reason, is `test/jvm/box-allowlist.md`.
 
 ## Static scan
 
@@ -112,4 +112,4 @@ list of the kernel sub-plans), not a gate, because the agent sees every box by c
 - `test/scripts/jvm-box-census-programs.sh compiler|bench`: the JVM-hosted compiler and phase 3's
   micro-benchmarks.
 - The target `jvm-e2e-forbid`: tiers e2e and stress in forbid mode with the runtime allow-list.
-- Baseline and later measurements: `design_docs/jvm-backend/phase4-report.md`.
+- Baseline and later measurements: `design_docs/jvm-backend/README.md §6.4`.

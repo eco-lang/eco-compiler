@@ -1,4 +1,4 @@
-// KernelTwins: writes the kernel-twin table of an eco runtime jar (design_docs/jvm-backend/kernel-twins.md).
+// KernelTwins: writes the kernel-twin table of an eco runtime jar (design_docs/jvm-backend/closures-and-calls.md §14).
 //
 //   java jvm/kernel/tools/KernelTwins.java <eco-runtime.jar> <out.tsv>
 //

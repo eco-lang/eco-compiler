@@ -1,4 +1,4 @@
-// jvm-peephole's kernel-twin rewrite (design_docs/jvm-backend/kernel-twins.md §4), on hand-written
+// jvm-peephole's kernel-twin rewrite (design_docs/jvm-backend/closures-and-calls.md §14.5), on hand-written
 // SSA form with the table kernel-twins-fixture.tsv: an argument twin (the box goes); a result twin
 // (the unbox goes); a call where several twins fit takes the one with the most changed positions;
 // a box with a second use (kept for it); not selected: an unbox of another kind, an argument that is not a box, a

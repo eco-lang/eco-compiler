@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that the JVM representation of a JsArray stays behind its helper (phase 4 G10,
-# plans/jvm-phase4-06-jsarray.md, design_docs/jvm-backend/arrays.md). A JsArray is a raw Java array
+# plans/jvm-phase4-06-jsarray.md, design_docs/jvm-backend/values-and-shapes.md §7). A JsArray is a raw Java array
 # told apart by class (long[] Int, double[] Float, int[] Char, Object[] everything else, one shared
 # empty Object[]); only eco.runtime.JsArrays (the helper: kind test, accessors, builders) and
 # eco.kernel.elm.JsArray (the kernel) may test or cast a value to one of those array classes. Every

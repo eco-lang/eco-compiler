@@ -27,10 +27,10 @@ closure and JsArray exclusions).
 | 09 | [jvm-phase4-09-gates-and-measure.md](jvm-phase4-09-gates-and-measure.md) | Burn-down, census before and after, benchmarks, bootstrap |
 | 10 | [jvm-phase4-10-close-out.md](jvm-phase4-10-close-out.md) | Invariants, theory, docs, native regression |
 
-Research: `design_docs/jvm-backend/research4/` — `RA-jvm-closures.md` (how the JVM implements
+Research: `design_docs/jvm-backend/README.md §7` — `design_docs/jvm-backend/closures-and-calls.md §13` (how the JVM implements
 closures; nine eco patterns under six lowerings, measured; re-runnable in `RA-method/`),
-`RB-boxing.md` (how native reached zero; static and run-time census by cause; census agent in
-`RB-method/`), `RC-callsites.md` (what the compiler proves at each creation and call site).
+`design_docs/jvm-backend/values-and-shapes.md §8.1` (how native reached zero; static and run-time census by cause; census agent in
+`RB-method/`), `design_docs/jvm-backend/closures-and-calls.md §3` (what the compiler proves at each creation and call site).
 
 ## Requirements (from the user, 2026-12-13)
 
@@ -185,13 +185,13 @@ kernel ABI checks, shape-access guard, determinism on 1, 4 and 12 threads, `jvm-
 | A site calls an entry the closure does not override | The base implementation is the generic path (G2): slower, never wrong; the census shows where |
 | Megamorphic call sites | Virtual dispatch on one base class; measured at 8 classes per site: within 10% of monomorphic |
 | Raw Java arrays for `JsArray` confused with internal `Object[]` | Class-based kind test in one helper; the varargs trap removed by typed factories; guard script |
-| Fixed small families change the shape contract | `shapes.md` and JVM_SHAPE_003 reworded in the same step; ShapeClassesTest extended |
+| Fixed small families change the shape contract | `design_docs/jvm-backend/values-and-shapes.md §2` and JVM_SHAPE_003 reworded in the same step; ShapeClassesTest extended |
 | Kernel twins drift from their boxed originals | Twin delegates to or is delegated by the original; a self-test compares both on shared inputs |
 | Order of effects changes when closures stop being created | Creation has no observable effect; allocation order is not observable; E2E ordering tests are the net |
 
 ## As built (close-out, 2026-12-13)
 
-Results and numbers: `design_docs/jvm-backend/phase4-report.md` (§6 the final run, "Close-out" the re-run on
+Results and numbers: `design_docs/jvm-backend/README.md §6.4` (§6 the final run, "Close-out" the re-run on
 the final tree). Invariants: JVM_CLOSURE_001–007, JVM_REP_005, JVM_REP_009, JVM_SHAPE_003/005, JVM_KERN_005,
 JVM_TEST_005 and the rows reworded with them.
 
@@ -221,7 +221,7 @@ JVM_TEST_005 and the rows reworded with them.
   and K3 (kernels applying a 3+-argument callback). `-- BOXES:` is enforced by default and counts only boxes
   outside them; natively the bound is absolute. KernelCallOverAppliedTest passes only through U1.
 
-**Acceptance.** 1–6 hold (phase4-report.md §6.4). 7: met at the close-out: `elm-tests` passed (918 + 22,566), native `full` with `ECO_HOME` unset passed the first time (native test binary 3,448/3,448), default MLIR unchanged because the compiler is (G13); then every JVM gate and the bootstrap fixed point again on the final tree (report §7). After the close-out the P8 (`List.sortWith`) slowdown was fixed by splitting `ListOps.apply2*` (and `applyStaged`, `Pap`'s typed `O`/`OO` entries) under C2's inlining limit; all gates and the fixed point rerun (report §7.3, §7.5). 8: invariants, theory, docs and every
+**Acceptance.** 1–6 hold (design_docs/jvm-backend/strings-bytes-lists.md §4). 7: met at the close-out: `elm-tests` passed (918 + 22,566), native `full` with `ECO_HOME` unset passed the first time (native test binary 3,448/3,448), default MLIR unchanged because the compiler is (G13); then every JVM gate and the bootstrap fixed point again on the final tree (report §7). After the close-out the P8 (`List.sortWith`) slowdown was fixed by splitting `ListOps.apply2*` (and `applyStaged`, `Pap`'s typed `O`/`OO` entries) under C2's inlining limit; all gates and the fixed point rerun (report §7.3, §7.5). 8: invariants, theory, docs and every
 sub-plan's front matter updated at the close-out.
 
 **Open.**

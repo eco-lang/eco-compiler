@@ -1,5 +1,5 @@
 // A stamp names an evaluator valid for the closure's capture layout, not the closure's class
-// (closures.md §4.2, §6, §8): AbiCloning stamps a layout group's representative (@rep$cap), and
+// (closures-and-calls.md §6.2, §8, §10): AbiCloning stamps a layout group's representative (@rep$cap), and
 // any instance of the group (@copy$cap, the same code under another symbol, as in
 // eco-system/WebSocketUrlTest's lambda_594 / lambda_611) may reach the site. The stamped site and
 // the template's eco.project.closure read the captures by position from the layout's class

@@ -3,7 +3,7 @@ package runtime;
 import eco.runtime.TypeTable;
 import runtime.support.T;
 
-/** The serialised type table (design_docs/jvm-backend/type-table-format.md) and its decoder. */
+/** The serialised type table (design_docs/jvm-backend/lowering.md §5) and its decoder. */
 public final class TypeTableTest {
     private TypeTableTest() {}
 

@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 4 — 04: higher-order kernels
 
 Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G8). Needs 02, 03, 06. Research:
-`RB-boxing.md` §4d (every callback kernel and variant by kind signature).
+`design_docs/jvm-backend/values-and-shapes.md` §8.1 (every callback kernel and variant by kind signature).
 
 ## Work
 
@@ -32,7 +32,7 @@ One agent on the Java track.
 
 ## Outcome (2026-12-13)
 
-Done; details and numbers in design_docs/jvm-backend/phase4-report.md §4. Every callback kernel calls
+Done; details and numbers in design_docs/jvm-backend/README.md §6.4. Every callback kernel calls
 the typed entry of the kinds it holds (no signature had to be added to R); folds carry a boxed Int,
 Float or Char accumulator raw. E2E census 56.7 M → 70,966 boxes; the callback causes (`KJ elm.String`,
 `elm.JsArray`, `elm.Parser`, `elm.Json`, `elm.Bytes`, `S1` on callback paths, `RJ ListOps`) are 0

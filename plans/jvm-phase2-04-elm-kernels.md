@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 2 — 04: Java ports of the `elm-kernel-cpp` packages
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (E1, E6, E12). Research:
-`RA-kernels.md` (§2 per-package notes, appendices), `RA-kernels.tsv` (one row per function with
+`design_docs/jvm-backend/kernels-and-platform.md §1.5` (§2 per-package notes, appendices), `RA-kernels.tsv` (one row per function with
 C++ file:line and signature).
 
 ## Rules for every package

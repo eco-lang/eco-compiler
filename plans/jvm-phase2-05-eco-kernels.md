@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 2 — 05: Java ports of the eco kernels
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (E1, E4, E6, E7, E8, E9). Research:
-`RA-kernels.md` §5, §6, §9 and appendices; `RA-kernels.tsv`; `RD-compiler-kernels.tsv` (what the
+`design_docs/jvm-backend/kernels-and-platform.md` §3.8, §3.1, §1.5 and appendices; `RA-kernels.tsv`; `design_docs/jvm-backend/README.md` §7.4 (what the
 compiler itself calls); theory `kernels/system-libraries.md`.
 
 ## Rules

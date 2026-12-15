@@ -2,7 +2,7 @@ package eco.runtime;
 
 /**
  * A pair {@code (a, b)} (D4). Immutable once published. The abstract base of the pair classes (master
- * plan F5, F8; design_docs/jvm-backend/shapes.md): the fixed family {@code eco.runtime.shape.Tuple2xy}, x and y each O, J, D or C (a boxed
+ * plan F5, F8; design_docs/jvm-backend/values-and-shapes.md §2): the fixed family {@code eco.runtime.shape.Tuple2xy}, x and y each O, J, D or C (a boxed
  * value, a {@code long}, a {@code double}, a code point {@code int}).
  *
  * <p>Java code reads a pair through the accessor API ({@link #arity}, {@link #kind}, {@link #get},

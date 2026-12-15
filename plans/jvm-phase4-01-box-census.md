@@ -17,17 +17,17 @@ as_built: >-
   and applies native's verdict (XFAIL-BOXES included) REPORT-ONLY by default; --enforce-boxes
   turns it on (sub-plan 09 flips the default); --box-census writes the tier census
   (build/test-jvm/box-census{,-stress}.tsv, .causes.tsv, .sites.tsv); --box-forbid[=ALLOW] runs
-  forbid mode. Item 4: the allow-list is design_docs/jvm-backend/box-allowlist.md (fenced
+  forbid mode. Item 4: the allow-list is test/jvm/box-allowlist.md (fenced
   box-allowlist runtime/static blocks; runtime allows only W1). Item 5:
   test/scripts/jvm-box-census-static.py (static block: today's causes, each with the sub-plan that
-  removes it). Item 6: design_docs/jvm-backend/phase4-report.md §1; programs outside the runner by
+  removes it). Item 6: design_docs/jvm-backend/README.md §5.4; programs outside the runner by
   test/scripts/jvm-box-census-programs.sh compiler|bench and summed by jvm-box-census-report.py.
 ---
 
 # JVM phase 4 — 01: box census and gates
 
-Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G14). Research: `RB-boxing.md` §1, §3,
-§5; census agent and scripts in `research4/RB-method/`.
+Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G14). Research: `design_docs/jvm-backend/values-and-shapes.md` §8.1, §8.4,
+§5; census agent and scripts in `design_docs/jvm-backend/values-and-shapes.md §8.1`.
 
 ## Work
 
@@ -42,13 +42,13 @@ Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G14). Research: `RB-
    semantics (read `test/CheckPatterns.hpp` and the native harness); `--box-census` writes a
    per-test and per-cause summary for a whole tier.
 4. **Forbid mode.** `-Deco.box.forbid=true` throws on a box whose cause is not on the allow-list
-   (`design_docs/jvm-backend/box-allowlist.md`: each entry with its reason). The list starts with
+   (`test/jvm/box-allowlist.md`: each entry with its reason). The list starts with
    what is legitimately unavoidable and shrinks as the phase proceeds.
 5. **Static census** (`test/scripts/jvm-box-census-static.py`, from RB's `census_static.py`):
    counts box and unbox calls in `--emit=jvm-mlir` output by cause, over the compiler and the
    corpus.
 6. **Baseline.** Run all three (static, run-time, BOXES tests) on today's tree and record the
-   numbers in `design_docs/jvm-backend/phase4-report.md`.
+   numbers in `design_docs/jvm-backend/README.md §6.4`.
 
 ## Done when
 

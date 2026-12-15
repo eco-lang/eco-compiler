@@ -57,7 +57,7 @@ Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
 | `jvm-e2e-full` | JVM E2E tier `e2e`, 1,919 tests (`TEST_FILTER=`; not on Windows) |
 | `jvm-e2e-stress` | JVM E2E tier `stress`, `stress-elm` with `-n 10 -m 50`, seed 1 |
 | `jvm-e2e-compile` | Compile tiers `e2e` and `stress` for the JVM, only what is stale |
-| `jvm-e2e-forbid` | Tiers `e2e` and `stress` under the box census in forbid mode: a box outside `design_docs/jvm-backend/box-allowlist.md` fails its test |
+| `jvm-e2e-forbid` | Tiers `e2e` and `stress` under the box census in forbid mode: a box outside `test/jvm/box-allowlist.md` fails its test |
 | `jvm-fixtures` | The `run` rows of `test/jvm/fixtures-manifest.tsv` (`.mlir` fixtures on the JVM) |
 | `run-jar-output-tests` | `eco make --output=x.jar` tests with the JavaScript-hosted compiler (`test/scripts/jar-output.test.js`) |
 | `run-eco-jar-output-tests` / `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` (`test/scripts/check-eco-jar-output.sh`) |

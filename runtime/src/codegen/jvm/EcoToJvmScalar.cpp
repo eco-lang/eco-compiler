@@ -2,7 +2,7 @@
 //
 // eco.int.*, eco.float.*, eco.char.*, eco.bool.* and the arith ops the
 // compiler emits. Semantics per R1 §2 / §2.1
-// (design_docs/jvm-backend/research/R1-dialect.md); where one JVM instruction
+// (design_docs/jvm-backend/lowering.md §1); where one JVM instruction
 // does not match Elm's semantics bit for bit, the op calls an eco.runtime.Rt
 // helper that cites its native lowering (D9):
 //

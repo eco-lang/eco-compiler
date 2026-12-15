@@ -1,7 +1,7 @@
 //===- JvmDialect.td - the `jvm` dialect: dialect, types, enums ---*- tablegen -*-===//
 //
 // The `jvm` dialect models JVM bytecode (plans/jvm-phase3-00-master.md F1-F3;
-// design_docs/jvm-backend/research3/RB-jvm-dialect.md). This file holds the
+// design_docs/jvm-backend/lowering.md §2). This file holds the
 // dialect, its three types, the enums and the interface of the table-generated
 // instructions; the ops are in JvmOps.td. README.md in this directory describes
 // the two forms, every op family and the verifier rules.

@@ -12,7 +12,7 @@
 //     Pure), an unused Rt.box* call (an allocation nobody sees) and an unused
 //     unbox of its matching box (which cannot throw) go.
 //
-//   * kernel twins (design_docs/jvm-backend/kernel-twins.md §4; phase 4 G11),
+//   * kernel twins (design_docs/jvm-backend/closures-and-calls.md §14.5; phase 4 G11),
 //     when a twin table is given: an invokestatic of a kernel method whose
 //     Object argument is an Rt.boxInt/boxFloat/boxChar used only there, or
 //     whose Object result is used only by an Rt.unboxInt/unboxFloat/unboxChar
@@ -57,7 +57,7 @@ struct PeepholeCounts {
 };
 
 /**
- * The kernel twin table (kernel-twins.md §3): for each kernel method (owner, name, descriptor), its
+ * The kernel twin table (closures-and-calls.md §14.4): for each kernel method (owner, name, descriptor), its
  * twins (name `m$<P>_<R>`, descriptor).
  */
 class KernelTwinTable {

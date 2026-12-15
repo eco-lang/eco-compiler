@@ -1,7 +1,7 @@
 package eco.runtime;
 
 /**
- * The generic partial application (G5; closures.md §5.1): a closure {@link #fn} with the boxed values
+ * The generic partial application (G5; closures-and-calls.md §7.1): a closure {@link #fn} with the boxed values
  * {@link #held} applied to its current stage, which still takes {@code fn.arity - held.length}
  * arguments. Natively {@code eco_pap_extend_l} copies the closure with more slots filled; here the
  * applied values sit beside the function, which is never written. A partial application of a
@@ -10,7 +10,7 @@ package eco.runtime;
  * <p>Saturating it calls {@link #fn}'s boxed entry for the combined count when that is at most 4, so
  * a closure class's own override runs with no argument array, else {@link Closure#sat}. Its typed entries
  * are the base ones (box, call the boxed entry): the compiler builds a typed PAP class instead when held
- * values, remaining parameters or the result are primitive and the target is known (closures.md §5.2).
+ * values, remaining parameters or the result are primitive and the target is known (closures-and-calls.md §7.2).
  */
 public final class Pap extends Closure {
     /** The partially applied closure (never a {@code Pap}). */

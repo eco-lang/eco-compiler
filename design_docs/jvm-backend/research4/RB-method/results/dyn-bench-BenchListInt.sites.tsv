@@ -1,7 +1,0 @@
-site	kind	cause	class	method	target	count	allocating	bytes
-0	Int	D1 dbg	eco/program/P0	BenchListInt_main_$_0	Rt.boxInt	1	1	16
-1	Int	P1 pap-capture	eco/program/P0	BenchListInt_oneRound_$_7	Rt.boxInt	120	0	0
-2	event	Closure.create	eco/program/P0	BenchListInt_oneRound_$_7	Closure.create	120	0	0
-4	event	Closure.create	eco/program/P0	Basics_add_$_8~clo	Closure.create	1	0	0
-51	event	Closure.create	eco/program/P0	BenchListInt_lambda_3~clo	Closure.create	1	0	0
-109	event	Shapes.custom	eco/kernel/elm/VirtualDom	text	Shapes.custom	1	0	0

@@ -7,7 +7,7 @@ package eco.runtime;
  * published.
  *
  * <p>The abstract base of the constructor classes (master plan F5, F7, F8, F9;
- * design_docs/jvm-backend/shapes.md): {@link GenericCustom} ({@code Object[]}-backed, the fallback) and
+ * design_docs/jvm-backend/values-and-shapes.md §2): {@link GenericCustom} ({@code Object[]}-backed, the fallback) and
  * the per-program classes {@code eco/program/shapes/Custom<layout>} with typed fields, keyed by layout
  * (the slot kinds), not by tag: the tag is this base's final field, passed to the constructor. Java code
  * reads a constructor through the accessor API ({@link #tag()}, {@link #arity}, {@link #kind},
@@ -21,7 +21,7 @@ public abstract class Custom implements Shape {
      */
     public final int tag;
 
-    /** For the subclasses: the generated classes (shapes.md "Generated classes") and GenericCustom. */
+    /** For the subclasses: the generated classes (values-and-shapes.md §2 "Generated classes") and GenericCustom. */
     protected Custom(int tag) {
         this.tag = tag;
     }

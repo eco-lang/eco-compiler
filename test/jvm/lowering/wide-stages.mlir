@@ -1,4 +1,4 @@
-// Wide closure stages (closures.md §4.7, §5.1): a target of 26, 63 and 300 parameters made a closure
+// Wide closure stages (closures-and-calls.md §6.8, §7.1): a target of 26, 63 and 300 parameters made a closure
 // (eco.papCreate), applied saturated, partially (a wide PAP) then completed with one Int, which
 // reaches the generated class's typed tail sat_J_J when the PAP is the generic Pap, and in halves.
 // Regression fixture for the std::out_of_range of 2026-12-13 (the typed tail's signature cut from a

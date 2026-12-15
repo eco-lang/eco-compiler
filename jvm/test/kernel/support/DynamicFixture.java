@@ -4,7 +4,7 @@ import eco.runtime.TypeTable;
 
 /**
  * A small type table for the Dynamic and Json.Auto self-tests (kernel/DynamicTest, kernel/JsonAutoTest), in the
- * format of design_docs/jvm-backend/type-table-format.md, shaped as the compiler writes it under the JVM
+ * format of design_docs/jvm-backend/lowering.md §5, shaped as the compiler writes it under the JVM
  * profile (records in layout order, a {@code type_meta} row per type).
  */
 public final class DynamicFixture {

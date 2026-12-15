@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 3 — 05: eco → `jvm` conversion and stackify
 
 Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F1, F4). Needs 04. Research:
-`RB-jvm-dialect.md` §1 (what the current lowering does and where each piece belongs), §2.
+`design_docs/jvm-backend/lowering.md` §2 (what the current lowering does and where each piece belongs), §2.
 
 ## Work
 

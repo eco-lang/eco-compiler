@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiles the JVM backend's candidate E2E tests under the JVM compiler-config profile
 # (test/jvm/eco-jvm-profile.json), classifies them into test/jvm/manifest.tsv, and writes the
-# op census TSVs under design_docs/jvm-backend/census/ (plans/jvm-backend-02-profile-and-corpus.md,
+# op census TSVs under test/jvm/census (plans/jvm-backend-02-profile-and-corpus.md,
 # steps 3-7).
 #
 # Nothing is written under build/test/ or a test source directory. Every compile runs in a shadow

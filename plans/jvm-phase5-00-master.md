@@ -7,11 +7,11 @@ remaining: "user decisions on the append hash rule's affix-benchmark cost and th
 # JVM phase 5 — master plan: strings, hashing, templates, equality
 
 Phase 4 left the JVM-hosted compiler about 4.5x slower than native on a cold self-compile (285 s
-against 63 s). The profile (`design_docs/jvm-backend/self-compile-performance.md`) puts about 70%
+against 63 s). The profile (`design_docs/jvm-backend/strings-bytes-lists.md §1.1`) puts about 70%
 of that in the lexer copying strings, and the rest in generic hashing, structural equality and
 closure calls inside kernel loops. This phase removes those causes.
 
-Research: `design_docs/jvm-backend/research5/` — RA native strings, RB JVM string census and
+Research: `design_docs/jvm-backend/README.md §7` — RA native strings, RB JVM string census and
 measurements, RC hashing, RD spans, templates and equality.
 
 ## What the user asked for
@@ -160,8 +160,8 @@ Fable plans, reviews and decides; Opus agents implement. Shared rules: `/tmp/jvm
 
 ## As built (2026-12-13)
 
-Results and numbers: `design_docs/jvm-backend/phase5-report.md` (the first run and the final re-gate run).
-Contracts: `design_docs/jvm-backend/strings.md`, `shapes.md` (phase 5 amendment), `profile.md` §4d-§4g.
+Results and numbers: `design_docs/jvm-backend/README.md §6.5` (the first run and the final re-gate run).
+Contracts: `design_docs/jvm-backend/strings-bytes-lists.md §1`, `design_docs/jvm-backend/values-and-shapes.md §2` (phase 5 amendment), `design_docs/jvm-backend/strings-bytes-lists.md §4` §4d-§4g.
 Invariants: JVM_STR_001 to JVM_STR_009, JVM_HASH_001, JVM_HASH_002, JVM_ARRAY_001, JVM_EQ_001, JVM_EQ_002,
 JVM_PROFILE_002, and corrections to JVM_REP_002, JVM_REP_004, JVM_SHAPE_003, JVM_SHAPE_005, JVM_KERN_004 and
 JVM_PROFILE_001.
@@ -200,7 +200,7 @@ T-EXACT.
 
 - The short String compare fast path (`EStrs.compare`, `SHORT_RUN` = 12) was a regression (about 60% slower
   on 8-unit keys, the cause of `dc-sortby-string`'s 1.21x). Repaired after the re-gate: the scalar loop
-  now covers only runs under 8 bytes or 4 chars (`phase5-report.md` §11).
+  now covers only runs under 8 bytes or 4 chars (`design_docs/jvm-backend/strings-bytes-lists.md §4` §11).
 - The append hash rule's cost on the affix benchmarks awaits a decision (report §10.2).
 - Typed equality does not cover recursive types, type variables, builtin Dict/Set/Array or reserved-tag
   types; the hottest remaining key type is `Hashed MonoType`, and one `Data.HashMap` `Kv_getHelp`

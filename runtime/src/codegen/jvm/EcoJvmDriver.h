@@ -34,7 +34,7 @@ struct JarJob {
     std::string emit_map;                      // Write the symbol map here, or empty.
     std::string class_path;                    // Class-Path manifest attribute, or empty.
     std::string bundle_runtime;                // Stored eco-runtime.jar whose entries are copied in, or empty.
-    // The kernel twin table (design_docs/jvm-backend/kernel-twins.md): a TSV file, or a runtime jar
+    // The kernel twin table (design_docs/jvm-backend/closures-and-calls.md §14): a TSV file, or a runtime jar
     // holding it as META-INF/eco/kernel-twins.tsv (a jar without it: no twins). Empty: the bundled
     // runtime's table when it has one, else no twins. "none": no twins.
     std::string kernel_twins;

@@ -1,4 +1,4 @@
-// The shape lowering in the conversion's SSA form (design_docs/jvm-backend/shapes.md §3.2, §5;
+// The shape lowering in the conversion's SSA form (design_docs/jvm-backend/values-and-shapes.md §3.1, §2.4;
 // plans/jvm-phase3-08-shape-lowering.md): over test/jvm/lowering/shapes.mlir (records, constructors,
 // pairs, triples and lists with Int, Float and Char slots), no Rt.box* or Rt.unbox* call remains:
 // typed sites neither box nor unbox (CHECK-NOT here means absent from the whole output). A typed

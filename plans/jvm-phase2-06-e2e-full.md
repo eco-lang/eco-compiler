@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 2 — 06: full E2E suite burn-down
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (T-E2E, E8). Needs 03; consumes 01,
-02, 04, 05 as they land. Research: `RB-e2e-full.md` §4 (native-only and native-flavoured tests).
+02, 04, 05 as they land. Research: `design_docs/jvm-backend/README.md` §7.3 (native-only and native-flavoured tests).
 
 ## Loop (the master drives it)
 

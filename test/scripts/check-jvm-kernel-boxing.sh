@@ -38,4 +38,4 @@ for f in "$JAVA" "$AGENT" "$JAR"; do
 done
 mkdir -p "$(dirname "$TSV")"
 exec "$JAVA" -cp "$AGENT" eco.tools.boxcensus.Scan --prefix "$PREFIX" \
-    --allow "$REPO/design_docs/jvm-backend/box-allowlist.md#runtime" --tsv "$TSV" "$JAR"
+    --allow "$REPO/test/jvm/box-allowlist.md#runtime" --tsv "$TSV" "$JAR"

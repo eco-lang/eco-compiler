@@ -1,4 +1,4 @@
-// Kernel twins at run time (design_docs/jvm-backend/kernel-twins.md): String.foldl/foldr with Int,
+// Kernel twins at run time (design_docs/jvm-backend/closures-and-calls.md §14): String.foldl/foldr with Int,
 // Float and Char accumulators, FNV.hash of an Int, a Float and a Char, JsArray.unsafeGet_Int read as a
 // Float (unboxed, and logged boxed with a Float type id), JsArray.foldl/foldr with a Float accumulator, FNV.value of a Hashed Int; and a box with a
 // second use (no twin). run-lowering-tests.sh lowers it with the runtime jar's twin table and without
@@ -153,7 +153,7 @@
     %l_hash_shared = "eco.string_literal"() {value = "hash_shared"} : () -> !eco.value
     "eco.dbg"(%l_hash_shared, %hs) {arg_type_ids = array<i64: 4, 0>} : (!eco.value, i64) -> ()
     // The box's second use needs it boxed (untyped debug print: an Int-typed one would unbox it, the
-    // dbg rule of kernel-twins.md §4, and the box would fold away).
+    // dbg rule of closures-and-calls.md §14.5, and the box would fold away).
     "eco.dbg"(%bs) : (!eco.value) -> ()
     %hf = "eco.papCreate"() {arity = 1 : i64, function = @half, num_captured = 0 : i64} : () -> !eco.value
     %n5 = "arith.constant"() <{value = 5 : i64}> : () -> i64
@@ -165,7 +165,7 @@
     %l_unsafeGet_D = "eco.string_literal"() {value = "unsafeGet_D"} : () -> !eco.value
     "eco.dbg"(%l_unsafeGet_D, %gf) {arg_type_ids = array<i64: 4, 1>} : (!eco.value, f64) -> ()
     // Debug.log of the boxed kernel result with a Float type id: the lowering unboxes it for Rt.dbg2D,
-    // so the call takes its result twin (kernel-twins.md §4, the dbg rule).
+    // so the call takes its result twin (closures-and-calls.md §14.5, the dbg rule).
     %g2 = "eco.call"(%i3, %arr) {callee = @Elm_Kernel_JsArray_unsafeGet_Int} : (i64, !eco.value) -> !eco.value
     %l_unsafeGet_dbg = "eco.string_literal"() {value = "unsafeGet_dbg"} : () -> !eco.value
     "eco.dbg"(%l_unsafeGet_dbg, %g2) {arg_type_ids = array<i64: 4, 1>} : (!eco.value, !eco.value) -> ()

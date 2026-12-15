@@ -3,7 +3,7 @@ package eco.program.fn.support;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures.md §4):
+ * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures-and-calls.md §6):
  * what sub-plan 03 emits for the target {@code add$cap} (capture k : Int; stage J_J, in the runtime set): its
  * capture in the layout class CapsJ, the boxed entry of its stage and its typed entry. Used by
  * eco.runtime.ClosureClassesTest.

@@ -1,2 +1,0 @@
-`Ev3-minimal.elm` (module `Ev3`: copy it to `src/Ev3.elm` beside this `elm.json`) crashes the compiler under the default configuration as well as the JVM profile, so it is not a JVM bug: `eco make src/Ev3.elm --output=x.mlir` stops with `Expr.getRecordFields: MONO_001 record expression whose type is not an MRecord` (`Browser.Events.onVisibilityChange` in a worker's subscriptions).
-Found in phase 2 of the JVM backend (2026-12-12, design_docs/jvm-backend/phase2-report.md, "Known gaps"); not fixed.

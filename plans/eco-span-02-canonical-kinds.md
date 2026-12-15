@@ -518,7 +518,7 @@ Kernel licences re-audited (95 + 56 + 56 lines).
   `kernelListMapN`, JsArray's `directResultToSlot` and `String.map` are kept. Fixed by §P7.
 
 **P6.** HEAP_046 and REP_CLOSURE_002 amended, REP_CLOSURE_003 added (with the known gap),
-`value-representation.md`, `closures-and-calls.md`, `lambda-set-specialization.md`, `span-fusion.md` §3.7.
+`value-representation.md`, `design_docs/jvm-backend/closures-and-calls.md`, `lambda-set-specialization.md`, `span-fusion.md` §3.7.
 
 **Not done:** the `task-chain` benchmark workload (P5) — adding it now would have no pre-plan baseline.
 
@@ -608,7 +608,7 @@ not a kernel call, and the missing piece is the lambda's own type.
    counted as interchangeable and the `boxes` site was stamped with the `strings` lambda: a silent
    miscompile, latent before P7. `fpCallInfo` now includes `printType`;
    `compiler/tests/Compiler/MonoOpt/AbiCloningFenceTest.elm` has a case for it (fails without the fix).
-5. REP_CLOSURE_002/003 lose the known-gap wording; `closures-and-calls.md` and `span-fusion.md` §3.7
+5. REP_CLOSURE_002/003 lose the known-gap wording; `design_docs/jvm-backend/closures-and-calls.md` and `span-fusion.md` §3.7
    likewise. Gates: elm-tests, `full`, bootstrap, AOT, stress, and the validate E2E + stress (the aborts
    are release-build aborts too, so the normal gate already exercises them).
 

@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 2 — 01: lowering additions and compiler switches
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (E1, E2, E3). Research:
-`RC-mlir-suites.md` §2–3, `RD-driver-bootstrap.md` §6, `RA-kernels.md` §7.
+`design_docs/jvm-backend/lowering.md` §6, `design_docs/jvm-backend/README.md` §7.4, `design_docs/jvm-backend/kernels-and-platform.md` §1.5
 
 ## Goal
 
@@ -18,7 +18,7 @@ package, the compiler itself, and the tier-1/2 `.mlir` fixtures lower.
 1. **Kernel binding (E1).** Replace the `Elm_Kernel_` prefix rule in `JvmSymbols` with a table:
    `Elm_Kernel_<M>_` → `eco/kernel/elm/<M>`, `Eco_Kernel_<M>_` → `eco/kernel/eco/<M>`, plus an
    explicit row for any other prefix the compiler emits (survey the corpora in
-   `build/test-jvm/corpus/jvm` and `RD-compiler-kernels.tsv`). Kernels in closure position keep
+   `build/test-jvm/corpus/jvm` and `design_docs/jvm-backend/README.md` §7.4). Kernels in closure position keep
    working. Extend `jvm-check-kernel-abi.sh` to the same table.
 2. **Bytes decode fusion switch (E2).** Add a config switch (name it beside `bytesFusion`,
    for example `bytesFusion.decode`, default true) gating the decode-side fusion in
@@ -49,7 +49,7 @@ package, the compiler itself, and the tier-1/2 `.mlir` fixtures lower.
 
 ## Done when
 
-- The compiler's own MLIR (built per `RD-driver-bootstrap.md` §6 with the updated profile)
+- The compiler's own MLIR (built per `design_docs/jvm-backend/README.md` §7.4 with the updated profile)
   lowers with no unsupported op; remaining failures are only missing Java kernels at run time.
 - Tier-1/2 fixtures lower (their results belong to sub-plan 07).
 - Phase-1 gates still pass: 961 and 78.
@@ -59,7 +59,7 @@ package, the compiler itself, and the tier-1/2 `.mlir` fixtures lower.
 
 One agent, the only C++/Elm builder while it runs. Owns `runtime/src/codegen/jvm/**`,
 `compiler/src/Compiler/Config.elm`, `compiler/src/Compiler/GenerateMlir/Expr.elm` (the gate
-only), `test/jvm/eco-jvm-profile.json`, `test/jvm/lowering/**`, `design_docs/jvm-backend/profile.md`.
+only), `test/jvm/eco-jvm-profile.json`, `test/jvm/lowering/**`, `design_docs/jvm-backend/README.md §2`.
 
 ## As built (2026-12-13)
 

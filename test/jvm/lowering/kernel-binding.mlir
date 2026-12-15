@@ -3,7 +3,7 @@
 // Eco_System_registerManager_<Home> -> eco.kernel.eco.Managers.registerManager_<Home>; descriptors
 // from the declarations. The calls sit in a region that does not run, so no kernel class needs to
 // exist (the JVM resolves a method only when the call first runs). A kernel in closure position
-// gets a closure class named after its symbol (closures.md §4.8). A function name that is a Java
+// gets a closure class named after its symbol (closures-and-calls.md §6.9). A function name that is a Java
 // reserved word, `_` or a literal (true, false, null) gets `_` appended; contextual keywords do not.
 // MAP: Eco_Kernel_MVar_new	eco/kernel/eco/MVar.new_	()Ljava/lang/Object;	kernel
 // MAP: Elm_Kernel_Probe_null	eco/kernel/elm/Probe.null_	()Ljava/lang/Object;	kernel

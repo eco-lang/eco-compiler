@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 5 — 02: dual acceptance and the flip
 
 Parent: [jvm-phase5-00-master.md](jvm-phase5-00-master.md) (H6–H8). Needs 01. Research: RB census
-(`RB-method/src-sites.tsv`, `bc-methods.tsv`).
+(`design_docs/jvm-backend/strings-bytes-lists.md §1.1`, `bc-methods.tsv`).
 
 ## Step A — every consumer accepts both (Java)
 

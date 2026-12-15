@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 3 — 08: shape classes in the lowering
 
 Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F5, F6, F7, F9, F11). Needs 01, 06,
-07. Contract: `design_docs/jvm-backend/shapes.md`.
+07. Contract: `design_docs/jvm-backend/values-and-shapes.md §2`.
 
 ## Work
 
@@ -38,7 +38,7 @@ debug counter in the factory, checked in a test run); output deterministic.
   the module's narrow layouts before any function is converted (every `eco.construct.record`,
   `eco.construct.custom`/`eco.make.custom` by operand types, every `eco.project.record/custom`
   `layout`), emits one `jvm.class` per key in key order after the program classes (fields `f<i>`,
-  `<init>`, `create`, `arity`, `kind`, `get`, typed getters; shapes.md §5.2) and registers them first
+  `<init>`, `create`, `arity`, `kind`, `get`, typed getters; design_docs/jvm-backend/values-and-shapes.md §2.4) and registers them first
   in Main's `<clinit>` (§5.3). `EcoToJvmHeap.cpp`: typed construct = `jvm.new` +
   `jvm.invokespecial_init` with the primitives unboxed; typed projection = `jvm.checkcast` +
   `jvm.getfield` at the slot's type; tuples and cells through the families (a cell's letter from the
@@ -53,7 +53,7 @@ debug counter in the factory, checked in a test run); output deterministic.
   shapes-wide.mlir`); WideRecord1100Test, WideCtor1100Test and WideClosureArity2047Test pass.
 - **`eco.get_tag` stays `Rt.getTag`**: from eco alone an `!eco.value` operand may be a NullCons,
   Bool or Empty constant, so `checkcast Custom; getfield tag` is not provably valid at any site the
-  op context identifies; not changed (shapes.md §3.2 allows either).
+  op context identifies; not changed (design_docs/jvm-backend/values-and-shapes.md §3.1 allows either).
 - **List helpers:** generated code no longer calls `Rt.cons`/`tuple2`/`tuple3` (construct.list and
   tuples build the family member directly).
 - **Typed list templates (follow-up ruling, BenchListInt):** a template that names its `callee` is
@@ -71,20 +71,20 @@ debug counter in the factory, checked in a test run); output deterministic.
   closure value), or with a wide or multi-result callee, stay on the ListOps path.
 - **Runtime hot loops (`ConsJ.head()` boxing):** measured, not guessed: after the change no
   `ConsJ.head`/`headLong` frame appears among the allocation sites of the compiler profile or the
-  benchmarks (phase3-report.md §6), so no ListOps/Structural loop was changed.
+  benchmarks (design_docs/jvm-backend/strings-bytes-lists.md §4), so no ListOps/Structural loop was changed.
 - **Peepholes:** typed sites generate no box/unbox at all (`test/jvm/dialect/shapes.mlir` checks
   none in the `--emit=jvm-mlir` output of `test/jvm/lowering/shapes.mlir`). On the compiler (M1),
   generated `Rt.boxInt` calls fell from 45,318 to 7,702 and `Rt.unboxInt` from 34,119 to 5,903;
   the remaining boxes feed closure calls, joins/returns of `!eco.value`, kernel arguments, and
   boxed Bool slots.
-- **The flip** (shapes.md §10): `gen_shapes.py` `TRANSITIONAL = False`, families regenerated; the
+- **The flip** (design_docs/jvm-backend/values-and-shapes.md §5.2): `gen_shapes.py` `TRANSITIONAL = False`, families regenerated; the
   TRANSITIONAL fields, `GenericCons/GenericTuple2/GenericTuple3`, `Shapes.FAMILIES` and the
   package-private base constructors deleted; `fields` moved into `GenericRecord`/`GenericCustom`;
   `ShapeClassesTest` and the guard's comments updated; `-Deco.shapes.stats=true` now reports at exit.
   Invariants: JVM_REP_004 rewritten, JVM_REP_001 adjusted, JVM_SHAPE_001/002 added.
 - **Strictness:** no ClassCastException in any gate; no value needed two layouts.
 
-Results: see design_docs/jvm-backend/phase3-report.md.
+Results: see design_docs/jvm-backend/README.md §6.3.
 
 ## Owner
 

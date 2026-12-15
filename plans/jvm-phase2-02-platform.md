@@ -7,7 +7,7 @@ remaining: "PortJson.fromJson of Dict, Set, Array and Dynamic payloads (refused 
 # JVM phase 2 — 02: platform foundations
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (E4, E5, E12). Research:
-`RA-kernels.md` §3, §4, §8 (WP01); theory `runtime/scheduler-and-services.md`; native
+`design_docs/jvm-backend/kernels-and-platform.md` §2.5, §2.6, §1.5 (WP01); theory `runtime/scheduler-and-services.md`; native
 `runtime/src/platform/*`, `elm-kernel-cpp/src/EffectManagerRegistry.cpp`.
 
 ## Goal
@@ -44,7 +44,7 @@ parallel against one stable API. Package `eco.kernel.platform` (existing) and `e
 
 ## Work
 
-1. Read the native runtime and write `design_docs/jvm-backend/platform.md`: the API above, the
+1. Read the native runtime and write `design_docs/jvm-backend/kernels-and-platform.md §2`: the API above, the
    dispatch order rules, threading rules, with file:line references to the C++ each rule copies.
 2. Implement, keeping all phase-1 behaviour (G2's 78 tests are the regression gate).
 3. Self-tests: holds and exit, cross-thread post under load, service errors, manager dispatch
@@ -54,14 +54,14 @@ parallel against one stable API. Package `eco.kernel.platform` (existing) and `e
 
 ## Done when
 
-`jvm-selftest` passes; G1/G2 still pass; `platform.md` is written; the port E2E tests that need
+`jvm-selftest` passes; G1/G2 still pass; `design_docs/jvm-backend/kernels-and-platform.md §2` is written; the port E2E tests that need
 only elm/core plus ports pass once the runner's hosts exist (sub-plan 03).
 
 ## Owner and files
 
 One agent: the only editor of `jvm/kernel/src/eco/kernel/platform/**`,
 `jvm/kernel/src/eco/kernel/io/**`, `jvm/kernel/src/eco/kernel/elm/{Platform,Scheduler,Process}.java`,
-`jvm/runtime/src/eco/runtime/EcoMain.java`, their self-tests, `design_docs/jvm-backend/platform.md`.
+`jvm/runtime/src/eco/runtime/EcoMain.java`, their self-tests, `design_docs/jvm-backend/kernels-and-platform.md §2`.
 Requests from kernel agents for additions come through the master.
 
 ## As built (2026-12-13)
@@ -70,7 +70,7 @@ Requests from kernel agents for additions come through the master.
   kinds, `post`, `runOnService`, async sources, quiescence listeners, stop hooks, timers), Tasks, Managers with
   `NativeHashOrder` (libstdc++ `unordered_map` order; the libc++ `release` order is not modelled), KeyedSubs,
   Router, Ports, PortHost, PortJson, Flags. `eco.kernel.io`: Ref, HandleTable (then Errno, Posix, Signals from the
-  kernel work packages). API and rules: `design_docs/jvm-backend/platform.md`.
+  kernel work packages). API and rules: `design_docs/jvm-backend/kernels-and-platform.md §2`.
 - Since the first outcome: elm/json installs `PortJson.JsonBridge` (`eco.kernel.elm.json.PortBridge`, from
   `Json`'s static initialiser); `TypeTable` has public accessors (`kind`, `typeName`, `fieldType`,
   `ctorFirstField`, ...), so PortJson no longer reads `type_meta` reflectively; the eco/system manager hooks bind

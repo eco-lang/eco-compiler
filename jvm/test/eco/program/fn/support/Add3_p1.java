@@ -3,7 +3,7 @@ package eco.program.fn.support;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures.md §5.2):
+ * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures-and-calls.md §7.2):
  * the typed PAP class {@code add3~p1} (one held Int; stage JJ_J): a field per flat slot, the entries of the
  * remaining stage forwarding to the target without boxing, and the held-value accessors. Used by
  * eco.runtime.ClosureClassesTest.

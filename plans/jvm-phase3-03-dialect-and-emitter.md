@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 3 — 03: the `jvm` dialect and its emitter
 
 Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F1, F2, F3). Research:
-`RB-jvm-dialect.md` (design, TableGen skeleton, pitfalls at this LLVM commit; validated scratch
+`design_docs/jvm-backend/lowering.md §2` (design, TableGen skeleton, pitfalls at this LLVM commit; validated scratch
 dialect in `/tmp/jvm3/rb/`).
 
 ## Work
@@ -40,7 +40,7 @@ One agent on the C++ track.
 
 ## As built (checked at the close-out, 2026-12-13)
 
-`runtime/src/codegen/jvm/dialect/` (its `README.md` is the reference). Item 1 differs in one respect:
+`runtime/src/codegen/jvm/dialect/` (its `design_docs/jvm-backend/strings-bytes-lists.md §4` is the reference). Item 1 differs in one respect:
 only the 74 simple instructions (arithmetic, conversions, comparisons, array loads and stores,
 `arraylength`, `nop`) are generated from the one instruction table (`SimpleInsns` in `JvmOps.td`: mnemonic,
 `CodeBuilder` `Op`, opcode, operand and result types; `jvm-dialect-tool --check-insn-table` checks it

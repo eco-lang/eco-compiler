@@ -1,4 +1,0 @@
-classes0 string-search-contains-flat=620 maxrss_kib=95444
-classes0 string-search-indexes-utf8=1100 maxrss_kib=92872
-classes string-search-contains-flat=620 maxrss_kib=166656
-classes string-search-indexes-utf8=1100 maxrss_kib=172196

@@ -579,7 +579,7 @@ endif() # NOT WIN32 (mlir-equivalence + aot-e2e-runner)
 #   jvm-e2e-stress   tier stress: stress-elm with small flags (-n 10 -m 50, seed 1)
 #   jvm-e2e-compile  compile tiers e2e and stress only, what is stale, 8 at once (resumable)
 #   jvm-e2e-forbid   tiers e2e and stress under the box census in forbid mode: a box outside the
-#                    run-time allow-list (design_docs/jvm-backend/box-allowlist.md) fails its test.
+#                    run-time allow-list (test/jvm/box-allowlist.md) fails its test.
 #                    (phase 4 sub-plan 09; not in full)
 # Not part of full/check until green (plans/jvm-phase2-06-e2e-full.md).
 # Usage: cmake --build build --target jvm-e2e-full
@@ -614,7 +614,7 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
         COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --stress-flags n=10,m=50,seed=1 --box-forbid
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
-        COMMENT "Running the JVM E2E and stress tiers in box forbid mode (box-allowlist.md)"
+        COMMENT "Running the JVM E2E and stress tiers in box forbid mode (test/jvm/box-allowlist.md)"
     )
     add_custom_target(jvm-e2e-compile
         COMMAND ${_eco_jvm_e2e_cmd} --tier e2e,stress --compile-only --compile-jobs 8
@@ -644,7 +644,7 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
 
     # The hand-written .mlir fixtures (test/codegen, test/span-codegen) on the JVM: the `run` rows of
     # test/jvm/fixtures-manifest.tsv through test/scripts/run-jvm-fixtures.js
-    # (design_docs/jvm-backend/mlir-fixtures.md). Not part of full/check.
+    # (design_docs/jvm-backend/lowering.md §6). Not part of full/check.
     add_custom_target(jvm-fixtures
         COMMAND ${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-jvm-fixtures.js
             --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR}

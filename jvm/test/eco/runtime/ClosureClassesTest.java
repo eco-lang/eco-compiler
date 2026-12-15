@@ -32,7 +32,7 @@ import java.util.Objects;
 import runtime.support.T;
 
 /**
- * The closure classes (plans/jvm-phase4-02-closure-runtime.md; design_docs/jvm-backend/closures.md):
+ * The closure classes (plans/jvm-phase4-02-closure-runtime.md; design_docs/jvm-backend/closures-and-calls.md):
  * hand-written classes that follow the generated-class contract (jvm/test/eco/program/fn/support),
  * kernel closures, the generic {@link Pap} and a typed PAP class. Every entry (the boxed {@code call1..call4}, the runtime's typed entries and
  * the program's own) is called on every kind of closure with every argument kind, and each answer must
@@ -358,7 +358,7 @@ public final class ClosureClassesTest {
         t.eq("group: isEven 10", Boolean.TRUE, even.call_J_O(10));
         t.eq("group: isOdd 7", Boolean.TRUE, odd.call_J_O(7));
         t.eq("group: isEven 7 boxed", Boolean.FALSE, even.call1(7L));
-        // A stamp proves the capture layout, not the class (closures.md §4.2): a stamped site reads the
+        // A stamp proves the capture layout, not the class (closures-and-calls.md §6.2): a stamped site reads the
         // captures by position from the layout class, whichever member of the layout group arrives.
         Fact fact = new Fact();
         t.ok("a self slot is a field of the layout class holding the closure", ((CapsO) fact).c0 == fact);
@@ -412,7 +412,7 @@ public final class ClosureClassesTest {
                 () -> Closure.apply(new Closure(5) {}, new Object[5]));
     }
 
-    // --- The guarded call site of a program entry (closures.md §6) ---------------------------------------
+    // --- The guarded call site of a program entry (closures-and-calls.md §8) ---------------------------------------
 
     static long site(Object f, long a, long b, long c) {
         return f instanceof Fn g ? g.call_JJJ_J(a, b, c) : Fn.boxed_JJJ_J(f, a, b, c);

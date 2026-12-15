@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that no Java code outside the shape classes builds a heap shape with `new` or reads a shape's
 # fields directly (plans/jvm-phase3-02-accessor-api.md, plans/jvm-phase3-07-shape-runtime.md; master
-# plan F7, F8; design_docs/jvm-backend/shapes.md). Java code goes through eco.runtime.Shapes
+# plan F7, F8; design_docs/jvm-backend/values-and-shapes.md §2). Java code goes through eco.runtime.Shapes
 # (construction) and the accessor API (Custom.tag(), arity(), kind(i), get(i),
 # getLong/getDouble/getChar(i); Cons.head(), tail(), headKind(), headLong/headDouble/headChar(),
 # withTail()), so the classes underneath can change.

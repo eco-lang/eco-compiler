@@ -3,7 +3,7 @@ package eco.program.shapes.support;
 import eco.runtime.Custom;
 
 /**
- * A hand-written instance of the generated-class contract (design_docs/jvm-backend/shapes.md,
+ * A hand-written instance of the generated-class contract (design_docs/jvm-backend/values-and-shapes.md §2,
  * "Generated classes") for the layout key C:O: what sub-plan 08 emits as
  * eco/program/shapes/CustomO. Used by eco.runtime.ShapeClassesTest.
  */

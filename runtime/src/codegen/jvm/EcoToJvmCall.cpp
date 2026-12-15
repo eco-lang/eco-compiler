@@ -7,7 +7,7 @@
 // eco.call (no callee; the closure first) is a saturating application, lowered
 // as an eco.papExtend.
 //
-// Closures (design_docs/jvm-backend/closures.md; EcoToJvmClosures.h decides
+// Closures (design_docs/jvm-backend/closures-and-calls.md; EcoToJvmClosures.h decides
 // the classes and each site's form):
 //
 //   * eco.papCreate (§7) -> nothing when no use reads the closure (a direct

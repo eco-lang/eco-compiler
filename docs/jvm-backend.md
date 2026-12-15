@@ -310,7 +310,7 @@ the native targets keep them unboxed:
   with its captures in typed fields. A call through a function value calls a
   typed method of that class for the arguments' kinds; a call whose function
   the compiler can see is a direct call. The contract is
-  `design_docs/jvm-backend/closures.md`.
+  `design_docs/jvm-backend/closures-and-calls.md`.
 - **Arrays.** A `JsArray` (the leaves of elm/core's `Array`) is a `long[]`,
   `double[]` or `int[]` when its elements are Ints, Floats or Chars, otherwise
   an `Object[]`. `Array.map`, `foldl` and the other callback functions with a
@@ -326,7 +326,7 @@ the native targets keep them unboxed:
   through a view by index, and `List.length` counts a view's run without
   walking it. Only the element sequence is observable: equality, ordering,
   hashing and Debug output never see where a run ends. The contract is
-  `design_docs/jvm-backend/shapes.md` §1.
+  `design_docs/jvm-backend/values-and-shapes.md §2` §1.
 - **Strings.** A String is never a `java.lang.String`. The empty String is
   the runtime's `Empty`; any other is an `eco.runtime.EStr` (UTF-16 units held
   in a `byte[]` when they are all ASCII, else in a `char[]`, possibly sharing a
@@ -337,7 +337,7 @@ the native targets keep them unboxed:
   allocates nothing when its result is only taken apart. A String searched
   twice from its start (`contains`, `indexes`, `split`) and of at least 4,096
   units gets a cached `java.lang.String` copy that the search runs on (never
-  an Elm value). The contract is `design_docs/jvm-backend/strings.md`.
+  an Elm value). The contract is `design_docs/jvm-backend/strings-bytes-lists.md §1`.
 - **Equality and hashing.** `==` on a type the compiler can describe calls a
   method generated for that type (`eco.program.Eq.eq$<id>`); other types use
   the runtime's structural equality. `Hash.hashed` of a constructor keeps the
@@ -349,9 +349,9 @@ the native targets keep them unboxed:
   pass it to a kernel, a kernel may have a *twin* with that parameter
   primitive (`String.foldl$OJO_J`); `eco-jvmc` selects it from the twin table
   in the runtime jar (`--kernel-twins`; contract
-  `design_docs/jvm-backend/kernel-twins.md`).
+  `design_docs/jvm-backend/closures-and-calls.md §14`).
 
-The heap contract is `design_docs/jvm-backend/shapes.md`.
+The heap contract is `design_docs/jvm-backend/values-and-shapes.md §2`.
 `-Deco.shapes.stats=true` makes a program print, on standard error at exit,
 how many generic records and constructors it built while its own classes were
 registered.
@@ -490,7 +490,7 @@ node test/scripts/run-jvm-e2e.js --tier e2e --box-census       # the whole tier,
 
 The E2E runner runs every `-- BOXES: n` test under the agent and fails it when
 it makes more than n boxes **outside the allow-list**
-(`design_docs/jvm-backend/box-allowlist.md`). This is where the JVM differs
+(`test/jvm/box-allowlist.md`). This is where the JVM differs
 from native: natively the bound is absolute and every box counts; on the JVM
 the boxes of four causes that have no typed form there are not counted:
 
@@ -523,7 +523,7 @@ python3 test/scripts/jvm-box-census-static.py      # the corpus as last compiled
 ```
 
 The numbers, before and after the work that removed the boxes, are in
-`design_docs/jvm-backend/phase4-report.md`.
+`design_docs/jvm-backend/README.md §6.4`.
 
 ### The `.mlir` fixtures
 
@@ -543,7 +543,7 @@ with a reason: 220 are native by construction (IR-shape checks, hand-written
 run by the JVM's own lowering and dialect runners, and 97 need the span and
 cursor model, which the JVM leaves out.
 A new `.mlir` file needs a manifest row, or the self-test fails. See
-[design_docs/jvm-backend/mlir-fixtures.md](../design_docs/jvm-backend/mlir-fixtures.md).
+[design_docs/jvm-backend/lowering.md §6](../design_docs/jvm-backend/lowering.md).
 
 ### Other JVM tests
 
@@ -584,7 +584,7 @@ integration runs none of them. Configuring with `-DECO_FULL_JVM=ON` makes
 `full` also run `run-jar-output-tests` and `jvm-e2e-full`.
 
 To rebuild the phase-1 corpus, manifest and operation census from scratch, see
-[design_docs/jvm-backend/census.md](../design_docs/jvm-backend/census.md).
+[design_docs/jvm-backend/README.md §5.6](../design_docs/jvm-backend/README.md).
 
 ## The compiler on the JVM (bootstrap)
 

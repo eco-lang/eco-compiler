@@ -11,7 +11,7 @@
 #   // LOWER-FLAGS: <args>  extra eco-jvmc options for every lowering of the program.
 # Every program is lowered twice and the two jars must be byte-identical; it runs with
 # -Xverify:all. Lowering takes the kernel twin table of the runtime jar (eco-jvmc --kernel-twins,
-# design_docs/jvm-backend/kernel-twins.md); each program is also lowered and run without twins
+# design_docs/jvm-backend/closures-and-calls.md §14); each program is also lowered and run without twins
 # (--kernel-twins none) and without uncons fusion (ECO_UNCONS_FUSION=0, H9), and must give the same
 # output and exit status.
 #

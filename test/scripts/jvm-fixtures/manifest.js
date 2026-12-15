@@ -9,7 +9,7 @@
 //            no-RUN probes), D other (parse/print round trips, MAX graphs, the JVM's own fixtures)
 //   subkind  jit | jit+ir | verifier | ir-shape | late-rejection | probe | parse-print | max |
 //            jvm-lowering | jvm-dialect
-//   tier     the research tier (design_docs/jvm-backend/research2/RC-mlir-tests.tsv jvm_tier), or
+//   tier     the research tier (design_docs/jvm-backend/lowering.md §6.2 jvm_tier), or
 //            the tier assigned since
 //   status   run | out
 //   reason   `-` for run rows; for out rows one of REASONS below

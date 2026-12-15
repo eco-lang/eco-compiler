@@ -10,7 +10,7 @@ package eco.runtime;
  * cell is made per element.
  *
  * <p>Callbacks get the elements through their typed entries ({@code call_J_O}, {@code call_JJ_O}, ...;
- * any entry is correct on any closure, closures.md §2), as the cell walkers do. {@link #list} makes the
+ * any entry is correct on any closure, closures-and-calls.md §4), as the cell walkers do. {@link #list} makes the
  * result, a permutation of the elements, through {@link ChunkBuilder} (chunks from
  * {@link ChunkBuilder#MIN} elements, else cells).
  */

@@ -1,7 +1,7 @@
 # The `jvm` dialect and its emitter
 
 JVM bytecode as an MLIR dialect (plans/jvm-phase3-00-master.md F1–F3; design and rationale in
-design_docs/jvm-backend/research3/RB-jvm-dialect.md). Classes, fields and methods are ops; every
+design_docs/jvm-backend/lowering.md §2). Classes, fields and methods are ops; every
 JVM instruction is one op; class files are written from it one builder call per op.
 
 | File | What |
@@ -206,7 +206,7 @@ used or not. The one call it rewrites is a kernel `invokestatic` with a row in t
 (`eco-jvmc --kernel-twins`, or the `--bundle-runtime` jar's `META-INF/eco/kernel-twins.tsv`): it
 becomes the twin whose changed positions are all cancellable (an `Rt.box*` argument of the twin's
 kind, a result used only by the matching unbox, or a chained kernel call's result), and the box or
-unbox goes (`design_docs/jvm-backend/kernel-twins.md` §4; fixture `test/jvm/dialect/kernel-twins.mlir`).
+unbox goes (`design_docs/jvm-backend/closures-and-calls.md §14` §4; fixture `test/jvm/dialect/kernel-twins.mlir`).
 
 `eco-jvmc --emit=jvm-mlir` prints the SSA form after `jvm-peephole`, `--emit=jvm-stack-mlir` the
 stack form; a jvm-dialect module given as input (either form) continues from `jvm-peephole`.

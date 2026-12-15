@@ -13,19 +13,19 @@ Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F7, F11, F12).
    the master's ruling).
 2. `jvm-bootstrap` fixed point; record stage times and peak memory against phase 2's
    (5:20 / 12.1 GiB for stage 2).
-3. Benchmarks from `research3/RA-method/` (record fold, list of Int, Dict Int Int) and the
+3. Benchmarks from `design_docs/jvm-backend/values-and-shapes.md §5.1` (record fold, list of Int, Dict Int Int) and the
    compiler allocation profile, before and after, same machine and options; report time,
    allocated bytes by class, jar size, class count, start-up time of a hello-world jar.
 4. Lowering time and memory of `eco-jvmc` on the compiler module, against phase 2's 4 s.
 
-Done when every gate passes and `design_docs/jvm-backend/phase3-report.md` holds the numbers.
+Done when every gate passes and `design_docs/jvm-backend/README.md §6.3` holds the numbers.
 
 ## As built (2026-12-13)
 
 The burn-down, bootstrap and measurement runs were done by the sub-plan 08 agent as it went (its gate
 runs are the burn-down: no `ClassCastException` in any gate, no value needing two layouts); the close-out
 agent then checked every quoted number against the raw logs and filled the gaps. Everything is in
-`design_docs/jvm-backend/phase3-report.md`:
+`design_docs/jvm-backend/README.md §6.3`:
 
 1. Burn-down: §1 (gates of the final binary), §8 (strictness and the factory census over the E2E tier),
    §12 (the close-out re-run on the final tree).

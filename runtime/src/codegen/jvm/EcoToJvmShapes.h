@@ -1,6 +1,6 @@
 //===- EcoToJvmShapes.h - per-layout shape classes (the eco -> jvm conversion) ===//
 //
-// design_docs/jvm-backend/shapes.md (the contract; plans/jvm-phase3-08-shape-lowering.md):
+// design_docs/jvm-backend/values-and-shapes.md §2 (the contract; plans/jvm-phase3-08-shape-lowering.md):
 //
 //   * a slot's letter is its kind: O boxed (Object; Bool included), J Int (long), D Float
 //     (double), C Char (int code point);
@@ -75,7 +75,7 @@ std::string layoutLetters(mlir::Operation *op);
 // (the smaller ones are runtime classes), as keys, sorted.
 std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module);
 
-// Emits the class of `key` (shapes.md §5.2), not final when `open` (a hash-slotted subclass
+// Emits the class of `key` (values-and-shapes.md §2.4), not final when `open` (a hash-slotted subclass
 // extends it). Returns "" or an error.
 std::string emitShapeClass(ModuleBuilder &builder, const std::string &key, bool open = false);
 
@@ -91,7 +91,7 @@ std::vector<std::string> collectSlottedLayouts(mlir::ModuleOp module);
 // Emits slottedClass(letters). Returns "" or an error.
 std::string emitSlottedClass(ModuleBuilder &builder, const std::string &letters);
 
-// Registers every class of `keys` with Shapes.register (shapes.md §5.3).
+// Registers every class of `keys` with Shapes.register (values-and-shapes.md §3.2).
 void emitRegistrations(MethodBuilder &cb, const std::vector<std::string> &keys);
 
 } // namespace eco::jvm::shapes

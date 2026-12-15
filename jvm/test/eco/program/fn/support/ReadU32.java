@@ -4,7 +4,7 @@ import eco.kernel.elm.Bytes;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures.md §4):
+ * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures-and-calls.md §6):
  * the kernel target {@code Elm_Kernel_Bytes_read_u32} (kernel in closure position: one stage of the
  * flattened arity 3, signature OOJ_O of the declaration, forwarding to the kernel's static method). Used by
  * eco.runtime.ClosureClassesTest.

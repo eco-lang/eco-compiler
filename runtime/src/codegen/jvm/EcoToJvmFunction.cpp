@@ -1,6 +1,6 @@
 //===- EcoToJvmFunction.cpp - converting one eco function: values, control flow ===//
 //
-// Control flow follows R1 §5 (design_docs/jvm-backend/research/R1-dialect.md):
+// Control flow follows R1 §5 (design_docs/jvm-backend/lowering.md §1):
 // bodies are single blocks; eco.case, scf.while and scf.if nest regions; the
 // only terminators are eco.return (function level), eco.yield, scf.condition
 // and scf.yield. Every branch happens with an empty operand stack (D6).

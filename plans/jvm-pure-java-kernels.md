@@ -109,7 +109,7 @@ Take this to the user for P3. If the list is empty, P3 is moot.
   - `test/scripts/run-jvm-e2e.js` (`nativeAccessOpts`);
   - `jvm/CMakeLists.txt` (`jvm-selftest`);
   - `examples/benchmarks/run.mjs` (`jvmBase`);
-  - `test/scripts/jvm-bootstrap.sh` and the J2 line in `design_docs/jvm-backend/self-compile-performance.md`.
+  - `test/scripts/jvm-bootstrap.sh` and the J2 line in `design_docs/jvm-backend/strings-bytes-lists.md §1.1`.
 - Add `test/scripts/check-jvm-no-ffm.sh`. It fails if any class built from `jvm/` references
   `java/lang/foreign/*` or `Module.isNativeAccessEnabled`, or carries `@SuppressWarnings("restricted")`
   in its source. Wire it in beside the other JVM guards.

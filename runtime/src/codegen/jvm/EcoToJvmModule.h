@@ -13,7 +13,7 @@
 //      to <pkg>G.
 //   3. Write the main class: its static initialiser registers the shape
 //      classes (Shapes.register) and the serialised type table
-//      (type-table-format.md), and main(String[]) hands a handle to the MLIR
+//      (lowering.md §5), and main(String[]) hands a handle to the MLIR
 //      @main to eco.runtime.EcoMain.run.
 //
 // Classes, fields and methods are created through a ModuleBuilder
@@ -69,7 +69,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
                    std::vector<std::string> &errors);
 
 // The type-table payload of `type_table` (nullptr: an empty table), per
-// design_docs/jvm-backend/type-table-format.md. Returns false with `err` on a malformed attribute.
+// design_docs/jvm-backend/lowering.md §5. Returns false with `err` on a malformed attribute.
 bool typeTablePayload(mlir::Operation *type_table, std::string &out, std::string &err);
 
 } // namespace eco::jvm

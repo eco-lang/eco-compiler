@@ -19,7 +19,7 @@ Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md).
    `runtime/src/codegen/jvm/README.md`, `jvm/runtime/README.md`.
 4. Native regression: `elm-tests`, then `full` with `ECO_HOME` unset; then every JVM gate and
    `jvm-bootstrap` once on the final tree.
-5. Plan front matter and as-built notes; `phase3-report.md` complete, including what is out of
+5. Plan front matter and as-built notes; `design_docs/jvm-backend/strings-bytes-lists.md §4` complete, including what is out of
    scope (closure calling convention, JsArray) with the measured numbers.
 
 ## As built (2026-12-13)
@@ -48,13 +48,13 @@ Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md).
 3. **Docs:** `docs/jvm-backend.md` (`--emit` stages with a worked example run on the final tools, heap
    objects, targets, fixture counts, source checks, limitations), `docs/build-targets.md`
    (`jvm-dialect-tool`, `jvm-dialect-test`), `docs/options.md` (already had `projectionLayouts`; checked),
-   `design_docs/jvm-backend/profile.md` (§2.1: the direct templates), `mlir-fixtures.md` (a phase-3 note),
-   `shapes.md` (two stale sentences), `runtime/src/codegen/jvm/README.md` (the "layout is ignored" sentence);
+   `design_docs/jvm-backend/README.md §2` (§2.1: the direct templates), `design_docs/jvm-backend/lowering.md §6` (a phase-3 note),
+   `design_docs/jvm-backend/values-and-shapes.md §2` (two stale sentences), `runtime/src/codegen/jvm/README.md` (the "layout is ignored" sentence);
    `dialect/README.md` and `jvm/runtime/README.md` were current. One comment in a native header
    (`Passes/EcoCaseDispatch.h`) named the deleted `JvmFunction.cpp`; corrected after the native run.
 4. **Native regression:** `elm-tests` passed (918 + 22,566); `full` with `ECO_HOME` unset passed the first
    time (no stale cache file to rename); then every JVM gate and `jvm-bootstrap` once on the final tree, all
-   green (`design_docs/jvm-backend/phase3-report.md` §12).
+   green (`design_docs/jvm-backend/README.md §6.3` §12).
 5. **Plans and report:** front matter on all eleven `jvm-phase3-*.md`; the master's "As built" (F1–F12 and
    acceptance 1–7 with evidence); the report completed (§9 the numbers traced to their logs, §10 bridge
    identity and size, §11 out of scope with numbers, §12 the close-out run, §13 known gaps).

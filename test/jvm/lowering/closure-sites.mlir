@@ -1,4 +1,4 @@
-// Every closure site form of design_docs/jvm-backend/closures.md §6 and §7, run (checked against the
+// Every closure site form of design_docs/jvm-backend/closures-and-calls.md §8, §9, run (checked against the
 // output of the phase-3 lowering, which applied every closure generically) and inspected in SSA form by
 // test/jvm/dialect/closure-sites.mlir: a traced saturating site (direct call, the creation not emitted);
 // a traced typed partial application with a primitive (typed PAP class) and without (the base entry's

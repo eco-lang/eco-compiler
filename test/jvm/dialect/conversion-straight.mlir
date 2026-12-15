@@ -1,7 +1,7 @@
 // The eco -> jvm conversion of straight-line op groups (test/jvm/lowering): arithmetic, boxing and
 // unboxing at the seams (D4), record construction and projection, calls, closures and their
 // generic entries. Each eco value is one jvm SSA value; nothing goes through a local. (Heap objects
-// follow design_docs/jvm-backend/shapes.md since sub-plan 08; test/jvm/dialect/shapes.mlir has the
+// follow design_docs/jvm-backend/values-and-shapes.md §2 since sub-plan 08; test/jvm/dialect/shapes.mlir has the
 // typed sites in detail.)
 //
 // RUN: %eco-jvmc %S/../lowering/scalar.mlir --emit=jvm-mlir -o - | %FileCheck %s --check-prefix=SCALAR
@@ -25,7 +25,7 @@
 // HEAP: jvm.invokevirtual @"eco/runtime/Record"::@getDouble({{.*}} {jvm.sink}
 // HEAP: jvm.getfield {{.*}}, @"eco/runtime/shape/ConsJ"::@head "J" {jvm.sink}
 //
-// Closures (design_docs/jvm-backend/closures.md): a capture-free closure is its class's shared
+// Closures (design_docs/jvm-backend/closures-and-calls.md): a capture-free closure is its class's shared
 // INSTANCE; a saturating application of a closure created in the same function is a direct call
 // (no closure read, no box); a typed partial application with a primitive builds the typed PAP class
 // add~p1, which a later generic Int site calls through the runtime's typed entry call_J_J; the class

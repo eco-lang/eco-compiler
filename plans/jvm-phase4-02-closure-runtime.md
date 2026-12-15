@@ -6,8 +6,8 @@ updated: 2026-12-13
 # JVM phase 4 — 02: closure runtime
 
 Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G1, G2, G3, G5, G6, G8). Research:
-`RA-jvm-closures.md` (recommended design, measurements), `RC-callsites.md` §1, §4; theory
-`closures-and-calls.md`.
+`design_docs/jvm-backend/closures-and-calls.md §13` (recommended design, measurements), `design_docs/jvm-backend/closures-and-calls.md` §3, §3.6; theory
+`design_docs/jvm-backend/closures-and-calls.md`.
 
 ## Goal
 
@@ -28,7 +28,7 @@ unchanged and still creates closures the old way.
 4. Kernel-side API: creating closures as `Closure` subclasses (replacing `ofFn1/2/3`), and
    calling them through `callN` now and typed entries later (04). Migrate every kernel and
    runtime call site (`Closure.apply*`, `ListOps`, platform, managers, ports, Json decoders…).
-5. `design_docs/jvm-backend/closures.md`: the contract sub-plan 03 emits to — class naming,
+5. `design_docs/jvm-backend/closures-and-calls.md`: the contract sub-plan 03 emits to — class naming,
    fields, which entries a generated class overrides and their bodies, `sat`, the per-program
    `Fn` base and how its typed entries are chosen, PAP classes, self and group captures,
    interning, wide arities, what a call site emits for each form in RC's table.
@@ -39,7 +39,7 @@ unchanged and still creates closures the old way.
 
 ## Done when
 
-All regression gates pass with generated code unchanged; `closures.md` is written; kernels no
+All regression gates pass with generated code unchanged; `design_docs/jvm-backend/closures-and-calls.md` is written; kernels no
 longer reference `MethodHandle` for callbacks.
 
 ## Owner
@@ -48,7 +48,7 @@ One agent on the Java track: `eco.runtime.Closure` and friends, all callback cal
 
 ## As built (close-out, 2026-12-13)
 
-Done as planned (`design_docs/jvm-backend/closures.md` §2, §5, §10, §11; JVM_CLOSURE_001, 003, 004, 007). Two
+Done as planned (`design_docs/jvm-backend/closures-and-calls.md` §2, §5, §10, §11; JVM_CLOSURE_001, 003, 004, 007). Two
 things differ from this plan as written: the runtime set R had 43 signatures when this sub-plan ended and was
 completed to 78 (every one- and two-argument signature that is not all O) in the sub-plan 08 round, with
 `Closure.resultKind` and the typed tails `sat_<sig>` that let a generic `Pap` forward typed entries; and the

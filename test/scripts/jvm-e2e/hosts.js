@@ -14,7 +14,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 // The host class (jvm/test/hosts/TestHosts.java), attached through the platform's system property
-// (eco.kernel.platform.Ports.HOST_PROPERTY, design_docs/jvm-backend/platform.md §6).
+// (eco.kernel.platform.Ports.HOST_PROPERTY, design_docs/jvm-backend/kernels-and-platform.md §2.6).
 const HOST_CLASS = 'hosts.TestHosts';
 const hostOpts = () => ['-Deco.port.host=' + HOST_CLASS];
 

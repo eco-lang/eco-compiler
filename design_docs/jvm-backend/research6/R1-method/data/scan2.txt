@@ -1,6 +1,0 @@
-scan vecPair     blk  1024:    27606 ns per MiB  (38.0 B/ns)
-scan kernelB     blk  1024:    29388 ns per MiB  (35.7 B/ns)
-scan kernelB1    blk  1024:    19216 ns per MiB  (54.6 B/ns)
-scan vecPair     blk 1048000:    21658 ns per MiB  (48.4 B/ns)
-scan kernelB     blk 1048000:    29811 ns per MiB  (35.2 B/ns)
-scan kernelB1    blk 1048000:    16942 ns per MiB  (61.9 B/ns)

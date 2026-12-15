@@ -9,11 +9,11 @@ and the factory `eco.runtime.Shapes` (`record`, `custom`, `tuple2`, `tuple3`, `c
 variants, `kindOf`); every Java site outside the shape classes was moved onto them, enforced by
 `test/scripts/check-jvm-shape-access.sh` (javac + constant-pool scan). Generated code was left unchanged.
 Gated with E2E 1,913 pass / 6 skip, stress 115, 42 self-tests. Sub-plan 07 then turned the classes into
-abstract bases (design_docs/jvm-backend/shapes.md).
+abstract bases (design_docs/jvm-backend/values-and-shapes.md §2).
 
 # JVM phase 3 — 02: accessor API for the generic shapes
 
-Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F8). Research: `RA-shapes.md` §3,
+Parent: [jvm-phase3-00-master.md](jvm-phase3-00-master.md) (F8). Research: `design_docs/jvm-backend/values-and-shapes.md` §5.1,
 `RA-shapes-java-inventory.tsv`, `RA-shapes-java-top30.tsv`.
 
 ## Goal

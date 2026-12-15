@@ -1,7 +1,0 @@
-latin1 indexOf('Z')           17704 ns
-latin1 indexOf("Z")           91732 ns
-latin1 indexOf("|999999|")    90954 ns
-latin1 indexOf("abcdefghabcdefghZ")   765062 ns
-utf16 indexOf('Z')            38369 ns
-utf16 indexOf("|999999|")    288167 ns
-latin1 copy new String(b)     69455 ns

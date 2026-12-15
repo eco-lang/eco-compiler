@@ -14,9 +14,9 @@ Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (acceptance 2–6).
    the compiler allocation profile, bootstrap stage times and memory.
 4. Budgets (G7): jar size, class count, cold start, hello-world start-up, lowering time.
 
-Done when `design_docs/jvm-backend/phase4-report.md` holds every number.
+Done when `design_docs/jvm-backend/README.md §6.4` holds every number.
 
 ## As built (close-out, 2026-12-13)
 
-Every number is in `design_docs/jvm-backend/phase4-report.md` §6 (tools frozen: eco-jvmc `36fc7136…`, runtime jar
+Every number is in `design_docs/jvm-backend/README.md §6.4` §6 (tools frozen: eco-jvmc `36fc7136…`, runtime jar
 `e1fd272c…`). The close-out re-ran the gates on the final tree after the native `full` run (report, "Close-out").

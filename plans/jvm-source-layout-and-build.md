@@ -80,7 +80,7 @@ backend's passes and drivers.
 - Other names held as strings: `eco/kernel/eco/System.java` (`Class.forName("eco.kernel.io.stream.Streams")`),
   the box census (`jvm/tools/boxcensus/.../Rules.java`, `Scan.java`: the `eco/kernel/` prefix marks a
   kernel class "KJ", everything else "RJ"; `eco/kernel/eco/ValueHash` special-cased),
-  `KernelTwins.java` (scans classes under `eco/kernel/` only), `design_docs/jvm-backend/box-allowlist.md`,
+  `KernelTwins.java` (scans classes under `eco/kernel/` only), `test/jvm/box-allowlist.md`,
   `test/scripts/{jvm-check-kernel-abi.sh,check-jvm-array-access.sh,jvm-box-census-static.py,jvm-e2e/*.js}`,
   `test/jvm/dialect/kernel-twins*.{tsv,mlir}`, `test/jvm/dialect/hash-ops.mlir`,
   `test/jvm/lowering/{kernel-binding,hash}.mlir`.
@@ -153,7 +153,7 @@ kernel class under `eco/kernel/{eco,system,experimental}/` that has a static met
   being generated; the platform classes and `ValueHash`/`HashOps` had no twin rows and have none now.
 - Box census: `Rules.java` classifies by prefix (`eco/kernel/` "KJ", else "RJ"), so `eco.runtime.platform`,
   `ValueHash` and `HashOps` become "RJ" (runtime Java), which they are. The `ValueHash` special case and
-  the allow-list rows that name these classes (`design_docs/jvm-backend/box-allowlist.md`) are updated in
+  the allow-list rows that name these classes (`test/jvm/box-allowlist.md`) are updated in
   the same change, and `jvm-e2e-forbid` shows whether any allowed box moved category.
 - Fixtures and scripts: the files listed under "How the lowering names Java classes today".
 

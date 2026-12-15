@@ -6,8 +6,8 @@ updated: 2026-12-12
 # JVM backend 03 — Java runtime core
 
 Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md) (decisions D4, D5, D8, D9).
-Research: `R1-dialect.md` §2.1, §4, §8; `R3-kernel.md` §3, §5–8; theory
-`value-representation.md`, `closures-and-calls.md`.
+Research: `design_docs/jvm-backend/lowering.md` §1; `design_docs/jvm-backend/kernels-and-platform.md` §1.4; theory
+`value-representation.md`, `design_docs/jvm-backend/closures-and-calls.md`.
 
 ## Goal
 
@@ -58,7 +58,7 @@ needs the master's agreement. All methods are `public static` unless a class is 
 - `static Object create(MethodHandle entry, int arity, Object[] captured)`.
 - `static Object apply(Object closure, Object[] args)` — the one generic apply:
   fewer than remaining → new closure with copied slots; exactly → call entry; more → saturate,
-  then apply the result to the rest (R1 §8.4, closures-and-calls.md "Applying a closure").
+  then apply the result to the rest (R1 §8.4, design_docs/jvm-backend/closures-and-calls.md "Applying a closure").
   Convenience overloads `apply1..apply4` may exist but all route through the same logic.
 - `static void patchSelf(Object closure, int slot, Object value)` — only for
   `self_capture_indices` and `papCreateGroup` wiring, before the closure escapes.
@@ -69,7 +69,7 @@ needs the master's agreement. All methods are `public static` unless a class is 
 **`TypeTable`**: `static void register(...)` called once from the program's static initialiser
 with the serialised `eco.type_table` (types, fields, ctors, func_args, strings, type_meta).
 The serialised form is decided **in this phase** together with the printer and written into
-`design_docs/jvm-backend/type-table-format.md`; sub-plan 05 emits exactly that. Prefer one
+`design_docs/jvm-backend/lowering.md §5`; sub-plan 05 emits exactly that. Prefer one
 string constant (or a few, each under the 65,535-byte modified-UTF-8 limit) decoded at start-up
 over thousands of bytecode instructions.
 
@@ -110,9 +110,9 @@ the returned program value to the platform (sub-plan 06); for a plain value it j
 
 `cmake --build build --target jvm-selftest` passes with tests for apply, equality, compare,
 Float printing and the printer over hand-built values and a hand-built type table; the interface
-above exists with those names; `type-table-format.md` is written.
+above exists with those names; `design_docs/jvm-backend/lowering.md §5` is written.
 
 ## Owner and files
 
 One agent. Owns `jvm/runtime/src/**`, `jvm/test/runtime/**`,
-`design_docs/jvm-backend/type-table-format.md`.
+`design_docs/jvm-backend/lowering.md §5`.

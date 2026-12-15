@@ -1,4 +1,4 @@
-// The closure site forms in the conversion's SSA form (design_docs/jvm-backend/closures.md §4-§8;
+// The closure site forms in the conversion's SSA form (design_docs/jvm-backend/closures-and-calls.md §6, §10;
 // plans/jvm-phase4-03-closure-lowering.md), over test/jvm/lowering/closure-sites.mlir (which runs them)
 // and closure-layout-stamp.mlir. No Object[] and no Rt.box* at a typed saturating site; a traced
 // application is a direct invokestatic and its creation is not emitted; typed sites call the runtime's

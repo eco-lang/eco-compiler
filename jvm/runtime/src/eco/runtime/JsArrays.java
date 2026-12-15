@@ -2,7 +2,7 @@ package eco.runtime;
 
 /**
  * The one place that knows how a {@code JsArray} is stored on the JVM (phase 4 G10;
- * design_docs/jvm-backend/arrays.md). Named {@code JsArrays}, not {@code Arrays}, so that files which
+ * design_docs/jvm-backend/values-and-shapes.md §7). Named {@code JsArrays}, not {@code Arrays}, so that files which
  * also use {@code java.util.Arrays} need no qualified names, and distinct from the Json kernel's
  * {@code eco.kernel.elm.json.ElmArrays} (which builds elm/core {@code Array} trees).
  *

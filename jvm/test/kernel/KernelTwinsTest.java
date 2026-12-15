@@ -14,7 +14,7 @@ import kernel.support.KT;
 import kernel.support.TypedFn;
 
 /**
- * Kernel twins (design_docs/jvm-backend/kernel-twins.md, sub-plan 07): every twin of the kernel classes
+ * Kernel twins (design_docs/jvm-backend/closures-and-calls.md §14, sub-plan 07): every twin of the kernel classes
  * gives, on shared inputs, the unboxed result of its original applied to the boxed inputs, and every
  * public static method named like a twin ({@code m$<P>_<R>}) in those classes is exercised here.
  */

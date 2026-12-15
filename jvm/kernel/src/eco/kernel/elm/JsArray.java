@@ -12,7 +12,7 @@ import eco.runtime.Shapes;
 /**
  * The elm/core {@code JsArray} kernel ({@code Elm_Kernel_JsArray_*}), a port of
  * elm-kernel-cpp/src/core/JsArrayExports.cpp and JsArray.cpp on typed storage (phase 4 G10,
- * design_docs/jvm-backend/arrays.md).
+ * design_docs/jvm-backend/values-and-shapes.md §7).
  *
  * <p>Representation ({@link JsArrays}): an Int array is a {@code long[]}, a Float array a {@code double[]},
  * a Char array an {@code int[]} of code points, every other array an {@code Object[]}; the kind is
@@ -31,12 +31,12 @@ import eco.runtime.Shapes;
  * {@code initialize_Int}, {@code unsafeGet_Int}, {@code slice_Int} and the like says the Int parameters
  * arrive raw ({@code long}); the unsuffixed roots take them boxed, as natively.
  *
- * <p>Higher-order kernels call Elm through the closure's typed entries (closures.md §3, phase 4 G8): an
+ * <p>Higher-order kernels call Elm through the closure's typed entries (closures-and-calls.md §5, phase 4 G8): an
  * index raw ({@code long}), an element in its array's kind, a result in the kind the variant stores
  * ({@code call_J_J} for {@code initialize_Int_Int}, {@code call_JD_O} for {@code indexedMap} over a
  * {@code double[]}, ...), in index order (last to first for {@code foldr}), once per element. The folds
  * take the accumulator's kind from the accumulator (a boxed Int is folded raw) and have kernel twins
- * with a raw accumulator ({@code foldl$OJO_J}, ...; design_docs/jvm-backend/kernel-twins.md).
+ * with a raw accumulator ({@code foldl$OJO_J}, ...; design_docs/jvm-backend/closures-and-calls.md §14).
  */
 public final class JsArray {
     private JsArray() {}
@@ -218,13 +218,13 @@ public final class JsArray {
      * readers {@link JsArrays#getLong}/{@code getDouble}/{@code getChar}, sub-plan 07). Natively an
      * index outside the array is an assertion failure (no result); here it throws
      * {@code ArrayIndexOutOfBoundsException} (the whole 64-bit index is checked, as natively). Its twins
-     * {@code unsafeGet_Int$JO_J/_D/_C} read raw (kernel-twins.md).
+     * {@code unsafeGet_Int$JO_J/_D/_C} read raw (closures-and-calls.md §14).
      */
     public static Object unsafeGet_Int(long index, Object array) {
         return JsArrays.boxedAt(array, index);
     }
 
-    /** Twin of {@link #unsafeGet_Int} with an Int result (kernel-twins.md): the element of a {@code long[]}, raw. */
+    /** Twin of {@link #unsafeGet_Int} with an Int result (closures-and-calls.md §14): the element of a {@code long[]}, raw. */
     public static long unsafeGet_Int$JO_J(long index, Object array) {
         return JsArrays.getLong(array, index);
     }
@@ -384,7 +384,7 @@ public final class JsArray {
      * {@code Elm_Kernel_JsArray_foldl}: first to last; an empty array gives {@code acc} itself. The
      * accumulator's kind is the callback's result kind ({@code b} in {@code a -> b -> b}; a Long is only
      * ever an Int, D4), so a boxed Int, Float or Char accumulator is folded raw through the twin of its
-     * kind (kernel-twins.md) and boxed once at the end; the element goes to the callback in the array's
+     * kind (closures-and-calls.md §14) and boxed once at the end; the element goes to the callback in the array's
      * kind (typed entry {@code call_<element><acc>_<acc>}).
      */
     public static Object foldl(Object f, Object acc, Object array) {
@@ -446,7 +446,7 @@ public final class JsArray {
         return new IllegalArgumentException("JsArray." + (right ? "foldr" : "foldl") + ": not a JsArray");
     }
 
-    /** Twin of {@link #foldl} with an Int accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldl} with an Int accumulator and result (closures-and-calls.md §14). */
     public static long foldl$OJO_J(Object f, long acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {
@@ -475,7 +475,7 @@ public final class JsArray {
         return acc;
     }
 
-    /** Twin of {@link #foldr} with an Int accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldr} with an Int accumulator and result (closures-and-calls.md §14). */
     public static long foldr$OJO_J(Object f, long acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {
@@ -504,7 +504,7 @@ public final class JsArray {
         return acc;
     }
 
-    /** Twin of {@link #foldl} with a Float accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldl} with a Float accumulator and result (closures-and-calls.md §14). */
     public static double foldl$ODO_D(Object f, double acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {
@@ -533,7 +533,7 @@ public final class JsArray {
         return acc;
     }
 
-    /** Twin of {@link #foldr} with a Float accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldr} with a Float accumulator and result (closures-and-calls.md §14). */
     public static double foldr$ODO_D(Object f, double acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {
@@ -562,7 +562,7 @@ public final class JsArray {
         return acc;
     }
 
-    /** Twin of {@link #foldl} with a Char accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldl} with a Char accumulator and result (closures-and-calls.md §14). */
     public static int foldl$OCO_C(Object f, int acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {
@@ -591,7 +591,7 @@ public final class JsArray {
         return acc;
     }
 
-    /** Twin of {@link #foldr} with a Char accumulator and result (kernel-twins.md). */
+    /** Twin of {@link #foldr} with a Char accumulator and result (closures-and-calls.md §14). */
     public static int foldr$OCO_C(Object f, int acc, Object array) {
         Closure c = (Closure) f;
         switch (array) {

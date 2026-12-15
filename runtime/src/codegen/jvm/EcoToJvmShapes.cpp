@@ -1,6 +1,6 @@
 //===- EcoToJvmShapes.cpp - per-layout shape classes ---------------------------===//
 //
-// See EcoToJvmShapes.h and design_docs/jvm-backend/shapes.md §5.
+// See EcoToJvmShapes.h and design_docs/jvm-backend/values-and-shapes.md §2.4.
 //
 //===----------------------------------------------------------------------===//
 
@@ -60,7 +60,7 @@ void boxSlot(MethodBuilder &cb, char l) {
     }
 }
 
-// Unboxes the Object on the stack to slot letter `l` (shapes.md §5.2 `create`).
+// Unboxes the Object on the stack to slot letter `l` (values-and-shapes.md §2.4 `create`).
 void unboxSlot(MethodBuilder &cb, char l) {
     switch (l) {
     case 'J':
@@ -223,7 +223,7 @@ std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
             keys.insert(layoutKey(record, letters));
         }
     };
-    // The layouts the module's eco.type_table names (type-table-format.md): a kernel that builds values
+    // The layouts the module's eco.type_table names (lowering.md §5): a kernel that builds values
     // from the table (flags, ports: a Dict's RBNode of an Int value is C:OOJOO) finds their classes even
     // when no code of the program constructs or projects them. A field's letter is its type's: the
     // Primitive Int, Float or Char J, D, C; anything else O (Bool included), as the kernels decode them.
@@ -255,7 +255,7 @@ std::vector<std::string> collectLayoutKeys(mlir::ModuleOp module) {
             }
             const std::vector<int64_t> &t = types[id];
             if (t.size() < 3) {
-                return 'J'; // Read as Primitive Int (type-table-format.md).
+                return 'J'; // Read as Primitive Int (lowering.md §5).
             }
             if (t[1] != 0) {
                 return 'O';

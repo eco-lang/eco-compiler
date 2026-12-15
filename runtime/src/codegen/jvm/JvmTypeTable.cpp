@@ -1,7 +1,7 @@
 //===- JvmTypeTable.cpp - Serialising eco.type_table for the JVM runtime ----===//
 //
 // Writes the module's eco.type_table as the text payload of
-// design_docs/jvm-backend/type-table-format.md: a mechanical transcription of
+// design_docs/jvm-backend/lowering.md §5: a mechanical transcription of
 // the op's attributes (types, fields, ctors, func_args, strings, type_meta),
 // one line per inner array or element, which eco.runtime.TypeTable.register
 // parses. An element of an unexpected shape is an error naming the attribute.

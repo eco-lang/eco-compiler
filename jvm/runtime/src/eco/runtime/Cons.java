@@ -3,7 +3,7 @@ package eco.runtime;
 /**
  * A list cell (D4): a head and a {@link #tail} (another Cons or {@link Empty#INSTANCE}). Immutable once
  * published. The abstract base of the list-cell classes (master plan F5, F8;
- * design_docs/jvm-backend/shapes.md): the fixed family
+ * design_docs/jvm-backend/values-and-shapes.md §2): the fixed family
  * {@code eco.runtime.shape.ConsO/ConsJ/ConsD/ConsC} (the head a boxed value, a {@code long}, a
  * {@code double}, a code point {@code int}).
  *

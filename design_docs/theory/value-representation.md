@@ -158,7 +158,7 @@ The JVM backend ([jvm-backend.md](backend/jvm-backend.md)) has no value words, s
 
 As natively, a Bool field is boxed and only Int, Float and Char are unboxed. Java code that builds a heap value from boxed values picks its class from their runtime classes, which is sound because a `Long`, `Double` or `ElmChar` only ever stands for an Int, Float or Char (JVM_SHAPE_001, JVM_SHAPE_002, the JVM's counterpart of HEAP_046 and MONO_028); code that holds raw values uses a typed factory or a `SlotRow` and builds the same class without a box (JVM_SHAPE_005).
 
-Strings keep native's logical model with JVM forms of their own: positions are UTF-16 units, a lone surrogate is a Char of its own, ordering is by unsigned units, and the form (byte or char, flat or rope) is never part of the value, exactly as native's UTF-16 leaves, ASCII UTF-8 leaves, slices and ropes are not (JVM_STR_002, `design_docs/jvm-backend/strings.md`). A String carries a cached hash as a native String carries a hash slot, and a constructor built with a hash slot is an instance of a subclass of its layout class that adds the slot (JVM_STR_004, JVM_HASH_002).
+Strings keep native's logical model with JVM forms of their own: positions are UTF-16 units, a lone surrogate is a Char of its own, ordering is by unsigned units, and the form (byte or char, flat or rope) is never part of the value, exactly as native's UTF-16 leaves, ASCII UTF-8 leaves, slices and ropes are not (JVM_STR_002, `design_docs/jvm-backend/strings-bytes-lists.md §1`). A String carries a cached hash as a native String carries a hash slot, and a constructor built with a hash slot is an instance of a subclass of its layout class that adds the slot (JVM_STR_004, JVM_HASH_002).
 
 The rule above that runtime state holding a primitive is a word plus a kind holds on the JVM too, as a `long` beside a kind: Task payloads, messages, the model, port payloads, flags, MVar contents, stream queues, `Hashed` and `Dynamic` (JVM_REP_009). Closures carry their captures in typed fields and are called through typed entries (JVM_CLOSURE_001 to JVM_CLOSURE_007), and arrays keep their elements in their kind (JVM_REP_005). What still boxes is measured, not assumed: the box census counts every box by cause, and a box outside four allow-listed causes (layouts and stages too wide for the JVM's typed forms, under-application through a typed entry, kernels applying a callback of three or more arguments) fails the `-- BOXES:` tests and forbid mode (JVM_TEST_005). Natively the bound is absolute (REP_BOX_002); on the JVM those four causes are the stated difference.
 
@@ -226,7 +226,7 @@ Invariants (`design_docs/invariants.csv`):
 Documents:
 
 - [eco.md](../../THEORY.md): why the models are kept apart.
-- [jvm-backend.md](backend/jvm-backend.md): the same values on the JVM; `design_docs/jvm-backend/shapes.md`: the JVM's heap classes.
+- [jvm-backend.md](backend/jvm-backend.md): the same values on the JVM; `design_docs/jvm-backend/values-and-shapes.md §2`: the JVM's heap classes.
 - [runtime.md](runtime/runtime.md), [garbage-collector.md](runtime/garbage-collector.md), [runtime-data-structures.md](runtime/data-structures.md), [closures-and-calls.md](closures-and-calls.md), [eco-dialect.md](backend/eco-dialect.md), [mlir-generation.md](compiler/mlir-generation.md).
 - `plans/hpointer-representation-redesign.md` (the word encoding, D1 to D10); `plans/2-bit-unboxed-migration.md`.
 

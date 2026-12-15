@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 2 — 07: `.mlir` fixture suites on the JVM
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (T-MLIR, E3). Needs 01. Research:
-`RC-mlir-suites.md`, `RC-mlir-tests.tsv`, `RC-method/`.
+`design_docs/jvm-backend/lowering.md §6`, `design_docs/jvm-backend/lowering.md` §6.2, `design_docs/jvm-backend/lowering.md §6`.
 
 ## Goal
 
@@ -18,7 +18,7 @@ and passes, or why it cannot.
 1. `test/jvm/fixtures-manifest.tsv`: one row per file — kind (A executable, B verifier-negative,
    C native IR shape, D other), JVM status (`run`, `out`), reason when out (native IR assertions,
    native representation, hand-written `llvm.*`, span/cursor model, native tool flags). Seed it
-   from `RC-mlir-tests.tsv`; nothing is dropped silently.
+   from `design_docs/jvm-backend/lowering.md` §6.2; nothing is dropped silently.
 2. `test/scripts/run-jvm-fixtures.js`: port of the lit-style RUN-line handling of
    `CodegenIsolatedTest::runFixture` restricted to the JIT lines, and the **ordered** FileCheck
    matcher (the E2E matcher is unordered). For kind A: `eco-jvmc`, run, match in order, exit
@@ -35,12 +35,12 @@ and passes, or why it cannot.
 ## Done when
 
 `jvm-fixtures` passes for every `run` row; the manifest summary (counts per kind and reason) is
-in `design_docs/jvm-backend/mlir-fixtures.md`, which answers requirement 5.
+in `design_docs/jvm-backend/lowering.md §6`, which answers requirement 5.
 
 ## Owner and files
 
 One agent: `test/scripts/run-jvm-fixtures.js`, `test/scripts/jvm-fixtures/**`,
-`test/jvm/fixtures-manifest.tsv`, `design_docs/jvm-backend/mlir-fixtures.md`; lowering fixes go
+`test/jvm/fixtures-manifest.tsv`, `design_docs/jvm-backend/lowering.md §6`; lowering fixes go
 through sub-plan 01's owner.
 
 ## Outcome (2026-12-12)
@@ -48,5 +48,5 @@ through sub-plan 01's owner.
 Done. `jvm-fixtures`: 235/235 run rows pass (198 kind A, byte-identical to native `ecoc -emit=jit`
 apart from its banner; 37 kind B); 287 rows out with reasons (97 span, 190 native by construction);
 `--self-test` agrees with the C++ harness on all 522 files. No lowering item outstanding (`eco.hash`,
-the one found, was lowered by 01). Details and numbers: `design_docs/jvm-backend/mlir-fixtures.md`.
+the one found, was lowered by 01). Details and numbers: `design_docs/jvm-backend/lowering.md §6`.
 

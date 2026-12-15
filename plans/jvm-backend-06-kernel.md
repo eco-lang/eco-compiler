@@ -6,7 +6,7 @@ updated: 2026-12-12
 # JVM backend 06 — Java kernel for elm/core
 
 Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md) (D4, D5, D7, D9). Needs: 03.
-Research: `R3-kernel.md` (all), `R3-core-kernels.tsv` (one row per function: emitted signature,
+Research: `design_docs/jvm-backend/kernels-and-platform.md §1.4` (all), `design_docs/jvm-backend/kernels-and-platform.md` §1.4 (one row per function: emitted signature,
 typed variants, C++ reference), `R2-kernel-symbols-in-scope.tsv`, sub-plan 02's census.
 
 ## Goal

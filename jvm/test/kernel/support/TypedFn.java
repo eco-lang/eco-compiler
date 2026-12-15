@@ -4,7 +4,7 @@ import eco.runtime.Closure;
 import eco.runtime.Rt;
 
 /**
- * Closures shaped as generated closure classes (design_docs/jvm-backend/closures.md §4.4) for every
+ * Closures shaped as generated closure classes (design_docs/jvm-backend/closures-and-calls.md §6.5) for every
  * signature of the runtime set R: each overrides its boxed entry and exactly the typed entry of its own
  * signature, and counts the calls that arrive through that typed entry ({@link #typedHits}). The body is a
  * boxed Java function, so a test can compare a kernel's result with a typed closure (typed entry taken)

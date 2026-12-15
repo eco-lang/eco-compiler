@@ -1,8 +1,0 @@
-== v=9 utf8, indexes '<b>' only
-utf8 vector-api-kernel-mask contains        0 ns/round  indexes    34923 ns/round  [        -        -        -        - |        -    34923        -        -]
-== v=9 utf8, indexes only (all four)
-utf8 vector-api-kernel-mask contains        0 ns/round  indexes   121226 ns/round  [        -        -        -        - |    28118    29835    33436    29838]
-== v=0 utf8, indexes '<b>' only
-utf8 current           contains        0 ns/round  indexes    47698 ns/round  [        -        -        -        - |        -    47698        -        -]
-== v=0 utf8, indexes only (all four)
-utf8 current           contains        0 ns/round  indexes   225501 ns/round  [        -        -        -        - |    66576    46939    65304    46683]

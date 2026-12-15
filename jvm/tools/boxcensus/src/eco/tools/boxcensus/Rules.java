@@ -251,7 +251,7 @@ public final class Rules {
         return null;
     }
 
-    /** The cause of a box in generated code (RB-boxing.md section 2.1, on stack-form bytecode). */
+    /** The cause of a box in generated code (design_docs/jvm-backend/values-and-shapes.md §8, on stack-form bytecode). */
     static String generated(boolean entry, List<CodeElement> els, int at, int hops) {
         int depth = 1;
         for (int j = at + 1; j < els.size() && j < at + 400; j++) {

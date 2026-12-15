@@ -6,8 +6,8 @@ updated: 2026-12-12
 # JVM backend 05 — lowering eco dialect to JVM bytecode (`eco-jvmc`)
 
 Parent: [jvm-backend-00-master.md](jvm-backend-00-master.md) (D1–D8). Needs: 02 (census,
-profile), 03 (runtime interface), 04 (class-file writer). Research: `R1-dialect.md` (all),
-`R4-handoff-build.md` §2–4.
+profile), 03 (runtime interface), 04 (class-file writer). Research: `design_docs/jvm-backend/lowering.md §1` (all),
+`design_docs/jvm-backend/README.md` §1.2.
 
 ## Goal
 
@@ -82,7 +82,7 @@ Calls resolve only through this map: one derivation of every signature.
 - intrinsics: `eco.value.eq`, `eco.string.*`, `eco.list.*`, `eco.array.*` in the census →
   `Rt.*` or kernel methods;
 - debug: `eco.dbg` → `Rt.dbg(values, typeIds)`; `eco.type_table` → serialised per
-  `design_docs/jvm-backend/type-table-format.md` into the main class's static initialiser;
+  `design_docs/jvm-backend/lowering.md §5` into the main class's static initialiser;
 - anything else: error `eco-jvmc: unsupported op '<name>' in @<function> (JVM profile: <switch
   if known>)`, exit non-zero. Reference-counting placeholders and allocation ops are errors.
 

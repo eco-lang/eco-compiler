@@ -27,6 +27,6 @@ Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md).
 
 Invariants (27 new JVM_* rows incl. JVM_BOOT_001, five corrected), theory (jvm-backend.md and the kernels,
 verification and bootstrap pages, THEORY.md), user docs (jvm-backend.md, build-targets.md, testing.md,
-options.md), plan front matter, and `design_docs/jvm-backend/phase2-report.md` with the close-out runs:
+options.md), plan front matter, and `design_docs/jvm-backend/README.md §6.2` with the close-out runs:
 elm-tests 22,565 + 918; `full` (ECO_HOME unset) passed after moving 38 stale package typed artifacts aside;
 JVM gates 1,913/0/6, 115/115, 235/235, jar driver 9/9, kernel ABI 77/83/134, `jvm-bootstrap` fixed point.

@@ -59,7 +59,7 @@ if(_runtime_srcs)
 else()
     set(_runtime_javac)
 endif()
-# The kernel twin table (design_docs/jvm-backend/kernel-twins.md §3) travels inside the jar as the
+# The kernel twin table (design_docs/jvm-backend/closures-and-calls.md §14.4) travels inside the jar as the
 # resource META-INF/eco/kernel-twins.tsv: generated from the compiled kernels (a first jar of the
 # classes, read by jvm/kernel/tools/KernelTwins.java), then the jar is made again with it, so every
 # host that bundles or runs this runtime (eco-jvmc --bundle-runtime, the E2E runner) lowers with the

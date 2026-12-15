@@ -3,7 +3,7 @@ package eco.program.fn.support;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures.md §4):
+ * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures-and-calls.md §6):
  * the target {@code adder} (stage J_O: its result is a closure), for over-application. Used by
  * eco.runtime.ClosureClassesTest.
  */

@@ -47,7 +47,7 @@
 //                     and <report>.strings.tsv list the sites. =true stops a program at the first record
 //                     (a literal too, until eco-jvmc emits literal fields); =log records and goes on.
 //                      A collector option (-XX:+Use...GC) replaces the runner's default -XX:+UseSerialGC
-//   --no-kernel-twins  lower without the kernel twin table (design_docs/jvm-backend/kernel-twins.md),
+//   --no-kernel-twins  lower without the kernel twin table (design_docs/jvm-backend/closures-and-calls.md §14),
 //                      for A/B. By default the table is the runtime jar's META-INF/eco/kernel-twins.tsv,
 //                      else <build>/jvm/kernel-twins.tsv, else none; its sha256 is part of each jar's
 //                      lowering stamp, so a changed table lowers again
@@ -61,14 +61,14 @@
 //   --enforce-boxes    a test with `-- BOXES: n` fails, class `boxes`, when its run makes more than n
 //                      boxed Int/Float/Char OUTSIDE the run-time allow-list (`-- XFAIL-BOXES:` inverts it).
 //                      JVM difference from the native runner, which counts every box: causes the JVM
-//                      cannot avoid (design_docs/jvm-backend/box-allowlist.md, `box-allowlist runtime`:
+//                      cannot avoid (test/jvm/box-allowlist.md, `box-allowlist runtime`:
 //                      W1 wide layouts, W3 the array convention, U1 under-application, ...) are not
 //                      counted against n. The summary shows both numbers and flags a test that passes
 //                      only because of the allow-list.
 //                      The default since phase 4 sub-plan 09.
 //   --no-enforce-boxes report only: the BOXES tests still run under the agent and the summary lists each
 //                      one's count and its verdict if enforced
-//   --box-allow FILE   that allow-list (default <repo>/design_docs/jvm-backend/box-allowlist.md; the
+//   --box-allow FILE   that allow-list (default <repo>/test/jvm/box-allowlist.md; the
 //                      same list --box-forbid uses unless given its own); `none` counts every box
 //   --box-census       run every selected test under the agent and write the tier census: per test
 //                      (--box-census-out, default <build>/test-jvm/box-census.tsv for a whole `--tier e2e`
@@ -76,7 +76,7 @@
 //                      per cause (.causes.tsv) and per site (.sites.tsv)
 //   --box-census-out FILE  the tier census's per-test file
 //   --box-forbid[=ALLOW]  run every selected test under the agent in forbid mode: a box whose cause is not
-//                      on the allow-list (default <repo>/design_docs/jvm-backend/box-allowlist.md, its
+//                      on the allow-list (default <repo>/test/jvm/box-allowlist.md, its
 //                      `box-allowlist runtime` block) throws; the test fails, class `box-forbidden`
 //   --box-stacks N     with --box-census: every N-th box of a site records its five callers
 //                      (<census>.stacks.tsv per test, in the run directory with --keep); BOXES tests use 1
@@ -265,7 +265,7 @@ function parseArgs(argv) {
             case '--box-census': opts.boxCensus = true; break;
             case '--box-census-out': opts.boxCensus = true; opts.boxCensusOut = path.resolve(val()); break;
             case '--box-forbid':
-                opts.boxForbid = eq > 0 ? path.resolve(a.slice(eq + 1)) : path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md');
+                opts.boxForbid = eq > 0 ? path.resolve(a.slice(eq + 1)) : path.join(opts.repoRoot, 'test', 'jvm', 'box-allowlist.md');
                 break;
             case '--box-agent': opts.boxAgent = path.resolve(val()); break;
             case '--box-allow': { const v = val(); opts.boxAllow = v === 'none' ? null : path.resolve(v); break; }
@@ -311,7 +311,7 @@ function parseArgs(argv) {
     opts.report = opts.report || (opts.perInvocationReport ? path.join(opts.runDir, 'report.tsv') : path.join(opts.out, 'report.tsv'));
     opts.boxAgent = opts.boxAgent || path.join(b, 'jvm', 'eco-box-census.jar');
     if (opts.boxAllow === undefined) {
-        opts.boxAllow = opts.boxForbid || path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md');
+        opts.boxAllow = opts.boxForbid || path.join(opts.repoRoot, 'test', 'jvm', 'box-allowlist.md');
     }
     if (opts.boxCensus && !opts.boxCensusOut) {
         opts.boxCensusOut = opts.perInvocationReport ? path.join(opts.runDir, 'box-census.tsv')
@@ -942,7 +942,7 @@ function zipEntry(file, name) {
     return null;
 }
 
-// The kernel twin table for the run (kernel-twins.md): the runtime jar's resource, else
+// The kernel twin table for the run (closures-and-calls.md §14): the runtime jar's resource, else
 // <build>/jvm/kernel-twins.tsv, else none; copied under <out>/tools by content. Sets opts.twinsArgs
 // and returns the stamp suffix (" twins=<sha256>" or " twins=none").
 function kernelTwins(opts) {

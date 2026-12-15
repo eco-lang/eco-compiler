@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // run-jvm-fixtures.js — the hand-written `.mlir` fixture suites (test/codegen, test/span-codegen) on
-// the JVM backend (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/mlir-fixtures.md).
+// the JVM backend (plans/jvm-phase2-07-mlir-fixtures.md; design_docs/jvm-backend/lowering.md §6).
 // Node only, no dependencies; a sibling of run-jvm-e2e.js.
 //
 // Usage:
@@ -266,7 +266,7 @@ async function runFixture(o, ctx, row) {
     // Lower once (every line of a fixture lowers the same file).
     const jar = path.join(work, 'fixture.jar');
     const lowerLog = path.join(work, 'lower.log');
-    // With the runtime jar's kernel twin table (design_docs/jvm-backend/kernel-twins.md; none when the
+    // With the runtime jar's kernel twin table (design_docs/jvm-backend/closures-and-calls.md §14; none when the
     // jar has no table): the twins the program runs against.
     const lr = await run(ctx.jvmc, [file, '-o', jar, '--kernel-twins', o.runtimeJar], { cwd: work, env: childEnv(content, null), outFile: lowerLog, timeoutSec: o.lowerTimeoutSec });
     const stem = (row.suite + '/' + row.file).replace(/\//g, '__') + '.';

@@ -6,7 +6,7 @@ updated: 2026-12-13
 # JVM phase 4 — 03: closure lowering
 
 Parent: [jvm-phase4-00-master.md](jvm-phase4-00-master.md) (G1–G7). Needs 02. Contract:
-`design_docs/jvm-backend/closures.md`. Research: `RC-callsites.md` (site forms and counts).
+`design_docs/jvm-backend/closures-and-calls.md`. Research: `design_docs/jvm-backend/closures-and-calls.md §3` (site forms and counts).
 
 ## Work
 
@@ -40,9 +40,9 @@ The C++ track owner.
 
 ## Outcome (2026-12-13)
 
-Landed as `design_docs/jvm-backend/closures.md` (revised: capture-layout classes §4.2, traced sites
+Landed as `design_docs/jvm-backend/closures-and-calls.md` (revised: capture-layout classes §4.2, traced sites
 §5.2/§6/§7) in `runtime/src/codegen/jvm/EcoToJvmClosures.{h,cpp}` and `EcoToJvmCall.cpp`; the
-transitional members are deleted. Measurements, census and budgets: `phase4-report.md` §3. A stamp
+transitional members are deleted. Measurements, census and budgets: `design_docs/jvm-backend/strings-bytes-lists.md §4` §3. A stamp
 proves the capture layout, not the closure's class (§3.1 there): an invariant for sub-plan 10.
 
 ## As built (close-out, 2026-12-13)
@@ -51,5 +51,5 @@ Where the result differs from the plan: the class a stamped site casts to is the
 target's (the stamp rule, JVM_CLOSURE_006); traced over-application (`DirectOver`) was added in the final round
 (JVM_CLOSURE_005); the compiler jar grew by +12.6 MB here and +12.8 MB at the final run against G7's estimate of
 +7–9 MB (class bytes +9.1 MB, the rest zip headers of about 19,200 entries), with `--version` and hello-world
-start-up below phase 3, so G7's fallback (one class per signature shape) was not needed (`phase4-report.md` §3.4,
+start-up below phase 3, so G7's fallback (one class per signature shape) was not needed (`design_docs/jvm-backend/strings-bytes-lists.md §4` §3.4,
 §6.3).

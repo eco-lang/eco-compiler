@@ -10,7 +10,7 @@ import java.util.List;
  * (runtime/src/codegen/Passes/EcoToLLVMGlobals.cpp:157-520; layout in
  * runtime/src/allocator/TypeInfo.hpp); here the lowering serialises the op's six attributes as text
  * and the program's static initialiser hands it to {@link #register}. The format is specified in
- * design_docs/jvm-backend/type-table-format.md.
+ * design_docs/jvm-backend/lowering.md §5.
  *
  * <p>The decoded table keeps the native layout's meaning: a type id indexes {@link #types} by
  * position, and {@code fields}, {@code ctors}, {@code func_args} and {@code strings} are flat arrays
@@ -104,7 +104,7 @@ public final class TypeTable {
 
     /**
      * Registers the program's type table, the concatenation of {@code chunks} in the format of
-     * type-table-format.md. Called once from the generated program's static initialiser (each chunk is
+     * lowering.md §5. Called once from the generated program's static initialiser (each chunk is
      * one {@code ldc} constant, at most 65,535 bytes of modified UTF-8). A later call replaces the
      * table. A malformed table throws {@link IllegalArgumentException}.
      */
@@ -126,7 +126,7 @@ public final class TypeTable {
         current = table;
     }
 
-    /** Parses {@code payload} (type-table-format.md). */
+    /** Parses {@code payload} (lowering.md §5). */
     public static TypeTable parse(String payload) {
         List<String> lines = splitLines(payload);
         int at = 0;

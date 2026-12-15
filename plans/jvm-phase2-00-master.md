@@ -26,10 +26,10 @@ Phase 1's decisions D1–D11 and its orchestration protocol still hold; this pla
 | 09 | [jvm-phase2-09-bootstrap.md](jvm-phase2-09-bootstrap.md) | Compiler self-build and fixed point on the JVM |
 | 10 | [jvm-phase2-10-close-out.md](jvm-phase2-10-close-out.md) | Invariants, theory, docs, native regression check |
 
-Research (read the relevant report before a phase): `design_docs/jvm-backend/research2/`
-`RA-kernels.md` + `.tsv` (every kernel function, work packages), `RB-e2e-full.md` + TSVs (suites,
-harness features, native-only tests), `RC-mlir-suites.md` + `.tsv` (fixture kinds, measured gaps),
-`RD-driver-bootstrap.md` + `RD-compiler-kernels.tsv` (driver design, self-compile experiment).
+Research (read the relevant report before a phase): `design_docs/jvm-backend/README.md §7`
+`design_docs/jvm-backend/kernels-and-platform.md §1.5` + `.tsv` (every kernel function, work packages), `design_docs/jvm-backend/README.md §7.3` + TSVs (suites,
+harness features, native-only tests), `design_docs/jvm-backend/lowering.md §6` + `.tsv` (fixture kinds, measured gaps),
+`design_docs/jvm-backend/README.md §7.4` + `design_docs/jvm-backend/README.md` §7.4 (driver design, self-compile experiment).
 
 ## Requirements (from the user, 2026-12-13)
 

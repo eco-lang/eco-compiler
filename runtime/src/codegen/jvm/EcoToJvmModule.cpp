@@ -218,7 +218,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
     // Symbols and classes.
     SymbolMap syms;
     closures::ClosurePlan plan;
-    // The module's layout classes (shapes.md §5), needed by the equality plan and emitted below.
+    // The module's layout classes (values-and-shapes.md §2.4), needed by the equality plan and emitted below.
     std::vector<std::string> shape_keys = shapes::collectLayoutKeys(module);
     // Typed equality (H14 stage 2): the eq$ methods the module's typed eco.value.eq sites call.
     equality::EqPlan eqs;
@@ -230,7 +230,7 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
         }
-        // The closure classes and every closure site's form (closures.md), before any function.
+        // The closure classes and every closure site's form (closures-and-calls.md), before any function.
         if (!plan.build(module, syms, opts.partition.package, errs)) {
             errors.insert(errors.end(), errs.begin(), errs.end());
             return false;
@@ -241,13 +241,13 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         }
     }
 
-    // Closure classes (closures.md §3-§5): eco/program/Fn, one class per closure key, typed PAPs.
+    // Closure classes (closures-and-calls.md §5, §7): eco/program/Fn, one class per closure key, typed PAPs.
     if (std::string e = plan.emitClasses(builder); !e.empty()) {
         errors.push_back(e);
         return false;
     }
 
-    // Shape classes (shapes.md §5): one per narrow record/constructor layout of the module, in key
+    // Shape classes (values-and-shapes.md §2.4): one per narrow record/constructor layout of the module, in key
     // order.
     // A layout built with hash_slot also gets its hash-slotted subclass <Layout>$H, and its own
     // class (when the program makes it) is then not final.
@@ -302,8 +302,8 @@ bool convertModule(mlir::ModuleOp module, const ConvertOptions &opts, ModuleBuil
         std::unique_ptr<ClassBuilder> cw_owner = builder.newClass(opts.main_class);
         ClassBuilder &cw = *cw_owner;
         cw.setSourceFile("eco-program");
-        // <clinit>: the shape classes' registration (shapes.md §5.3), before anything can build a
-        // shape; then TypeTable.register(chunks), before any code can print (type-table-format.md).
+        // <clinit>: the shape classes' registration (values-and-shapes.md §3.2), before anything can build a
+        // shape; then TypeTable.register(chunks), before any code can print (lowering.md §5).
         {
             std::unique_ptr<MethodBuilder> cb_owner = cw.method(Acc::Static, "<clinit>", "()V");
             MethodBuilder &cb = *cb_owner;

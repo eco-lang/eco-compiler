@@ -320,7 +320,7 @@ public final class Structural {
      * Same-tag ordinary Customs: arity, then slot by slot. A pair of typed slots of one kind is compared
      * raw (Ints and Chars by value, Floats by IEEE {@code ==}); any other pair goes to {@link #nested}.
      * Comparing by kind, never by class, makes a generic and a typed instance of one value equal
-     * (shapes.md "Generic walkers"); two instances of one typed class have the same kinds.
+     * (values-and-shapes.md §2 "Generic walkers"); two instances of one typed class have the same kinds.
      */
     private static boolean customs(Custom x, Custom y, Work w, int d) {
         int n = x.arity();

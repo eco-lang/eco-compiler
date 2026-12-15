@@ -9,7 +9,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Subscription diffing for a Java effect manager (design_docs/jvm-backend/platform.md
+ * Subscription diffing for a Java effect manager (design_docs/jvm-backend/kernels-and-platform.md §2
  * "Subscriptions"). {@code Platform.worker} re-evaluates {@code subscriptions model} after every
  * update and hands each manager its whole current list in {@link Manager#onEffects}; a manager that
  * runs something per subscription (a timer per {@code Time.every} interval, a watcher per path)

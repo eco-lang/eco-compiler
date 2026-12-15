@@ -4,7 +4,7 @@
 #
 #   compiler  the JVM-hosted compiler compiling eco-system/HashTypedTest, once plain (timed) and once
 #             under the census agent; the two outputs must be byte-identical (the agent changes nothing)
-#   bench     phase 3's three micro-benchmarks (design_docs/jvm-backend/research3/RA-method/bench:
+#   bench     phase 3's three micro-benchmarks (test/jvm/box-census-bench:
 #             BenchRecordFold, BenchListInt, BenchDictInt), compiled under the JVM profile by the
 #             JS-hosted compiler, lowered by eco-jvmc and run once under the agent
 #
@@ -76,7 +76,7 @@ run_compiler() {
 run_bench() {
     [ -e "$GUIDA_JS_PATH" ] || { echo "jvm-box-census-programs: missing $GUIDA_JS_PATH (target guida)" >&2; return 2; }
     local W="$OUT/bench"
-    local B="$REPO/design_docs/jvm-backend/research3/RA-method/bench"
+    local B="$REPO/test/jvm/box-census-bench"
     mkdir -p "$W/src"
     cp -p "$B"/*.elm "$W/src/"
     cp -p "$REPO/test/elm/elm.json" "$W/"

@@ -164,7 +164,7 @@ const KernelTwinTable::Twin *chooseTwin(InvokeStaticOp call, const KernelTwinTab
 
 // Argument `a` can be passed raw as kind `k`: an Rt.box of that kind used only here, or (a chain of
 // kernel calls: Array.foldl's inner fold feeding the outer fold's accumulator) the result, used only
-// here, of a kernel call that has a twin returning `k` (kernel-twins.md §4, extended to chains).
+// here, of a kernel call that has a twin returning `k` (closures-and-calls.md §14.5, extended to chains).
 bool argCancellable(Value a, char k, const KernelTwinTable &twins, int depth) {
     auto def = dyn_cast_or_null<InvokeStaticOp>(a.getDefiningOp());
     if (!def) {
@@ -179,7 +179,7 @@ bool argCancellable(Value a, char k, const KernelTwinTable &twins, int depth) {
     return a.hasOneUse() && depth < MaxChain && chooseTwin(def, twins, k, depth + 1) != nullptr;
 }
 
-// The twin `call` takes, or nullptr (kernel-twins.md §4): every changed position cancellable, the most
+// The twin `call` takes, or nullptr (closures-and-calls.md §14.5): every changed position cancellable, the most
 // changed positions, ties by twin name. `forced` (a letter) when the result feeds a twin's argument of
 // that kind: the twin must return it.
 const KernelTwinTable::Twin *chooseTwin(InvokeStaticOp call, const KernelTwinTable &twins, char forced, int depth) {
@@ -269,7 +269,7 @@ InvokeStaticOp rewriteTwin(InvokeStaticOp call, const KernelTwinTable::Twin &twi
     return t;
 }
 
-// Retargets `call` to a twin when one fits (kernel-twins.md §4). Returns the number of calls rewritten.
+// Retargets `call` to a twin when one fits (closures-and-calls.md §14.5). Returns the number of calls rewritten.
 unsigned selectTwin(InvokeStaticOp call, const KernelTwinTable &twins, llvm::DenseSet<Operation *> &erased) {
     const KernelTwinTable::Twin *best = chooseTwin(call, twins, 0, 0);
     if (!best) {
@@ -328,7 +328,7 @@ bool KernelTwinTable::parse(llvm::StringRef text, std::string &err) {
         ok = ok && (r[0] == ores || (ores == 'O' && (r[0] == 'J' || r[0] == 'D' || r[0] == 'C')));
         if (!ok) {
             err = "kernel twins line " + std::to_string(line_no) + ": twin " + f[3].str() + " " + f[4].str() +
-                  " does not fit " + f[1].str() + " " + f[2].str() + " (kernel-twins.md §1)";
+                  " does not fit " + f[1].str() + " " + f[2].str() + " (closures-and-calls.md §14.2)";
             return false;
         }
         t.letters = p.str();

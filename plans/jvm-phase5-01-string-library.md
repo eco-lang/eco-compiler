@@ -46,7 +46,7 @@ in the report.
 Built as planned in `jvm/runtime/src/eco/runtime/`: `EStr`, `ERope`, `EStrs`, `EStrBuilder`, with
 self-tests `jvm/test/runtime/EStrsTest.java` and `jvm/test/eco/runtime/EStrOracleTest.java` (every
 operation against `java.lang.String` over all forms, a rope of 1,000,000 leaves). The benchmark is the RB
-`EStrBench` re-run on the real classes (`design_docs/jvm-backend/research5/RB-method/bench/real/`);
+`EStrBench` re-run on the real classes (`design_docs/jvm-backend/strings-bytes-lists.md §1.1`);
 T-LEX holds (report §4.1).
 
 Differs from the plan:
@@ -54,7 +54,7 @@ Differs from the plan:
 - `EStrs` grew beyond the listed API during plans 02, 03 and the final round: `concat`/`join` with
   native's flatten limit and balanced ropes, `joinArray`/`concatArray`, `equalsJava`, `Segments`, a
   vectorisable `indexOf`, composed and cached rope hashes, hash-based inequality, and native's append hash
-  rule (`strings.md` §4).
+  rule (`design_docs/jvm-backend/strings-bytes-lists.md §1` §4).
 - The hash is checked against the JDK's `java.util.zip.CRC32C` over the units' byte pairs, not only
   against `ValueHash`.
 
@@ -64,4 +64,4 @@ Not done or open:
   copy, as H4 decided; they do not walk two Strings' segments side by side.
 - `fromUtf8Strict` always copies all-ASCII input (native may view the Bytes).
 - The short compare fast path added in the final round (`SHORT_RUN`) was a regression; it is now
-  narrowed to the JDK's own cut-offs (scalar loop under 8 bytes or 4 chars; `phase5-report.md` §11).
+  narrowed to the JDK's own cut-offs (scalar loop under 8 bytes or 4 chars; `design_docs/jvm-backend/strings-bytes-lists.md §4` §11).

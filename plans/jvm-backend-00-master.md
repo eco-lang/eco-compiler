@@ -23,9 +23,9 @@ obeys, the phase order and the orchestration protocol. Each phase has its own su
 | 08 | [jvm-backend-08-burn-down-and-integration.md](jvm-backend-08-burn-down-and-integration.md) | Failure burn-down to green, invariants, theory docs, `--output=x.jar` |
 
 Research behind this plan (read the relevant one before implementing a phase):
-`design_docs/jvm-backend/research/R1-dialect.md` (every op, types, control flow, attributes),
-`R2-e2e.md` (harness, directives, test classification), `R3-kernel.md` (kernel surface and exact
-semantics), `R4-handoff-build.md` (bytecode hand-off, `ecogen` template, CMake, pinning), plus the
+`design_docs/jvm-backend/lowering.md §1` (every op, types, control flow, attributes),
+`design_docs/jvm-backend/README.md §7.1` (harness, directives, test classification), `design_docs/jvm-backend/kernels-and-platform.md §1.4` (kernel surface and exact
+semantics), `design_docs/jvm-backend/README.md §7.2` (bytecode hand-off, `ecogen` template, CMake, pinning), plus the
 TSVs beside them.
 
 ## Requirements (from the user, 2026-12-12)

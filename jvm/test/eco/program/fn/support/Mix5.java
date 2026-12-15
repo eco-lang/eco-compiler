@@ -3,7 +3,7 @@ package eco.program.fn.support;
 import eco.runtime.Rt;
 
 /**
- * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures.md §4):
+ * A hand-written instance of the generated closure-class contract (design_docs/jvm-backend/closures-and-calls.md §6):
  * the target {@code mix5} (stage arity 5, wider than the boxed entries): only {@code sat}, unboxing each
  * argument by its slot kind. Used by eco.runtime.ClosureClassesTest.
  */

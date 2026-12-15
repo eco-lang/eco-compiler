@@ -320,7 +320,7 @@ public final class StructuralOracle {
      * Slots {@code 0..n-1} of two shapes of the same family: a pair of typed slots of one kind is compared
      * here, without boxing (Ints and Chars by value, Floats by IEEE {@code ==}, as a pushed pair of boxes
      * would be); any other pair is pushed. Returns false if a typed pair is already unequal. Comparing
-     * by kind, never by class, makes a generic and a typed instance of one value equal (shapes.md
+     * by kind, never by class, makes a generic and a typed instance of one value equal (values-and-shapes.md §2
      * "Generic walkers").
      */
     private static boolean pushSlots(Shape x, Shape y, int n, ArrayDeque<Object> work) {

@@ -1,7 +1,7 @@
 package eco.kernel.platform;
 
 /**
- * The effect-manager table, for kernel packages (design_docs/jvm-backend/platform.md "Effect
+ * The effect-manager table, for kernel packages (design_docs/jvm-backend/kernels-and-platform.md §2 "Effect
  * managers"). A package registers its manager once, before the program's {@code Platform.worker}
  * runs, typically from the registration kernel the compiler's {@code @__eco_register_ports}
  * preamble calls (eco/system's {@code Eco_System_registerManager_<Home>}), or, for an elm/* package

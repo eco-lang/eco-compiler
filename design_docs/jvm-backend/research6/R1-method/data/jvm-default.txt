@@ -1,7 +1,0 @@
-string-search-contains-flat True 190 182
-string-search-contains-utf8 True 302 294
-string-search-contains-rope True 257 254
-string-search-indexes-flat True 170 164
-string-search-indexes-utf8 True 278 274
-string-search-indexes-rope True 158 152
-string-eq-prefix True 51 45

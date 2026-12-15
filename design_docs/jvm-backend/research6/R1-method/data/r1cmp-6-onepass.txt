@@ -1,4 +1,0 @@
-flat one-pass-indexes  contains        0 ns/round  indexes   345473 ns/round  [        -        -        -        - |   110146    64646   107498    63182]
-flat current           contains        0 ns/round  indexes   285505 ns/round  [        -        -        -        - |    80242    60965    82850    61449]
-utf8 one-pass-indexes  contains        0 ns/round  indexes   441823 ns/round  [        -        -        -        - |    97264    99615   141553   103391]
-utf8 current           contains        0 ns/round  indexes   235077 ns/round  [        -        -        -        - |    67400    45608    71123    50947]

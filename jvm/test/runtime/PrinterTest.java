@@ -12,7 +12,7 @@ import runtime.support.T;
 /**
  * The typed debug printer (eco.dbg / Debug.toString; RuntimeExports.cpp print_typed_value) over
  * hand-built values and type tables. The first three tables are transcriptions
- * (type-table-format.md) of the eco.type_table ops of real tests in the JVM-profile corpus
+ * (lowering.md §5) of the eco.type_table ops of real tests in the JVM-profile corpus
  * (build/test-jvm/corpus/jvm/elm/<name>.gen.mlir), and the expected lines are those tests'
  * `-- CHECK:` lines (test/elm/src/<name>.elm), with the dbg type ids the corpus passes. The last
  * table is written by hand for the cases the corpus tests leave out.

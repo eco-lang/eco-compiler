@@ -17,7 +17,7 @@
 //     (directCallbackUse).
 //   * Without one, the op is the kernel call the switch-off MLIR makes: eco.kernel.elm.JsArray's
 //     map / map_Int / ..., indexedMap_Int[_K], initialize_Int[_K], or foldl / foldr and their typed
-//     twins foldl$OJO_J ... by the accumulator's kind (kernel-twins.md), which apply the closure.
+//     twins foldl$OJO_J ... by the accumulator's kind (closures-and-calls.md §14), which apply the closure.
 //
 // Callback order is native's (SPAN_014): first to last, except foldr, last to first. A fold over no
 // elements is its accumulator; a map over none, and initialize of a size at most 0, call nothing.

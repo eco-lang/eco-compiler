@@ -5,7 +5,7 @@ updated: 2026-12-13
 
 # JVM phase 2 — 03: runner for the full suite
 
-Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md). Research: `RB-e2e-full.md` (all),
+Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md). Research: `design_docs/jvm-backend/README.md §7.3` (all),
 `RB-tests.tsv`, `RB-suite-features.tsv`.
 
 ## Goal

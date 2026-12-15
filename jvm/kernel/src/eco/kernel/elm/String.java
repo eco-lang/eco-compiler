@@ -32,7 +32,7 @@ import java.util.Arrays;
  * <p>Elm closures are called through their typed entries with the Char raw as a code point
  * ({@link Closure#call_C_C}, {@link Closure#call_C_O}, the fold entries by the accumulator's kind),
  * and a Bool result is read as {@code Boolean.TRUE}. The folds have kernel twins with a raw
- * accumulator ({@code foldl$OJO_J} ..., design_docs/jvm-backend/kernel-twins.md).
+ * accumulator ({@code foldl$OJO_J} ..., design_docs/jvm-backend/closures-and-calls.md §14).
  *
  * <p>This class shadows {@code java.lang.String} inside package {@code eco.kernel.elm}; Java text is
  * written {@code java.lang.String} here.
@@ -643,7 +643,7 @@ public final class String {
     //
     // A Char is handed to the callback raw, as a code point, through the typed entry of the kinds held:
     // map `call_C_C`, the predicates `call_C_O` (Bool is O), the folds `call_C?_?` by the accumulator's
-    // kind. A closure whose stage has another signature answers through the base entries (closures.md
+    // kind. A closure whose stage has another signature answers through the base entries (closures-and-calls.md
     // §2), so every choice is correct. Each walks the flat String's array directly: bytes (each one a
     // Char) or units (a valid pair joined by cpAt / cpBefore).
 
@@ -808,7 +808,7 @@ public final class String {
      * {@code String.foldl f acc str} (StringExports.cpp:424): {@code f c acc} for each Char from the start.
      * The accumulator's kind is the callback's result kind ({@code b} in {@code Char -> b -> b}; a Long is
      * only ever an Int, D4), so a boxed Int, Float or Char accumulator is folded raw through the twin of
-     * its kind (kernel-twins.md) and boxed once at the end.
+     * its kind (closures-and-calls.md §14) and boxed once at the end.
      */
     public static Object foldl(Object f, Object acc, Object str) {
         if (acc instanceof Long l) {
@@ -843,7 +843,7 @@ public final class String {
         return acc;
     }
 
-    /** Twin of {@link #foldl} with an Int accumulator and result (kernel-twins.md): {@code call_CJ_J}. */
+    /** Twin of {@link #foldl} with an Int accumulator and result (closures-and-calls.md §14): {@code call_CJ_J}. */
     public static long foldl$OJO_J(Object f, long acc, Object str) {
         EStr s = flat(str);
         if (s == null) {

@@ -219,7 +219,7 @@ private:
     void pushAs(mlir::Value v, SsaKind to, mlir::Operation *where);
     // Converts the boxed result of a closure entry to kind k (Closure.resultJ/D/C; Bool: Rt.unboxBool).
     void fromObject(SsaKind k);
-    // The entry choice (closures.md §6) for applying `closure` to `args` with the site signature `sig`;
+    // The entry choice (closures-and-calls.md §8) for applying `closure` to `args` with the site signature `sig`;
     // pops the result into `result`.
     void emitEntryCall(mlir::Value closure, mlir::ValueRange args, mlir::Value result, const std::string &sig,
                        mlir::Operation *op);

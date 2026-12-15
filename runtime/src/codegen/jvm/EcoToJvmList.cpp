@@ -3,7 +3,7 @@
 // The JVM profile turns list.chunks on, so elm/core's List functions arrive as
 // eco.list.* template ops (EcoListOps.td; plans/eco-span-05-list.md) and List.map
 // calls its callback first element first (SPAN_014/SPAN_015). Lists are Cons/Empty
-// (the family cells, shapes.md) on the JVM.
+// (the family cells, values-and-shapes.md §2) on the JVM.
 //
 // A template that names its `callee` (the compiler proved the closure is that
 // function over the op's `captures`) is expanded inline, as natively
@@ -33,7 +33,7 @@
 // ECO_JVM_LIST_CHUNK_ARMS=0 turns the arms off (A/B).
 //
 // eco.project.closure reads flat slot `index` of a template's callback (captures
-// first, then held arguments, as natively): EcoToJvmCall.cpp, closures.md §8.
+// first, then held arguments, as natively): EcoToJvmCall.cpp, closures-and-calls.md §10.
 //
 //===----------------------------------------------------------------------===//
 

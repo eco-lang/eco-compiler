@@ -6,7 +6,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * Helpers for kernel functions that return a {@code Task} (design_docs/jvm-backend/platform.md
+ * Helpers for kernel functions that return a {@code Task} (design_docs/jvm-backend/kernels-and-platform.md §2
  * "Tasks"). Natively such a kernel returns a Binding whose body either resumes at once
  * ({@code makeBinding}) or parks its resume under a hold and resumes later from an async source
  * ({@code makeAsyncBinding} + {@code Scheduler::parkResume}, runtime/src/platform/TaskBinding.hpp,

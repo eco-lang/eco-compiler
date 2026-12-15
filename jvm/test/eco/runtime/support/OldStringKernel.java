@@ -481,7 +481,7 @@ public final class OldStringKernel {
     //
     // A Char is handed to the callback raw, as a code point, through the typed entry of the kinds held:
     // map `call_C_C`, the predicates `call_C_O` (Bool is O), the folds `call_C?_?` by the accumulator's
-    // kind. A closure whose stage has another signature answers through the base entries (closures.md
+    // kind. A closure whose stage has another signature answers through the base entries (closures-and-calls.md
     // §2), so every choice is correct.
 
     /** {@code String.map f str} (StringExports.cpp:297): {@code f} on each Char, results written out. */
@@ -556,7 +556,7 @@ public final class OldStringKernel {
      * {@code String.foldl f acc str} (StringExports.cpp:424): {@code f c acc} for each Char from the start.
      * The accumulator's kind is the callback's result kind ({@code b} in {@code Char -> b -> b}; a Long is
      * only ever an Int, D4), so a boxed Int, Float or Char accumulator is folded raw through the twin of
-     * its kind (kernel-twins.md) and boxed once at the end.
+     * its kind (closures-and-calls.md §14) and boxed once at the end.
      */
     public static Object foldl(Object f, Object acc, Object str) {
         return switch (acc) {
@@ -577,7 +577,7 @@ public final class OldStringKernel {
         };
     }
 
-    /** Twin of {@link #foldl} with an Int accumulator and result (kernel-twins.md): {@code call_CJ_J}. */
+    /** Twin of {@link #foldl} with an Int accumulator and result (closures-and-calls.md §14): {@code call_CJ_J}. */
     public static long foldl$OJO_J(Object f, long acc, Object str) {
         java.lang.String s = Str.in(str);
         Closure c = (Closure) f;
