@@ -736,6 +736,7 @@ handleJarOutput ctx target artifacts =
                 writeMlirTask =
                     if ctx.textMlir then
                         Generate.writeMonoMlirStreaming
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root
@@ -748,6 +749,7 @@ handleJarOutput ctx target artifacts =
 
                     else
                         Generate.writeMonoMlirStreamingBytecode
+                            ctx.debugPolicy
                             ctx.ecoConfig
                             ctx.stats
                             ctx.root

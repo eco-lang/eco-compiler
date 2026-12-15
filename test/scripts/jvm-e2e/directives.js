@@ -93,7 +93,8 @@ function extractCheckPatterns(content, checkPrefix = '-- CHECK:', notPrefix = '-
             for (let i = after; i < line.length; i++) if (line[i] === ' ' || line[i] === '\t') { wordEnd = i; break; }
             if (colon >= 0 && (wordEnd < 0 || colon < wordEnd)) {
                 const word = line.slice(after + 1, colon);
-                if (!word.startsWith('MLIR')) unknown = line.slice(pos, colon + 1);
+                // `-- CHECK-MODE:` is a harness directive, not a CHECK (CheckPatterns.hpp).
+                if (!word.startsWith('MLIR') && word !== 'MODE') unknown = line.slice(pos, colon + 1);
             }
         }
         if (d === null) {
@@ -404,6 +405,7 @@ const KNOWN = {
     'BOXES': 'applied (box census agent; report-only unless --enforce-boxes)',
     'XFAIL-BOXES': 'applied (with BOXES)',
     'XFAIL-NATIVE': 'ignored (native only)', 'TEXT-MLIR': 'ignored (JIT only)',
+    'CHECK-MODE': 'ignored (JIT dev-mode harness)',
     'SKIP-JS': 'ignored (JS runner)', 'SKIP-AOT': 'ignored (AOT runner)',
     'DIVERGENCE': 'ignored (prose)', 'ELM': 'ignored (prose)', 'INTERNAL': 'ignored (prose)',
 };

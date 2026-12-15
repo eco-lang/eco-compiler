@@ -83,7 +83,7 @@ run_bench() {
     seed_home "$W/eco-home"
     for b in BenchRecordFold BenchListInt BenchDictInt; do
         ( cd "$W" && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$W/eco-home" GUIDA_JS_PATH="$GUIDA_JS_PATH" \
-          node --stack-size=65500 "$REPO/compiler/bin/index.js" make "src/$b.elm" \
+          node --stack-size=65500 "$REPO/compiler/bin/index.js" make "src/$b.elm" --optimize --debug \
           --config="$REPO/test/jvm/eco-jvm-profile.json" --output="$W/$b.mlir" ) > "$W/$b.make.log" 2>&1 \
           || { echo "bench: $b did not compile ($W/$b.make.log)" >&2; return 1; }
         "$ECO_JVMC" "$W/$b.mlir" -o "$W/$b.jar" > "$W/$b.jvmc.log" 2>&1

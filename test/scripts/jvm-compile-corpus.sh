@@ -83,7 +83,7 @@ compile_one() {
     # shellcheck disable=SC2046
     ( cd "$OUT/$suite" && env "${unset_args[@]}" ECO_HOME="$OUT/eco-home" GUIDA_JS_PATH="$GUIDA_JS_PATH" \
         sh -c 'ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null; s=$(ulimit -s); k=500000; if [ "$s" != unlimited ] && [ $((s / 10 * 9)) -lt $k ]; then k=$((s / 10 * 9)); fi; exec node --stack-size=$k "$@"' sh \
-        "$REPO/compiler/bin/index.js" make "src/$t.elm" --output="$d/$tmp.mlir" --builddir="${cfg}_$t" \
+        "$REPO/compiler/bin/index.js" make "src/$t.elm" --optimize --debug --output="$d/$tmp.mlir" --builddir="${cfg}_$t" \
         --config="$OUT/configs/$cfg.json" $(suite_flags "$suite") ) > "$d/$tmp.log" 2>&1 || true
     local status
     if [ ! -s "$d/$tmp.mlir" ]; then
