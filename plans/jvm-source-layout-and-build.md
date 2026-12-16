@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-16
-remaining: "Steps 1-9 implemented (commit.txt); owed: the dev image rebuild and step 8's in-image checks (java -version 27, tla-check, tla-check-deep, jvm-jdk without a download); the final gates full, bootstrap, full-jvm, bootstrap-jvm, tla-check, plus jvm-e2e-forbid and the installed-tree check of step 1"
+remaining: "tla-check-deep on the JDK 27 image (stopped by the low-memory reaper after 4 cases passed) and the installed-tree check of step 1; all other gates GREEN 2026-12-16 in the rebuilt image (full, bootstrap, tla-check, full-jvm, bootstrap-jvm, jvm-e2e-forbid)"
 ---
 
 # JVM source layout, kernel folder names, independent builds and one JDK
