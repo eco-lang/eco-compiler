@@ -3,7 +3,7 @@ module StreamCodecGzipTest exposing (main)
 {-| The compression codecs (plans/eco-system-library.md Phase 6 step 6.3):
 
   - node's zlib output for 1 MiB of text (`StreamCodecFixture`, written by
-    `system-kernel-cpp/scripts/gen-stream-codec-fixture.js`), fed in 1000-byte
+    `system-kernel/scripts/gen-stream-codec-fixture.js`), fed in 1000-byte
     chunks, decompresses to the same text with all three decompressors;
   - the text written as one 1 MiB chunk round-trips through each compressor
     and its decompressor (the compressed output arrives in several chunks);

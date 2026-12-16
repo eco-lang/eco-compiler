@@ -6,7 +6,7 @@ updated: 2026-11-24
 
 # Faster SeqDict and SeqSet, and `eco.hash`
 
-eco/system's `SeqDict` (`system-kernel-cpp/src/SeqDict.elm`) and `SeqSet` (`SeqSet.elm`, a
+eco/system's `SeqDict` (`system-kernel/src/SeqDict.elm`) and `SeqSet` (`SeqSet.elm`, a
 `SeqDict a Bool`) are dictionaries and sets whose keys need not be `comparable` and whose folds run
 in insertion order. This plan:
 
@@ -60,10 +60,10 @@ type alias IntDict k v = { size : Int, array : Array (Maybe ( Int, k, v )) }   -
   heap tag. Flat UTF-16 Strings are mixed one unit at a time through `StringOps::charAt`; UTF-8
   forms byte by byte. Nothing is cached.
 - **Layout couplings** (code outside `SeqDict.elm` that reads its fields):
-  - `elm-kernel-cpp/src/core/SeqDict.hpp` `forEachSeqDictEntry` (used by `Utils.cpp` `seqDictEq`
+  - `elm-kernel/src/core/SeqDict.hpp` `forEachSeqDictEntry` (used by `Utils.cpp` `seqDictEq`
     and `FNVExports.cpp:162-171`): reads `values[2]` as the order Record, finds its Array field,
     reads each element as a bare `Tuple3` (nullable `Just`) or a `Just` Custom holding one.
-  - `system-kernel-cpp/src/Eco/Kernel/FNV.js` `_FNV_seqDictEntries` (`:82-90`): reads
+  - `system-kernel/src/Eco/Kernel/FNV.js` `_FNV_seqDictEntries` (`:82-90`): reads
     `seqDict.c.__$array`, and `slot.a.b` / `slot.a.c` as key / value.
   - `compiler/kernel-overrides/SeqDictEquality.js`, `test/scripts/js-kernel-overrides.test.js`:
     depend only on the constructor name and the `-3` tag.
@@ -339,7 +339,7 @@ kernels in software. 32-bit on purpose: identical on both backends; SeqDict stay
 S=/tmp/seqwork; mkdir -p $S
 cat > $S/eco <<'EOF'
 #!/bin/sh
-exec /work/build/compiler/build-kernel/bin/eco "$@" --local-package=eco/system=/work/system-kernel-cpp
+exec /work/build/compiler/build-kernel/bin/eco "$@" --local-package=eco/system=/work/system-kernel
 EOF
 chmod +x $S/eco
 cd /work/examples/benchmarks
@@ -456,13 +456,13 @@ Exit: G-elm green with the new tests on all three backends.
 #### P4. SeqDict structural validator
 
 Depends on: nothing (written against today's layout, then updated in S1). Gate: G-cpp.
-1. In `elm-kernel-cpp/src/core/SeqDict.hpp` add `bool validateSeqDict(Custom* d, std::string* why)`
+1. In `elm-kernel/src/core/SeqDict.hpp` add `bool validateSeqDict(Custom* d, std::string* why)`
    checking O1, O2 and T1 for the current layout (T2/T3 are added in S1). Read every word through its
    heap tag, its tag bits 43–52 (`wordTag`, `hpBits`) and per-field slot kinds (`customSlotKind`,
    `tupleFieldKind`): never assume one representation of `Node`, entries or `Maybe`. Compare keys
    with `Utils::equal` only where needed (O2 uses object identity).
 2. Read `ECO_SEQDICT_VALIDATE` once (a function-local static); when it is `1`, call the validator on
-   both operands at the start of `seqDictEq` (`elm-kernel-cpp/src/core/Utils.cpp:749`) and abort with
+   both operands at the start of `seqDictEq` (`elm-kernel/src/core/Utils.cpp:749`) and abort with
    `why` on failure.
 3. Add `-- ENV: ECO_SEQDICT_VALIDATE=1` to every `test/eco-system/src/SeqDict*Test.elm` and
    `SeqSetTest.elm` (JS ignores it).
@@ -512,7 +512,7 @@ Exit: the baseline file holds 27 workloads, all `ok`.
 #### P8. `Debug.toString` of SeqDict
 
 Depends on: nothing.
-1. `grep` `test/`, `examples/` and `system-kernel-cpp/tests` for `Debug.log`/`Debug.toString` applied
+1. `grep` `test/`, `examples/` and `system-kernel/tests` for `Debug.log`/`Debug.toString` applied
    to a SeqDict or SeqSet value (not to `toList`, `keys`, booleans); change any to print `toList`.
 2. Add §3.1 rule 12 to the SeqDict module documentation ("`Debug.toString` shows internals; use
    `toList`").
@@ -521,21 +521,21 @@ Exit: no test pins SeqDict internals.
 ### Stage 1 — A1: `Bitmap.index` and `Bitmap.popCount32`
 
 Depends on: stage 0. Gate: G-compiler.
-1. **Elm module** `system-kernel-cpp/src/Bitmap.elm`:
+1. **Elm module** `system-kernel/src/Bitmap.elm`:
    `module Bitmap exposing (index, popCount32)`, `import Eco.Kernel.Bitmap`,
    `index : Int -> Int -> Int` / `index = Eco.Kernel.Bitmap.index`, likewise `popCount32`; docs state
    the semantics of §4.8. Not added to `elm.json` `exposed-modules` (internal, like `FNV`).
-2. **JS kernel** `system-kernel-cpp/src/Eco/Kernel/Bitmap.js`:
+2. **JS kernel** `system-kernel/src/Eco/Kernel/Bitmap.js`:
    `var _Bitmap_popCount32 = function (x) { x = x - ((x >>> 1) & 0x55555555); x = (x & 0x33333333) +
    ((x >>> 2) & 0x33333333); return Math.imul((x + (x >>> 4)) & 0x0F0F0F0F, 0x01010101) >>> 24; };`
    and `var _Bitmap_index = F2(function (bitmap, i) { return _Bitmap_popCount32(bitmap & ((1 << (i & 31)) - 1)); });`
    (`(1 << 31) - 1` becomes `0x7FFFFFFF` under `&`'s ToInt32, `i & 31` handles negative `i`).
-3. **C++ export** `system-kernel-cpp/src/eco-system/Bitmap/BitmapExports.cpp` (header comment in the
+3. **C++ export** `system-kernel/src/eco-system/Bitmap/BitmapExports.cpp` (header comment in the
    style of `JsArray2Exports.cpp`): `extern "C" int64_t Eco_Kernel_Bitmap_index(int64_t bitmap, int64_t i)`
    returning `std::popcount(static_cast<uint32_t>(bitmap) & ((1u << (static_cast<uint32_t>(i) & 31u)) - 1u))`
    and `Eco_Kernel_Bitmap_popCount32(int64_t x)` returning `std::popcount(static_cast<uint32_t>(x))`.
    Register `eco_system_module(Bitmap POSIX src/eco-system/Bitmap/BitmapExports.cpp)` in
-   `system-kernel-cpp/CMakeLists.txt` and add `Bitmap` to `ECO_SYSTEM_MODS`
+   `system-kernel/CMakeLists.txt` and add `Bitmap` to `ECO_SYSTEM_MODS`
    (`runtime/src/codegen/CMakeLists.txt:925`).
 4. **Kernel tables**: `Visibility.elm` `transparentKernels` gets `( "Bitmap", [ "index", "popCount32" ] )`
    with a source comment; `design_docs/elm_kernel_functions.csv` gets two rows (format of the FNV row,
@@ -546,7 +546,7 @@ Depends on: stage 0. Gate: G-compiler.
    `BinaryInt { op = "eco.int.bitmap_index" } a b` and `( "popCount32", [ ( a, MInt ) ] )` to
    `UnaryInt { op = "eco.int.popcount32" } a`. No other compiler module needs a change
    (`GenerateMlir/Intrinsics.elm` and `ConstThunks.pureIntrinsic` already handle `BinaryInt`/`UnaryInt`).
-6. **Ops** in `runtime/src/codegen/Ops.td` next to `Eco_IntAndOp` (`:2676`):
+6. **Ops** in `runtime/src/codegen/dialect/Ops.td` next to `Eco_IntAndOp` (`:2676`):
    `Eco_IntBitmapIndexOp : Eco_Op<"int.bitmap_index", [Pure]>` with `(ins Eco_Int:$bitmap, Eco_Int:$index)`,
    `(outs Eco_Int:$result)`, format `"$bitmap `,` $index attr-dict `:` type($result)"`, and
    `Eco_IntPopCount32Op : Eco_Op<"int.popcount32", [Pure]>` with `(ins Eco_Int:$value)`; descriptions
@@ -677,10 +677,10 @@ benchmarks against `local-dev/post-seq-bench.json`.
 #### D3. Public `Hash` module (before D1, so tests can print hashes)
 
 Depends on: D0. Gate: G-elm.
-1. `system-kernel-cpp/src/Hash.elm`: `module Hash exposing (hash)`, `hash : a -> Int`,
+1. `system-kernel/src/Hash.elm`: `module Hash exposing (hash)`, `hash : a -> Int`,
    `hash = Eco.Kernel.FNV.hash`; module docs: §4.6's guarantees and non-guarantees, range
    [0, 2^32) (never 0 on native), equal values (`==`) hash equal, not for persistence.
-2. Add `Hash` to `system-kernel-cpp/elm.json` `exposed-modules`; check `eco-system-docs` builds.
+2. Add `Hash` to `system-kernel/elm.json` `exposed-modules`; check `eco-system-docs` builds.
 3. Test `test/eco-system/src/HashTest.elm`: equal values in different representations hash equal
    (the P3 representation corpus, String forms, Float ±0), within one program; no pinned numbers.
 Exit: G-elm green.
@@ -691,7 +691,7 @@ Depends on: D3. Gate: G-compiler.
 1. **Runtime walker**: move `Hasher` from `FNVExports.cpp` into
    `runtime/src/allocator/ValueHash.{hpp,cpp}` exposing `extern "C" int64_t eco_hash_value(HPtr)`,
    `eco_hash_string(HPtr)`, `eco_hash_i64(int64_t)`, `eco_hash_f64(double)`, `eco_hash_char(int32_t)`.
-   Move `forEachSeqDictEntry` and the layout helpers from `elm-kernel-cpp/src/core/SeqDict.hpp` into
+   Move `forEachSeqDictEntry` and the layout helpers from `elm-kernel/src/core/SeqDict.hpp` into
    `runtime/src/allocator/SeqDictLayout.hpp`; `SeqDict.hpp` keeps the validator and includes it.
    `Eco_Kernel_FNV_hash` becomes a call of `eco_hash_value`. Add the new symbols to
    `runtime/src/codegen/RuntimeSymbols.cpp`. Read `test/tla/README.md` first; no concurrency line
@@ -782,9 +782,9 @@ Depends on: D4 (go). Gate: G-cpp, plus the P1-census build at the end of the wor
    `join` (`:643-654`); `RuntimeExports.cpp` `eco_alloc_string` (`:641`), `eco_alloc_string_literal`
    (`:792`), `eco_alloc_string_literal_utf8`'s UTF-16 fallback (`:805`), `eco_alloc_string_fast`/`_slow`
    (`:1745-1769`), `eco_init_string_at` (`:2054`); `ThreadLocalHeap.cpp` `initHeaderForTag`
-   (`:117-118`, derive the length correctly with the tail word); `elm-kernel-cpp/src/bytes/BytesExports.cpp`
+   (`:117-118`, derive the length correctly with the tail word); `elm-kernel/src/bytes/BytesExports.cpp`
    (`:664-671`); every `Tag_StringUtf8Leaf` allocation (find them with
-   `grep -rn "Tag_StringUtf8Leaf" runtime elm-kernel-cpp eco-kernel-cpp system-kernel-cpp`); codegen
+   `grep -rn "Tag_StringUtf8Leaf" runtime elm-kernel eco-kernel system-kernel`); codegen
    `EcoGCPrepare.cpp` `getFixedAllocSizeForGrouping` (`:107-110`) and `EcoToLLVMHeap.cpp`
    `computeAllocSize` (`:174-177`) for `eco.allocate_string`. Funnel them through one helper
    `initStringHashWord(void*)` so a new site cannot forget.
@@ -999,7 +999,7 @@ Adversarial review of the medium-detail plan, 2026-11-23 (16 findings). Changes 
   non-guarantees); README rewritten for SeqDict's new layout and `Hash`; `HashTest.elm` (equal values,
   every representation, JIT and JS).
 - **2026-11-23 D1 done.** The walker moved into the runtime (`runtime/src/allocator/ValueHash.{hpp,cpp}`,
-  with `SeqDictLayout.hpp` holding `forEachSeqDictEntry`; `elm-kernel-cpp/src/core/SeqDict.hpp` keeps
+  with `SeqDictLayout.hpp` holding `forEachSeqDictEntry`; `elm-kernel/src/core/SeqDict.hpp` keeps
   the validator; `Eco_Kernel_FNV_hash` calls `eco_hash_value`; `check-ctor-tags.sh` reads the new
   header). `eco.hash` op (kinds int, float, char, bool, string, value) emitted by `Expr.elm`'s
   `( "FNV", "hash", … )` arm; lowered inline for primitives, else `eco_hash_string`/`eco_hash_value`;

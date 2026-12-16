@@ -13,5 +13,5 @@ runtime/src/allocator/StringOps.cpp: std::atexit(print);
 runtime/src/allocator/ValueHash.cpp: std::atexit(print);
 runtime/src/codegen/eco_entry.cpp: std::atexit(atexitPrintStats);
 runtime/src/embed/eco_embed.cpp: std::atexit(atexitStopEcoThread);
-system-kernel-cpp/src/eco-system/Terminal/Terminal.cpp: std::atexit(&restoreAtExit);
-system-kernel-cpp/src/eco-system/Tls/TlsContext.cpp: std::atexit(&tlsQuiesce);
+system-kernel/src/eco-system/Terminal/Terminal.cpp: std::atexit(&restoreAtExit);
+system-kernel/src/eco-system/Tls/TlsContext.cpp: std::atexit(&tlsQuiesce);

@@ -8,14 +8,14 @@
 #             BenchRecordFold, BenchListInt, BenchDictInt), compiled under the JVM profile by the
 #             JS-hosted compiler, lowered by eco-jvmc and run once under the agent
 #
-# Each run writes <OUT>/<name>.census.tsv (the agent's per-site TSV, jvm/tools/boxcensus/README.md)
+# Each run writes <OUT>/<name>.census.tsv (the agent's per-site TSV, test/jvm/tools/boxcensus/README.md)
 # and prints its totals and top causes (test/scripts/jvm-box-census-report.py).
 #
 # Usage: test/scripts/jvm-box-census-programs.sh compiler|bench|all [OUT]
 #   OUT                default <build>/test-jvm/box-census-programs
 # Environment:
 #   ECO_COMPILER_JAR   default <build>/compiler/build-jvm/bin/eco-compiler.jar (the last jvm-bootstrap's;
-#                      `cmake --build build --target eco-compiler-jar` makes it: ~10 min, ~12 GB)
+#                      `cmake --build build --target eco-jar` makes it: ~10 min, ~12 GB)
 #   RUNTIME_JAR        default <build>/jvm/eco-runtime.jar;  AGENT_JAR default <build>/jvm/eco-box-census.jar
 #   ECO_JVMC           default <build>/runtime/src/codegen/jvm/eco-jvmc;  JAVA default the pinned JDK
 #   GUIDA_JS_PATH      default <build>/compiler/build-xhr/bin/guida.js (bench only)
@@ -47,7 +47,7 @@ seed_home() {   # $1 = ECO_HOME to create
 }
 
 run_compiler() {
-    [ -e "$ECO_COMPILER_JAR" ] || { echo "jvm-box-census-programs: missing $ECO_COMPILER_JAR (target eco-compiler-jar)" >&2; return 2; }
+    [ -e "$ECO_COMPILER_JAR" ] || { echo "jvm-box-census-programs: missing $ECO_COMPILER_JAR (target eco-jar)" >&2; return 2; }
     local R="$OUT/compiler"
     mkdir -p "$R/eco-system"
     seed_home "$R/eco-home"
@@ -59,8 +59,8 @@ run_compiler() {
         ( cd "$R/eco-system" && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$R/eco-home" \
           /usr/bin/time -v -o "$R/time-$tag.txt" "$JAVA" -Xmx3g -Xss16m \
           -XX:-DontCompileHugeMethods "$@" -cp "$RUNTIME_JAR:$ECO_COMPILER_JAR" eco.program.Main make src/HashTypedTest.elm \
-          --output="$R/HashTypedTest-$tag.mlir" --builddir="bc_$tag" --local-package eco/system="$REPO/system-kernel-cpp" \
-          --local-package eco/experimental="$REPO/experimental-kernel-cpp" ) > "$R/$tag.log" 2>&1
+          --output="$R/HashTypedTest-$tag.mlir" --builddir="bc_$tag" --local-package eco/system="$REPO/system-kernel" \
+          --local-package eco/experimental="$REPO/experimental-kernel" ) > "$R/$tag.log" 2>&1
     }
     one plain
     one census -javaagent:"$AGENT_JAR=census=$OUT/compiler.census.tsv$EXTRA"

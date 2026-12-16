@@ -18,7 +18,7 @@ expands over a rope's leaves without flattening it.
 
 The extension of plans/eco-span-06-eta-expand.md adds kernels that handle their
 common inputs inline and call the kernel for the rest (ropes, non-ASCII, long
-inputs), each giving exactly the kernel's result (elm-kernel-cpp's
+inputs), each giving exactly the kernel's result (elm-kernel's
 `StringOps.hpp`): `affix` (`startsWith`, `endsWith`), `stringCase` (`toUpper`,
 `toLower`), `toInt`, `cons`, and `charCase` (`Char.toUpper`, `Char.toLower`).
 plans/native-vs-js-gaps-2.md adds `append` (`++`).

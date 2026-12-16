@@ -386,7 +386,7 @@ not 32-bit. Shifting left by 32 produces 2^32, not 0.
 The kernel functions use `uint16_t` for Char:
 
 ```cpp
-// elm-kernel-cpp/src/KernelExports.h
+// elm-kernel/src/KernelExports.h
 uint16_t Elm_Kernel_Char_fromCode(int64_t code);
 int64_t Elm_Kernel_Char_toCode(uint16_t c);
 uint16_t Elm_Kernel_Char_toLower(uint16_t c);

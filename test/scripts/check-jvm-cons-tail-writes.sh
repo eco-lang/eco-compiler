@@ -12,10 +12,10 @@
 #  - a call of Cons.linkTail (package-private, so javac already keeps it inside eco.runtime) only in the
 #    builders: eco.runtime.ListOps, eco.runtime.ListBuilder and eco.runtime.Rt.
 #
-# How: compiles jvm/runtime/src + jvm/kernel/src, then jvm/test against them, disassembles every class
-# (javap -c -p) and fails on any such instruction elsewhere. Extra arguments are program jars or class
-# directories (for example a bench.jar or a corpus jar) that are scanned too: generated code must never
-# write a tail or call linkTail at all.
+# How: compiles runtime/jvm/src + <lib>-kernel/jvm/src, then test/jvm/selftest and test/jvm/hosts
+# against them, disassembles every class (javap -c -p) and fails on any such instruction elsewhere.
+# Extra arguments are program jars or class directories (for example a bench.jar or a corpus jar)
+# that are scanned too: generated code must never write a tail or call linkTail at all.
 #
 # Usage: test/scripts/check-jvm-cons-tail-writes.sh [jar-or-class-dir ...]
 #   JDK   default build/toolchain/jdk (javac and javap from its bin/)
@@ -37,8 +37,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/classes" "$tmp/test-classes" "$tmp/extra"
 
 # 1. Compile the runtime, the kernels and the self-tests.
-find "$ROOT/jvm/runtime/src" "$ROOT/jvm/kernel/src" -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
-find "$ROOT/jvm/test" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
+find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
+find "$ROOT/test/jvm/selftest" "$ROOT/test/jvm/hosts" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
 if ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/classes" "@$tmp/src.txt" > "$tmp/javac.txt" 2>&1 ||
    ! { [[ ! -s "$tmp/test.txt" ]] ||
        "$JAVAC" --release 27 -encoding UTF-8 -nowarn -cp "$tmp/classes" -d "$tmp/test-classes" "@$tmp/test.txt" \

@@ -28,7 +28,7 @@ perf record \
     bin/eco-compiler make \
         --optimize \
         --kernel-package eco/compiler \
-        --local-package eco/kernel=/work/eco-kernel-cpp \
+        --local-package eco/kernel=/work/eco-kernel \
         --output=bin/eco-compiler-boot.mlir \
         /work/compiler/src/Terminal/Main.elm
 ```

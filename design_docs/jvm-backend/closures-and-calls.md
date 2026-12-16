@@ -7,10 +7,10 @@ Related: [README.md](README.md), [lowering.md](lowering.md) (symbol map, kernel 
 [strings-bytes-lists.md](strings-bytes-lists.md) (templates), [kernels-and-platform.md](kernels-and-platform.md).
 Native semantics: `design_docs/theory/closures-and-calls.md`, `eco_apply_closure_eval`.
 
-Code: `jvm/runtime/src/eco/runtime/{Closure,Pap,ApplyArgs}.java`,
+Code: `runtime/jvm/src/eco/runtime/{Closure,Pap,ApplyArgs}.java`,
 `runtime/src/codegen/jvm/EcoToJvmClosures.{h,cpp}` (classes, site plans),
 `runtime/src/codegen/jvm/EcoToJvmCall.cpp` (calls, creations, sites),
-`runtime/src/codegen/jvm/dialect/JvmPeephole.cpp` (twin selection), `jvm/kernel/tools/KernelTwins.java`.
+`runtime/src/codegen/jvm/dialect/JvmPeephole.cpp` (twin selection), `runtime/jvm/tools/KernelTwins.java`.
 
 ## 1. Summary of the decisions
 
@@ -425,7 +425,7 @@ Phases 1-3 had one closure class: `Closure.create(MethodHandle, arity, captures)
 captures, `eco.project.closure` read `Closure.applied`, application used static `apply1..4`, `~clo`
 methods interned capture-free closures, and kernels in closure position had a `<pkg>K` entry class.
 Phase 4 deleted all of these. The only `MethodHandle`s generated code still makes are `Main`'s handle
-to `@main` and the shape registrations. `jvm/test/runtime/ClosureTest.java` now tests generic apply
+to `@main` and the shape registrations. `test/jvm/selftest/runtime/ClosureTest.java` now tests generic apply
 over classes shaped as generated ones.
 
 ## 13. Why this design: research on JVM closures
@@ -500,7 +500,7 @@ stack depth near direct calls.
 RA's harness re-run on the implemented runtime confirmed it: no argument arrays or boxes at closure
 calls, known closures inlined, megamorphic sites only slightly dearer, and one-at-a-time
 under-application through generic `Pap`s still the slowest pattern. `ClosureClassesTest` calls every
-entry on every kind of closure (`jvm/test/eco/program/fn/support/`) with mismatched arities and kinds.
+entry on every kind of closure (`test/jvm/selftest/eco/program/fn/support/`) with mismatched arities and kinds.
 
 ## 14. Kernel twins
 
@@ -558,8 +558,8 @@ kinds are canonical.
 |---|---|---|
 | `eco/kernel/elm/String`, `eco/kernel/elm/JsArray` | `foldl(OOO)O`, `foldr(OOO)O` | `$OJO_J`, `$ODO_D`, `$OCO_C` |
 | `eco/kernel/elm/JsArray` | `unsafeGet_Int(JO)O` | `$JO_J`, `$JO_D`, `$JO_C` |
-| `eco/kernel/eco/FNV` | `hash(O)J` | `$J_J`, `$D_J`, `$C_J` |
-| `eco/kernel/eco/FNV` | `value(O)O` | `$O_J`, `$O_D`, `$O_C` |
+| `eco/kernel/system/FNV` | `hash(O)J` | `$J_J`, `$D_J`, `$C_J` |
+| `eco/kernel/system/FNV` | `value(O)O` | `$O_J`, `$O_D`, `$O_C` |
 
 21 in all. A fold twin with a primitive accumulator calls the callback's typed fold entry (in R).
 
@@ -576,9 +576,9 @@ hash into each jar (`--no-kernel-twins` lowers without); `jvm-check-kernel-abi.s
 
 Invariants: JVM_CLOSURE_001 to 007, JVM_KERN_005, JVM_CGEN_001, JVM_CGEN_004, JVM_REP_001,
 JVM_DIALECT_006, JVM_LIST_002, JVM_TEST_005; native REP_CLOSURE_001/003, HEAP_033, MONO_028,
-LSS_017/018/036, CGEN_094. Self-tests: `jvm/test/eco/runtime/ClosureClassesTest.java`,
-`jvm/test/runtime/ClosureTest.java`, `jvm/test/kernel/CallbackKindsTest.java`,
-`jvm/test/kernel/KernelTwinsTest.java`. Lowering fixtures: `test/jvm/lowering/closure-sites.mlir`
+LSS_017/018/036, CGEN_094. Self-tests: `test/jvm/selftest/eco/runtime/ClosureClassesTest.java`,
+`test/jvm/selftest/runtime/ClosureTest.java`, `test/jvm/selftest/kernel/CallbackKindsTest.java`,
+`test/jvm/selftest/kernel/KernelTwinsTest.java`. Lowering fixtures: `test/jvm/lowering/closure-sites.mlir`
 (every site form and creation of §8-§9, run), `closures.mlir`, `closure-layout-stamp.mlir`,
 `wide-stages.mlir`, `kernel-twins.mlir` (with and without twins, same output); dialect fixtures
 `test/jvm/dialect/closure-sites.mlir`, `kernel-twins.mlir`.

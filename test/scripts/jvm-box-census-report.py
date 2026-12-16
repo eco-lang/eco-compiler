@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """jvm-box-census-report.py: sums run-time box census files (the agent's per-site TSVs,
-jvm/tools/boxcensus/README.md) and prints totals, the causes and the top sites.
+test/jvm/tools/boxcensus/README.md) and prints totals, the causes and the top sites.
 
 Usage: jvm-box-census-report.py [--label L] [--top N] [--tsv OUT] FILE|DIR...
   FILE   a census TSV (census=FILE); DIR: every *.tsv under it that is a census (e.g. a runner's

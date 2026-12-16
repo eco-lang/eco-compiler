@@ -11,7 +11,7 @@ The cost is that the file has no reliable field structure. The header names six 
 ```text
 id;phase;category;status;description;source
 ...
-CGEN_028;MLIR_Codegen;ControlFlow;enforced;Every eco.case alternative region terminates with eco.yield and no alternative falls through past the end of a region; any terminator other than eco.yield (e.g. eco.return, eco.jump, eco.crash) is forbidden inside eco.case alternatives (except if nested under other non-eco.case regions that are never emitted directly by MLIR codegen);runtime/src/codegen/Ops.td and Compiler.GenerateMlir.Expr
+CGEN_028;MLIR_Codegen;ControlFlow;enforced;Every eco.case alternative region terminates with eco.yield and no alternative falls through past the end of a region; any terminator other than eco.yield (e.g. eco.return, eco.jump, eco.crash) is forbidden inside eco.case alternatives (except if nested under other non-eco.case regions that are never emitted directly by MLIR codegen);runtime/src/codegen/dialect/Ops.td and Compiler.GenerateMlir.Expr
 ```
 
 From `design_docs/invariants.csv`. Notice the semicolon in the middle of the description, which a naive split would treat as a column break. The source column here is free text joined with "and"; most rows use a list separated by vertical bars instead, naming Elm modules, C++ files, related rule numbers and plans.
@@ -52,7 +52,7 @@ LogicalResult CaseOp::verify() {
     }
 ```
 
-From `runtime/src/codegen/EcoOps.cpp`, `CaseOp::verify`. Notice that the rule's number appears only in a comment, and the error a user would see does not carry it. Many more verifiers enforce rules without naming them at all, so a grep for a number undercounts what the dialect enforces.
+From `runtime/src/codegen/dialect/EcoOps.cpp`, `CaseOp::verify`. Notice that the rule's number appears only in a comment, and the error a user would see does not carry it. Many more verifiers enforce rules without naming them at all, so a grep for a number undercounts what the dialect enforces.
 
 Because the number is the only link, it can point at the wrong rule. In the same file, the verifiers that stop a closure environment from being copied to or from the heap cite the number of the case tag-count rule. That number is the one a plan first proposed for the closure rule, before the plan found it taken and chose another, and the code carries the proposed number rather than the final one. The row that does state the closure rule is cited by no code at all.
 
@@ -117,7 +117,7 @@ Parent: [invariants-and-design.md](invariants-and-design.md).
 
 - `design_docs/invariants.csv`: the catalog. List the banners with `grep -n '^# [A-Z]'`. Banner order: REP, CANON, TYPE, NITPICK, POST, TOPT, ECOT, MONO, GOPT, CGEN, HEAP, BFUSE, BFOPS, XPHASE, FORBID, IO_ERR, KERNEL_TASK_IO, PORT, LSS; then append order (HEAP_036 onward, CGEN_070 onward, LIVE, SYS, VDOM).
 - Rows named above: REP_001 (independent models); CGEN_028 (case alternatives end in a yield, the excerpt); CGEN_029 (case tag count) and CGEN_062 (no closure environment on the heap), the misused number; CGEN_025, CGEN_034 and REP_AGG_001 (descriptions outlived by the code); MONO_019 and XPHASE_011 (marked tested, checkers deleted); MONO_005 (checker covers half the rule); BFOPS_001 to BFOPS_031 (enforced, uncited); MONO_021, LSS_038 and CGEN_079 (checkers made honest); LSS_022 and HEAP_081 (guard scripts; the TLA canary's rule is in `test/tla/README.md` "The canary"); LSS_012 (a number not to reuse); GOPT_001 to GOPT_003 (the one renumbering). Retired examples: CGEN_055, HEAP_047, HEAP_061, KERN_007.
-- `runtime/src/codegen/EcoOps.cpp` (`CaseOp::verify`, `PapExtendOp::verify`, `ToHeapOp::verify`, `FromHeapOp::verify`) and `runtime/src/codegen/Ops.td`: verifiers that enforce rows and name some of them.
+- `runtime/src/codegen/dialect/EcoOps.cpp` (`CaseOp::verify`, `PapExtendOp::verify`, `ToHeapOp::verify`, `FromHeapOp::verify`) and `runtime/src/codegen/dialect/Ops.td`: verifiers that enforce rows and name some of them.
 - `compiler/tests/TestLogic/`: the Elm checkers, one directory per phase. `TestLogic/Generate/CodeGen/Invariants.elm` holds the syntax tree helpers; `CaseTagsCount.elm` and `CaseTagsCountTest.elm` beside it show the checker pair. The corpus is `SourceIR.Suite.StandardTestSuites`.
 - `compiler/tests/TestLogic/TestPipeline.elm`, `compiler/src/Compiler/Pipeline/Steps.elm`, `test/scripts/check-test-pipeline-production.sh`: how tests compile like production.
 - In-compiler validators under `ECO_VALIDATE_MONO=1`: `Compiler.Monomorphize.ValidateLayout`, `Steps.checkClosureStaging`.

@@ -42,7 +42,7 @@ against that tree).
     so that request never gets a response and hangs.
 - line 292  [reported 3x by: comment, map, review]
     File.lock and File.unlock are TODO no-ops that succeed immediately, here and in both
-    kernels (eco-kernel-cpp File.js:150, File.cpp:458). So the Utils.Main lock wrappers
+    kernels (eco-kernel File.js:150, File.cpp:458). So the Utils.Main lock wrappers
     (src/Utils/Main.elm:877, :883) exclude nothing, and two concurrent builds sharing a
     cache directory are not serialised.
 - line 443-446  [reported 5x by: comment, map, review]
@@ -166,7 +166,7 @@ against that tree).
 
 - line 45  [reported 1x by: comment]
     The OtherProcessError constructor is never constructed anywhere in src, src-xhr or the
-    identical kernel twin (eco-kernel-cpp/src/Eco/Process/Error.elm). The toString branch
+    identical kernel twin (eco-kernel/src/Eco/Process/Error.elm). The toString branch
     for it (line 96) can never run in this tree. This is dead code, not a wrong result.
 
 
@@ -1942,7 +1942,7 @@ against that tree).
     cons calls into one value they compare equal.
 - line 431  [reported 1x by: rework]
     lookupSymbol gives Eco_Kernel_MVar_put_Int/_Float/_Char the ("MVar","put") row. Those
-    exports (eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:47-61) first box the value with
+    exports (eco-kernel/src/eco-kernel/MVarExports.cpp:47-61) first box the value with
     allocInt/allocFloat/allocChar and then call MVar::put, so they allocate one more object
     than the row records. Anything that reads gcAlloc for a typed MVar.put symbol gets a
     bound that is too low.
@@ -1953,7 +1953,7 @@ against that tree).
     missed optimisation.
 - line 551  [reported 1x by: review]
     The Utils.compare evidence string cites initOrderSingletons :33-45 as allocating the
-    Order singletons. That function is now a no-op (elm-kernel-cpp/src/core/Utils.cpp:29),
+    Order singletons. That function is now a no-op (elm-kernel/src/core/Utils.cpp:29),
     and Orders are embedded constants. The data is stale, but the GcNone conclusion is still
     right.
 - line 810  [reported 2x by: review, rework]
@@ -1964,7 +1964,7 @@ against that tree).
     value first, making three. Any consumer that reads the GcFixed bound will undercount.
 - line 815  [reported 1x by: review]
     The MVar.put row (and MVar.read at :821) is GcFixed 1, but each call allocates a closure
-    and a Task_Binding, two objects (eco-kernel-cpp/src/eco-kernel/MVar.cpp:264-303).
+    and a Task_Binding, two objects (eco-kernel/src/eco-kernel/MVar.cpp:264-303).
     MVar.put_Int/_Float/_Char, which lookupSymbol maps to the same row, allocate a third
     (the box). No consumer reads n today, so only the recorded fact is wrong.
 
@@ -4813,7 +4813,7 @@ against that tree).
 - line 204  [reported 1x by: rework]
     The programs kernelIdentityTuple (line 204) and kernelIdentityRecordTuple (line 217)
     call Elm.Kernel.Basics.identity. That kernel is in neither elm/core's
-    Elm/Kernel/Basics.js nor elm-kernel-cpp's KernelExports.h, and canonicalization
+    Elm/Kernel/Basics.js nor elm-kernel's KernelExports.h, and canonicalization
     (src/Compiler/Canonicalize/Expression.elm:1430-1435) does not check kernel names. Any
     stage that resolves a kernel symbol (for example, a codegen or runtime link of
     Elm_Kernel_Basics_identity) would fail or find nothing for these programs. That looks
@@ -4852,7 +4852,7 @@ against that tree).
 
 - line 169  [reported 1x by: review]
     Cases 'K Basics.fadd/fsub/fmul/fpow' (lines 169-173) sit in an intrinsics suite, but
-    Intrinsics.basicsIntrinsic has no fadd/fsub/fmul/fpow entry and elm-kernel-cpp
+    Intrinsics.basicsIntrinsic has no fadd/fsub/fmul/fpow entry and elm-kernel
     KernelExports.h exports none of them, so these programs reach no intrinsic and would
     call a nonexistent kernel symbol in native code.
 - line 648  [reported 2x by: comment, review]

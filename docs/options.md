@@ -89,7 +89,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--Xpackage-errors` | on/off; off | Shows full errors when a dependency package fails to compile (experimental) | compiler/src/Terminal/Main.elm:275 |
 | `--builddir` | a plain dir name (no `/` or `\`), not `dev` | Puts artifacts under `eco-stuff/<ver>/<builddir>/` so builds can run in parallel (a dev-mode native build uses `<builddir>/dev/`) | compiler/src/Terminal/Main.elm:279; compiler/src/Terminal/Make.elm:766 |
 | `--kernel-package` | `author/project` | Gives the application kernel-code privileges under that package name (e.g. `eco/compiler`) | compiler/src/Terminal/Main.elm:286; compiler/src/Terminal/Make.elm:816 |
-| `--local-package` | `author/project=path` | Resolves that dependency from a local directory. Without it, `eco/kernel` falls back to `dirname(exe)/../share/eco/kernel/eco-kernel-cpp` if that exists | compiler/src/Terminal/Main.elm:291; compiler/src/Builder/Stuff.elm:346 |
+| `--local-package` | `author/project=path` | Resolves that dependency from a local directory. Without it, `eco/kernel` falls back to `dirname(exe)/../share/eco/kernel/eco-kernel` if that exists | compiler/src/Terminal/Main.elm:291; compiler/src/Builder/Stuff.elm:346 |
 | `--text-mlir` | on/off; off (binary bytecode) | Writes MLIR as text instead of bytecode, for both `.mlir` and the temporary native `.mlir` | compiler/src/Terminal/Main.elm:296; compiler/src/Terminal/Make.elm:334 |
 | `--refresh-registry` | on/off; off | Ignores the 30-minute registry TTL (`Registry.ForceRefresh`) | compiler/src/Terminal/Main.elm:300; compiler/src/Builder/Deps/Registry.elm:94 |
 | `--config` | any non-empty path; default `<root>/eco-config.json` | Path to the tunable `eco-config.json` (see §3). A missing explicit path is a hard error; a missing default file is silently ignored | compiler/src/Terminal/Main.elm:304; compiler/src/Builder/Eco/Config.elm:36-72 |
@@ -328,7 +328,7 @@ Source: `runtime/src/ecogen.cpp`, target at `runtime/src/codegen/CMakeLists.txt:
 
 ### Unified `eco` binary: in-process native driver
 
-The unified `eco` binary (`compiler/CMakeLists.txt`, plus `eco-quick`) gets its CLI from the Elm compiler, which another section covers. For `--output` to a native target, `Terminal/Make.elm` calls the kernel intrinsic `Eco.NativeDriver.lowerAndLink settings mlirPath outputPath rootModule` (`eco-kernel-cpp/src/Eco/NativeDriver.elm`), with `settings` from the configuration's `native` settings (§3, and `--opt-level`/`-O`, `--split-codegen`, `--parallel-opt` or their env variables, §2). That goes through `Eco::Kernel::NativeDriver` (`eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp`) to the C ABI `eco_native_lower_and_link` (`runtime/src/codegen/EcoNativeAPI.h`), which sets those three fields of `EcoNativeOptions` and leaves the rest at their defaults. `eco_native_lower_and_link_bytes` takes no settings. Binaries linked without `EcoNativeDriverStatic` get weak stubs that return -1 (`runtime/src/codegen/eco_native_stub.cpp`).
+The unified `eco` binary (`compiler/CMakeLists.txt`, plus `eco-quick`) gets its CLI from the Elm compiler, which another section covers. For `--output` to a native target, `Terminal/Make.elm` calls the kernel intrinsic `Eco.NativeDriver.lowerAndLink settings mlirPath outputPath rootModule` (`eco-kernel/src/Eco/NativeDriver.elm`), with `settings` from the configuration's `native` settings (§3, and `--opt-level`/`-O`, `--split-codegen`, `--parallel-opt` or their env variables, §2). That goes through `Eco::Kernel::NativeDriver` (`eco-kernel/src/eco-kernel/NativeDriver.cpp`) to the C ABI `eco_native_lower_and_link` (`runtime/src/codegen/EcoNativeAPI.h`), which sets those three fields of `EcoNativeOptions` and leaves the rest at their defaults. `eco_native_lower_and_link_bytes` takes no settings. Binaries linked without `EcoNativeDriverStatic` get weak stubs that return -1 (`runtime/src/codegen/eco_native_stub.cpp`).
 
 `EcoNativeOptions` (`runtime/src/codegen/EcoNativeDriver.h:24`):
 
@@ -359,7 +359,7 @@ These are not command-line flags, but they are how startup options reach a compi
 |---|---|---|---|
 | `eco_app_start(argc, argv, flags_json)` | `flags_json` may be NULL (no flags) | Host C API. `argv` backs `Eco.Kernel.Env.rawArgs`; `flags_json` is decoded by the program's flags decoder, and a mismatch crashes at startup. One app per process | `runtime/include/eco/eco_embed.h:90`, `runtime/src/embed/eco_embed.cpp:268`. Embedding guide: [embedding.md](embedding.md) |
 | Node addon `Elm.<Root>.init({flags})` | `flags` optional; undefined decodes as `null` | `JSON.stringify(opts.flags)` is passed to the embed API; `init` may be called only once per process | `runtime/src/embed/eco_node_addon.cpp:350` |
-| Generated program `argv` | none | `main()` in `eco_entry.cpp` stores argc/argv for `Eco.Kernel.Env.rawArgs` (argv[0] is dropped). Compiled executables parse **no runtime flags of their own**. They run `eco_main` on a 64 MiB-stack thread | `runtime/src/codegen/eco_entry.cpp:118`, `:300`, `eco-kernel-cpp/src/eco-kernel/Env.cpp:40` |
+| Generated program `argv` | none | `main()` in `eco_entry.cpp` stores argc/argv for `Eco.Kernel.Env.rawArgs` (argv[0] is dropped). Compiled executables parse **no runtime flags of their own**. They run `eco_main` on a 64 MiB-stack thread | `runtime/src/codegen/eco_entry.cpp:118`, `:300`, `eco-kernel/src/eco-kernel/Env.cpp:40` |
 
 ### Backend lowering environment variables: MLIR pipeline (eco dialect)
 
@@ -367,7 +367,7 @@ These are not command-line flags, but they are how startup options reach a compi
 |---|---|---|---|
 | `ECO_MLIR_FOLD` | default-on, `0` = off; `census` = on + print running totals | Runs the `EcoFoldProject` pass in the M4 slot (folds projections of constructs) | `runtime/src/codegen/EcoPipeline.cpp:97`, `runtime/src/codegen/Passes/EcoFoldProject.cpp:40`, `:49` |
 | `ECO_MLIR_FOLD_BLOCK_LOCAL` | non-empty, not `0`; default off | Restricts fold-project to producers in the same block (bisection aid) | `runtime/src/codegen/Passes/EcoFoldProject.cpp:54` |
-| `ECO_MLIR_FOLD_LIST` | non-empty, not `0`; default off | Also folds `eco.list.head`/`tail` of constructed lists (experimental; it has crashed EcoListCursor) | `runtime/src/codegen/EcoOps.cpp:1229` |
+| `ECO_MLIR_FOLD_LIST` | non-empty, not `0`; default off | Also folds `eco.list.head`/`tail` of constructed lists (experimental; it has crashed EcoListCursor) | `runtime/src/codegen/dialect/EcoOps.cpp:1229` |
 | `ECO_MLIR_CSE` | non-empty, not `0`; **default off** | Adds a func-level CSE pass in the M4 slot. It is kept off because merging NaN-containing constructs gives wrong equality results | `runtime/src/codegen/EcoPipeline.cpp:96` |
 | `ECO_CMPCASE` | default-on, `0` = off; named = print `[cmpcase]` counts | `EcoCompareCaseRewrite`: `compare` + case-on-Order is lowered to direct comparisons | `runtime/src/codegen/Passes/EcoCompareCaseRewrite.cpp:76`, `:83` |
 | `ECO_VALUE_EQ_STRCASE` | default-on, `0` = off | String `case` if-chains are lowered through `eco.value.eq`. It is read in two files that must agree | `runtime/src/codegen/Passes/EcoControlFlowToSCF.cpp:720`, `runtime/src/codegen/Passes/EcoToLLVMControlFlow.cpp:38` |
@@ -378,7 +378,7 @@ These are not command-line flags, but they are how startup options reach a compi
 | `ECO_GCLEAF_MARK_REPORT` | presence | Prints the `[gcleaf-mark]` decl/site counts | `runtime/src/codegen/Passes/EcoMarkGCLeafCalls.cpp:95` |
 | `ECO_GCPREPARE_CENSUS` | presence | Prints the `[gcprepare-census]` allocation-group opportunity census (no IR change) | `runtime/src/codegen/Passes/EcoGCPrepare.cpp:118` |
 | `ECO_GCPREPARE_SPLIT_INLINE_GROUPS` | default-on, `0` = off | Splits allocation groups whose members all have inline lowerings (`0` restores grouping) | `runtime/src/codegen/Passes/EcoGCPrepare.cpp:136` |
-| `ECO_LAX_CASE_VERIFY` | presence (even `0` enables it) | Turns `eco.case`/`eco.yield` type-mismatch verifier errors into warnings, for dumping invalid IR. Never set it in real builds | `runtime/src/codegen/EcoOps.cpp:273`, `:314` |
+| `ECO_LAX_CASE_VERIFY` | presence (even `0` enables it) | Turns `eco.case`/`eco.yield` type-mismatch verifier errors into warnings, for dumping invalid IR. Never set it in real builds | `runtime/src/codegen/dialect/EcoOps.cpp:273`, `:314` |
 
 ### Backend lowering environment variables: Eco -> LLVM dialect
 
@@ -441,12 +441,12 @@ These are read by the runtime (`runtime/src/allocator/RuntimeExports.cpp`) when 
 
 | Name | Values / default | Effect | Source |
 |---|---|---|---|
-| `ECO_SEQDICT_VALIDATE` | `1` | Before comparing two SeqDicts with `==`, checks both for the layout invariants of plans/seq-data-structures-performance.md §4.2 (order array, trie reachability, bitmaps, canonical form) and aborts with the broken one; the eco-system SeqDict tests set it | `elm-kernel-cpp/src/core/Utils.cpp` (`seqDictEq`), `elm-kernel-cpp/src/core/SeqDict.hpp` (`validateSeqDict`) |
-| `TZ` | IANA name, optional leading `:` | `Time.here`/zone name: used before `/etc/localtime` on Linux, macOS and Windows | `elm-kernel-cpp/src/time/TimeExports.cpp:92`, `:130`, `:151` |
+| `ECO_SEQDICT_VALIDATE` | `1` | Before comparing two SeqDicts with `==`, checks both for the layout invariants of plans/seq-data-structures-performance.md §4.2 (order array, trie reachability, bitmaps, canonical form) and aborts with the broken one; the eco-system SeqDict tests set it | `elm-kernel/src/core/Utils.cpp` (`seqDictEq`), `elm-kernel/src/core/SeqDict.hpp` (`validateSeqDict`) |
+| `TZ` | IANA name, optional leading `:` | `Time.here`/zone name: used before `/etc/localtime` on Linux, macOS and Windows | `elm-kernel/src/time/TimeExports.cpp:92`, `:130`, `:151` |
 | `CURL_CA_BUNDLE` | path | CA bundle for HTTPS when the request has no explicit `caInfo` (libcurl does not read this itself). The AOT E2E runner sets it to its test server's cert | `runtime/src/platform/HttpService.cpp:229`, `test/aot_e2e_main.cpp:127` |
-| `HOME`; Windows `APPDATA`, then the home directory (`HOME`, `USERPROFILE`) | standard | The compiler's application data directory (`~/.name`, `~/Library/Application Support/name` on macOS, `%APPDATA%/name` on Windows); an unset or empty `HOME` falls back to the user database | `compiler/src/Utils/Main.elm` (`appDataDirFor`), `system-kernel-cpp/src/eco-system/FileSystem/FileSystem.cpp` (`homeDirectoryString`) |
-| any name (`System.environmentVariables`) | arbitrary | Elm programs read any variable through eco/system's `System.environmentVariables` (read when the task runs) | `system-kernel-cpp/src/eco-system/System/System.cpp` |
-| `ECO_KERNEL_DEBUG` (compile-time macro / CMake option) | CMake option default **OFF**; the `dev` preset turns it ON | Enables `ECO_KLOG` `[eco-kernel:<tag>]` stderr traces in the ElmKernel_Http target | `CMakeLists.txt`, `elm-kernel-cpp/src/KernelDebug.hpp:15`, `elm-kernel-cpp/CMakeLists.txt:343` |
+| `HOME`; Windows `APPDATA`, then the home directory (`HOME`, `USERPROFILE`) | standard | The compiler's application data directory (`~/.name`, `~/Library/Application Support/name` on macOS, `%APPDATA%/name` on Windows); an unset or empty `HOME` falls back to the user database | `compiler/src/Utils/Main.elm` (`appDataDirFor`), `system-kernel/src/eco-system/FileSystem/FileSystem.cpp` (`homeDirectoryString`) |
+| any name (`System.environmentVariables`) | arbitrary | Elm programs read any variable through eco/system's `System.environmentVariables` (read when the task runs) | `system-kernel/src/eco-system/System/System.cpp` |
+| `ECO_KERNEL_DEBUG` (compile-time macro / CMake option) | CMake option default **OFF**; the `dev` preset turns it ON | Enables `ECO_KLOG` `[eco-kernel:<tag>]` stderr traces in the ElmKernel_Http target | `CMakeLists.txt`, `elm-kernel/src/KernelDebug.hpp:15`, `elm-kernel/CMakeLists.txt:343` |
 
 ### Test runners (`test/`)
 
@@ -786,14 +786,14 @@ Everything here is fixed when you configure (`cmake --preset …` / `-D…`) or 
 | `ECO_HEAP_TRACE` | OFF | Compiles in the per-GC `[heap-trace]` diagnostics. Output still requires the runtime environment variable `ECO_HEAP_TRACE=1`. `ECO_HEAP_TRACE=1` | `CMakeLists.txt:109-114` |
 | `ECO_GC_STATS` | OFF if `CMAKE_BUILD_TYPE=Release`, else ON | GC allocation/timing counters and the exit-time `=== GC Statistics ===` banner. Always defines `ENABLE_GC_STATS=1` or `=0`. | `CMakeLists.txt:121-130` |
 | `ECO_GC_PHASE_TIMERS` | OFF | threaded-gc-00 minor-GC phase timers, pause log (percentiles/MMU) and `ECO_GC_EVENT_LOG` TSV. Measured cost is about +2.3 % GC time. Configure fails with FATAL_ERROR unless `ECO_GC_STATS` is ON. Always defines `ENABLE_GC_PHASE_TIMERS=1` or `=0`. | `CMakeLists.txt:137-147` |
-| `ECO_ASSERTS_ON` | OFF if `CMAKE_BUILD_TYPE=Release`, else ON | Keeps `assert()` live by adding `-UNDEBUG` per target (runtime static libs, all kernel libs). No define. | `CMakeLists.txt:181-186`; applied at `CMakeLists.txt:440`, `elm-kernel-cpp/CMakeLists.txt:328`, `eco-kernel-cpp/CMakeLists.txt:287`, `runtime/src/codegen/CMakeLists.txt:723,782,821` |
+| `ECO_ASSERTS_ON` | OFF if `CMAKE_BUILD_TYPE=Release`, else ON | Keeps `assert()` live by adding `-UNDEBUG` per target (runtime static libs, all kernel libs). No define. | `CMakeLists.txt:181-186`; applied at `CMakeLists.txt:440`, `elm-kernel/CMakeLists.txt:328`, `eco-kernel/CMakeLists.txt:287`, `runtime/src/codegen/CMakeLists.txt:723,782,821` |
 | `ECO_USE_CCACHE` | OFF | Wraps C/C++ compiles with ccache (force-sets `CMAKE_{C,CXX}_COMPILER_LAUNCHER`). | `CMakeLists.txt:164-169` |
 | `ECO_FRAME_POINTERS` | OFF | Adds `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` globally, for perf/flamegraphs. | `CMakeLists.txt:171-174` |
 | `ECO_STATIC` | OFF (`release`: ON, forced by `ECO_STATIC_MUSL`) | Statically links curl/openssl/libzip/libunwind/libstdc++ into `eco`, prefers `.a` libraries, and vendors libcurl (and zlib on Windows) via FetchContent. Emits `ecoStatic=true` in the generated `EcoBootConfig.h`. | `CMakeLists.txt:182`; `runtime/src/codegen/CMakeLists.txt:1401-1416` |
 | `ECO_STATIC_MUSL` | OFF (`release`: ON) | Stage B: fully static musl build (libc++/compiler-rt/LLVM libunwind, `-static` non-PIE). Force-sets `ECO_STATIC=ON` and enables the Stage C bundle install rules and CPack. | `CMakeLists.txt:192-197` |
 | `ECO_GLIBC_OUTPUT_RUNTIME` | OFF | Stage D archive-only mode: builds only the glibc-ABI PIC output-runtime archive set, with no compiler or tests. Requires `ECO_STATIC`. Incompatible with `ECO_STATIC_MUSL`. Adds `-stdlib=libc++`. | `CMakeLists.txt:207-228` |
 | `ECO_LINK_WITH_BFD` | ON (`release`: OFF) | Links `eco` with `-fuse-ld=bfd`, because lld rejects `.llvm_stackmaps` relocations in PIE builds. | `CMakeLists.txt:237`; used at `compiler/CMakeLists.txt:824` |
-| `ECO_KERNEL_DEBUG` | OFF (`dev`: ON) | Stderr tracing (`ECO_KLOG`) in the HTTP/File/zip kernels and the HttpService runtime. Per-target define `ECO_KERNEL_DEBUG` on ElmKernel_Http, EcoKernel_Http, EcoKernel_File and EcoRuntimeStatic. | `CMakeLists.txt:247`; `elm-kernel-cpp/CMakeLists.txt:343`, `eco-kernel-cpp/CMakeLists.txt:300`, `runtime/src/codegen/CMakeLists.txt:748` |
+| `ECO_KERNEL_DEBUG` | OFF (`dev`: ON) | Stderr tracing (`ECO_KLOG`) in the HTTP/File/zip kernels and the HttpService runtime. Per-target define `ECO_KERNEL_DEBUG` on ElmKernel_Http, EcoKernel_Http, EcoKernel_File and EcoRuntimeStatic. | `CMakeLists.txt:247`; `elm-kernel/CMakeLists.txt:343`, `eco-kernel/CMakeLists.txt:300`, `runtime/src/codegen/CMakeLists.txt:748` |
 | `ECO_BUNDLE_STRIP` | ON | `strip --strip-debug` on every bundled `.a`/`.o` at install/CPack time. Only takes effect under `ECO_STATIC_MUSL`. | `CMakeLists.txt:529`, `:649` |
 | `ECO_ALLOW_NONPORTABLE_LD` | OFF | Musl only: if no static `ld.lld` is found in `/opt/llvm-mlir/libexec/eco-bundle`, bundles the dynamic build-host `ld.lld` instead of failing. The resulting bundle is not portable. | `runtime/src/codegen/CMakeLists.txt:1088` |
 
@@ -814,7 +814,7 @@ Everything here is fixed when you configure (`cmake --preset …` / `-D…`) or 
 | `LLVM_INSTALL_PREFIX` (plain `-D` or env; `release` sets it) | unset | Search prefix for LLVM libunwind. Linux only; macOS and Windows use the system unwinder or none. | `cmake/LLVMLibunwind.cmake:48-53` |
 | Tool/path discovery entries (`find_*`, overridable with `-D`) | auto | `CCACHE_EXECUTABLE`, `NODE_EXECUTABLE`, `PNPM_EXECUTABLE`, `PYTHON3_EXECUTABLE`, `GNU_TIME_EXECUTABLE` (GNU `time`, or `gtime` on macOS), `ECO_NODE_API_INCLUDE_DIR` (vendored node-api headers; if absent, no EcoNodeGlue and no `.node` outputs), `ECO_SYSTEM_LD` (AOT linker baked into EcoBootConfig), `ECO_BUILD_LD_LLD` / `ECO_BUNDLED_LD_LLD` (musl), `ECO_DARWIN_LIBSSL_A` / `ECO_DARWIN_LIBCRYPTO_A` (brew openssl@3), `ECO_LIBZ_A` (`ECO_STATIC`). | `CMakeLists.txt:166`; `compiler/CMakeLists.txt:23-39`; `runtime/src/codegen/CMakeLists.txt:801,953,1073,1079,1231,1234,1404` |
 | Internal (`CACHE INTERNAL`, not user knobs) | computed | `ECO_ALLOCATOR_PLATFORM_SRCS[_RELATIVE]` (posix vs win32 VM source), `ECO_ELM_KERNEL_MODS`, `ECO_KERNEL_MODS`, crt/libgcc placeholders on Windows, the compiler-rt builtins path, and the re-published Darwin openssl paths. | `CMakeLists.txt:37-48`; `runtime/src/codegen/CMakeLists.txt:920,924,978,992-998,1030,1157,1246-1248` |
-| Third-party forced cache (FORCE) | n/a | Vendored curl (static, OpenSSL on POSIX / schannel on Windows, every protocol except HTTP(S) disabled) applies under `ECO_STATIC OR WIN32`. Vendored libzip (no crypto/bzip2/lzma/zstd) applies under `ECO_STATIC OR APPLE OR WIN32`. Both force `BUILD_SHARED_LIBS=OFF` for the whole tree. | `CMakeLists.txt:323-369`; `eco-kernel-cpp/CMakeLists.txt:61-74` |
+| Third-party forced cache (FORCE) | n/a | Vendored curl (static, OpenSSL on POSIX / schannel on Windows, every protocol except HTTP(S) disabled) applies under `ECO_STATIC OR WIN32`. Vendored libzip (no crypto/bzip2/lzma/zstd) applies under `ECO_STATIC OR APPLE OR WIN32`. Both force `BUILD_SHARED_LIBS=OFF` for the whole tree. | `CMakeLists.txt:323-369`; `eco-kernel/CMakeLists.txt:61-74` |
 
 The standalone TSan harness projects have no options:
 
@@ -869,7 +869,7 @@ The allocator tests also save, clear and restore the runtime variables `ECO_GC_C
 
 ### Preprocessor switches in C++
 
-The only `ECO_*` / `ENABLE_*` feature macros in `runtime/`, `elm-kernel-cpp/` and `eco-kernel-cpp/` are the CMake-driven ones above. Their fallback defaults, used when a file is compiled outside CMake, are:
+The only `ECO_*` / `ENABLE_*` feature macros in `runtime/`, `elm-kernel/` and `eco-kernel/` are the CMake-driven ones above. Their fallback defaults, used when a file is compiled outside CMake, are:
 
 | Name | Default | Effect | Source |
 |---|---|---|---|
@@ -881,7 +881,7 @@ The only `ECO_*` / `ENABLE_*` feature macros in `runtime/`, `elm-kernel-cpp/` an
 | `P1_CENSUS_COMPILED` | derived | `ENABLE_P1_CENSUS \|\| ECO_HEAP_VALIDATE`. Gates the census code (30 sites). | `runtime/src/allocator/P1Census.hpp:36` |
 | `ECO_LOWERING_VALIDATION` | undefined | `#ifndef` ⇒ disables the after-each-pass MLIR verifier; `#if` ⇒ enables the verifier passes. | `runtime/src/codegen/eco-boot.cpp:365`, `EcoNativeDriver.cpp:97`, `Passes/EcoBoxedStoreVerify.cpp:53` |
 | `ECO_HEAP_TRACE` | undefined | Compiles `Allocator::heapTraceEnabled()` to read the environment. | `runtime/src/allocator/Allocator.cpp:79` |
-| `ECO_KERNEL_DEBUG` | undefined | Defines `ECO_KLOG` as an `fprintf` to stderr (a no-op otherwise). | `elm-kernel-cpp/src/KernelDebug.hpp:14`, `runtime/src/platform/HttpService.cpp:9` |
+| `ECO_KERNEL_DEBUG` | undefined | Defines `ECO_KLOG` as an `fprintf` to stderr (a no-op otherwise). | `elm-kernel/src/KernelDebug.hpp:14`, `runtime/src/platform/HttpService.cpp:9` |
 | `NDEBUG` | set by build type / flags | Besides `assert`, root-stack overflow checks run when `!NDEBUG \|\| ECO_HEAP_VALIDATE`. | `runtime/src/allocator/RootSet.hpp:145,166` |
 | `RUSAGE_THREAD` | platform (Linux) | Per-thread fault and context-switch counters in the GC phase profile. They read 0 on Darwin. | `runtime/src/allocator/ThreadLocalHeap.cpp:823`, `NurserySpace.cpp:555` |
 | `__SANITIZE_THREAD__` | compiler (TSan) | Reserves the heap in TSan's low application range. | `runtime/src/allocator/PlatformVirtualMemory_posix.cpp:39` |

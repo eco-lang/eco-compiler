@@ -122,7 +122,7 @@ cd build/compiler/build-kernel
 find eco-stuff -name '*.ecot' -delete
 node --expose-gc --stack-size=65536 bin/eco-boot-2-runner.js make \
     --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=bin/eco-compiler.mlir \
     src/Terminal/Main.elm \
     > /tmp/stage5-cold-stdout.log 2> /tmp/stage5-cold-stderr.log
@@ -130,7 +130,7 @@ node --expose-gc --stack-size=65536 bin/eco-boot-2-runner.js make \
 # Warm run (caches intact — profiles codegen only)
 node --expose-gc --stack-size=65536 bin/eco-boot-2-runner.js make \
     --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=bin/eco-compiler.mlir \
     src/Terminal/Main.elm \
     > /tmp/stage5-warm-stdout.log 2> /tmp/stage5-warm-stderr.log

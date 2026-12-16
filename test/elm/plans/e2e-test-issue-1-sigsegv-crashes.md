@@ -122,8 +122,8 @@ For complex types (String, List, Custom), continue using the kernel compare func
 
 ## Files to Modify
 
-- `elm-kernel-cpp/src/core/UtilsExports.cpp` - Add new compare functions
-- `elm-kernel-cpp/src/core/Utils.cpp` - Add implementation
+- `elm-kernel/src/core/UtilsExports.cpp` - Add new compare functions
+- `elm-kernel/src/core/Utils.cpp` - Add implementation
 - `compiler/` - Update codegen to use type-specific compares
 - MLIR dialect lowering passes
 

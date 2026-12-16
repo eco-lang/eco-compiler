@@ -180,7 +180,7 @@ std::vector<TestCase> discover_tests() {
 const char* ECO_BOOT_JS     = BUILD_DIR  "/compiler/build-kernel/bin/eco-boot.js";
 const char* ECO_BOOT_RUNNER = BUILD_DIR  "/compiler/build-kernel/bin/eco-boot-runner.js";
 const char* ECO_COMPILER    = BUILD_DIR  "/compiler/build-kernel/bin/eco-compiler";
-const char* ECO_KERNEL_DIR  = REPO_ROOT "/eco-kernel-cpp";
+const char* ECO_KERNEL_DIR  = REPO_ROOT "/eco-kernel";
 
 bool preflight() {
     bool ok = true;

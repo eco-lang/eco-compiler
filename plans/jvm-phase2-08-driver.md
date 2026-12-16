@@ -21,7 +21,7 @@ Research: `design_docs/jvm-backend/README.md §7.4` part A (every file to touch,
 3. **Lowering library.** `EcoJvmDriverStatic`: the lowering behind a C entry
    `eco_jvm_lower_to_jar` in `EcoNativeAPI.h` with a weak stub; `eco-jvmc` becomes a thin main
    over it.
-4. **Hosts.** Native `eco`: kernel `NativeDriver.lowerToJar` in `eco-kernel-cpp` calling the C
+4. **Hosts.** Native `eco`: kernel `NativeDriver.lowerToJar` in `eco-kernel` calling the C
    entry; rows in `KernelSetFacts.elm` and `Visibility.elm`; the kernel-licence manifest updated
    by its script. JS-hosted compiler: the JS kernel twin spawns `eco-jvmc` (`ECO_JVMC`, build-tree
    path, `PATH`). JVM host: sub-plan 05 WP H.

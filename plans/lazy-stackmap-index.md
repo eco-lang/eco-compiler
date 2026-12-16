@@ -820,7 +820,7 @@ per arm.
 rm -rf build/compiler/build-kernel/eco-stuff
 ( cd build/compiler/build-kernel && ulimit -c 0 && /usr/bin/time -v -o $S/m3-<arm>.time \
     $S/eco-<arm> make --optimize --kernel-package eco/compiler \
-      --local-package eco/kernel=/work/eco-kernel-cpp --local-package eco/system=/work/system-kernel-cpp \
+      --local-package eco/kernel=/work/eco-kernel --local-package eco/system=/work/system-kernel \
       --output=$S/m3-<arm>.mlir /work/compiler/src/Terminal/Main.elm > $S/m3-<arm>.out 2>&1 )
 ```
 

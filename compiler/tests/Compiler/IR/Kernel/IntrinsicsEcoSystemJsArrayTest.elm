@@ -1,6 +1,6 @@
 module Compiler.IR.Kernel.IntrinsicsEcoSystemJsArrayTest exposing (suite)
 
-{-| Tests that a call of the `JsArray` kernel on eco/system's own array type (`system-kernel-cpp/src/JsArray.elm`,
+{-| Tests that a call of the `JsArray` kernel on eco/system's own array type (`system-kernel/src/JsArray.elm`,
 which calls `Elm.Kernel.JsArray`, plans/retire-jsarray2.md) gets the same array operations as one on elm/core's
 `Elm.JsArray.JsArray`, with the element type read from eco/system's `JsArray` type: `unsafeGet`, `unsafeSet`,
 `length`, `push`, `singleton`, `slice` and `appendN`. `unsafeInsert` and `removeIndex`, eco's additions to the

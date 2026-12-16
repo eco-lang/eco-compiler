@@ -95,7 +95,7 @@ add_custom_target(full
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target test eco-system-core-test eco-system-examples
-    COMMAND ${CMAKE_BINARY_DIR}/system-kernel-cpp/eco-system-core-test
+    COMMAND ${CMAKE_BINARY_DIR}/system-kernel/eco-system-core-test
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
     ...
     ${_full_js_e2e}

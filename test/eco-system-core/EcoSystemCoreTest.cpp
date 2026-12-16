@@ -9,7 +9,7 @@
 // the guard/kill-handle tests allocate a few objects.
 //
 // Build: cmake --build <dir> --target eco-system-core-test
-// Run:   <dir>/system-kernel-cpp/eco-system-core-test
+// Run:   <dir>/system-kernel/eco-system-core-test
 //
 //===----------------------------------------------------------------------===//
 

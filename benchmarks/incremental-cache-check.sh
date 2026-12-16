@@ -138,12 +138,12 @@ setup_project() {   # $1 = project, $2 = tree; sets ENTRY HUB LEAF FLAGS PHASES
     stress)
       cp -r "$REPO/test/stress-elm/src" "$t/src" && cp "$REPO/test/stress-elm/elm.json" "$t/" || return 1
       ENTRY=src/JsonRoundtripNestedTree.elm; HUB=src/StressHarness.elm; LEAF=src/Xorshift32.elm
-      FLAGS=(--optimize --debug --local-package "eco/kernel=$REPO/eco-kernel-cpp")
+      FLAGS=(--optimize --debug --local-package "eco/kernel=$REPO/eco-kernel")
       PHASES="touch body iface" ;;
     compiler)
       cp -r "$REPO/compiler/src" "$t/src" && cp "$REPO/compiler/cmake/bootstrap/build-kernel/elm.json" "$t/" || return 1
       ENTRY=src/Terminal/Main.elm; HUB=src/Compiler/Core/Name.elm; LEAF=src/Terminal/Bump.elm
-      FLAGS=(--optimize --kernel-package eco/compiler --local-package "eco/kernel=$REPO/eco-kernel-cpp")
+      FLAGS=(--optimize --kernel-package eco/compiler --local-package "eco/kernel=$REPO/eco-kernel")
       PHASES="touch body iface" ;;
     *) echo "unknown project $p" >&2; return 1 ;;
   esac

@@ -1433,7 +1433,7 @@ localPackage =
         { singular = "local package mapping"
         , plural = "local package mappings"
         , suggest = \_ -> Task.succeed []
-        , examples = \_ -> Task.succeed [ "eco/kernel=../eco-kernel-cpp" ]
+        , examples = \_ -> Task.succeed [ "eco/kernel=../eco-kernel" ]
         }
 
 

@@ -11,7 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
-#include "EcoDialect.h"
+#include "dialect/EcoDialect.h"
 #include "LoweringStats.h"
 
 #include "Passes/EcoCapHoistCore.h"

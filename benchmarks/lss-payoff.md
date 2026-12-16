@@ -177,7 +177,7 @@ for ARM in $ARMS; do
       ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 \
       /usr/bin/time -v -o "$ARM.time" \
       "./bin/$ARM" make --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output="bin/$ARM-out.mlir" /work/compiler/src/Terminal/Main.elm \
           > "$ARM.stdout" 2> "$ARM.stderr" )
 done

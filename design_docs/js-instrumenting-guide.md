@@ -258,7 +258,7 @@ Default Node.js heap (4GB) is often insufficient:
 ```bash
 node --max-old-space-size=8192 --stack-size=65536 bin/eco-boot-2-runner.js \
     make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=bin/output.mlir \
     ../src/Terminal/Main.elm \
     2> /tmp/debug-output.err

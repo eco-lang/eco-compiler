@@ -132,7 +132,7 @@ machinery in 02-04 and 06. **A server is an enabler and a multiplier, not the wi
   not LLVM state in memory.**
 
 **Existing hooks.** `Eco.Runtime.saveState`/`loadState` provides a GC-rooted static slot
-(`eco-kernel-cpp/src/eco/Runtime.cpp:46-60`). It would be the natural anchor for retained compiler
+(`eco-kernel/src/eco/Runtime.cpp:46-60`). It would be the natural anchor for retained compiler
 state.
 
 ### 3.2 Invalidation in a server

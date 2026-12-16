@@ -24,7 +24,7 @@ Among what is not tested: the signed integer and float decoders, and big-endian 
 
 Exercises the kernel (non-fused) decode-failure unwind of the bytes decode failure work
 (plans/bytes-decode-failure-unwind.md). A failing primitive read or `fail` throws a C++
-`BytesDecodeFailure` that `Elm_Kernel_Bytes_decode` in elm-kernel-cpp/src/bytes/BytesExports.cpp
+`BytesDecodeFailure` that `Elm_Kernel_Bytes_decode` in elm-kernel/src/bytes/BytesExports.cpp
 catches, as elm/bytes' JS throws and `_Bytes_decode` catches. Before that, the read returned the
 `Nothing` constant where `map`, `map2`, `andThen` and `loop` destructure an (offset, value)
 tuple, and the program crashed with SIGSEGV.

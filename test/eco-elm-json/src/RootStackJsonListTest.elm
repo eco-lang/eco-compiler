@@ -8,7 +8,7 @@ and the test logs the length of the decoded list and of the decoded array.
 ## eco
 
 A GC shadow-root-stack pin for the bounded-rooting work (plans/kernel-root-stack-bounded-rooting.md). The list and array decoders in
-elm-kernel-cpp/src/json/JsonExports.cpp root their results in 64-element chunks, and the list
+elm-kernel/src/json/JsonExports.cpp root their results in 64-element chunks, and the list
 was once built with `listFromPointers` (runtime/src/allocator/ListOps.hpp), which pushed one
 root record per element. 70,000 boxed elements is more than the 65,536 records the shadow stack
 holds. test/eco-elm-json/src/RootStackJsonLargeListTest.elm covers a size where per-64 rooting

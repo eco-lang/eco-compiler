@@ -1,11 +1,11 @@
 //===- SeqDictLayout.hpp - Reading an eco/system SeqDict's entries --------===//
 //
-// `eco/system`'s `SeqDict` (system-kernel-cpp/src/SeqDict.elm, plans/seq-data-structures-performance.md §4)
+// `eco/system`'s `SeqDict` (system-kernel/src/SeqDict.elm, plans/seq-data-structures-performance.md §4)
 // is `SeqDict_elm_builtin root order`: a hash trie and the record `{ size : Int, array : Array (Maybe
 // (Entry k v)) }`, whose array holds every entry in insertion order (a removed entry leaves `Nothing`).
 // An entry is `Entry hash index key value`, one Custom of four fields shared by the trie and the order
-// array. `==` (elm-kernel-cpp core/Utils.cpp) and the value hash (ValueHash.cpp) read a SeqDict's
-// entries in insertion order through `forEachSeqDictEntry`; elm-kernel-cpp's core/SeqDict.hpp adds the
+// array. `==` (elm-kernel core/Utils.cpp) and the value hash (ValueHash.cpp) read a SeqDict's
+// entries in insertion order through `forEachSeqDictEntry`; elm-kernel's core/SeqDict.hpp adds the
 // structural validator.
 //
 // The compiler gives `SeqDict_elm_builtin` the reserved constructor tag `CTOR_SEQDICT`, which must equal
@@ -37,7 +37,7 @@ namespace Elm {
 constexpr u16 CTOR_SEQDICT = 0xFFFB;
 
 namespace ReservedTagsDetail {
-// The reserved constructor tags (Heap.hpp, `CONSTANT_TAG`). 0xFFFF is `CTOR_DICT_RBNODE` in elm-kernel-cpp;
+// The reserved constructor tags (Heap.hpp, `CONSTANT_TAG`). 0xFFFF is `CTOR_DICT_RBNODE` in elm-kernel;
 // 0xFFF0-0xFFF9 belong to the Json kernel.
 constexpr u16 kReserved[] = {CTOR_SEQDICT, alloc::CTOR_Router, alloc::CTOR_StackFrame, CONSTANT_TAG, CTOR_DYNAMIC, 0xFFFF};
 constexpr bool reservedTagsDistinctAndInRange() {

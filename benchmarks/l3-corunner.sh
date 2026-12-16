@@ -55,7 +55,7 @@ for A in $ARMS; do
     ( cd "$BK" && ulimit -c 0 && env $ENV \
         /usr/bin/time -v -o "/work/$OUT/$tag.time" \
         taskset -c "$MUT_CPU" "./bin/$ARM_BIN" make --optimize --kernel-package eco/compiler \
-            --local-package eco/kernel=/work/eco-kernel-cpp \
+            --local-package eco/kernel=/work/eco-kernel \
             --output="bin/$tag-out.mlir" /work/compiler/src/Terminal/Main.elm \
             > "/work/$OUT/$tag.stdout" 2> "/work/$OUT/$tag.stderr" )
     cleanup; CO_PID=""

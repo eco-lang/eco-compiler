@@ -321,5 +321,5 @@ read at zonk (`Store.residualWithTaintC`). That is covered post hoc by the `mv` 
   artifacts may therefore contain some of the instrumentation, which is inert when off.
   `/tmp/x7k/variants/base` was built from an unmodified copy and is clean.
 - **Shared `~/.eco`.** My first Stage-1 JS smoke runs used the default `~/.eco`, before I knew about
-  `ECO_HOME`. The benchmarks run passed `--local-package eco/system=/tmp/x7k/repo/system-kernel-cpp`,
+  `ECO_HOME`. The benchmarks run passed `--local-package eco/system=/tmp/x7k/repo/system-kernel`,
   which may have re-registered eco/system there. The native runs used `/tmp/x7k/eco-home`.

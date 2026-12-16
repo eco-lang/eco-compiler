@@ -233,7 +233,7 @@ requests of the draft (Contract changes).
      (`EcoBackend.cpp:5062-5074`, `std::ifstream in(lf)`).
 
 7. **How a guest ends.** `Platform.exit`-style kernels call `std::fflush(nullptr); std::exit(code);`
-   on the mutator thread (`system-kernel-cpp/src/eco-system/System/System.cpp:294-296`), so
+   on the mutator thread (`system-kernel/src/eco-system/System/System.cpp:294-296`), so
    `atexit` handlers and static destructors run while other threads still run.
 
 8. **`LoweringStats`.** `record` may run on many threads, but "`print` must not run while any thread

@@ -66,7 +66,7 @@ Binary:   build/runtime/src/codegen/eco-boot-native  (RelWithDebInfo, LLVM 21.1.
   $B [--parallel-opt=MODE] $IN -o /tmp/eco-MODE
   # then in build/compiler/build-kernel:
   /usr/bin/time -v /tmp/eco-MODE make --optimize --kernel-package eco/compiler \
-     --local-package eco/kernel=/work/eco-kernel-cpp --builddir bdX \
+     --local-package eco/kernel=/work/eco-kernel --builddir bdX \
      --output=bin/x.mlir /work/compiler/src/Terminal/Main.elm
 
  Gate: recursive tax must be <=3% (a faster backend that produces a slower

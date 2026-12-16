@@ -224,9 +224,9 @@ per partition) make it higher. Neither is measured.
 
 - `eco_terminate_process` flushes and calls `std::exit(code)` (`runtime/src/allocator/RuntimeExports.cpp:3246-3258`);
   `System.exit` records the code and calls `std::exit(code)`
-  (`system-kernel-cpp/src/eco-system/System/System.cpp:284-297`). The third exit is the return
+  (`system-kernel/src/eco-system/System/System.cpp:284-297`). The third exit is the return
   from the guest's `main` through 03's driver. A grep for `std::exit(` over `runtime/src`,
-  `elm-kernel-cpp/src` and `system-kernel-cpp/src` finds only these two.
+  `elm-kernel/src` and `system-kernel/src` finds only these two.
 - The runtime registers `std::atexit` handlers for its statistics dumps
   (`RuntimeExports.cpp:479`, `:1062`, `:1231`, `:1398`, `:1531`, `:1621`), so a later design
   cannot end the process with `_exit` without losing them.
@@ -295,11 +295,11 @@ its lowering costs dominate (Current state 4). Two probes:
 
 - **P_short:** the compiler makes Hello: a copy of `examples/system/elm.json` and
   `examples/system/src/` in a temporary folder, then
-  `make src/Hello.elm --optimize --local-package eco/system=/work/system-kernel-cpp
-  --local-package eco/experimental=/work/experimental-kernel-cpp --output=<tmp>/hello.mlir`.
+  `make src/Hello.elm --optimize --local-package eco/system=/work/system-kernel
+  --local-package eco/experimental=/work/experimental-kernel --output=<tmp>/hello.mlir`.
   Check: status 0 and a non-empty `hello.mlir`.
 - **P_long:** the compiler makes itself, in `build/compiler/build-kernel`:
-  `make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp
+  `make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel
   --builddir=r12-<tag> --output=<tmp>/self-<tag>.mlir /work/compiler/src/Terminal/Main.elm`,
   after removing `eco-stuff/*/r12-<tag>` (cold), which is removed again afterwards. This is the
   self-build's command (`benchmarks/fe-loop-run.sh:14-19`) without `--stats` and without its
@@ -310,7 +310,7 @@ its lowering costs dominate (Current state 4). Two probes:
 Two MLIR files of the compiler: the optimized one, `build/compiler/build-kernel/bin/eco-compiler-boot.mlir`,
 and the dev one, made at the start of the session as `local-dev/bench-dev-history/bin/lowering.sh:61-65`
 makes it (`./bin/eco make --builddir=r12-devmlir --kernel-package eco/compiler
---local-package eco/kernel=/work/eco-kernel-cpp --output=<f> /work/compiler/src/Terminal/Main.elm`,
+--local-package eco/kernel=/work/eco-kernel --output=<f> /work/compiler/src/Terminal/Main.elm`,
 then the build directory is removed).
 
 Every run is `eco-run --no-cache -O<l> --program-name=eco <mlir> -- <probe args>`, with
@@ -628,8 +628,8 @@ All paths are under `/work`. Rules for every step:
   Temporary files only under `/tmp`. Never `pkill -f` or `pgrep -f`. `ulimit -c 0` before
   anything that may crash.
 - No `full`, `check`, `bootstrap` or `ECO_HEAP_VALIDATE` build is part of this plan.
-- Nothing under `runtime/`, `compiler/`, `elm-kernel-cpp/`, `eco-kernel-cpp/`,
-  `system-kernel-cpp/`, `experimental-kernel-cpp/` or `design_docs/` changes.
+- Nothing under `runtime/`, `compiler/`, `elm-kernel/`, `eco-kernel/`,
+  `system-kernel/`, `experimental-kernel/` or `design_docs/` changes.
 
 ### Step 0: preconditions
 

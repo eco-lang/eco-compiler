@@ -1,0 +1,70 @@
+package eco.kernel.elm;
+
+import eco.runtime.platform.EventLoop;
+import eco.runtime.platform.Task;
+
+/**
+ * The elm/core {@code Scheduler} kernel ({@code Elm_Kernel_Scheduler_*}, sub-plan 06 step 3; C++
+ * reference elm-kernel/src/core/SchedulerExports.cpp). Every function only builds a Task value;
+ * nothing runs until the scheduler ({@link EventLoop}) steps it. {@code spawn} and {@code kill} are
+ * synchronous Bindings, so they act each time the task is stepped, not when it is built.
+ *
+ * <p>The {@code _Int}, {@code _Float} and {@code _Char} variants are the compiler's choice for a
+ * primitive payload (KernelAbi.elm, by the payload): the Task holds it raw with its slot kind, as
+ * natively (HEAP_089), and the scheduler hands it on through the callback's typed entry.
+ */
+public final class Scheduler {
+    private Scheduler() {}
+
+    public static Object succeed(Object value) {
+        return Task.succeed(value);
+    }
+
+    public static Object succeed_Int(long value) {
+        return Task.succeedJ(value);
+    }
+
+    public static Object succeed_Float(double value) {
+        return Task.succeedD(value);
+    }
+
+    public static Object succeed_Char(int value) {
+        return Task.succeedC(value);
+    }
+
+    public static Object fail(Object error) {
+        return Task.fail(error);
+    }
+
+    public static Object fail_Int(long error) {
+        return Task.failJ(error);
+    }
+
+    public static Object fail_Float(double error) {
+        return Task.failD(error);
+    }
+
+    public static Object fail_Char(int error) {
+        return Task.failC(error);
+    }
+
+    /** {@code andThen : (a -> Task x b) -> Task x a -> Task x b}; the callback is applied through the entry of the result's kind (Task.applyResult). */
+    public static Object andThen(Object callback, Object task) {
+        return Task.andThen(callback, task);
+    }
+
+    /** {@code onError : (x -> Task y a) -> Task x a -> Task y a}. */
+    public static Object onError(Object callback, Object task) {
+        return Task.onError(callback, task);
+    }
+
+    /** {@code spawn : Task x a -> Task y Process.Id}. */
+    public static Object spawn(Object task) {
+        return EventLoop.spawnTask(task);
+    }
+
+    /** {@code kill : Process.Id -> Task x ()}. */
+    public static Object kill(Object process) {
+        return EventLoop.killTask(process);
+    }
+}

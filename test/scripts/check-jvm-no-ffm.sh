@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# Checks that no Java code under jvm/ makes a native call (plans/jvm-pure-java-kernels.md P1; E7 in
+# Checks that no Java code of the JVM backend makes a native call (plans/jvm-pure-java-kernels.md P1; E7 in
 # plans/jvm-phase2-00-master.md; JVM_IO_003): a program jar runs on any JVM with no
 # --enable-native-access grant and no restricted-method warning (JVM_IO_004).
 #
 # Two layers:
-#  1. The compiled classes. The script compiles every Java source under jvm/ as its build does
-#     (jvm/runtime/src + jvm/kernel/src; jvm/test against them; jvm/kernel/tools; jvm/tools/boxcensus),
+#  1. The compiled classes. The script compiles every Java source as its build does
+#     (runtime/jvm/src + <lib>-kernel/jvm/src; test/jvm/selftest and test/jvm/hosts against them;
+#     runtime/jvm/tools and <lib>-kernel/jvm/tools; test/jvm/tools/boxcensus),
 #     reads each class's constant pool and flags (javap -v -p) and fails on:
 #       - any reference to a class in java/lang/foreign/ (the FFM API);
 #       - a reference to Module.isNativeAccessEnabled, Linker, SymbolLookup, System.load/loadLibrary or
 #         Runtime.load/loadLibrary (restricted or JNI entry points);
 #       - a method with the ACC_NATIVE flag (JNI).
 #     Working on bytecode sees real references only, including those inside lambdas, never comments.
-#  2. The sources: @SuppressWarnings("restricted") anywhere under jvm/ (it would hide javac's warning
-#     for a restricted call javac can see) and an import of java.lang.foreign.
+#  2. The sources: @SuppressWarnings("restricted") anywhere under runtime/jvm, <lib>-kernel/jvm or
+#     test/jvm (it would hide javac's warning for a restricted call
+#     javac can see) and an import of java.lang.foreign.
 #
 # Usage: test/scripts/check-jvm-no-ffm.sh
 #   JDK   default build/toolchain/jdk (javac and javap from its bin/)
@@ -39,10 +41,10 @@ jc() {   # <out dir> <source list> [javac options...]
     [[ -s "$list" ]] || return 0
     "$JAVAC" --release 27 -encoding UTF-8 -nowarn "$@" -d "$out" "@$list" >> "$tmp/javac.txt" 2>&1
 }
-find "$ROOT/jvm/runtime/src" "$ROOT/jvm/kernel/src" -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
-find "$ROOT/jvm/test" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
-find "$ROOT/jvm/kernel/tools" -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/tools.txt"
-find "$ROOT/jvm/tools/boxcensus/src" -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/census.txt"
+find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
+find "$ROOT/test/jvm/selftest" "$ROOT/test/jvm/hosts" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
+find "$ROOT/runtime/jvm/tools" "$ROOT"/*-kernel/jvm/tools -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/tools.txt"
+find "$ROOT/test/jvm/tools/boxcensus/src" -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/census.txt"
 if ! jc "$tmp/classes" "$tmp/src.txt" ||
    ! jc "$tmp/test-classes" "$tmp/test.txt" -cp "$tmp/classes" ||
    ! jc "$tmp/tools-classes" "$tmp/tools.txt" ||
@@ -79,11 +81,11 @@ awk '
 
 # 3. Sources.
 grep -rn --include='*.java' -E '@SuppressWarnings\([^)]*"restricted"|^import (static )?java\.lang\.foreign\.' \
-    "$ROOT/jvm" | sed "s#^$ROOT/##" >> "$tmp/offenders.txt" || true
+    "$ROOT/runtime/jvm" "$ROOT"/*-kernel/jvm "$ROOT/test/jvm" | sed "s#^$ROOT/##" >> "$tmp/offenders.txt" || true
 
 if [[ -s "$tmp/offenders.txt" ]]; then
     sort -u "$tmp/offenders.txt"
-    echo "check-jvm-no-ffm: $(sort -u "$tmp/offenders.txt" | wc -l) native-call reference(s) under jvm/;" \
+    echo "check-jvm-no-ffm: $(sort -u "$tmp/offenders.txt" | wc -l) native-call reference(s) in the Java sources;" \
          "the kernels use plain Java and the JDK only (JVM_IO_003)" >&2
     exit 1
 fi

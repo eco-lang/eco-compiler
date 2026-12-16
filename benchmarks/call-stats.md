@@ -40,7 +40,7 @@ SRC=/work/compiler/src/Terminal/Main.elm; cd $BK
 # reference .mlir, current tree, subst engine
 rm -rf eco-stuff
 ECO_MONO_ENGINE=subst ./bin/<seed> make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp --output=bin/std-subst.mlir $SRC
+    --local-package eco/kernel=/work/eco-kernel --output=bin/std-subst.mlir $SRC
 
 # census-lower both compilers
 ECO_CALL_CENSUS=1 ECO_LSS_DISPATCH_SITE_COUNTERS=1 $BOOT bin/std-subst.mlir  -o bin/eco-std-census
@@ -50,7 +50,7 @@ ECO_CALL_CENSUS=1 ECO_LSS_DISPATCH_SITE_COUNTERS=1 $BOOT bin/<bench>.mlir    -o 
 rm -rf eco-stuff
 ECO_DISPATCH_STATS=1 ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_MONO_LSS_REPORT=1 <FLAGS> \
   /usr/bin/time -v -o <tag>.time ./bin/<compiler>-census make --optimize \
-    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output=bin/<tag>-out.mlir $SRC > <tag>.stdout 2> <tag>.stderr
 ```
 

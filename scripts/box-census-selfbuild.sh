@@ -30,8 +30,8 @@ ln -s "$ROOT/compiler/src" "$OUT/proj/src"
 ln -s "$ROOT/build/compiler/version" "$OUT/proj/version"
 echo "[$label] running the workload (the compiler compiles itself, cold project cache)"
 ( cd "$OUT/proj" && /usr/bin/time -v env ECO_BOX_CENSUS_OUT="$OUT/boxes.tsv" "$OUT/census-bin" make --optimize \
-    --kernel-package eco/compiler --local-package eco/kernel="$ROOT/eco-kernel-cpp" \
-    --local-package eco/system="$ROOT/system-kernel-cpp" \
+    --kernel-package eco/compiler --local-package eco/kernel="$ROOT/eco-kernel" \
+    --local-package eco/system="$ROOT/system-kernel" \
     --output="$OUT/workload.mlir" "$ENTRY" > "$OUT/run.log" 2> "$OUT/run.time" )
 {
     echo "MLIR: $MLIR"

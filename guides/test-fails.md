@@ -35,7 +35,7 @@ Backtrace:
   eco_apply_closure+0x1a4
 ```
 
-**Root cause:** `elm-kernel-cpp/src/core/JsArray.cpp:55` —
+**Root cause:** `elm-kernel/src/core/JsArray.cpp:55` —
 `alloc::allocArray(max)` is a GC point. By-value `list` parameter is unrooted,
 so a minor GC during the alloc leaves it pointing at post-swap to-space.
 
@@ -137,7 +137,7 @@ hot-path sites:
 
 ### Fix #4b — `jsonToHeap` array-branch collection loop
 
-`elm-kernel-cpp/src/json/JsonExports.cpp:329-340` collected nested heap
+`elm-kernel/src/json/JsonExports.cpp:329-340` collected nested heap
 values via `vector::push_back` inside a recursive-call loop. Each
 recursion is a GC point; previously-pushed slots become stale before
 `arrayFromPointers` is called, so even rooting inside that helper can't
@@ -193,7 +193,7 @@ the alloc-capable region in each of the three functions.
 
 ### Fix #4a — `Elm_Kernel_JsArray_initialize` + `callUnaryInitClosure`
 
-`elm-kernel-cpp/src/core/JsArrayExports.cpp:332` — kernel
+`elm-kernel/src/core/JsArrayExports.cpp:332` — kernel
 `Elm_Kernel_JsArray_initialize` held by-value `closure` HPtr across
 `alloc::allocArray`, leaving it stale on entry to the loop.
 `callUnaryInitClosure` had the same pattern across `eco_alloc_int(index)`

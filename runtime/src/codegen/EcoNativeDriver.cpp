@@ -61,7 +61,7 @@
 #include "llvm/TargetParser/SubtargetFeature.h"
 
 #include "EcoBackend.h"
-#include "EcoDialect.h"
+#include "dialect/EcoDialect.h"
 #include "EcoPipeline.h"
 #include "EcoSplit.h"
 #include "LoweringStats.h"

@@ -1,4 +1,4 @@
-// Socket unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Socket/): FaceProtocol, Conn
+// Socket unit tests of eco-system-core-test (system-kernel/src/eco-system/Socket/): FaceProtocol, Conn
 // and Socket.connect.
 //
 // DEAD-43  FaceProtocol::writeFaceShutdown's `if (closePending_)` branch is unreachable: a pending close-write is

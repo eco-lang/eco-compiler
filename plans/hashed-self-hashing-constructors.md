@@ -26,7 +26,7 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
 | R9 | The inline reads of a `Hashed` (`eco.hashed.value`, `eco.hash` of a `Hashed`, `eco.hash.mix` kind `hashed`) load fixed wrapper offsets 8 and 16 through `inlineResolvedBase` (`EcoToLLVMArith.cpp:1011-1026`). A view's slot offset depends on its header (16 + 8 × (size + K)). | Missed | Those lowerings branch on the view bit and, for a view, read the header. Step 2.3. |
 | R10 | The walker hashes a `Dict` in key order through its tree (`ValueHash.cpp:344`); an inline loop would have to replicate that traversal. | Scope | Dict fields keep `eco.hash.walk`; only List fields get an inline loop. `Can.Type` has a Dict only in `TRecord`. |
 | R11 | `Hash.Hashed` is a single-constructor wrapper type that EraseWrappers would erase, but it is registered as kernel-inspected (`Kernel/Visibility.elm:101,342`). | Confirms | No change; keep the registration. |
-| R12 | `HashedSet.intern` and `HashedDict` keyed by `Hashed k` exist (`system-kernel-cpp/src/HashedSet.elm`, `HashedDict.elm`). | Confirms | Used as is for the client. |
+| R12 | `HashedSet.intern` and `HashedDict` keyed by `Hashed k` exist (`system-kernel/src/HashedSet.elm`, `HashedDict.elm`). | Confirms | Used as is for the client. |
 | R13 | JS (Stage 1 and the JS back end) keeps the wrapper object; nothing in the plan changes it. | Confirms | The typing and API are the same on both back ends; hashes differ, as they may. |
 | R14 | `Debug.toString` of a `Hashed` reads `ElmHashed.value` in two places (`RuntimeExports.cpp:3585`, typed printer `:4312`). | Missed | Both strip a view and print the object. Step 1.5. |
 
@@ -34,8 +34,8 @@ The outline was checked against the runtime, the codegen and eco/system. Finding
 
 `runtime/src/allocator/`: `Heap.hpp` (4), `NurseryTenure.cpp` (7), `NurserySpace.cpp` (5), `NurseryRegion.cpp` (5),
 `NurseryParallel.cpp` (4), `RuntimeExports.cpp` (3), `ValueHash.cpp` (3), `PermanentSpace.cpp` (2), `OldGenSpace.cpp`
-(1); kernels: `elm-kernel-cpp/src/core/Utils.cpp` (3), `UtilsExports.cpp` (3), `SeqDict.hpp` (2),
-`ExportHelpers.hpp` (1), `system-kernel-cpp/src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp` (3); codegen:
+(1); kernels: `elm-kernel/src/core/Utils.cpp` (3), `UtilsExports.cpp` (3), `SeqDict.hpp` (2),
+`ExportHelpers.hpp` (1), `system-kernel/src/eco-system/SeqDictTrie/SeqDictTrieExports.cpp` (3); codegen:
 `EcoBackend.cpp` (3), `Passes/EcoToLLVMControlFlow.cpp` (5). Each site is classified in step 1.2 as
 "re-forms a word" (must keep the view bit), "reads the tag" (unaffected: bit 53 is outside bits 43-52), or
 "strips tags before dereferencing" (`hpToAddr` already masks to 43 bits, so a dereference is safe).
@@ -211,7 +211,7 @@ plus its stored hash (now: the slot of a view or the hash of a wrapper). This pl
 - **Size:** S.
 
 **1.4 Equality**
-- **Where:** `elm-kernel-cpp/src/core/Utils.cpp` (`eqHelp`, the `Tag_Hashed` case at `:620`).
+- **Where:** `elm-kernel/src/core/Utils.cpp` (`eqHelp`, the `Tag_Hashed` case at `:620`).
 - **Change:** if either side is a view, take both sides' `(hash, value word)` (view: slot and stripped word;
   wrapper: its fields), compare hashes, then the values. Two views of one object are equal at once (same word).
 - **Test:** view == wrapper of equal values; view /= view of unequal values with equal and unequal hashes; plain T
@@ -219,7 +219,7 @@ plus its stored hash (now: the slot of a view or the hash of a wrapper). This pl
 - **Size:** S.
 
 **1.5 Kernels and printing**
-- **Where:** `system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp` (`Eco_Kernel_FNV_hashed`, `Eco_Kernel_FNV_value`),
+- **Where:** `system-kernel/src/eco-system/FNV/FNVExports.cpp` (`Eco_Kernel_FNV_hashed`, `Eco_Kernel_FNV_value`),
   `RuntimeExports.cpp:3585` and `:4312` (`Debug.toString`).
 - **Change:** `FNV_hashed v`: a flagged heap object → its view; otherwise the wrapper as now. `FNV_value`: strip a
   view, else load. `Debug.toString`: a view prints as its object.
@@ -230,7 +230,7 @@ plus its stored hash (now: the slot of a view or the hash of a wrapper). This pl
 
 **2.1 Fused construction**
 - **Where:** `compiler/src/Compiler/GenerateMlir/Expr.elm` (the `( "FNV", "hashed", ... )` case and `inlineCtorHash`
-  from C'); `runtime/src/codegen/EcoOps.cpp` / `Passes/EcoToLLVMHeap.cpp` (`eco.construct.custom`).
+  from C'); `runtime/src/codegen/dialect/EcoOps.cpp` / `Passes/EcoToLLVMHeap.cpp` (`eco.construct.custom`).
 - **Change:** `eco.construct.custom` gains an optional `hash` operand: when present it allocates 8 more bytes, sets
   `kHashSlotFlag`, stores the hash after the kind words, and the result is followed by a new `eco.hashed.view` op
   (lowered like `eco.tag_word`: `getelementptr i8, v, 1 << 53`). `Hash.hashed (Ctor ...)` with a heap-object

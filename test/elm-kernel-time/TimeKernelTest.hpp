@@ -1,6 +1,6 @@
 #pragma once
 
-// elm-kernel-time-test: unit tests of elm-kernel-cpp's time code (src/time/), which the `test`
+// elm-kernel-time-test: unit tests of elm-kernel's time code (src/time/), which the `test`
 // binary does not link. CHECK: test/eco-system-core/CoreCheck.hpp. Child scenarios:
 // test/ChildScenario.hpp.
 

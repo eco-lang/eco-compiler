@@ -5,7 +5,7 @@ values, inline (plans/eco-span-06-eta-expand.md, extension E1), instead of a
 call to the `Utils` kernel, which walks both values by their run-time tags.
 
 The two values are compared to an i64 whose sign is their order, part by part
-as elm-kernel-cpp's `Utils.cpp` compares them: Ints as signed numbers, Floats in
+as elm-kernel's `Utils.cpp` compares them: Ints as signed numbers, Floats in
 Float's total order (CGEN_086: NaN equals NaN and is above every number, -0
 equals +0), Chars by code point, Strings by `eco.string.cmp3` (whose sign is
 not clamped to -1, 0 or 1), tuples field by field, and lists element by element,

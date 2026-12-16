@@ -23,7 +23,7 @@ any depth of the module and reports one with:
     result is rejected: a Bool crosses the closure boundary boxed
     (REP\_ABI\_001, CGEN\_009), and a typed-mode result is the callee's
     result type (CGEN\_056), so it is never `i1` either. `PapExtendOp::verify`
-    in `runtime/src/codegen/EcoOps.cpp` enforces this set in both modes, and in
+    in `runtime/src/codegen/dialect/EcoOps.cpp` enforces this set in both modes, and in
     typed mode also requires `!eco.value` for a partial application and checks
     a saturated result against the evaluator's result type when the evaluator
     is known (`PapExtendOp::verifySymbolUses`);

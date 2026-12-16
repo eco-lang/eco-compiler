@@ -99,9 +99,9 @@ Color g_color{ static_cast<bool>(isatty(fileno(stdout))) };
 
 const char* ECO_BOOT_2_RUNNER = BUILD_DIR "/compiler/build-kernel/bin/eco-boot-2-runner.js";
 const char* ECO_BOOT_NATIVE   = BUILD_DIR "/runtime/src/codegen/eco-boot-native";
-const char* ECO_KERNEL_DIR    = REPO_ROOT "/eco-kernel-cpp";
-const char* ECO_SYSTEM_DIR    = REPO_ROOT "/system-kernel-cpp";
-const char* ECO_EXPERIMENTAL_DIR = REPO_ROOT "/experimental-kernel-cpp";
+const char* ECO_KERNEL_DIR    = REPO_ROOT "/eco-kernel";
+const char* ECO_SYSTEM_DIR    = REPO_ROOT "/system-kernel";
+const char* ECO_EXPERIMENTAL_DIR = REPO_ROOT "/experimental-kernel";
 const char* ECO_AOT_PORT_HOST = AOT_PORT_HOST;
 
 bool preflight() {

@@ -8,7 +8,7 @@ The object is built with `Json.Encode.object`, mapping the zero-padded keys "000
 ## eco
 
 A GC shadow-root-stack pin for the bounded-rooting work (plans/kernel-root-stack-bounded-rooting.md). The key-value decoder in
-elm-kernel-cpp/src/json/JsonExports.cpp roots its pairs in 64-element chunks, and the list was
+elm-kernel/src/json/JsonExports.cpp roots its pairs in 64-element chunks, and the list was
 once built with `listFromPointers` (runtime/src/allocator/ListOps.hpp), which pushed one root
 record per element. 70,000 elements is more than the 65,536 records the shadow stack holds.
 test/eco-elm-json/src/RootStackJsonLargeKeyValueTest.elm covers a size where per-64 rooting

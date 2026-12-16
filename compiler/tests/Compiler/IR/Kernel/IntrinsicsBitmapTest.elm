@@ -1,7 +1,7 @@
 module Compiler.IR.Kernel.IntrinsicsBitmapTest exposing (suite)
 
 {-| Tests for the part of `KernelIntrinsics.kernelIntrinsicOn` that turns calls of eco/system's
-`Bitmap` kernel (`system-kernel-cpp/src/Bitmap.elm`) into integer operations: `index` with two
+`Bitmap` kernel (`system-kernel/src/Bitmap.elm`) into integer operations: `index` with two
 Int arguments becomes `eco.int.bitmap_index`, and `popCount32` with one becomes
 `eco.int.popcount32` (plans/seq-data-structures-performance.md A1). Any other name, argument count
 or argument type is declined, so the call goes to the C++ export instead.

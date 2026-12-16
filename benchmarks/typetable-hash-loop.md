@@ -55,7 +55,7 @@ deliberately at the end.
 | TH4 | `Kv (Can.Type Name)` as it is: the drop-in, step 5.3 re-measured on today's tree | the drop-in's total, split by TH1–TH3 | loss: pcb +3.8 s, wall +5.6 % |
 | TH5 | `Kv` with a **specialised `eco.hash`**: for a key of known type, codegen emits a typed walker with no tag dispatch, no `resolve` or slot-kind lookups, a home module hashed as 3 names, and no bound | can the built-in hash match `hashT` | proxy run: pcb −0.6 s |
 | TH6 | **stored hash where types are shared:** hash once per distinct object at its source (the variable memo or stamping), not per type built; key on `Hashed` in `Kv` | does storing the hash pay when only shared objects pay for it | dropped (census) |
-| TH7a | **interning with `Hashed`:** the `Interned` / `Interner` API of `plans/kv-stores-and-interning.md` E.2, rebuilt in `system-kernel-cpp/src` beside `HashedSet` (the spike's `KvSpike/Interned.elm` is gone). The typed graph's types get a mirror node type with `Interned` children, interned bottom-up where `stampArrowRoots` builds them, with a per-module interner. `intern` probes with `Hash.hash`, which reads the children's stored hashes, so the cost is proportional to the node's own fields and is never bounded. A `Hashed` is made only on a miss. TypeTable is keyed on `Interned.id`, with an id → row map (an `Int`-keyed `Kv`) that keeps today's first-filing row order and `.ecot` bytes. `Can.Type` and the solver's temporaries stay plain. Types without an id (LocalOpt-derived, decoded) take the structural path | does interning at stamping beat hashing at filing. The spike says interning on arrival loses (309 vs 286 ns) and pays only through reuse (28 ns per lookup on interned keys) | loss: pcb +2.3 s |
+| TH7a | **interning with `Hashed`:** the `Interned` / `Interner` API of `plans/kv-stores-and-interning.md` E.2, rebuilt in `system-kernel/src` beside `HashedSet` (the spike's `KvSpike/Interned.elm` is gone). The typed graph's types get a mirror node type with `Interned` children, interned bottom-up where `stampArrowRoots` builds them, with a per-module interner. `intern` probes with `Hash.hash`, which reads the children's stored hashes, so the cost is proportional to the node's own fields and is never bounded. A `Hashed` is made only on a miss. TypeTable is keyed on `Interned.id`, with an id → row map (an `Int`-keyed `Kv`) that keeps today's first-filing row order and `.ecot` bytes. `Can.Type` and the solver's temporaries stay plain. Types without an id (LocalOpt-derived, decoded) take the structural path | does interning at stamping beat hashing at filing. The spike says interning on arrival loses (309 vs 286 ns) and pays only through reuse (28 ns per lookup on interned keys) | loss: pcb +2.3 s |
 | TH7b | TH7a plus **reuse per solver variable:** a root variable's interned type is remembered when first stamped, and later nodes with that variable and the same input type reuse it without a probe | does the sharing TH0c counts turn into skipped probes | flat in time, RSS −9.7 %; encoder −56 % |
 | TH7c | TH7b with the memo and the encoder's table as `Array`s by root variable, one `resolveVariable` per node | does cheap bookkeeping make interning pay | **win: wall −2.6 %, RSS −567 MB** |
 | TH7d | TH7c, and annotations stamped and interned, looked up by name | do the `Meta`-less filings matter | win, ≈ TH7c (wall −2.5 %, pcb −1.1 s) |
@@ -179,8 +179,8 @@ against TH0, and what it suggests next.)
   - TH7 also type-checked with stock `elm make` against a scratch copy of the base sources.
 
   Whatever is carried forward owes elm-tests and the full gate.
-- **Tooling:** `lss-loop-snap.sh` now also covers `system-kernel-cpp/src`, `system-kernel-cpp/tests` and
-  `system-kernel-cpp/elm.json`. TH7 edits the last of these; it wasn't covered at first and had to be restored by
+- **Tooling:** `lss-loop-snap.sh` now also covers `system-kernel/src`, `system-kernel/tests` and
+  `system-kernel/elm.json`. TH7 edits the last of these; it wasn't covered at first and had to be restored by
   hand. TH2's experiment-only audit lines live under `compiler/src`, so restores revert them.
 - **Saved per experiment:** snapshots `try-tt-<id>` under `snapshots/lss-loop/`, and the patch scripts in
   `local-dev/typetable-hash-loop/patches/`. Each `local-dev/typetable-hash-loop/<id>/` holds `step.patch`, `bin/`
@@ -374,7 +374,7 @@ against TH0, and what it suggests next.)
 ### TH7b: interning with `Hashed` at stamping, with a memo per root variable; TypeTable on interned ids
 
 - **Change** (1,200-line patch, mostly the 19 encoder sites and the new code):
-  - **`Interned` / `Interner` in eco/system** (`system-kernel-cpp/src/Interned.elm`), per Kv plan E.2:
+  - **`Interned` / `Interner` in eco/system** (`system-kernel/src/Interned.elm`), per Kv plan E.2:
     - `type Interned a = Interned Int (Hashed a)`;
     - an `Interner` is a `Kv a (Interned a)` plus an `Array` by id;
     - `intern` probes with the plain value and makes the `Hashed` copy only on a miss.

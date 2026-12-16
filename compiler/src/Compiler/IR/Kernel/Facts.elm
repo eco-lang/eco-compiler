@@ -516,7 +516,7 @@ rows =
             -- arguments, and every variant returns a boxed value, so only the
             -- result is guarded.
             , devirt = DevirtAt 2 (ShapeNoUnboxedScalarAt [ -1 ])
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:107-109 (equalRespectingConstants :94-105); elm-kernel-cpp/src/core/Utils.cpp:470-472 (eqHelp :521-734, dictEq :747-797); runtime/src/allocator/StringOps.hpp:1486-1533; runtime/src/allocator/HeapHelpers.hpp:822"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:107-109 (equalRespectingConstants :94-105); elm-kernel/src/core/Utils.cpp:470-472 (eqHelp :521-734, dictEq :747-797); runtime/src/allocator/StringOps.hpp:1486-1533; runtime/src/allocator/HeapHelpers.hpp:822"
         }
       )
     , ( ( "Eco", "Bitmap", "index" )
@@ -524,14 +524,14 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "system-kernel-cpp/src/eco-system/Bitmap/BitmapExports.cpp:15-18"
+            , evidence = "system-kernel/src/eco-system/Bitmap/BitmapExports.cpp:15-18"
         }
       )
     , ( ( "Eco", "Bitmap", "popCount32" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "system-kernel-cpp/src/eco-system/Bitmap/BitmapExports.cpp:20-22"
+            , evidence = "system-kernel/src/eco-system/Bitmap/BitmapExports.cpp:20-22"
         }
       )
     , ( ( "Eco", "FNV", "hash" )
@@ -543,7 +543,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:25-27; runtime/src/allocator/ValueHash.cpp (eco_hash_value, Hasher)"
+            , evidence = "system-kernel/src/eco-system/FNV/FNVExports.cpp:25-27; runtime/src/allocator/ValueHash.cpp (eco_hash_value, Hasher)"
         }
       )
     , ( ( "Eco", "Hash", "stringWithSeed" )
@@ -553,7 +553,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "eco-kernel-cpp/src/eco-kernel/HashExports.cpp:10-12; eco-kernel-cpp/src/eco-kernel/Hash.cpp:28-52 (stringWithSeed); eco-kernel-cpp/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
+            , evidence = "eco-kernel/src/eco-kernel/HashExports.cpp:10-12; eco-kernel/src/eco-kernel/Hash.cpp:28-52 (stringWithSeed); eco-kernel/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
         }
       )
     , ( ( "Eco", "Hash", "string64" )
@@ -561,7 +561,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "eco-kernel-cpp/src/eco-kernel/HashExports.cpp:14-16; eco-kernel-cpp/src/eco-kernel/Hash.cpp:54-83 (string64); eco-kernel-cpp/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
+            , evidence = "eco-kernel/src/eco-kernel/HashExports.cpp:14-16; eco-kernel/src/eco-kernel/Hash.cpp:54-83 (string64); eco-kernel/src/eco-kernel/ExportHelpers.hpp:47-59 (toPtr, resolveFast)"
         }
       )
     , ( ( "Eco", "FNV", "hashed" )
@@ -571,7 +571,7 @@ rows =
             | params = [ POwned ]
             , gcAlloc = GcFixed 1
             , cppAlloc = True
-            , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:29-42 (eco_hash_value, then one eco_alloc_with_roots of Tag_Hashed with the value rooted)"
+            , evidence = "system-kernel/src/eco-system/FNV/FNVExports.cpp:29-42 (eco_hash_value, then one eco_alloc_with_roots of Tag_Hashed with the value rooted)"
         }
       )
     , ( ( "Eco", "FNV", "value" )
@@ -582,7 +582,7 @@ rows =
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
             , gcAlloc = GcNone
-            , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:44-48"
+            , evidence = "system-kernel/src/eco-system/FNV/FNVExports.cpp:44-48"
         }
       )
     , ( ( "Eco", "Dynamic", "isSupported" )
@@ -590,7 +590,7 @@ rows =
       , { auditedPure
             | params = []
             , gcAlloc = GcNone
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:312-314 (returns the True constant)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:312-314 (returns the True constant)"
         }
       )
     , ( ( "Eco", "Dynamic", "from" )
@@ -599,7 +599,7 @@ rows =
       , { auditedPure
             | params = [ POwned ]
             , gcAlloc = GcFixed 1
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:317-319 (from_typed: one makeDynamic, runtime/src/allocator/DynamicHeap.hpp:40-50, the value rooted and stored)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:317-319 (from_typed: one makeDynamic, runtime/src/allocator/DynamicHeap.hpp:40-50, the value rooted and stored)"
         }
       )
     , ( ( "Eco", "Dynamic", "witnessFor" )
@@ -608,7 +608,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcFixed 1
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:331-336 (witnessFor_typed: one custom1 Witness)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:331-336 (witnessFor_typed: one custom1 Witness)"
         }
       )
     , ( ( "Eco", "Dynamic", "typeIdOf" )
@@ -616,7 +616,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:348-350 (reads slot 0)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:348-350 (reads slot 0)"
         }
       )
     , ( ( "Eco", "Dynamic", "unsafeValue" )
@@ -625,7 +625,7 @@ rows =
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
             , gcAlloc = GcNone
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:353-355 (returns slot 1 as it is)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:353-355 (returns slot 1 as it is)"
         }
       )
     , ( ( "Eco", "Dynamic", "children" )
@@ -634,7 +634,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:358-367 (collects the children in a RootedElems, then one Dynamic each and a list)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:358-367 (collects the children in a RootedElems, then one Dynamic each and a list)"
         }
       )
     , ( ( "Eco", "Dynamic", "childAt" )
@@ -644,7 +644,7 @@ rows =
             , resultAliases = [ 1 ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:370-378 (the Dynamic itself, or a new one for the child)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:370-378 (the Dynamic itself, or a new one for the child)"
         }
       )
     , ( ( "Eco", "Dynamic", "fieldIndex" )
@@ -653,7 +653,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:381-392 (toStdString of the name, then a walk)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:381-392 (toStdString of the name, then a walk)"
         }
       )
     , ( ( "Eco", "Dynamic", "ctorNameOf" )
@@ -662,7 +662,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:395-401 (one String of the name)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:395-401 (one String of the name)"
         }
       )
     , ( ( "Eco", "Dynamic", "toString" )
@@ -671,7 +671,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:404-410 (eco_value_to_string_typed, runtime/src/allocator/RuntimeExports.cpp)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:404-410 (eco_value_to_string_typed, runtime/src/allocator/RuntimeExports.cpp)"
         }
       )
     , ( ( "Eco", "JsonAuto", "fromDynamic" )
@@ -683,7 +683,7 @@ rows =
             , resultAliases = [ 0 ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_fromDynamic (json::fromTyped, runtime/src/allocator/JsonMapping.cpp: the payload's own Value word, one scalar Custom or String, one JSON view Custom over the payload, or the sentinel object: two Strings, two ElmArrays and three Customs, its text kept in a per-thread C++ cache)"
+            , evidence = "experimental-kernel/src/eco-experimental/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_fromDynamic (json::fromTyped, runtime/src/allocator/JsonMapping.cpp: the payload's own Value word, one scalar Custom or String, one JSON view Custom over the payload, or the sentinel object: two Strings, two ElmArrays and three Customs, its text kept in a per-thread C++ cache)"
         }
       )
     , ( ( "Eco", "JsonAuto", "decoder" )
@@ -692,7 +692,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcFixed 1
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_decoder (one custom1 of ctor json::kDecAuto with the unboxed id)"
+            , evidence = "experimental-kernel/src/eco-experimental/JsonAuto/JsonAutoExports.cpp:Eco_Kernel_JsonAuto_decoder (one custom1 of ctor json::kDecAuto with the unboxed id)"
         }
       )
     , ( ( "Eco", "Dynamic", "typeKind" )
@@ -700,7 +700,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:413-415 (reads the type graph)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:413-415 (reads the type graph)"
         }
       )
     , ( ( "Eco", "Dynamic", "typeName" )
@@ -709,7 +709,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:418-424 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:418-424 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "typeArgs" )
@@ -718,7 +718,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:427-429 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:427-429 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "fieldNames" )
@@ -727,7 +727,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:432-445 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:432-445 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "fieldTypes" )
@@ -736,7 +736,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:448-459 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:448-459 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "ctorNames" )
@@ -745,7 +745,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:462-468 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:462-468 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "ctorArgs" )
@@ -754,7 +754,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:471-478 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:471-478 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Eco", "Dynamic", "functionArgs" )
@@ -763,7 +763,7 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , evidence = "experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp:481-496 (reads the type graph, then builds a String or a List)"
+            , evidence = "experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp:481-496 (reads the type graph, then builds a String or a List)"
         }
       )
     , ( ( "Elm", "Utils", "notEqual" )
@@ -774,7 +774,7 @@ rows =
             , gcAlloc = GcNone
             , cppAlloc = True
             , divergence = Just "inherits equal's function-equality divergence (design_docs/elm-divergence.md 4.1)"
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:111-113 (= !equalRespectingConstants :94-105; NOT Utils::notEqual at elm-kernel-cpp/src/core/Utils.cpp:799-801, which has no callers)"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:111-113 (= !equalRespectingConstants :94-105; NOT Utils::notEqual at elm-kernel/src/core/Utils.cpp:799-801, which has no callers)"
         }
       )
     , ( ( "Elm", "Utils", "compare" )
@@ -784,7 +784,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:13-16; elm-kernel-cpp/src/core/Utils.cpp:451-457 (cmp :302-445, NDEBUG-UB note :214-217); Order singletons initOrderSingletons :33-45 (roots :41-43) called only from elm-kernel-cpp/src/core/UtilsExports.cpp:186-188; runtime/src/allocator/StringOps.hpp:1544-1608"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:13-16; elm-kernel/src/core/Utils.cpp:451-457 (cmp :302-445, NDEBUG-UB note :214-217); Order singletons initOrderSingletons :33-45 (roots :41-43) called only from elm-kernel/src/core/UtilsExports.cpp:186-188; runtime/src/allocator/StringOps.hpp:1544-1608"
         }
       )
     , ( ( "Elm", "Utils", "lt" )
@@ -792,7 +792,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:115-117; elm-kernel-cpp/src/core/Utils.cpp:803-805 (cmp :302)"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:115-117; elm-kernel/src/core/Utils.cpp:803-805 (cmp :302)"
         }
       )
     , ( ( "Elm", "Utils", "le" )
@@ -800,7 +800,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:119-121; elm-kernel-cpp/src/core/Utils.cpp:807-809"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:119-121; elm-kernel/src/core/Utils.cpp:807-809"
         }
       )
     , ( ( "Elm", "Utils", "gt" )
@@ -808,7 +808,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:123-125; elm-kernel-cpp/src/core/Utils.cpp:811-813"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:123-125; elm-kernel/src/core/Utils.cpp:811-813"
         }
       )
     , ( ( "Elm", "Utils", "ge" )
@@ -816,7 +816,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True
-            , evidence = "elm-kernel-cpp/src/core/UtilsExports.cpp:127-129; elm-kernel-cpp/src/core/Utils.cpp:815-817"
+            , evidence = "elm-kernel/src/core/UtilsExports.cpp:127-129; elm-kernel/src/core/Utils.cpp:815-817"
         }
       )
     , ( ( "Elm", "String", "length" )
@@ -828,28 +828,28 @@ rows =
             -- so only the argument is guarded; guarding the result would
             -- decline every site.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0 ])
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:18-27; runtime/src/allocator/StringOps.hpp:239-243"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:18-27; runtime/src/allocator/StringOps.hpp:239-243"
         }
       )
     , ( ( "Elm", "String", "startsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcUnbounded -- a rope tested again is copied flat (searchHaystack, P8.1 C2)
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:109-111; runtime/src/allocator/StringOps.cpp startsWith (searchHaystack: eco_string_flat)"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:109-111; runtime/src/allocator/StringOps.cpp startsWith (searchHaystack: eco_string_flat)"
         }
       )
     , ( ( "Elm", "String", "endsWith" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcUnbounded -- as startsWith (P8.1 C2)
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:113-115; runtime/src/allocator/StringOps.cpp endsWith (searchHaystack: eco_string_flat)"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:113-115; runtime/src/allocator/StringOps.cpp endsWith (searchHaystack: eco_string_flat)"
         }
       )
     , ( ( "Elm", "String", "contains" )
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:114-116; runtime/src/allocator/StringOps.hpp:645-683 (charAt :410-463 alloc-free)"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:114-116; runtime/src/allocator/StringOps.hpp:645-683 (charAt :410-463 alloc-free)"
         }
       )
     , ( ( "Elm", "Bytes", "getStringWidth" )
@@ -857,20 +857,20 @@ rows =
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
             , cppAlloc = True -- u16string snapshot
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:309-366 (u16string snapshot :330-338)"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:309-366 (u16string snapshot :330-338)"
         }
       )
     , ( ( "Elm", "Bytes", "width" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:299-301 (raw scalar via elm_bytebuffer_len)"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:299-301 (raw scalar via elm_bytebuffer_len)"
         }
       )
     , ( ( "Elm", "Bytes", "decodeFailure" )
       , { auditedPure
             | gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:469-471; runtime/src/allocator/HeapHelpers.hpp:196 (alloc::nothing() = embedded constant)"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:469-471; runtime/src/allocator/HeapHelpers.hpp:196 (alloc::nothing() = embedded constant)"
         }
       )
 
@@ -880,42 +880,42 @@ rows =
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:12-15 (code points outside 0..0x10FFFF become U+FFFD)"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:12-15 (code points outside 0..0x10FFFF become U+FFFD)"
         }
       )
     , ( ( "Elm", "Char", "toCode" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:23-25 (the low 32 bits of the Char)"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:23-25 (the low 32 bits of the Char)"
         }
       )
     , ( ( "Elm", "Char", "toLower" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:27-30 (CaseMap::lower, a binary search of a static table); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:27-30 (CaseMap::lower, a binary search of a static table); elm-kernel/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
         }
       )
     , ( ( "Elm", "Char", "toUpper" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:32-35 (CaseMap::upper, a binary search of a static table); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:32-35 (CaseMap::upper, a binary search of a static table); elm-kernel/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
         }
       )
     , ( ( "Elm", "Char", "toLocaleLower" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:37-40 (toLower); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:37-40 (toLower); elm-kernel/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
         }
       )
     , ( ( "Elm", "Char", "toLocaleUpper" )
       , { auditedPure
             | params = [ PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/CharExports.cpp:42-45 (toUpper); elm-kernel-cpp/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
+            , evidence = "elm-kernel/src/core/CharExports.cpp:42-45 (toUpper); elm-kernel/src/core/Char.cpp:6-20; runtime/src/allocator/CaseMap.hpp:15-37"
         }
       )
 
@@ -932,7 +932,7 @@ rows =
             -- Bool is never an unboxed scalar, so the guard should never decline
             -- a site; it is there in case that changes.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:Elm_Kernel_Basics_not; elm-kernel-cpp/src/core/Basics.cpp:165-167 (return !a); ExportHelpers.hpp:80-82 (elmTrue/elmFalse are EMBEDDED HPointer constants, so nothing is allocated)"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:Elm_Kernel_Basics_not; elm-kernel/src/core/Basics.cpp:165-167 (return !a); ExportHelpers.hpp:80-82 (elmTrue/elmFalse are EMBEDDED HPointer constants, so nothing is allocated)"
         }
       )
     , ( ( "Elm", "Basics", "add" )
@@ -946,7 +946,7 @@ rows =
 
             -- No guard: an unboxed site calls one of the typed variants.
             , devirt = DevirtAt 2 ShapeAny
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:Elm_Kernel_Basics_add (boxed root: tag test then boxInt(add_Int ..) / boxFloat(add_Float ..) -- ONE box allocated, no C++ heap, no callback); KernelExports.h declares add_Int/add_Float/add"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:Elm_Kernel_Basics_add (boxed root: tag test then boxInt(add_Int ..) / boxFloat(add_Float ..) -- ONE box allocated, no C++ heap, no callback); KernelExports.h declares add_Int/add_Float/add"
         }
       )
     , ( ( "Elm", "Basics", "round" )
@@ -958,7 +958,7 @@ rows =
             -- The only export takes and returns unboxed scalars, and the type
             -- has no variables, so a guard would decline every site.
             , devirt = DevirtAt 1 ShapeAny
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:Elm_Kernel_Basics_round (return Basics::round(x)); KernelExports.h: int64_t Elm_Kernel_Basics_round(double) is the ONLY export -- no Elm heap value is touched"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:Elm_Kernel_Basics_round (return Basics::round(x)); KernelExports.h: int64_t Elm_Kernel_Basics_round(double) is the ONLY export -- no Elm heap value is touched"
         }
       )
     , ( ( "Elm", "String", "fromList" )
@@ -970,7 +970,7 @@ rows =
             , gcAlloc = GcUnbounded
             , cppAlloc = True
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:Elm_Kernel_String_fromList; elm-kernel-cpp/src/core/String.cpp:63-81+ (ListCursor count pass, then one exact-size allocation and an allocation-free write walk); sole export (HPtr) -> HPtr"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:Elm_Kernel_String_fromList; elm-kernel/src/core/String.cpp:63-81+ (ListCursor count pass, then one exact-size allocation and an allocation-free write walk); sole export (HPtr) -> HPtr"
         }
       )
     , ( ( "Elm", "Json", "wrap" )
@@ -987,7 +987,7 @@ rows =
             -- Typed variants serve unboxed arguments, and every variant returns
             -- a boxed value, so only the result is guarded.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ -1 ])
-            , evidence = "elm-kernel-cpp/src/json/JsonExports.cpp:Elm_Kernel_Json_wrap (constants, Strings, Bools and Values return the arg unchanged; a heap Int/Float/Char allocates ONE Custom or String; a builder cell chain is finished by finishArrayBuilder/finishObjectBuilder: RootedSlots + std::vector/unordered_map for member order, one ElmArray per chunk and one Custom per form, sized by the chain). Grep over the whole body: zero eco_apply, zero statics, zero globals"
+            , evidence = "elm-kernel/src/json/JsonExports.cpp:Elm_Kernel_Json_wrap (constants, Strings, Bools and Values return the arg unchanged; a heap Int/Float/Char allocates ONE Custom or String; a builder cell chain is finished by finishArrayBuilder/finishObjectBuilder: RootedSlots + std::vector/unordered_map for member order, one ElmArray per chunk and one Custom per form, sized by the chain). Grep over the whole body: zero eco_apply, zero statics, zero globals"
         }
       )
     , ( ( "Elm", "List", "cons" )
@@ -998,7 +998,7 @@ rows =
             -- Int there would call `Elm_Kernel_List_cons_Int` with the tail
             -- list's pointer read as an integer.
             , devirt = DevirtAt 2 (ShapeNoUnboxedScalarAt [ 1, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/ListExports.cpp:276-283; runtime/src/allocator/HeapHelpers.hpp:630"
+            , evidence = "elm-kernel/src/core/ListExports.cpp:276-283; runtime/src/allocator/HeapHelpers.hpp:630"
         }
       )
     , ( ( "Elm", "Utils", "append" )
@@ -1011,24 +1011,24 @@ rows =
             , resultAliases = [ 0, 1 ]
             , gcAlloc = GcUnbounded
             , cppAlloc = True
-            , divergence = Just "unsupported tag pair silently returns the first argument (elm-kernel-cpp/src/core/Utils.cpp:845-846) instead of failing"
+            , divergence = Just "unsupported tag pair silently returns the first argument (elm-kernel/src/core/Utils.cpp:845-846) instead of failing"
 
             -- The only export is boxed everywhere, with no typed variants, so
             -- both arguments and the result are guarded.
             , devirt = DevirtAt 2 (ShapeNoUnboxedScalarAt [ 0, 1, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/Utils.cpp:823-847; runtime/src/allocator/StringOps.hpp:477-537; runtime/src/allocator/ListOps.cpp:262"
+            , evidence = "elm-kernel/src/core/Utils.cpp:823-847; runtime/src/allocator/StringOps.hpp:477-537; runtime/src/allocator/ListOps.cpp:262"
         }
       )
     , ( ( "Elm", "List", "reverse" )
       , { auditedPure
             | gcAlloc = GcUnbounded
-            , evidence = "elm-kernel-cpp/src/core/ListExports.cpp:651-654; runtime/src/allocator/ListOps.cpp:530"
+            , evidence = "elm-kernel/src/core/ListExports.cpp:651-654; runtime/src/allocator/ListOps.cpp:530"
         }
       )
     , ( ( "Elm", "Bytes", "read_u32" )
       , { auditedPure
             | gcAlloc = GcFixed 1 -- Tuple2
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:539-547"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:539-547"
         }
       )
     , ( ( "Elm", "String", "slice" )
@@ -1036,25 +1036,25 @@ rows =
             | params = [ PBorrowed, PBorrowed, PBorrowed ]
             , resultAliases = [ 2 ]
             , gcAlloc = GcUnbounded
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:56-59; runtime/src/allocator/StringOps.cpp:307-473 (interior views :337/:415, whole-string identity :321)"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:56-59; runtime/src/allocator/StringOps.cpp:307-473 (interior views :337/:415, whole-string identity :321)"
         }
       )
     , ( ( "Elm", "String", "cons" )
       , { auditedPure
             | gcAlloc = GcUnbounded
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:40-44; runtime/src/allocator/StringOps.hpp:1241-1270"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:40-44; runtime/src/allocator/StringOps.hpp:1241-1270"
         }
       )
     , ( ( "Elm", "JsArray", "empty" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:463-466"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:463-466"
         }
       )
     , ( ( "Elm", "JsArray", "initializeFromList" )
       , { auditedPure
             | gcAlloc = GcUnbounded
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:649-653 (base export; the ABI variant _Int is :1050, same Mono key)"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:649-653 (base export; the ABI variant _Int is :1050, same Mono key)"
         }
       )
 
@@ -1068,7 +1068,7 @@ rows =
             -- registers nothing. The only export is boxed at both ends, with no
             -- typed variants, so both are guarded.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/SchedulerExports.cpp:16-21; runtime/src/platform/Scheduler.cpp:123-126"
+            , evidence = "elm-kernel/src/core/SchedulerExports.cpp:16-21; runtime/src/platform/Scheduler.cpp:123-126"
         }
       )
     , ( ( "Elm", "Scheduler", "fail" )
@@ -1077,32 +1077,32 @@ rows =
 
             -- As for `succeed`.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/SchedulerExports.cpp:23-28; runtime/src/platform/Scheduler.cpp:139-142"
+            , evidence = "elm-kernel/src/core/SchedulerExports.cpp:23-28; runtime/src/platform/Scheduler.cpp:139-142"
         }
       )
     , ( ( "Elm", "Scheduler", "andThen" )
         -- HofNo: it stores the callback in the task and never applies it.
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/core/SchedulerExports.cpp:30-37; runtime/src/platform/Scheduler.cpp:149-152"
+            , evidence = "elm-kernel/src/core/SchedulerExports.cpp:30-37; runtime/src/platform/Scheduler.cpp:149-152"
         }
       )
     , ( ( "Elm", "Scheduler", "onError" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/core/SchedulerExports.cpp:39-46; runtime/src/platform/Scheduler.cpp:154-157"
+            , evidence = "elm-kernel/src/core/SchedulerExports.cpp:39-46; runtime/src/platform/Scheduler.cpp:154-157"
         }
       )
     , ( ( "Eco", "MVar", "put" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:38-46; eco-kernel-cpp/src/eco-kernel/MVar.cpp:290"
+            , evidence = "eco-kernel/src/eco-kernel/MVarExports.cpp:38-46; eco-kernel/src/eco-kernel/MVar.cpp:290"
         }
       )
     , ( ( "Eco", "MVar", "read" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:30-32; eco-kernel-cpp/src/eco-kernel/MVar.cpp:264"
+            , evidence = "eco-kernel/src/eco-kernel/MVarExports.cpp:30-32; eco-kernel/src/eco-kernel/MVar.cpp:264"
         }
       )
 
@@ -1118,7 +1118,7 @@ rows =
 
             -- Applies the folding function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:773-775; foldImpl :671 (final accumulator returned by identity when it stayed boxed, :759-761)"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:773-775; foldImpl :671 (final accumulator returned by identity when it stayed boxed, :759-761)"
         }
       )
     , ( ( "Elm", "JsArray", "foldr" )
@@ -1128,7 +1128,7 @@ rows =
 
             -- Applies the folding function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:777-779; foldImpl :671"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:777-779; foldImpl :671"
         }
       )
     , ( ( "Elm", "JsArray", "map" )
@@ -1138,14 +1138,14 @@ rows =
 
             -- Applies the mapping function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:655-657"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:655-657"
         }
       )
     , ( ( "Elm", "JsArray", "initialize" )
       , { unaudited
           -- Applies the generating function to each index.
             | callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:645-647 (base export; the ABI variant _Int is :1046, same Mono key)"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:645-647 (base export; the ABI variant _Int is :1046, same Mono key)"
         }
       )
     , ( ( "Elm", "List", "map2" )
@@ -1155,7 +1155,7 @@ rows =
 
             -- Applies the mapping function to each pair of elements.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/ListExports.cpp:592-600; kernelListMapN :432"
+            , evidence = "elm-kernel/src/core/ListExports.cpp:592-600; kernelListMapN :432"
         }
       )
     , ( ( "Elm", "List", "sortBy" )
@@ -1167,7 +1167,7 @@ rows =
 
             -- Applies the key function to each element.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/ListExports.cpp:759 (Elm_Kernel_List_sortBy; comparator :805-825); elm-kernel-cpp/src/core/Utils.cpp:305-306 -- anchors refreshed 2026-08-20 (LSS_021 audit)"
+            , evidence = "elm-kernel/src/core/ListExports.cpp:759 (Elm_Kernel_List_sortBy; comparator :805-825); elm-kernel/src/core/Utils.cpp:305-306 -- anchors refreshed 2026-08-20 (LSS_021 audit)"
         }
       )
     , ( ( "Elm", "List", "sortWith" )
@@ -1179,7 +1179,7 @@ rows =
 
             -- Applies the comparison function in each comparison.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/ListExports.cpp:832 (Elm_Kernel_List_sortWith; comparator :862-878); elm-kernel-cpp/src/core/Utils.cpp:305-306 -- anchors refreshed 2026-08-20 (LSS_021 audit)"
+            , evidence = "elm-kernel/src/core/ListExports.cpp:832 (Elm_Kernel_List_sortWith; comparator :862-878); elm-kernel/src/core/Utils.cpp:305-306 -- anchors refreshed 2026-08-20 (LSS_021 audit)"
         }
       )
     , ( ( "Elm", "String", "all" )
@@ -1188,7 +1188,7 @@ rows =
 
             -- Applies the predicate to each character.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:305 (snapshotChars copies; fn args are unboxed Chars)"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:305 (snapshotChars copies; fn args are unboxed Chars)"
         }
       )
 
@@ -1198,7 +1198,7 @@ rows =
     , ( ( "Elm", "JsArray", "length" )
       , { unaudited
             | params = [ PBorrowed ]
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:474-478"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:474-478"
         }
       )
     , ( ( "Elm", "JsArray", "unsafeGet" )
@@ -1207,19 +1207,19 @@ rows =
       , { unaudited
             | params = [ PBorrowed, PBorrowed ]
             , resultAliases = [ 1 ]
-            , evidence = "elm-kernel-cpp/src/core/JsArrayExports.cpp:480-485"
+            , evidence = "elm-kernel/src/core/JsArrayExports.cpp:480-485"
         }
       )
     , ( ( "Elm", "Debug", "toString" )
       , { unaudited
             | params = [ PBorrowed ]
-            , evidence = "elm-kernel-cpp/src/core/DebugExports.cpp:56"
+            , evidence = "elm-kernel/src/core/DebugExports.cpp:56"
         }
       )
     , ( ( "Elm", "Bytes", "encode" )
       , { unaudited
             | params = [ PBorrowed ]
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:395 (writeEncoder :144)"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:395 (writeEncoder :144)"
         }
       )
     , ( ( "Elm", "Bytes", "decode" )
@@ -1229,21 +1229,21 @@ rows =
 
             -- Applies the decoder, which is an Elm function value.
             , callsBack = HofYes
-            , evidence = "elm-kernel-cpp/src/bytes/BytesExports.cpp:418"
+            , evidence = "elm-kernel/src/bytes/BytesExports.cpp:418"
         }
       )
     , ( ( "Elm", "String", "uncons" )
       , { unaudited
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:46-49; runtime/src/allocator/StringOps.cpp:1009"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:46-49; runtime/src/allocator/StringOps.cpp:1009"
         }
       )
     , ( ( "Elm", "String", "words" )
       , { unaudited
             | params = [ PBorrowed ]
             , resultAliases = [ 0 ]
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:71; elm-kernel-cpp/src/core/String.cpp:286"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:71; elm-kernel/src/core/String.cpp:286"
         }
       )
     , ( ( "Elm", "String", "trim" )
@@ -1254,7 +1254,7 @@ rows =
             -- Registered on an unaudited row, so only the direct call is gained.
             -- The only export is boxed at both ends.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:91; runtime/src/allocator/StringOps.hpp:878"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:91; runtime/src/allocator/StringOps.hpp:878"
         }
       )
     , ( ( "Elm", "String", "toLower" )
@@ -1263,13 +1263,13 @@ rows =
 
             -- As for `trim`.
             , devirt = DevirtAt 1 (ShapeNoUnboxedScalarAt [ 0, -1 ])
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:86; runtime/src/allocator/StringOps.hpp:801"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:86; runtime/src/allocator/StringOps.hpp:801"
         }
       )
     , ( ( "Elm", "String", "toUpper" )
       , { unaudited
             | params = [ PBorrowed ]
-            , evidence = "elm-kernel-cpp/src/core/StringExports.cpp:81; runtime/src/allocator/StringOps.hpp:762"
+            , evidence = "elm-kernel/src/core/StringExports.cpp:81; runtime/src/allocator/StringOps.hpp:762"
         }
       )
     , ( ( "Elm", "Debug", "log" )
@@ -1278,7 +1278,7 @@ rows =
             | params = [ PBorrowed, PBorrowed ]
             , resultAliases = [ 1 ]
             , callTimeEffect = EffObservableIO
-            , evidence = "elm-kernel-cpp/src/core/DebugExports.cpp:26"
+            , evidence = "elm-kernel/src/core/DebugExports.cpp:26"
         }
       )
     , ( ( "Eco", "Crash", "crash" )
@@ -1290,7 +1290,7 @@ rows =
             , callTimeEffect = EffNoreturn
             , totality = MayDiverge
             , divergence = Just "prints to stderr + backtrace then ::exit(1) - never returns"
-            , evidence = "eco-kernel-cpp/src/eco-kernel/CrashExports.cpp:9-11; eco-kernel-cpp/src/eco-kernel/Crash.cpp:20-33 (toString :21, fprintf :22/:26, ::exit(1) :30)"
+            , evidence = "eco-kernel/src/eco-kernel/CrashExports.cpp:9-11; eco-kernel/src/eco-kernel/Crash.cpp:20-33 (toString :21, fprintf :22/:26, ::exit(1) :30)"
         }
       )
 
@@ -1303,7 +1303,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:175-177 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:91-102; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:130-172 (IntModByOpLowering)"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:175-177 (the only export, int64_t in and out); elm-kernel/src/core/Basics.cpp:91-102; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:130-172 (IntModByOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "idiv" )
@@ -1312,7 +1312,7 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:171-173 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:87-89; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:96-128 (IntDivOpLowering)"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:171-173 (the only export, int64_t in and out); elm-kernel/src/core/Basics.cpp:87-89; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:96-128 (IntDivOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "remainderBy" )
@@ -1321,13 +1321,13 @@ rows =
       , { auditedPure
             | params = [ PBorrowed, PBorrowed ]
             , gcAlloc = GcNone
-            , evidence = "elm-kernel-cpp/src/core/BasicsExports.cpp:179-181 (the only export, int64_t in and out); elm-kernel-cpp/src/core/Basics.cpp:104-106; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:174-201 (IntRemainderByOpLowering)"
+            , evidence = "elm-kernel/src/core/BasicsExports.cpp:179-181 (the only export, int64_t in and out); elm-kernel/src/core/Basics.cpp:104-106; the intrinsic: runtime/src/codegen/Passes/EcoToLLVMArith.cpp:174-201 (IntRemainderByOpLowering)"
         }
       )
     , ( ( "Elm", "Basics", "tan" )
       , { unaudited
-            | divergence = Just "C++ is std::tan (elm-kernel-cpp/src/core/Basics.cpp:40-42); the intrinsic composes sin(x)/cos(x) (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:324-337) - differs in the last ulp and at poles."
-            , evidence = "elm-kernel-cpp/src/core/Basics.cpp:40-42; runtime/src/codegen/Passes/EcoToLLVMArith.cpp:324-337"
+            | divergence = Just "C++ is std::tan (elm-kernel/src/core/Basics.cpp:40-42); the intrinsic composes sin(x)/cos(x) (runtime/src/codegen/Passes/EcoToLLVMArith.cpp:324-337) - differs in the last ulp and at poles."
+            , evidence = "elm-kernel/src/core/Basics.cpp:40-42; runtime/src/codegen/Passes/EcoToLLVMArith.cpp:324-337"
         }
       )
 
@@ -1338,115 +1338,115 @@ rows =
     , ( ( "Elm", "VirtualDom", "text" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_text (make: ONE alloc::custom NODE_TEXT over the argument; no statics, no eco_apply)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_text (make: ONE alloc::custom NODE_TEXT over the argument; no statics, no eco_apply)"
         }
       )
     , ( ( "Elm", "VirtualDom", "node" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_node (make: ONE alloc::custom NODE_ELEMENT over Nothing and the three arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_node (make: ONE alloc::custom NODE_ELEMENT over Nothing and the three arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "nodeNS" )
       , { auditedPure
             | gcAlloc = GcFixed 2
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_nodeNS (makeNS: alloc::just for the namespace, then ONE alloc::custom NODE_ELEMENT; tag/facts/kids guarded across the first (R2))"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_nodeNS (makeNS: alloc::just for the namespace, then ONE alloc::custom NODE_ELEMENT; tag/facts/kids guarded across the first (R2))"
         }
       )
     , ( ( "Elm", "VirtualDom", "keyedNode" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_keyedNode (make: ONE alloc::custom NODE_KEYED_ELEMENT over Nothing and the three arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_keyedNode (make: ONE alloc::custom NODE_KEYED_ELEMENT over Nothing and the three arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "keyedNodeNS" )
       , { auditedPure
             | gcAlloc = GcFixed 2
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_keyedNodeNS (makeNS: alloc::just, then ONE alloc::custom NODE_KEYED_ELEMENT)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_keyedNodeNS (makeNS: alloc::just, then ONE alloc::custom NODE_KEYED_ELEMENT)"
         }
       )
     , ( ( "Elm", "VirtualDom", "map" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_map (make: ONE alloc::custom NODE_MAPPED storing the tagger closure; the closure is never applied)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_map (make: ONE alloc::custom NODE_MAPPED storing the tagger closure; the closure is never applied)"
         }
       )
     , ( ( "Elm", "VirtualDom", "attribute" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_attribute (make: ONE alloc::custom FACT_ATTRIBUTE over the two arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_attribute (make: ONE alloc::custom FACT_ATTRIBUTE over the two arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "attributeNS" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_attributeNS (make: ONE alloc::custom FACT_ATTRIBUTE_NS over the three arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_attributeNS (make: ONE alloc::custom FACT_ATTRIBUTE_NS over the three arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "property" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_property (make: ONE alloc::custom FACT_PROPERTY over the two arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_property (make: ONE alloc::custom FACT_PROPERTY over the two arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "style" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_style (make: ONE alloc::custom FACT_STYLE over the two arguments)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_style (make: ONE alloc::custom FACT_STYLE over the two arguments)"
         }
       )
     , ( ( "Elm", "VirtualDom", "on" )
       , { auditedPure
             | gcAlloc = GcFixed 1
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_on (make: ONE alloc::custom FACT_EVENT over the name, the handler and Nil; the handler is never applied)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_on (make: ONE alloc::custom FACT_EVENT over the name, the handler and Nil; the handler is never applied)"
         }
       )
     , ( ( "Elm", "VirtualDom", "mapAttribute" )
       , { auditedPure
             | gcAlloc = GcFixed 2
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_mapAttribute (a non-event fact is returned unchanged; an event gets alloc::cons of the tagger onto its tagger list, then ONE alloc::custom FACT_EVENT; the tagger is never applied)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_mapAttribute (a non-event fact is returned unchanged; an event gets alloc::cons of the tagger onto its tagger list, then ONE alloc::custom FACT_EVENT; the tagger is never applied)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noScript" )
       , { auditedPure
             | gcAlloc = GcFixed 1
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noScript (returns the argument, or one allocStringFromUTF8(\"p\") when Xss::isScriptTag holds)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noScript (returns the argument, or one allocStringFromUTF8(\"p\") when Xss::isScriptTag holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noOnOrFormAction" )
       , { auditedPure
             | gcAlloc = GcFixed 1
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noOnOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isOnOrFormAction holds)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noOnOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isOnOrFormAction holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noInnerHtmlOrFormAction" )
       , { auditedPure
             | gcAlloc = GcFixed 1
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isInnerHtmlOrFormAction holds)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noInnerHtmlOrFormAction (returns the argument, or one allocString(\"data-\" ++ key) when Xss::isInnerHtmlOrFormAction holds)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptUri" )
       , { auditedPure
             | gcAlloc = GcNone
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptOrHtmlUri" )
       , { auditedPure
             | gcAlloc = GcNone
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlUri (returns the argument or the embedded empty-string constant; XssFilters.cpp is pure)"
         }
       )
     , ( ( "Elm", "VirtualDom", "noJavaScriptOrHtmlJson" )
       , { auditedPure
             | gcAlloc = GcNone
             , cppAlloc = True -- copies the string into a std::u16string first (R3)
-            , evidence = "elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson (JsonRead::jsToString (no Eco allocation, recursion capped at 256) then the argument, or Elm_Kernel_Json_wrap of the empty-string constant, which returns that constant: a String is its own Value, HEAP_093)"
+            , evidence = "elm-kernel/src/virtual-dom/VirtualDomExports.cpp:Elm_Kernel_VirtualDom_noJavaScriptOrHtmlJson (JsonRead::jsToString (no Eco allocation, recursion capped at 256) then the argument, or Elm_Kernel_Json_wrap of the empty-string constant, which returns that constant: a String is its own Value, HEAP_093)"
         }
       )
     ]

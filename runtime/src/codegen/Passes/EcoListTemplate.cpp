@@ -62,8 +62,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../Passes.h"
 #include "EcoParallel.h"
 #include "EcoSymbolGraph.h"

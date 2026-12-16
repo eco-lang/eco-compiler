@@ -2,7 +2,7 @@ module Compiler.GenerateMlir.ParserSpan exposing (isAsciiCode, chompBase10, cons
 
 {-| elm/parser's kernels that read a String's units, as sequences of `eco.span`
 ops (plans/eco-span-04-string.md P5). Each reproduces its kernel in
-`elm-kernel-cpp/src/parser/ParserExports.cpp` exactly, positions in UTF-16 units:
+`elm-kernel/src/parser/ParserExports.cpp` exactly, positions in UTF-16 units:
 a String is flattened (`eco.string.flat`, which caches a rope's copy, so a parser
 that passes the same source at every step copies it once), then read through a
 cursor of its width (`eco.string.width`). `isSubChar`, which calls a predicate, is

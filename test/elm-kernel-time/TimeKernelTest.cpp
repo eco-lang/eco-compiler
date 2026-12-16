@@ -1,8 +1,8 @@
-// Unit tests of elm-kernel-cpp's time code (src/time/) in elm-kernel-time-test: the time effect
-// manager's GC rooting. Run: build/elm-kernel-cpp/elm-kernel-time-test
+// Unit tests of elm-kernel's time code (src/time/) in elm-kernel-time-test: the time effect
+// manager's GC rooting. Run: build/elm-kernel/elm-kernel-time-test
 //
 // Both cases were GC-rooting defects (fixed: the tick roots its words before allocating, the registrar
-// roots each closure) in elm-kernel-cpp/src/time/TimeEffectManager.cpp. Each test forces
+// roots each closure) in elm-kernel/src/time/TimeEffectManager.cpp. Each test forces
 // a minor collection at the one allocation the defect needs, and a one-shot external root scanner
 // (registered after the "time-effects" scanner, so it runs after every legitimate root has been
 // evacuated) overwrites the old copy of the object with 0xDD, as a later allocation into that space

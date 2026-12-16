@@ -156,7 +156,7 @@ on the demand thread, while the mutator is parked in the resolver, in M33f's ord
   (`runtime/src/allocator/RuntimeExports.cpp:3246-3258`; declared at `RuntimeExports.h:772`).
   `eco_crash` reaches it (`:3243`).
 - `System.exit` calls `std::fflush(nullptr)` (`System.cpp:295`) and `std::exit(code)` (`:296`)
-  outside embed mode (`system-kernel-cpp/src/eco-system/System/System.cpp:284-297`). `System.cpp`
+  outside embed mode (`system-kernel/src/eco-system/System/System.cpp:284-297`). `System.cpp`
   includes `allocator/RuntimeExports.h` (`:14`).
 - The runtime registers `std::atexit` handlers lazily, at first use:
   - `RuntimeExports.cpp:479`, `:1062`, `:1231`, `:1398`, `:1531`, `:1621`;
@@ -167,7 +167,7 @@ Handlers and the destructors of function-local statics run in reverse order of c
 function-local static that a speculative job first constructs after 03's `atExit` registration is
 therefore destroyed before 03's handler runs. So speculation must be stopped before `std::exit` is
 called (Design 9). The reviewer confirmed that every `exit` call in `runtime/src`,
-`system-kernel-cpp/src` and the kernels runs on the mutator (`reviews/15.md`, checked claim 3).
+`system-kernel/src` and the kernels runs on the mutator (`reviews/15.md`, checked claim 3).
 
 ### 3. Threads, priority, CPUs
 
@@ -930,7 +930,7 @@ onward), with a `register...Tests` call in `test/main.cpp` beside the others (`:
 Skip this step if 08's step 11 added the hook (M35g); then only check it.
 
 Files: `runtime/src/allocator/RuntimeExports.{h,cpp}`,
-`system-kernel-cpp/src/eco-system/System/System.cpp`, new `test/jit/BeforeExitHookTest.cpp`.
+`system-kernel/src/eco-system/System/System.cpp`, new `test/jit/BeforeExitHookTest.cpp`.
 
 1. Declare the two functions of Design 9 in `RuntimeExports.h`. In `RuntimeExports.cpp`:
 

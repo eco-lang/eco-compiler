@@ -10,7 +10,7 @@ names it by a qualified name whose module is a kernel module, such as
 reference only in a module of a kernel package, one authored by `elm`,
 `elm-explorations` or `eco`; anywhere else the name is reported as not found.
 It does not check that the name exists (`findVarQual`), and for some names
-used here `elm-kernel-cpp` exports no function and there is no intrinsic:
+used here `elm-kernel` exports no function and there is no intrinsic:
 `Basics.identity`, `always` and `clamp`;
 `List.map`, `foldl`, `foldr`, `singleton`, `length` and `range`; and every
 `Tuple` name. Their cases exercise only the compiler's handling of the

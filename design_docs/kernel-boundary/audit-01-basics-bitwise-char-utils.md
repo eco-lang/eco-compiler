@@ -1,13 +1,13 @@
 # Kernel surface audit — Basics / Bitwise / Char / Utils (+ Order singletons)
 
-Scope: every symbol declared in `elm-kernel-cpp/src/KernelExports.h` lines 25–77 (Basics),
+Scope: every symbol declared in `elm-kernel/src/KernelExports.h` lines 25–77 (Basics),
 83–89 (Bitwise), 95–104 (Char), 180–225 (Utils + Order). 84 symbols total.
 
 **Method.** Implementations read in full:
-`elm-kernel-cpp/src/core/{Basics,Bitwise,Char,Utils}.{hpp,cpp}` and
+`elm-kernel/src/core/{Basics,Bitwise,Char,Utils}.{hpp,cpp}` and
 `{Basics,Bitwise,Char,Utils}Exports.cpp`; intrinsic coverage from
 `compiler/src/Compiler/GenerateMlir/Intrinsics.elm`, op set from
-`runtime/src/codegen/Ops.td`, actual lowering from
+`runtime/src/codegen/dialect/Ops.td`, actual lowering from
 `runtime/src/codegen/Passes/EcoToLLVMArith.cpp`, symbol selection from
 `compiler/src/Compiler/GenerateMlir/KernelAbi.elm` + `Expr.elm`.
 

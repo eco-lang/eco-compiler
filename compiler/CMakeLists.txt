@@ -185,9 +185,9 @@ add_custom_command(
 # Step 0: the stock-Elm copies of the eco/system and eco/kernel modules (plans/stage1-direct-kernel-linking.md
 # §6), whose kernel references are stubs, and kernels.json listing the stubs. The modules are those that
 # compiler/src and compiler/tests import, so the rule also depends on those sources.
-set(ECO_SYSTEM_DIR ${CMAKE_SOURCE_DIR}/system-kernel-cpp)
-set(ECO_EXPERIMENTAL_DIR ${CMAKE_SOURCE_DIR}/experimental-kernel-cpp)
-set(ECO_KERNEL_DIR ${CMAKE_SOURCE_DIR}/eco-kernel-cpp)
+set(ECO_SYSTEM_DIR ${CMAKE_SOURCE_DIR}/system-kernel)
+set(ECO_EXPERIMENTAL_DIR ${CMAKE_SOURCE_DIR}/experimental-kernel)
+set(ECO_KERNEL_DIR ${CMAKE_SOURCE_DIR}/eco-kernel)
 file(GLOB_RECURSE _stage1_package_elm CONFIGURE_DEPENDS ${ECO_SYSTEM_DIR}/src/*.elm ${ECO_KERNEL_DIR}/src/*.elm)
 file(GLOB_RECURSE _stage1_scanned_elm CONFIGURE_DEPENDS ${COMPILER_DIR}/src/*.elm ${COMPILER_DIR}/tests/*.elm)
 file(GLOB _stage1_kernel_js CONFIGURE_DEPENDS ${ECO_SYSTEM_DIR}/src/Eco/Kernel/*.js ${ECO_KERNEL_DIR}/src/Eco/Kernel/*.js)
@@ -229,12 +229,12 @@ else()
 endif()
 # Pure-Elm tests of the eco/system package (System.File.Path golden tables), run with stock
 # elm 0.19.1 (plans/eco-system-library.md Phase 4.1). Regenerate the golden module with
-# `node system-kernel-cpp/scripts/gen-path-golden.js`.
+# `node system-kernel/scripts/gen-path-golden.js`.
 add_custom_target(eco-system-elm-tests
     COMMAND ${CMAKE_COMMAND} -E env "PATH=${TOOLCHAIN_BIN}${_path_sep}$ENV{PATH}"
         ${ELM_TEST_RS_EXECUTABLE} --compiler ${ELM_EXECUTABLE}
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel-cpp/tests
-    COMMENT "Running elm-test-rs for eco/system (system-kernel-cpp/tests)"
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel/tests
+    COMMENT "Running elm-test-rs for eco/system (system-kernel/tests)"
     USES_TERMINAL
     VERBATIM
 )
@@ -242,7 +242,7 @@ add_custom_target(eco-system-elm-tests
 # eco/system's docs.json, shipped in the bundle next to its Elm sources (plans/eco-system-library.md
 # Phase 9.1). Built with stock elm 0.19.1 from the generated stock-elm copy (D12, D13): the real
 # package uses kernel imports and effect modules, which stock elm rejects. Written into the source
-# tree (system-kernel-cpp/docs.json is git-ignored), where the bundle install rules pick it up.
+# tree (system-kernel/docs.json is git-ignored), where the bundle install rules pick it up.
 set(ECO_SYSTEM_DOCS_PKG ${CMAKE_BINARY_DIR}/eco-system-docs-package)
 file(GLOB_RECURSE _eco_system_docs_srcs CONFIGURE_DEPENDS ${ECO_SYSTEM_DIR}/src/*.elm)
 add_custom_command(
@@ -393,26 +393,26 @@ file(COPY
     DESTINATION ${BUILD_KERNEL_DIR})
 eco_create_dir_link(${COMPILER_DIR}/src                   ${BUILD_KERNEL_DIR}/src)
 eco_create_dir_link(${ECO_VERSION_GEN_DIR}                 ${BUILD_KERNEL_DIR}/version)
-eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-kernel-cpp/src ${BUILD_KERNEL_DIR}/src-kernel)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-kernel/src ${BUILD_KERNEL_DIR}/src-kernel)
 # Mirror the install layout in the build tree so the build-tree `eco` / `eco-quick`
 # binaries auto-resolve the bundled `eco/kernel` package exactly as an installed
 # binary does. Builder.Stuff.resolveBundledPackages probes
-# dirname(exe)/../share/eco/kernel/eco-kernel-cpp; dirname(exe) for these binaries
+# dirname(exe)/../share/eco/kernel/eco-kernel; dirname(exe) for these binaries
 # is ${BUILD_KERNEL_DIR}/bin, so the kernel must appear at
-# ${BUILD_KERNEL_DIR}/share/eco/kernel/eco-kernel-cpp. Without this, a clean
+# ${BUILD_KERNEL_DIR}/share/eco/kernel/eco-kernel. Without this, a clean
 # `eco make` of an app depending on eco/kernel fails dependency solving (eco/kernel
 # is not in the registry), surfacing as INCOMPATIBLE DEPENDENCIES. The link target
 # is the kernel package root (elm.json + src/), matching the
-# install(DIRECTORY eco-kernel-cpp DESTINATION share/eco/kernel/eco-kernel-cpp) rules.
+# install(DIRECTORY eco-kernel DESTINATION share/eco/kernel/eco-kernel) rules.
 file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/kernel)
-eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-kernel-cpp ${BUILD_KERNEL_DIR}/share/eco/kernel/eco-kernel-cpp)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-kernel ${BUILD_KERNEL_DIR}/share/eco/kernel/eco-kernel)
 # Same for the bundled `eco/system` package: Builder.Stuff.resolveBundledPackages
-# also probes dirname(exe)/../share/eco/system/system-kernel-cpp.
+# also probes dirname(exe)/../share/eco/system/system-kernel.
 file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/system)
-eco_create_dir_link(${CMAKE_SOURCE_DIR}/system-kernel-cpp ${BUILD_KERNEL_DIR}/share/eco/system/system-kernel-cpp)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/system-kernel ${BUILD_KERNEL_DIR}/share/eco/system/system-kernel)
 # And the bundled `eco/experimental` package (plans/eco-experimental-package.md).
 file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/experimental)
-eco_create_dir_link(${CMAKE_SOURCE_DIR}/experimental-kernel-cpp ${BUILD_KERNEL_DIR}/share/eco/experimental/experimental-kernel-cpp)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/experimental-kernel ${BUILD_KERNEL_DIR}/share/eco/experimental/experimental-kernel)
 # Stages 2+ run with no npm packages: eco/kernel's and eco/system's JS kernels use only Node's
 # built-in modules. (build-kernel/node_modules used to link to compiler/node_modules for
 # Eco.Kernel.Http.js's `require('adm-zip')`; that kernel is gone, plans/compiler-io-on-eco-system.md.)
@@ -423,8 +423,8 @@ set(ECO_BOOT_RUNNER_OUTPUT "${BUILD_KERNEL_DIR}/bin/eco-boot-runner.js")
 
 # Collect kernel source files for dependency tracking
 file(GLOB_RECURSE KERNEL_SOURCES
-    "${COMPILER_DIR}/../eco-kernel-cpp/src/Eco/*.elm"
-    "${COMPILER_DIR}/../eco-kernel-cpp/src/Eco/Kernel/*.js"
+    "${COMPILER_DIR}/../eco-kernel/src/Eco/*.elm"
+    "${COMPILER_DIR}/../eco-kernel/src/Eco/Kernel/*.js"
     # eco/system: the compiler does its file, console, environment and HTTP IO through it
     # (plans/compiler-io-on-eco-system.md).
     "${ECO_SYSTEM_DIR}/src/*.elm"
@@ -433,15 +433,15 @@ file(GLOB_RECURSE KERNEL_SOURCES
 
 # The Elm compiler caches compiled package artifacts at <local-package>/artifacts.dat
 # and <local-package>/typed-artifacts.dat (see Builder.Stuff.typedPackageArtifacts).
-# When --local-package eco/kernel=<eco-kernel-cpp> is used, that root is the
+# When --local-package eco/kernel=<eco-kernel> is used, that root is the
 # checked-out source tree, so the caches land in-tree. They are gitignored, and
 # we need `cmake --build build --target clean` to wipe them — otherwise edits
-# to eco-kernel-cpp/src/Eco/Kernel/*.js are masked by the stale artifact cache
-# and never reach the bundled compiler. .gitignore: eco-kernel-cpp/.gitignore
+# to eco-kernel/src/Eco/Kernel/*.js are masked by the stale artifact cache
+# and never reach the bundled compiler. .gitignore: eco-kernel/.gitignore
 # already lists artifacts.dat / typed-artifacts.dat.
 set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
-    "${COMPILER_DIR}/../eco-kernel-cpp/artifacts.dat"
-    "${COMPILER_DIR}/../eco-kernel-cpp/typed-artifacts.dat"
+    "${COMPILER_DIR}/../eco-kernel/artifacts.dat"
+    "${COMPILER_DIR}/../eco-kernel/typed-artifacts.dat"
     "${ECO_SYSTEM_DIR}/artifacts.dat"
     "${ECO_SYSTEM_DIR}/typed-artifacts.dat"
     "${ECO_EXPERIMENTAL_DIR}/artifacts.dat"
@@ -474,7 +474,7 @@ add_custom_command(
         ${COMPILER_DIR}/bin/index.js make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=${ECO_BOOT_OUTPUT}
         ${ELM_ENTRY}
@@ -499,7 +499,7 @@ add_custom_command(
         bin/eco-boot-runner.js make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-boot-2.js
         ${ELM_ENTRY}
@@ -518,7 +518,7 @@ add_custom_target(eco-boot-2 DEPENDS ${ECO_BOOT_2_OUTPUT} ${ECO_BOOT_2_RUNNER_OU
 # Opt-in: `cmake --build build --target bootstrap` runs the full chain with
 # both fixed-point checks. Each stage's output depends on its predecessor +
 # the same ${ELM_SOURCES} ${KERNEL_SOURCES} globs used for stages 2/3, so an
-# edit anywhere in compiler/src or eco-kernel-cpp/src reruns the whole chain.
+# edit anywhere in compiler/src or eco-kernel/src reruns the whole chain.
 # ============================================================================
 
 # -- Stage 4a: eco-boot-2.js self-compiles → eco-boot-3.js
@@ -530,7 +530,7 @@ add_custom_command(
         bin/eco-boot-2-runner.js make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-boot-3.js
         ${ELM_ENTRY}
@@ -608,7 +608,7 @@ add_custom_command(
         bin/eco-boot-2-runner.js make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-compiler.mlir
         ${ELM_ENTRY}
@@ -628,12 +628,13 @@ add_custom_target(eco-compiler-mlir DEPENDS ${ECO_COMPILER_MLIR})
 
 # ============================================================================
 # Stages 6–9 require the native backend (eco-boot-native from
-# runtime/src/codegen). Under ECO_FRONTEND_ONLY (front-end-only configure —
-# stages 1–5 are pure Node/Elm) the backend targets don't exist, and the
+# runtime/src/codegen). Without it (ECO_NATIVE_BACKEND off: the `jvm` preset,
+# or ECO_FRONTEND_ONLY, a front-end-only configure — stages 1–5 are pure
+# Node/Elm) the backend targets don't exist, and the
 # $<TARGET_FILE:eco-boot-native> generator expressions below would be
 # configure-time errors — so the whole back half is gated off.
 # ============================================================================
-if(NOT ECO_FRONTEND_ONLY)
+if(ECO_NATIVE_BACKEND)
 
 # -- Stage 6: eco-compiler.mlir → eco-compiler (native ELF)
 # eco-boot-native is defined in runtime/src/codegen/CMakeLists.txt.
@@ -671,7 +672,7 @@ add_custom_command(
         ${ECO_COMPILER_ELF} make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-compiler-boot.mlir
         ${ELM_ENTRY}
@@ -715,7 +716,7 @@ add_custom_command(
     COMMAND ${ECO_COMPILER_BOOT_ELF} make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-compiler-boot-2.mlir
         ${ELM_ENTRY}
@@ -1259,7 +1260,7 @@ add_custom_command(
         ${ECO_STAGE9_OUTPUT} make
         --optimize
         --kernel-package eco/compiler
-        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel-cpp
+        --local-package eco/kernel=${COMPILER_DIR}/../eco-kernel
         --local-package eco/system=${ECO_SYSTEM_DIR}
         --output=bin/eco-2
         ${ELM_ENTRY}
@@ -1310,7 +1311,7 @@ add_custom_target(bootstrap
     VERBATIM
 )
 
-endif() # NOT ECO_FRONTEND_ONLY (Stages 6-9)
+endif() # ECO_NATIVE_BACKEND (Stages 6-9)
 
 # Bootstrap outputs (${BUILD_XHR_DIR}/bin/, ${BUILD_KERNEL_DIR}/bin/,
 # elm-stuff/, eco-stuff/) now live entirely under ${CMAKE_BINARY_DIR}. The
@@ -1330,3 +1331,9 @@ endif() # NOT ECO_FRONTEND_ONLY (Stages 6-9)
 set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "${BUILD_KERNEL_DIR}/eco-stuff"
 )
+
+# The compiler's self-build on the JVM (jvm-bootstrap and its steps; plans/jvm-phase2-09-bootstrap.md),
+# beside the native bootstrap above.
+if(ECO_JVM_BACKEND)
+    include(${COMPILER_DIR}/cmake/JvmBootstrap.cmake)
+endif()

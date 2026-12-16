@@ -41,7 +41,7 @@ build_program() {
         [ -x "$native" ] || die "missing $native (cmake --build build --target eco-boot-native)"
         log "compiling $module (native)"
         (cd "$project" && GUIDA_JS_PATH=$guida node "$REPO/compiler/bin/index.js" make "src/$module.elm" \
-            --local-package "eco/system=$REPO/system-kernel-cpp" --output="$work/$name.mlir") \
+            --local-package "eco/system=$REPO/system-kernel" --output="$work/$name.mlir") \
             >"$work/$name.native-build.log" 2>&1 || { cat "$work/$name.native-build.log" >&2; die "compile failed: $module"; }
         "$native" "$work/$name.mlir" -o "$work/$name" >>"$work/$name.native-build.log" 2>&1 \
             || { tail -40 "$work/$name.native-build.log" >&2; die "eco-boot-native failed: $module"; }
@@ -51,7 +51,7 @@ build_program() {
     *js*)
         log "compiling $module (js)"
         (cd "$project" && GUIDA_JS_PATH=$guida node "$REPO/compiler/bin/index.js" make "src/$module.elm" \
-            --local-package "eco/system=$REPO/system-kernel-cpp" --output="$work/$name.js") \
+            --local-package "eco/system=$REPO/system-kernel" --output="$work/$name.js") \
             >"$work/$name.js-build.log" 2>&1 || { cat "$work/$name.js-build.log" >&2; die "compile failed: $module (js)"; }
         printf "require('./%s.js').Elm.%s.init();\n" "$name" "$module" >"$work/$name.run.js"
         ;;

@@ -4,11 +4,11 @@
 # behaviour and in practice ends in std::terminate with no `[eco-runtime] FATAL` line. The escape itself needs
 # allocation fault injection, which has no hook, so this checks coverage.
 #
-# Every `Eco_Kernel_*` function DEFINITION in eco-kernel-cpp/src/eco-kernel/*Exports.cpp must have a body that is
+# Every `Eco_Kernel_*` function DEFINITION in eco-kernel/src/eco-kernel/*Exports.cpp must have a body that is
 # one `ECO_KERNEL_GUARD(...)` statement, or carry a `// no-guard: <reason>` waiver on the line before it or inside
 # its body. Exit 0 = every export guarded or waived, 1 = some are not.
 root=${1:-.}
-dir="$root/eco-kernel-cpp/src/eco-kernel"
+dir="$root/eco-kernel/src/eco-kernel"
 [ -d "$dir" ] || { echo "no $dir"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
 python3 - "$dir" <<'PY'

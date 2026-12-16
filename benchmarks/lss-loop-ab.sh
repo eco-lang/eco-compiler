@@ -33,7 +33,7 @@ run() {  # run <arm> <tag>
   ( cd "$BK" && ulimit -c 0 && env $ENVV \
       /usr/bin/time -v -o "$arm-ab$tag.time" \
       "./bin/$arm" make --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output="bin/$arm-ab$tag-out.mlir" /work/compiler/src/Terminal/Main.elm \
           > "$arm-ab$tag.stdout" 2> "$arm-ab$tag.stderr" )
   grep -a "Elapsed (wall clock)" "$BK/$arm-ab$tag.time" \

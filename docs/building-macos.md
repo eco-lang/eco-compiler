@@ -171,7 +171,7 @@ lib/eco-runtime/project/
   libElmKernel_*.a                     # 22 Elm kernel modules
   libEcoKernel_*.a                     # 9 Eco kernel modules
   libzip.a, libssl.a, libcrypto.a      # deps not in the SDK
-share/eco/kernel/eco-kernel-cpp/       # Elm sources for `import Eco.*`
+share/eco/kernel/eco-kernel/       # Elm sources for `import Eco.*`
 share/eco/examples/                    # example projects (system/, benchmarks/, cpp-ports/)
 ```
 

@@ -3,7 +3,7 @@ module StreamCodecGzipMultiMemberTest exposing (main)
 {-| STREAM-03 (plans/kernel-lib-bug-fixes.md): `Stream.Transformation.gunzip` on two concatenated
 gzip members (`gzip -c a; gzip -c b`, what `zcat` and Node's `zlib.gunzipSync` accept). Eco's
 inflate stops at the first member's end and fails on the rest ("Junk found after end of compressed
-data."). Decision D30: this is deliberate and documented (system-kernel-cpp/src/Stream/Transformation.elm,
+data."). Decision D30: this is deliberate and documented (system-kernel/src/Stream/Transformation.elm,
 matching WHATWG `DecompressionStream`), so the test PINS the rejection, and the bug is closed.
 
 The input is `zlib.gzipSync('hello ')` (26 bytes) followed by `zlib.gzipSync('world')` (25 bytes),

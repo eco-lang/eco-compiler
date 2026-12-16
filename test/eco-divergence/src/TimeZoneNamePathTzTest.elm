@@ -1,7 +1,7 @@
 module TimeZoneNamePathTzTest exposing (main)
 
 {-| TIME-06 (plans/kernel-lib-bug-fixes.md): `Time.getZoneName` with a path-form `TZ`
-(`:/usr/share/zoneinfo/Europe/Paris`). `getTimezoneName` (elm-kernel-cpp/src/time/TimeExports.cpp)
+(`:/usr/share/zoneinfo/Europe/Paris`). `getTimezoneName` (elm-kernel/src/time/TimeExports.cpp)
 stripped the `:` and returned the rest, so eco answered `Name "/usr/share/zoneinfo/Europe/Paris"` before the fix.
 Decision D30: `TZ` is a `Name` only when it is IANA-shaped or names a file under the zoneinfo
 directory; for a path into that directory the name is the part after `zoneinfo/`, as the

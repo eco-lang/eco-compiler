@@ -492,8 +492,8 @@ roots are visible if global initialization triggers a collection."
 - Layering. Kernel archives depend on the runtime (they include `allocator/RuntimeExports.h` and
   call into it). `EcoEntryStatic` and `EcoEmbedStatic` depend on both. `EcoRuntimeStatic` itself
   references no kernel symbol. `eco_register_all_effect_managers` is defined in `ElmKernel`
-  (`elm-kernel-cpp/src/EffectManagerRegistry.cpp:13`); `Eco_Kernel_register_all_gc_roots` in
-  `EcoKernel_MVar` (`eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:82-86`).
+  (`elm-kernel/src/EffectManagerRegistry.cpp:13`); `Eco_Kernel_register_all_gc_roots` in
+  `EcoKernel_MVar` (`eco-kernel/src/eco-kernel/MVarExports.cpp:82-86`).
 - A weak reference does not pull an archive member, and lld keeps the first weak definition it
   finds (`compiler/CMakeLists.txt:1067-1072`). Turning `eco_entry.cpp`'s strong reference to
   `Eco_Kernel_register_all_gc_roots` into a weak one could silently drop the MVar root scanner.
@@ -508,21 +508,21 @@ roots are visible if global initialization triggers a collection."
 
 `Eco_Kernel_register_all_gc_roots` calls the MVar hook and then the Order hook if linked
 (`MVarExports.cpp:82-86`). The Order hook calls `Utils::initOrderSingletons()`
-(`elm-kernel-cpp/src/core/UtilsExports.cpp:219-221`), which is empty
-(`elm-kernel-cpp/src/core/Utils.cpp:31`). On Windows the Order hook is a strong declaration with a
+(`elm-kernel/src/core/UtilsExports.cpp:219-221`), which is empty
+(`elm-kernel/src/core/Utils.cpp:31`). On Windows the Order hook is a strong declaration with a
 no-op `/alternatename` default (`runtime/src/codegen/eco_order_weak_stub_win32.cpp`), linked into
 `test` on Windows (`test/CMakeLists.txt:247-251`).
 
 ### C9. How `System` gets argv
 
-- `Eco::System::processArgs()` (anonymous namespace, `system-kernel-cpp/src/eco-system/System/
+- `Eco::System::processArgs()` (anonymous namespace, `system-kernel/src/eco-system/System/
   System.cpp:130-151`): `_NSGetArgc`/`_NSGetArgv` on macOS, `/proc/self/cmdline` on Linux,
   `__argc`/`__argv` on Windows, empty elsewhere. Not cached: read on every call.
 - Its only caller is `systemEnvironmentNow()` (231-258), which returns
   `((platform, arch, appPath), (argv, startMillis), (stdin, stdout, stderr))`. It is called by
   `Eco_Kernel_System_environmentNow` (`SystemExports.cpp:18-22`, while `System.program`'s flags
   are decoded) and by the `environment` Task body (`System.cpp:260-263`). Elm reads it in
-  `fromKernel` (`system-kernel-cpp/src/System.elm:327-331`).
+  `fromKernel` (`system-kernel/src/System.elm:327-331`).
 - No other kernel or runtime file reads the command line (grep of `runtime/src`,
   `*-kernel-cpp/src` for `cmdline`, `_NSGetArgv`, `__argv`).
 - `applicationPath()` (`System.cpp:98-125`, body from 102) reads `/proc/self/exe`, `_NSGetExecutablePath`, or
@@ -1072,7 +1072,7 @@ Edit `runtime/src/codegen/EcoRunner.cpp`:
 
 ```cpp
 // The kernels' GC roots, as EcoRunner has always registered them: the aggregate hook and, again,
-// the Order hook (a no-op today, elm-kernel-cpp/src/core/Utils.cpp:31).
+// the Order hook (a no-op today, elm-kernel/src/core/Utils.cpp:31).
 static void registerKernelRootsForRunner() {
     if (Eco_Kernel_register_all_gc_roots)   // always true on Windows
         Eco_Kernel_register_all_gc_roots();
@@ -1359,16 +1359,16 @@ Files:
   `<vector>`.
 - `runtime/src/allocator/RuntimeExports.cpp`: the definitions of D8, after
   `eco_process_main_thread` (242-247).
-- `system-kernel-cpp/src/eco-system/System/System.cpp`: first line of `processArgs` (D8); update
+- `system-kernel/src/eco-system/System/System.cpp`: first line of `processArgs` (D8); update
   the file comment (1-6) and the function comment (127-129).
-- `system-kernel-cpp/src/eco-system/System/System.hpp:31-32`: "`argv` is the guest argv set with
+- `system-kernel/src/eco-system/System/System.hpp:31-32`: "`argv` is the guest argv set with
   `eco_set_guest_argv` when one is set (a program run by `eco-run`); otherwise the whole C argv of
   the process...". In the `appPath` sentence add: "under `eco-run` it is the path of `eco-run`".
-- `system-kernel-cpp/src/System.elm:112-123`: in `applicationPath` add "Under `eco run` it is the
+- `system-kernel/src/System.elm:112-123`: in `applicationPath` add "Under `eco run` it is the
   path of the `eco-run` binary, not of any file of the program."; in `args` add "Under `eco run`
   it is the program name followed by the arguments after `--`." Then regenerate the docs package
-  (`cd system-kernel-cpp && pnpm run docs:check`, which runs `make-docs-package.js`, then
-  `elm-doc-preview --output docs.json`, and copies; `system-kernel-cpp/package.json:7`). It
+  (`cd system-kernel && pnpm run docs:check`, which runs `make-docs-package.js`, then
+  `elm-doc-preview --output docs.json`, and copies; `system-kernel/package.json:7`). It
   rewrites `docs.json`; the regenerated `docs.json` and `.docs-package/src/System.elm` are part
   of the change.
 - `runtime/include/eco/eco_embed.h:72-73` (M6): replace "`argc` and `argv` are the arguments the
@@ -1377,7 +1377,7 @@ Files:
   process's own command line (`System`'s `args`). `argv` must stay valid until the program has
   finished." No code change.
 - New `test/eco-system-core/SystemArgsTest.cpp` (SA-1 to SA-5). Register the area: add
-  `SystemArgs` to `_core_test_areas` (`system-kernel-cpp/CMakeLists.txt:365-366`), add
+  `SystemArgs` to `_core_test_areas` (`system-kernel/CMakeLists.txt:365-366`), add
   `CORE_DECLARE_AREA(SystemArgs)` (after `CORE_DECLARE_AREA(Zlib)`, line 35) and
   `{"system-args", runSystemArgsTests, registerSystemArgsScenarios},` (last entry of
   `kCoreAreas`) to `test/eco-system-core/EcoSystemCoreTest.hpp`. `SystemArgsTest.cpp` defines
@@ -1390,7 +1390,7 @@ Check:
 
 ```bash
 cmake --build build --target eco-system-core-test test 2>&1 | tee /tmp/ps-step6-build.txt
-build/system-kernel-cpp/eco-system-core-test --only system-args 2>&1 | tee /tmp/ps-step6-sa.txt
+build/system-kernel/eco-system-core-test --only system-args 2>&1 | tee /tmp/ps-step6-sa.txt
 ECO_BUILD_DIR=/work/build sh test/scripts/check-kernel-c-symbols.sh /work 2>&1 | tee /tmp/ps-step6-csym.txt
 ECO_BUILD_DIR=/work/build sh test/scripts/check-static-tls.sh /work 2>&1 | tee /tmp/ps-step6-tls.txt
 build/test/test --filter ArgsTest 2>&1 | tee /tmp/ps-step6-args.txt
@@ -1408,7 +1408,7 @@ TLS added); the JIT `ArgsTest` passes (no override set: unchanged behaviour).
   `design_docs/theory/backend/native-drivers.md:125`, `THEORY.md:132`,
   `design_docs/theory/backend/backend.md:148`: where they name `eco_entry.cpp` as the program's
   start, add `runtime/src/platform/ProgramStart.cpp` (`eco::runProgram`) as the start sequence.
-- `eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:78-79` (lists "eco_entry.cpp, eco_embed.cpp,
+- `eco-kernel/src/eco-kernel/MVarExports.cpp:78-79` (lists "eco_entry.cpp, eco_embed.cpp,
   EcoRunner.cpp" as callers of the aggregate hook): name the hosts that pass it to
   `eco::runProgram`.
 
@@ -1534,13 +1534,13 @@ module {
 ### System argv tests
 
 File `test/eco-system-core/SystemArgsTest.cpp`, area `system-args` of `eco-system-core-test`
-(POSIX only, as the binary, `system-kernel-cpp/CMakeLists.txt:363`). The full gate runs all areas
+(POSIX only, as the binary, `system-kernel/CMakeLists.txt:363`). The full gate runs all areas
 in one process (`CMakeLists.txt:1853-1855`), so every case clears the override on exit from a
 scope guard, `struct ClearGuestArgv { ~ClearGuestArgv() { eco_set_guest_argv(-1, nullptr); } };`,
 also when a check fails. Each case calls `initCoreRuntime()` first. A helper
 `std::vector<std::string> kernelArgs()` calls `Eco::System::systemEnvironmentNow()` and reads
 the list with `asTuple3(env)->b`, then `asTuple2(...)->a`, `Elm::alloc::RootedListCursor` and
-`toStdString` (`system-kernel-cpp/src/eco-system/Core/Core.hpp:85-98`,
+`toStdString` (`system-kernel/src/eco-system/Core/Core.hpp:85-98`,
 `runtime/src/allocator/HeapHelpers.hpp:704`).
 
 | id | asserts |
@@ -1553,7 +1553,7 @@ the list with `asTuple3(env)->b`, then `asTuple2(...)->a`, `Elm::alloc::RootedLi
 
 ```bash
 cmake --build build --target eco-system-core-test 2>&1 | tee /tmp/sa-build.txt
-build/system-kernel-cpp/eco-system-core-test --only system-args 2>&1 | tee /tmp/test_output.txt
+build/system-kernel/eco-system-core-test --only system-args 2>&1 | tee /tmp/test_output.txt
 ```
 
 The end-to-end check (an Elm program seeing its guest args through `eco-run`) belongs to

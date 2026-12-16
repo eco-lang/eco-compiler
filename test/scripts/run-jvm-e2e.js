@@ -51,13 +51,13 @@
 //                      for A/B. By default the table is the runtime jar's META-INF/eco/kernel-twins.tsv,
 //                      else <build>/jvm/kernel-twins.tsv, else none; its sha256 is part of each jar's
 //                      lowering stamp, so a changed table lowers again
-//   --no-hosts         do not put the Java port hosts (jvm/test/hosts) on the classpath
+//   --no-hosts         do not put the Java port hosts (test/jvm/hosts) on the classpath
 //   --manifest FILE    test list (default <repo>/test/jvm/manifest.tsv)
 //   --build-dir, --repo-root, --verbose
 //   --self-test        the directive parser/matcher and classifier unit cases, then a parse of
 //                      every selected source (default: every manifest row) with a census
 //
-// Box census (plans/jvm-phase4-01-box-census.md; the agent: jvm/tools/boxcensus, target jvm-box-census):
+// Box census (plans/jvm-phase4-01-box-census.md; the agent: test/jvm/tools/boxcensus, target jvm-box-census):
 //   --enforce-boxes    a test with `-- BOXES: n` fails, class `boxes`, when its run makes more than n
 //                      boxed Int/Float/Char OUTSIDE the run-time allow-list (`-- XFAIL-BOXES:` inverts it).
 //                      JVM difference from the native runner, which counts every box: causes the JVM
@@ -112,7 +112,7 @@
 // Staleness of the compile stage. A test is recompiled when its .mlir or .status is missing, the
 // .mlir is older than the test source, the suite's elm.json, any helper module of the suite
 // (a src/*.elm without a top-level `main`) or any source of the suite's local packages
-// (eco-kernel-cpp, system-kernel-cpp, experimental-kernel-cpp: *.elm, *.js, elm.json), or the
+// (eco-kernel, system-kernel, experimental-kernel: *.elm, *.js, elm.json), or the
 // compile key changed. The compile key is sha256(eco-jvm-profile.json) + the newest mtime of
 // guida.js and compiler/bin/index.js; it is stored per test in
 // <build>/test-jvm/jars/<suite>/<Test>.compile-key together with the .mlir's mtime when the runner
@@ -155,10 +155,10 @@ const TIERS = ['e2e', 'stress', 'out'];
 // Local packages per suite: the --local-package flags of the suite's native *Test.hpp (also in
 // jvm-compile-corpus.sh suite_flags, which passes them); their sources are compile inputs.
 const LOCAL_PACKAGES = {
-    'eco-kernel': ['eco-kernel-cpp', 'system-kernel-cpp'],
-    'stress-elm': ['eco-kernel-cpp', 'system-kernel-cpp'],
-    'eco-system': ['system-kernel-cpp', 'experimental-kernel-cpp'],
-    'elm-http': ['system-kernel-cpp'],
+    'eco-kernel': ['eco-kernel', 'system-kernel'],
+    'stress-elm': ['eco-kernel', 'system-kernel'],
+    'eco-system': ['system-kernel', 'experimental-kernel'],
+    'elm-http': ['system-kernel'],
 };
 
 // --- Arguments ------------------------------------------------------------------------------------
@@ -992,7 +992,7 @@ async function snapshotJvmc(opts) {
     opts.jvmcRun = snap;
 }
 
-// The Java port hosts (jvm/test/hosts/**/*.java), compiled against the runtime jar (and any
+// The Java port hosts (test/jvm/hosts/**/*.java), compiled against the runtime jar (and any
 // --classpath-prepend) into <build>/test-jvm/hosts/<key>/, keyed by the sources and the classpath's
 // mtimes; returns {cp, opts: [JVM options]} or null when there are no hosts.
 async function hostClasses(opts) {

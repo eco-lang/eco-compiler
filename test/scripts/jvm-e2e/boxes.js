@@ -1,6 +1,6 @@
 // boxes.js — the JVM E2E runner's box census (test/scripts/run-jvm-e2e.js;
 // plans/jvm-phase4-01-box-census.md): reading the census the agent writes
-// (jvm/tools/boxcensus, build/jvm/eco-box-census.jar), the `-- BOXES: n` / `-- XFAIL-BOXES:` verdict
+// (test/jvm/tools/boxcensus, build/jvm/eco-box-census.jar), the `-- BOXES: n` / `-- XFAIL-BOXES:` verdict
 // with native semantics (test/ElmE2ETestBase.hpp applyBoxes), and the tier census outputs.
 //
 // Native semantics, ported: a test with `-- BOXES: n` passes its BOXES check when the boxed Int,

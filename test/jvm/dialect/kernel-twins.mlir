@@ -20,12 +20,12 @@
 // REAL: @"eco/kernel/elm/String"::@foldr$OJO_J(
 // REAL: @"eco/kernel/elm/String"::@foldr$ODO_D(
 // REAL: @"eco/kernel/elm/String"::@foldr$OCO_C(
-// REAL: @"eco/kernel/eco/FNV"::@hash$J_J(
-// REAL: @"eco/kernel/eco/FNV"::@hash$D_J(
-// REAL: @"eco/kernel/eco/FNV"::@hash$C_J(
+// REAL: @"eco/kernel/system/FNV"::@hash$J_J(
+// REAL: @"eco/kernel/system/FNV"::@hash$D_J(
+// REAL: @"eco/kernel/system/FNV"::@hash$C_J(
 // A box with a second use stays for it; the call takes the twin, its result goes raw to Rt.dbg2J.
 // REAL: @"eco/runtime/Rt"::@boxInt(
-// REAL: @"eco/kernel/eco/FNV"::@hash$J_J(
+// REAL: @"eco/kernel/system/FNV"::@hash$J_J(
 // REAL: @"eco/runtime/Rt"::@dbg2J(
 // REAL: @"eco/runtime/Rt"::@dbgUntyped(
 // REAL: @"eco/kernel/elm/JsArray"::@unsafeGet_Int$JO_D(

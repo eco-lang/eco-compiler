@@ -5,7 +5,7 @@
 This is a follow-on to [fused-bytes-compilation.md](fused-bytes-compilation.md), the original design
 for Bytes fusion. That design gave Bytes encoding and decoding a cursor, a `(ptr, end)` pair threaded
 through SSA, and a dialect of its own. It is implemented: the ops are now the `eco.bf.*` family
-(`runtime/src/codegen/EcoBFOps.td`), described in
+(`runtime/src/codegen/dialect/EcoBFOps.td`), described in
 [theory/compiler/bytes-fusion.md](theory/compiler/bytes-fusion.md).
 
 This document generalizes the cursor from bytes to every contiguous run the heap holds: Strings,
@@ -376,7 +376,7 @@ The template's call form follows from the set, in tiers:
 Notes on the tiers:
 
 - **The unknown-callback tier is what the C++ kernels already do at run time.** `DirectCall`
-  (`elm-kernel-cpp/src/DirectCall.hpp`) works out once per kernel call what `eco_apply_closure_eval`
+  (`elm-kernel/src/DirectCall.hpp`) works out once per kernel call what `eco_apply_closure_eval`
   works out on every call. A template does the same in compiled code, so even a callback LSS cannot
   name gains over the kernel. It needs less than `DirectCall`, though. `DirectCall` reads the slot
   kinds and boxes or unboxes when they differ from the caller's, but a template's kinds come from the

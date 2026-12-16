@@ -174,8 +174,8 @@ Or better, don't box primitives at all when calling kernels.
 
 ## Files to Modify
 
-- `elm-kernel-cpp/src/core/DebugExports.cpp` - Fix Debug.log
-- `elm-kernel-cpp/src/core/BasicsExports.cpp` - Add int-specific ops
+- `elm-kernel/src/core/DebugExports.cpp` - Fix Debug.log
+- `elm-kernel/src/core/BasicsExports.cpp` - Add int-specific ops
 - Compiler codegen for let expressions
 - Compiler codegen for function calls
 - MLIR eco.box lowering

@@ -2,7 +2,7 @@
 
 #include "JvmTypes.h"
 
-#include "EcoDialect.h"
+#include "../dialect/EcoDialect.h"
 
 #include "llvm/Support/raw_ostream.h"
 

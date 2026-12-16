@@ -40,8 +40,8 @@
 #include "EcoToJvmFunction.h"
 #include "EcoToJvmShapes.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
 #include "llvm/Support/raw_ostream.h"

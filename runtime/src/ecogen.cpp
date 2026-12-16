@@ -28,8 +28,8 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "codegen/EcoDialect.h"
-#include "codegen/EcoOps.h"
+#include "codegen/dialect/EcoDialect.h"
+#include "codegen/dialect/EcoOps.h"
 
 using namespace mlir;
 

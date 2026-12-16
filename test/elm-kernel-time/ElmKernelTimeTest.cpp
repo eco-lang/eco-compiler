@@ -1,11 +1,11 @@
-//===- ElmKernelTimeTest.cpp - Unit tests for elm-kernel-cpp's time code ---===//
+//===- ElmKernelTimeTest.cpp - Unit tests for elm-kernel's time code ---===//
 //
-// The `test` binary does not link elm-kernel-cpp, so the time effect manager's unit tests live in
+// The `test` binary does not link elm-kernel, so the time effect manager's unit tests live in
 // this binary, set up like eco-system-core-test. The tests are in TimeKernelTest.cpp.
 //
 // Build: cmake --build <dir> --target elm-kernel-time-test
-// Run:   <dir>/elm-kernel-cpp/elm-kernel-time-test
-//        <dir>/elm-kernel-cpp/elm-kernel-time-test --child <scenario>
+// Run:   <dir>/elm-kernel/elm-kernel-time-test
+//        <dir>/elm-kernel/elm-kernel-time-test --child <scenario>
 //
 //===----------------------------------------------------------------------===//
 

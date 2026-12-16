@@ -28,7 +28,7 @@ if(NOT ECO_TLA_TRACE)
 add_executable(gc-heap-tsan heap_driver.cpp promo_sweep.cpp ylos_sweep.cpp cr012_two_heap.cpp stub_unwind.cpp ${ECO_ALLOC_SRC})
 target_include_directories(gc-heap-tsan PRIVATE ${ECO_ALLOC}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel-cpp/vendor)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel/vendor)
 target_compile_definitions(gc-heap-tsan PRIVATE ECO_HEAP_VALIDATE=1 ENABLE_GC_STATS=1)
 target_compile_options(gc-heap-tsan PRIVATE -fsanitize=thread -O1 -g -UNDEBUG -Wno-tsan)
 target_link_options(gc-heap-tsan PRIVATE -fsanitize=thread)
@@ -38,7 +38,7 @@ add_executable(gc-heap-trace heap_driver.cpp tiny_graph.cpp tiny_tenure.cpp prom
     ${CMAKE_CURRENT_SOURCE_DIR}/../tla/trace/TlaTrace.cpp)
 target_include_directories(gc-heap-trace PRIVATE ${ECO_ALLOC}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel-cpp/vendor)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel/vendor)
 target_compile_definitions(gc-heap-trace PRIVATE ECO_TLA_TRACE=1 ECO_HEAP_VALIDATE=1 ENABLE_GC_STATS=1)
 target_compile_options(gc-heap-trace PRIVATE -O1 -g -UNDEBUG)
 target_link_libraries(gc-heap-trace PRIVATE Threads::Threads)
@@ -55,7 +55,7 @@ if(NOT ECO_TLA_TRACE)
 add_executable(gc-fork-harness EXCLUDE_FROM_ALL fork_harness.cpp stub_unwind.cpp ${ECO_ALLOC_SRC})
 target_include_directories(gc-fork-harness PRIVATE ${ECO_ALLOC}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel-cpp/vendor)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel/vendor)
 target_compile_definitions(gc-fork-harness PRIVATE ECO_HEAP_VALIDATE=1 ENABLE_GC_STATS=1)
 target_compile_options(gc-fork-harness PRIVATE -O1 -g -UNDEBUG)
 target_link_libraries(gc-fork-harness PRIVATE Threads::Threads)
@@ -78,7 +78,7 @@ add_executable(gc-fork-trace EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/../tla
     fork_harness.cpp stub_unwind.cpp ${ECO_ALLOC_SRC})
 target_include_directories(gc-fork-trace PRIVATE ${ECO_ALLOC}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel-cpp/vendor)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../elm-kernel/vendor)
 target_compile_definitions(gc-fork-trace PRIVATE ECO_TLA_TRACE=1 ECO_HEAP_VALIDATE=1 ENABLE_GC_STATS=1)
 target_compile_options(gc-fork-trace PRIVATE -O1 -g -UNDEBUG)
 target_link_libraries(gc-fork-trace PRIVATE Threads::Threads)

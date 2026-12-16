@@ -58,9 +58,9 @@ The kernels split into three C++ libraries because they serve three audiences wi
 
 | Library | Symbol prefix | Serves |
 |---|---|---|
-| Elm's kernels (`elm-kernel-cpp/`) | `Elm_Kernel_` | The published Elm packages: core, json, bytes, parser, regex, time, url, http, file, browser and virtual-dom |
-| The compiler's IO layer, `eco/kernel` (`eco-kernel-cpp/`) | `Eco_Kernel_` | The compiler itself: files, console, HTTP downloads, environment, processes, shared variables, hashing, package archives, and the call into the native back end |
-| The system library, `eco/system` (`system-kernel-cpp/`) | `Eco_Kernel_` | Eco programs: files, processes, streams, sockets, TLS, an HTTP server, WebSockets and the terminal |
+| Elm's kernels (`elm-kernel/`) | `Elm_Kernel_` | The published Elm packages: core, json, bytes, parser, regex, time, url, http, file, browser and virtual-dom |
+| The compiler's IO layer, `eco/kernel` (`eco-kernel/`) | `Eco_Kernel_` | The compiler itself: files, console, HTTP downloads, environment, processes, shared variables, hashing, package archives, and the call into the native back end |
+| The system library, `eco/system` (`system-kernel/`) | `Eco_Kernel_` | Eco programs: files, processes, streams, sockets, TLS, an HTTP server, WebSockets and the terminal |
 
 Elm's kernels stand apart because their contract is written by someone else: the behavior of the published `elm/*` packages, which Eco must reproduce exactly. The other two invent their APIs. `eco/kernel` is the compiler's own IO and is not meant for applications. `eco/system` is the public API for programs and does not depend on `eco/kernel`, so the compiler's internal needs never constrain the public library. It also has no HTTP client of its own; programs use elm/http, whose kernel lives with Elm's kernels.
 
@@ -76,7 +76,7 @@ Elm's kernels have one child document, and the two Eco libraries share the other
 
 ## A second implementation, in Java
 
-Every kernel of the three libraries also exists in Java, for the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The same compiler output calls them: `Elm_Kernel_<Module>_<name>` binds to `eco.kernel.elm.<Module>.<name>` and `Eco_Kernel_<Module>_<name>` to `eco.kernel.eco.<Module>.<name>`, with the descriptor derived from the declaration the compiler wrote, so the compiler still owns the call (JVM_KERN_001). The Java kernels are ports of the C++ files, not of the JavaScript originals, because the C++ is what the tests define as correct, and their output must equal it byte for byte (JVM_KERN_002). That makes the C++ the specification of three implementations: native, the JavaScript twins of the two Eco libraries, and Java. Behaviour the JVM cannot reproduce is written down at the code and in the JVM theory page, never approximated silently.
+Every kernel of the three libraries also exists in Java, for the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The same compiler output calls them: `Elm_Kernel_<Module>_<name>` binds to `eco.kernel.elm.<Module>.<name>` and `Eco_Kernel_<Module>_<name>` to `eco.kernel.<lib>.<Module>.<name>`, where `<lib>` is the package of the library that owns the module (`eco`, `system`, `experimental`), with the descriptor derived from the declaration the compiler wrote, so the compiler still owns the call (JVM_KERN_001). The Java kernels are ports of the C++ files, not of the JavaScript originals, because the C++ is what the tests define as correct, and their output must equal it byte for byte (JVM_KERN_002). That makes the C++ the specification of three implementations: native, the JavaScript twins of the two Eco libraries, and Java. Behaviour the JVM cannot reproduce is written down at the code and in the JVM theory page, never approximated silently.
 
 ## Where kernel changes belong
 
@@ -113,12 +113,12 @@ Code and documents:
 - `compiler/src/Compiler/IR/Kernel/Facts.elm`: the audited facts table; `splitSymbol` relies on equal prefix lengths.
 - `compiler/src/Compiler/Type/KernelIntrinsics.elm`, `compiler/src/Compiler/Type/KernelTypes.elm`: kernel types. These, `KernelFacts` and `KernelSetFacts` key a kernel by prefix, home and name, because elm/core, elm/file and elm/http share the homes `File`, `Http` and `Process` with eco/kernel (SD-16).
 - `test/scripts/check-kernel-license-manifest.sh`: the hash manifest for the evidence behind kernel types, checked in the default build. `test/scripts/check-kernel-homes.sh`: rejects `eco/system` kernel homes that collide with others, run by the `full` target.
-- `elm-kernel-cpp/src/KernelExports.h`, `elm-kernel-cpp/src/ExportHelpers.hpp`, `elm-kernel-cpp/src/core/ListExports.cpp`: the Elm kernel pattern, heap helpers and the generic closure call.
-- `eco-kernel-cpp/src/eco-kernel/KernelExports.h`, `eco-kernel-cpp/src/eco-kernel/File.cpp`, `eco-kernel-cpp/src/eco-kernel/KernelHelpers.hpp`: the deferred-binding pattern.
-- `eco-kernel-cpp/src/Eco/IO/Error.elm`: neutral error tuples decoded in Elm.
-- `system-kernel-cpp/src/eco-system/Core/`, `system-kernel-cpp/README.md`: shared services for the public library.
+- `elm-kernel/src/KernelExports.h`, `elm-kernel/src/ExportHelpers.hpp`, `elm-kernel/src/core/ListExports.cpp`: the Elm kernel pattern, heap helpers and the generic closure call.
+- `eco-kernel/src/eco-kernel/KernelExports.h`, `eco-kernel/src/eco-kernel/File.cpp`, `eco-kernel/src/eco-kernel/KernelHelpers.hpp`: the deferred-binding pattern.
+- `eco-kernel/src/Eco/IO/Error.elm`: neutral error tuples decoded in Elm.
+- `system-kernel/src/eco-system/Core/`, `system-kernel/README.md`: shared services for the public library.
 - `runtime/src/platform/TaskBinding.hpp`: task bindings.
-- `runtime/src/codegen/EcoNativeDriver.cpp`, `CMakeLists.txt`, `elm-kernel-cpp/CMakeLists.txt`: linking the kernel libraries.
+- `runtime/src/codegen/EcoNativeDriver.cpp`, `CMakeLists.txt`, `elm-kernel/CMakeLists.txt`: linking the kernel libraries.
 - `compiler/scripts/make-stage1-kernels.js`, `compiler/scripts/post-process-stock-elm.js`: how a compiler built by stock `elm make` (stage 1, the elm-test bundle) gets these packages: generated stock-Elm copies whose kernel references are stubs, then the real JavaScript kernels linked in (`plans/stage1-direct-kernel-linking.md`).
 - `design_docs/kernel-boundary-reduction.md`, `design_docs/kernel-boundary/audit-06-eco-kernel.md`, `design_docs/elm_kernel_functions.csv`.
 - Tests: `test/kernel/`, `test/eco-kernel/`, `test/eco-system/`, `test/elm-core/`.

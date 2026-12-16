@@ -45,8 +45,8 @@
 
 #include "mlir/IR/Threading.h"
 #include "EcoToLLVMInternal.h"
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../Passes.h"
 #include "EcoParallel.h"
 

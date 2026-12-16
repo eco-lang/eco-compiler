@@ -438,7 +438,7 @@ Verified 2026-07-21:
 - **Absent**: runtime helpers (no `RefCount.cpp`, no `eco_rc_*`
   symbols), compiler-side emission (no `Borrow/` directory, no
   `MonoRcDup`/`MonoRcDrop`), any uniqueness-check op, any kernel
-  copy-on-write branch (grep of `elm-kernel-cpp` finds only the
+  copy-on-write branch (grep of `elm-kernel` finds only the
   builder-bit machinery), and any BORROW_*/RC_* rows in
   `invariants.csv`.
 - **Mutation precedent**: the builder header bit
@@ -1251,7 +1251,7 @@ argument or any interior pointer into a result or global; result shares
 no identity with the argument unless declared via `resultAliases`.* The
 authoritative audit is performed in Phase 0 / the B0 report
 (`plans/borrow-inference-phase0-measurement.md` U0.3), verified against
-each function's actual `elm-kernel-cpp` implementation; the corrected v1
+each function's actual `elm-kernel` implementation; the corrected v1
 allowlist is:
 `Utils.{equal,notEqual,compare,lt,le,gt,ge}`,
 `String.{length,startsWith,endsWith,contains}`,
@@ -1776,7 +1776,7 @@ preserved by RC_004's scope). `RCElimination`'s description becomes
   `compiler/src/Compiler/GlobalOpt/Staging/UnionFind.elm`,
   `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`
   (`buildCallGraph`)
-- Dialect ops: `runtime/src/codegen/Ops.td:2751-2842`; guard:
+- Dialect ops: `runtime/src/codegen/dialect/Ops.td:2751-2842`; guard:
   `runtime/src/codegen/Passes/RCElimination.cpp`; pipeline:
   `runtime/src/codegen/EcoPipeline.cpp`
 - Heap: `runtime/src/allocator/Heap.hpp` (header layout `:153-165`,

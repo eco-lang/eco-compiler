@@ -365,7 +365,7 @@ Under `ECO_HEAP_VALIDATE`, walk every new object afterwards, abort if any child 
 ### The builder
 
 `dyn::Builder` (DynamicBuilder.hpp/.cpp) becomes `dyn::BasicBuilder<Store>`. Keep
-`using Builder = BasicBuilder<HeapStore>;` so its one user, `elm-kernel-cpp/src/json/JsonExports.cpp:1328`
+`using Builder = BasicBuilder<HeapStore>;` so its one user, `elm-kernel/src/json/JsonExports.cpp:1328`
 (licence-pinned), needs no change. The `alloc::` helpers stay as they are.
 
 The *tree-shaping algorithms* in ElmCoreContainers.hpp are templated on `Store`: `buildElmArray` (the Array
@@ -498,7 +498,7 @@ type.
 | a value of another type | any other | refused, with the same text |
 
 eco/system `Environment` flags are not host flags. `System.environmentDecoder` is a `Json.Decode.Decoder`
-(system-kernel-cpp/src/System.elm:296), and decoding it is the last use of `eco_json_run_on_utf8`
+(system-kernel/src/System.elm:296), and decoding it is the last use of `eco_json_run_on_utf8`
 (PlatformRuntime.cpp:741). It gets a native twin, `System.environmentInit : () -> Environment` (unexposed, same
 module), which EntryPrep references on native. The generated preamble registers it with a new kernel,
 `Elm_Kernel_Platform_registerFlagsInit(thunk)`, and `initWorker` calls it with `()`. The JS path keeps
@@ -707,7 +707,7 @@ step 5 deletes them.
 - **`PortSink`**: one kind, a value callback with `destroy`. Delete the Json, Interim and Borrowed kinds and
   their subscribe paths.
 - **Registration**: `registerIncoming(name, typeId)` and `registerOutgoing(name, typeId)` replace the three
-  functions at :413-497. Kernels in `elm-kernel-cpp/src/core/PlatformExports.cpp:130-158`:
+  functions at :413-497. Kernels in `elm-kernel/src/core/PlatformExports.cpp:130-158`:
   `Elm_Kernel_Platform_registerIncomingPort(HPtr name, i64 typeId)` and the same for outgoing. Delete the bytes
   variants. Add `registerFlagsType(i64)` and `registerFlagsInit(HPtr thunk)`, and delete `registerFlagsDecoder`.
   PlatformExports.cpp is licence-pinned (`kernel-license-files.csv:217`, `Elm.Platform.batch`), so add a re-audit
@@ -1442,7 +1442,7 @@ Departures from the step text:
 
 1. Canonicalize: `PortTarget`, `checkPayload`, `canonicalizeWith`, `PayloadNative`, the native callers.
 2. LocalOpt: the TOpt port node change and its matches; `typedGraphFormatVersion` 8; `addDefHelp`; the deletions.
-3. EntryPrep `Flags`; `System.environmentInit` in `system-kernel-cpp/src/System.elm`. Regenerate docs.json if
+3. EntryPrep `Flags`; `System.environmentInit` in `system-kernel/src/System.elm`. Regenerate docs.json if
    the module's exposing list changes; it does not.
 4. Mono IR: `PortRegistration`, `flagsType`, the producers, the deletions.
 5. Lowering: the bare leaf with an `MVar CEcoValue` parameter, in both monomorphizers.
@@ -1490,9 +1490,9 @@ Departures from the step text:
    lock held during a delivery is taken by `requestStop`, add `eco_app_stop` to PORT_006's list of calls allowed
    in a callback, with a JIT test that stops from a callback. Otherwise document that it is not allowed and make
    it fail safely (return without effect, with `eco_last_error`). Record the answer in docs/embedding.md.
-2. In `elm-kernel-cpp/src/json/JsonExports.cpp`, delete `eco_json_run_on_utf8`, `eco_json_encode_utf8` and
+2. In `elm-kernel/src/json/JsonExports.cpp`, delete `eco_json_run_on_utf8`, `eco_json_encode_utf8` and
    `eco_json_check_payload`, along with their tape-check support if nothing else uses it
-   (`JsonTape.hpp:4`, `elm-kernel-cpp/CMakeLists.txt:380-384`, the Json link-order workaround). JsonExports.cpp
+   (`JsonTape.hpp:4`, `elm-kernel/CMakeLists.txt:380-384`, the Json link-order workaround). JsonExports.cpp
    is licence-pinned: add re-audit rows in the same change.
 3. Update `test/kernel/JsonKernelTest.cpp:38-225` and `test/kernel/KernelExportsTest.cpp:837-850` (K20 schema
    check), whose subjects move to `EcoJsonDriverTest`.

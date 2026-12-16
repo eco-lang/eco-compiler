@@ -9,7 +9,8 @@
 #                        writes classes and jars, runs them on the pinned JDK with -Xverify:all,
 #                        checks their output and javap -v, and checks the writer's errors.
 #
-# Nothing here is in ALL. Added from runtime/src/codegen/CMakeLists.txt under ECO_JVM_BACKEND,
+# Nothing here is in ALL. Added from runtime/src/codegen/CMakeLists.txt under ECO_JVM_BACKEND
+# (with ECO_NATIVE_BACKEND off, right after the eco dialect, ../dialect),
 # after the root CMakeLists.txt has added jvm/ (which defines jvm-jdk and ECO_JAVA & co.).
 
 add_library(EcoJvmClassFile STATIC EXCLUDE_FROM_ALL
@@ -76,9 +77,15 @@ set(_eco_jvm_lowering_srcs
     JvmTypes.cpp
     JvmTypeTable.cpp
 )
+# EcoJvmNativeAPI.cpp (the strong eco_jvm_lower_to_jar) serves only the native `eco`, and reads
+# EcoBootConfig.h, which the native backend generates: it is in the library only when that backend is.
+set(_eco_jvm_native_api)
+if(ECO_NATIVE_BACKEND)
+    set(_eco_jvm_native_api EcoJvmNativeAPI.cpp)
+endif()
 add_library(EcoJvmDriverStatic STATIC EXCLUDE_FROM_ALL
     ${_eco_jvm_lowering_srcs}
-    EcoJvmNativeAPI.cpp
+    ${_eco_jvm_native_api}
 )
 target_include_directories(EcoJvmDriverStatic PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -95,7 +102,7 @@ target_link_libraries(EcoJvmDriverStatic PUBLIC
 )
 target_compile_features(EcoJvmDriverStatic PRIVATE cxx_std_20)
 target_compile_options(EcoJvmDriverStatic PRIVATE -Wno-ambiguous-reversed-operator)
-# The build tree's runtime jar, the resolver's last fallback (jvm/CMakeLists.txt sets the path).
+# The build tree's runtime jar, the resolver's last fallback (cmake/EcoJvm.cmake sets the path).
 target_compile_definitions(EcoJvmDriverStatic PRIVATE
     "ECO_JVM_RUNTIME_JAR_BUILD_PATH=\"${ECO_JVM_RUNTIME_JAR}\"")
 set_source_files_properties(${_eco_jvm_lowering_srcs} EcoJvmNativeAPI.cpp eco-jvmc.cpp

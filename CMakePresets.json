@@ -36,6 +36,43 @@
       }
     },
     {
+      "name": "native",
+      "displayName": "Native (RelWithDebInfo as build, native backend only)",
+      "description": "The build preset with ECO_JVM_BACKEND=OFF: the native runtime, kernels, eco and the native gates, and no JDK, eco-runtime.jar or JVM lowering (`eco make --output=x.jar` reports that the JVM backend is not built). See plans/jvm-source-layout-and-build.md.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-native",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXE_LINKER_FLAGS_INIT": "-fuse-ld=lld",
+        "CMAKE_SHARED_LINKER_FLAGS_INIT": "-fuse-ld=lld",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -UNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -UNDEBUG",
+        "ECO_JVM_BACKEND": "OFF"
+      }
+    },
+    {
+      "name": "jvm",
+      "displayName": "JVM (RelWithDebInfo, JVM backend only)",
+      "description": "ECO_NATIVE_BACKEND=OFF: the eco dialect, the JVM lowering (eco-jvmc), eco-runtime.jar on the pinned JDK, Stage 1 (guida) as the front end and the JVM gates (check-jvm, full-jvm, bootstrap-jvm). Compiles no native runtime, kernel C++ or LLVM code generation; needs MLIR, node, the stock elm and the JDK (fetched, or ECO_JDK_HOME). See plans/jvm-source-layout-and-build.md.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-jvm",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXE_LINKER_FLAGS_INIT": "-fuse-ld=lld",
+        "CMAKE_SHARED_LINKER_FLAGS_INIT": "-fuse-ld=lld",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -UNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -UNDEBUG",
+        "ECO_NATIVE_BACKEND": "OFF",
+        "ECO_JVM_BACKEND": "ON"
+      }
+    },
+    {
       "name": "mac-build",
       "displayName": "Mac build (RelWithDebInfo, static pinned LLVM via $ECO_MAC_DEPS_DIR, full runtime)",
       "description": "Full configure on macOS (arm64): runtime, kernels, tests, compiler. LLVM/MLIR static archives (at the commit deps/versions.env pins) from the install tree experiments/mac-llvm-build/build.sh produces, or the llvm-build workflow publishes; set ECO_MAC_DEPS_DIR to that prefix before running this preset. AppleClang + ld64 (no lld). Minimum macOS comes from CMAKE_OSX_DEPLOYMENT_TARGET (15.0, top-level CMakeLists.txt). Mac CI tests and bootstraps from this tree; the Darwin bundle comes from mac-release. See plans/mac-self-contained-bundle.md.",
@@ -157,7 +194,8 @@
         "LLVM_INSTALL_PREFIX": "/opt/llvm-mlir",
         "ECO_STATIC": "ON",
         "ECO_STATIC_MUSL": "ON",
-        "ECO_LINK_WITH_BFD": "OFF"
+        "ECO_LINK_WITH_BFD": "OFF",
+        "ECO_JVM_BACKEND": "OFF"
       }
     }
   ],
@@ -170,6 +208,16 @@
     {
       "name": "build",
       "configurePreset": "build",
+      "jobs": 0
+    },
+    {
+      "name": "native",
+      "configurePreset": "native",
+      "jobs": 0
+    },
+    {
+      "name": "jvm",
+      "configurePreset": "jvm",
       "jobs": 0
     },
     {

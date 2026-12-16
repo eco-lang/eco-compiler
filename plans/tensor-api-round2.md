@@ -58,7 +58,7 @@ The exploration (2026-11-11) and two reviews against the code established:
   (`mnist/host/max_bridge.cpp`, `residents` is `std::map<std::string, std::vector<std::byte>>`).
 - **`put` on axis i > 0 transposes the whole tensor** to the front and back (`scatterAlong` in
   `Tensor.elm`) around a `scatter_nd`.
-- **eco's `elm/regex` has no `\p{L}`/`\p{N}`** (no `u` flag; `elm-kernel-cpp/src/regex/
+- **eco's `elm/regex` has no `\p{L}`/`\p{N}`** (no `u` flag; `elm-kernel/src/regex/
   RegexExports.cpp`), which matters for tokenizers later (§7).
 - **Library layers may use the internal, rank-free `Tensor.Internal.Ops`,** as `Nn.Conv2d` does; only
   public types are limited to rank 5.

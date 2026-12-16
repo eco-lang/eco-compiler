@@ -15,7 +15,7 @@ for R in 1 2 3; do
   touch "$REG"
   ( cd "$BK" && env $ENV /usr/bin/time -v -o "$ARM-r$R.time" \
       "./bin/$ARM" make --stats ${EXTRA_FLAGS:-} --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output="bin/$ARM-r$R-out.mlir" /work/compiler/src/Terminal/Main.elm \
           > "$ARM-r$R.stdout" 2> "$ARM-r$R.stderr" )
   echo "run $R rc=$?"

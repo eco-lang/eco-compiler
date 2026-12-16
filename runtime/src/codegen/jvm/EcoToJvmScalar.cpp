@@ -26,8 +26,8 @@
 
 #include "EcoToJvmFunction.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -218,7 +218,7 @@ bool FunctionConverter::lowerScalarOp(mlir::Operation *op, bool &handled) {
     }
     if (n == "eco.int.bitmap_index") {
         // popcount((u32)bitmap & ((1 << (index & 31)) - 1)) (Ops: EcoArithOps.td IntBitmapIndexOp;
-        // EcoToLLVMArith.cpp IntBitmapIndexOpLowering; system-kernel-cpp BitmapExports.cpp:14-17).
+        // EcoToLLVMArith.cpp IntBitmapIndexOpLowering; system-kernel BitmapExports.cpp:14-17).
         // The mask is below 2^31, so it also clears bits 32-63.
         push(op->getOperand(0));
         cb.lconst(1);

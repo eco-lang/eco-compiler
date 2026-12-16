@@ -455,7 +455,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** E/core/BasicsExports.cpp:181-183 `Elm_Kernel_Basics_modBy` → E/core/Basics.cpp:94-95 `Basics::modBy` (`throw std::runtime_error`)
 - **Original claim:** `std::runtime_error` from `modBy 0` escapes an `extern "C"` export that has no `ECO_KERNEL_GUARD`.
-- **Analysis:** Confirmed. The export calls `Basics::modBy` directly. The macro is defined in K/../KernelExports.h:68, but `grep` finds no use of `ECO_KERNEL_GUARD` anywhere under `elm-kernel-cpp/src`. Saturated `modBy` at `Int Int` is lowered inline to `eco.int.modby` (compiler/src/Compiler/IR/Kernel/Intrinsics.elm:205), which yields 0 (CGEN_084). The kernel symbol is still exported and registered (runtime/src/codegen/RuntimeSymbols.cpp:748), and it is reached whenever `modBy` is not intrinsified, for example as a first-class function value or a closure call. The exception then unwinds into LLVM-generated frames that likely have no usable unwind info, so the result is `std::terminate` (formally UB). That same call path also makes `modBy 0` crash where the inline path returns 0.
+- **Analysis:** Confirmed. The export calls `Basics::modBy` directly. The macro is defined in K/../KernelExports.h:68, but `grep` finds no use of `ECO_KERNEL_GUARD` anywhere under `elm-kernel/src`. Saturated `modBy` at `Int Int` is lowered inline to `eco.int.modby` (compiler/src/Compiler/IR/Kernel/Intrinsics.elm:205), which yields 0 (CGEN_084). The kernel symbol is still exported and registered (runtime/src/codegen/RuntimeSymbols.cpp:748), and it is reached whenever `modBy` is not intrinsified, for example as a first-class function value or a closure call. The exception then unwinds into LLVM-generated frames that likely have no usable unwind info, so the result is `std::terminate` (formally UB). That same call path also makes `modBy 0` crash where the inline path returns 0.
 - **Impact:** the process aborts with "terminate called after throwing..." instead of the structured `[eco-runtime] FATAL` message. In the worst case unwinding misbehaves. The program dies either way, so this is mostly a UB and diagnostics issue. The separate semantic divergence (the kernel throws, inline returns 0) is the deliberate exclusion noted in the header.
 - **Suggested fix / next step:** wrap the body in `ECO_KERNEL_GUARD`, or better make the kernel match CGEN_084 (return 0) so both paths agree. To settle reachability, test `List.map (modBy 0) [5]` (or `let f = modBy in f 0 5`) and check that it calls `Elm_Kernel_Basics_modBy`.
 
@@ -607,7 +607,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** E/core/List.cpp:52-87, `Elm::Kernel::List::sortWith`
 - **Original claim:** boxedness is decided from the first node, then raw bits of later nodes are resolved.
-- **Analysis:** `element_kind` comes from the first cell's slot-0 kind (:58-64). For a later element with `b_boxed == false`, `alloc::boxElement(b, element_kind)` with kind 0 returns `v.p` unchanged (HeapHelpers.hpp:1911-1917), and `allocator.resolve` is then called on raw Int bits. That needs a list of mixed kinds, which well-typed code never builds. The function is dead: there are no callers of `Elm::Kernel::List::sortWith/sortBy/fromArray` anywhere in elm-kernel-cpp, eco-kernel-cpp, system-kernel-cpp, runtime or test (grep). It is still compiled (elm-kernel-cpp/CMakeLists.txt:79).
+- **Analysis:** `element_kind` comes from the first cell's slot-0 kind (:58-64). For a later element with `b_boxed == false`, `alloc::boxElement(b, element_kind)` with kind 0 returns `v.p` unchanged (HeapHelpers.hpp:1911-1917), and `allocator.resolve` is then called on raw Int bits. That needs a list of mixed kinds, which well-typed code never builds. The function is dead: there are no callers of `Elm::Kernel::List::sortWith/sortBy/fromArray` anywhere in elm-kernel, eco-kernel, system-kernel, runtime or test (grep). It is still compiled (elm-kernel/CMakeLists.txt:79).
 - **Impact:** None while it is dead. If revived it would dereference a bad pointer.
 - **Suggested fix / next step:** Delete `sortBy`, `sortWith` and `fromArray` from List.cpp/List.hpp (dead code).
 
@@ -871,7 +871,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** `E/file/File.cpp:9-17` (`FIELD_*`) and `:33-78` (`Elm::Kernel::File::name/mime/size/lastModified`).
 - **Original claim:** the namespace accessors index record slots alphabetically rather than by compiler layout.
-- **Analysis:** they do (`content`=0 ... `size`=4). The file's own comment admits that "No native code builds such a record; in a compiler-built record unboxed fields would come first", and elm/file's `File` is an opaque JS object, not a record, anyway. The code is dead. Nothing outside `elm-kernel-cpp/src/file/` references `Elm::Kernel::File::*` (grep over elm-kernel-cpp, eco-kernel-cpp, system-kernel-cpp, runtime, test). The C exports in `FileExports.cpp:18-80` are separate asserting stubs that never call these. The eco-kernel `File::` calls are `Eco::Kernel::File` (eco-kernel-cpp/src/eco-kernel/File.hpp:26), a different namespace. It is still compiled (elm-kernel-cpp/CMakeLists.txt:216).
+- **Analysis:** they do (`content`=0 ... `size`=4). The file's own comment admits that "No native code builds such a record; in a compiler-built record unboxed fields would come first", and elm/file's `File` is an opaque JS object, not a record, anyway. The code is dead. Nothing outside `elm-kernel/src/file/` references `Elm::Kernel::File::*` (grep over elm-kernel, eco-kernel, system-kernel, runtime, test). The C exports in `FileExports.cpp:18-80` are separate asserting stubs that never call these. The eco-kernel `File::` calls are `Eco::Kernel::File` (eco-kernel/src/eco-kernel/File.hpp:26), a different namespace. It is still compiled (elm-kernel/CMakeLists.txt:216).
 - **Impact:** none at runtime. It misleads readers.
 - **Suggested fix / next step:** delete the `Elm::Kernel::File` namespace in `File.cpp`/`File.hpp` (and drop it from CMakeLists) after confirming nothing links it.
 
@@ -1060,7 +1060,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** WEAK · **Severity:** LOW
 - **Where:** K/Env.cpp:24-29, `lookupBody`
 - **Original claim:** `getenv` can race a concurrent `setenv`.
-- **Analysis:** Nothing in eco-kernel-cpp, system-kernel-cpp, elm-kernel-cpp or runtime/src calls `setenv` or `putenv` (grep finds no hits). No Elm API mutates the environment, so concurrent `getenv` calls are read-only and safe. A race would need foreign code linked into the process (an embed host) calling `setenv` on another thread, and that is outside Eco's control.
+- **Analysis:** Nothing in eco-kernel, system-kernel, elm-kernel or runtime/src calls `setenv` or `putenv` (grep finds no hits). No Elm API mutates the environment, so concurrent `getenv` calls are read-only and safe. A race would need foreign code linked into the process (an embed host) calling `setenv` on another thread, and that is outside Eco's control.
 - **Impact:** None reachable from Elm programs.
 - **Suggested fix / next step:** None. If an Env.set API is ever added, snapshot `environ` at init instead.
 
@@ -1272,7 +1272,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### URL-04: dead percentEncode encodes lone surrogates
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** E/url/Url.cpp:38-74 (`utf16ToUtf8`), :135-151 (`Url::percentEncode`); declared in E/url/Url.hpp:25,35; compiled by elm-kernel-cpp/CMakeLists.txt:290
+- **Where:** E/url/Url.cpp:38-74 (`utf16ToUtf8`), :135-151 (`Url::percentEncode`); declared in E/url/Url.hpp:25,35; compiled by elm-kernel/CMakeLists.txt:290
 - **Original claim:** the dead namespace `percentEncode` encodes lone surrogates instead of failing.
 - **Analysis:** A grep of the whole repo finds no caller of `Url::percentEncode` or `Url::percentDecode` (only definitions and declarations). The exports in UrlExports.cpp have their own code. `utf16ToUtf8` encodes an unpaired surrogate as the 3-byte sequence for its unit (its own comment says so), where JS throws URIError. Since nothing calls it, there is no impact. The useful part of this file is its JS-correct unreserved set and strict UTF-8 decoder, which would fix URL-01 and URL-03.
 - **Impact:** None (dead code). It adds a little maintenance cost and can mislead readers ("the namespace follows JavaScript").
@@ -1338,7 +1338,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** K/Hash.cpp:28 (`int64_t h = seed % kBase;` in `stringWithSeed`); `mix` :21-23.
 - **Original claim:** truncating `%` with a negative seed yields a negative value, breaking [0, 2^26) packing.
-- **Analysis:** C++ `%` truncates, so a negative seed gives a starting `h` in (-2^26, 0]. `mix` uses `%` as well, and with a negative `h`, `h*33 + c + 7` can stay negative, so the result can be negative. The empty string returns the negative seed remainder directly. The pure-Elm twin (compiler/src-xhr/Eco/Hash.elm:39-41) uses `modBy`, which is always non-negative, so the two diverge, and its module doc admits this (:15-18). Callers: the compiler uses seeds 23 and 7919 only (compiler/src/Compiler/IR/Mono.elm:722, Builder/File.elm:312-314, TypeTable.elm:726 via `Eco.Hash.string`), so the `layoutH * hashBase + specH` packing (Mono.elm:205-219) is never fed a negative value. `Eco.Hash.stringWithSeed` is public in eco/kernel (eco-kernel-cpp/src/Eco/Hash.elm:38-41), and its doc promises the `mod 2^26` formula without a sign caveat. A user who passes a negative seed and uses the hash as a bucket index (e.g. `Array.get`) would get misses rather than corruption.
+- **Analysis:** C++ `%` truncates, so a negative seed gives a starting `h` in (-2^26, 0]. `mix` uses `%` as well, and with a negative `h`, `h*33 + c + 7` can stay negative, so the result can be negative. The empty string returns the negative seed remainder directly. The pure-Elm twin (compiler/src-xhr/Eco/Hash.elm:39-41) uses `modBy`, which is always non-negative, so the two diverge, and its module doc admits this (:15-18). Callers: the compiler uses seeds 23 and 7919 only (compiler/src/Compiler/IR/Mono.elm:722, Builder/File.elm:312-314, TypeTable.elm:726 via `Eco.Hash.string`), so the `layoutH * hashBase + specH` packing (Mono.elm:205-219) is never fed a negative value. `Eco.Hash.stringWithSeed` is public in eco/kernel (eco-kernel/src/Eco/Hash.elm:38-41), and its doc promises the `mod 2^26` formula without a sign caveat. A user who passes a negative seed and uses the hash as a bucket index (e.g. `Array.get`) would get misses rather than corruption.
 - **Impact:** Latent. A wrong (negative) hash only for negative user seeds. No in-tree trigger.
 - **Suggested fix / next step:** Use a floored remainder: `h = ((seed % kBase) + kBase) % kBase`. Then `mix` stays non-negative because `x` (a UTF-16 unit) is non-negative.
 
@@ -1376,7 +1376,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### REGEX-06: regex engine is byte-wise over UTF-8
 - **Status:** CERTAIN · **Severity:** MEDIUM
-- **Where:** E/regex/RegexExports.cpp:12-15 (header comment), :54-60 (table of `srell::regex*`), :200, :249 (`new srell::regex(...)`), :281, :316 (`sregex_iterator` over the UTF-8 `std::string`); typedef in elm-kernel-cpp/vendor/srell.hpp:24469 (`typedef basic_regex<char> regex;`), while the UTF-8-aware one is `u8cregex` (:24471).
+- **Where:** E/regex/RegexExports.cpp:12-15 (header comment), :54-60 (table of `srell::regex*`), :200, :249 (`new srell::regex(...)`), :281, :316 (`sregex_iterator` over the UTF-8 `std::string`); typedef in elm-kernel/vendor/srell.hpp:24469 (`typedef basic_regex<char> regex;`), while the UTF-8-aware one is `u8cregex` (:24471).
 - **Original claim:** `.`, case-insensitivity and classes operate on bytes.
 - **Analysis:** Every pattern and subject is converted to UTF-8 and matched with `basic_regex<char>` under default traits, which treats each byte as a character. Consequences that ordinary programs reach: `.` matches one byte of a multi-byte char, so `Regex.find (fromString ".") "é"` yields two matches whose `match` strings are invalid UTF-8 halves; `[éü]` becomes a set of 4 bytes; `é` / `\u{1F600}` escapes in patterns match code units the subject never holds in UTF-8; `icase` folds ASCII only (`É` vs `é` fail, where JS `i` folds them); `^.{3}$` counts bytes; `split`/`replace` can cut inside a character and produce corrupt Strings. `Utf16Index` (:159-190) converts offsets correctly for byte offsets on character boundaries, but a mid-character offset is counted as if on a boundary.
 - **Impact:** Wrong matches and malformed match/replace strings on non-ASCII text, versus elm/regex in JS. Reachable from ordinary programs that process non-ASCII text.
@@ -1474,7 +1474,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** MEDIUM
 - **Where:** K/../Eco/File.elm:248-250 (`getCwd : Task Never String`), :271-273 (`appDataDir`); K/../Eco/Runtime.elm:21-23 (`dirname`); K/../Eco/MVar.elm:52-72 (`read`/`take`/`put`). Failing kernels: K/File.cpp:308-322 (`getCwdBody` → `failErrno`), :362-394 (`appDataDirBody` → `failString`), K/Runtime.cpp:33-39 (`dirnameBody` → `failString`), K/MVar.cpp:111-119 (`resumeNotFound` → `taskFailIO`, called from the read/take evaluators :141-145, :166-170 and put).
 - **Original claim:** these are declared `Task Never` although their kernels can fail.
-- **Analysis:** Confirmed. None of the Elm wrappers attaches a `mapError`, and each kernel can return a failing Task. The triggers are reachable: getCwd when the cwd has been deleted (ENOENT from `current_path`); appDataDir when `HOME` is unset (cron/systemd/containers); dirname when `currentExecutableDir()` is empty; MVar read/take/put after `drop` (`MVar.drop` is exposed). A failure of a `Task Never` cannot be handled in Elm. In the native scheduler a top-level failure prints "[eco-runtime] unhandled top-level Task.fail ... failure value dropped" and ends the process (runtime/src/platform/Scheduler.cpp:949-956), so the rest of the `andThen` chain never runs and `Task.perform` never delivers a message, which looks like a silent hang or no-op. Code that relies on the type, e.g. `Task.mapError never` (a common idiom: system-kernel-cpp/src/System.elm:266) or `onError (\n -> never n)`, would apply `Basics.never` to a String or tuple, which is type confusion (`never` pattern-matches `JustOneMore`). The XHR twin crashes instead, via `Eco.XHR.orCrash` (compiler/src-xhr/Eco/File.elm:24-26, :322-325), so the backends disagree.
+- **Analysis:** Confirmed. None of the Elm wrappers attaches a `mapError`, and each kernel can return a failing Task. The triggers are reachable: getCwd when the cwd has been deleted (ENOENT from `current_path`); appDataDir when `HOME` is unset (cron/systemd/containers); dirname when `currentExecutableDir()` is empty; MVar read/take/put after `drop` (`MVar.drop` is exposed). A failure of a `Task Never` cannot be handled in Elm. In the native scheduler a top-level failure prints "[eco-runtime] unhandled top-level Task.fail ... failure value dropped" and ends the process (runtime/src/platform/Scheduler.cpp:949-956), so the rest of the `andThen` chain never runs and `Task.perform` never delivers a message, which looks like a silent hang or no-op. Code that relies on the type, e.g. `Task.mapError never` (a common idiom: system-kernel/src/System.elm:266) or `onError (\n -> never n)`, would apply `Basics.never` to a String or tuple, which is type confusion (`never` pattern-matches `JustOneMore`). The XHR twin crashes instead, via `Eco.XHR.orCrash` (compiler/src-xhr/Eco/File.elm:24-26, :322-325), so the backends disagree.
 - **Impact:** Programs silently stop or hang when the cwd is deleted, HOME is unset, or an MVar is used after drop. They could also reach type-confused execution through `mapError never`.
 - **Suggested fix / next step:** Make the native kernels crash (`Debug.todo`-style / `eco_crash`) on these failures, matching the XHR `orCrash` contract. Alternatively change the Elm types to `Task IOError` and add `Task.mapError IOErr.ofKernelTuple`.
 
@@ -1554,7 +1554,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** K/File.cpp:209-251, `findExecutableBody` (loop at :230-248)
 - **Original claim:** an empty PATH entry is treated as the current directory.
-- **Analysis:** For an empty entry `dir` is `""` (:234), `dir / name` is the bare relative `name` (:236), and `access(name, X_OK)` (:203) checks the cwd. That matches the legacy POSIX/execvp rule. The handling is not consistent, though. A leading or middle empty entry (`:/bin`, `/a::/b`) is tested, but a trailing one (`/bin:`) is skipped, because the loop condition `pos < pathStr.size()` (:231) ends the loop once `pos = sep + 1` reaches the end. On a match the result is a bare relative name such as `foo`, not `./foo`, so a caller that later spawns it through a PATH search would not find the same file. `isExecutableCandidate` also accepts directories (:200-204). Callers reach this through `Eco.File.findExecutable` (eco-kernel-cpp/src/Eco/File.elm:211).
+- **Analysis:** For an empty entry `dir` is `""` (:234), `dir / name` is the bare relative `name` (:236), and `access(name, X_OK)` (:203) checks the cwd. That matches the legacy POSIX/execvp rule. The handling is not consistent, though. A leading or middle empty entry (`:/bin`, `/a::/b`) is tested, but a trailing one (`/bin:`) is skipped, because the loop condition `pos < pathStr.size()` (:231) ends the loop once `pos = sep + 1` reaches the end. On a match the result is a bare relative name such as `foo`, not `./foo`, so a caller that later spawns it through a PATH search would not find the same file. `isExecutableCandidate` also accepts directories (:200-204). Callers reach this through `Eco.File.findExecutable` (eco-kernel/src/Eco/File.elm:211).
 - **Impact:** an executable in the cwd can be found (or shadow one later in PATH) when PATH has an empty entry. A trailing `:` behaves differently from a leading one. The returned path is relative.
 - **Suggested fix / next step:** decide on a policy: either skip empty entries (the safer choice), or treat every empty entry as `.`, including a trailing one, and return `./name`. Also reject directories.
 
@@ -1602,7 +1602,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** MEDIUM
 - **Where:** E/time/TimeExports.cpp:81-93, `getLocalTimezoneOffset` (else branch :89-92). Used by `timeHereBody` (:212-216) and `timeGetZoneNameBody` (:221-230)
 - **Original claim:** no `_tzset`, so DST is ignored.
-- **Analysis:** The non-Linux/macOS branch returns `-(_timezone / 60)`. `_timezone` is the standard-time offset, so DST is never applied (the comment at :79-80 says so). Nothing in the repository calls `_tzset` or `tzset` (grep over elm-kernel-cpp, eco-kernel-cpp, system-kernel-cpp and runtime/src finds nothing). In the UCRT, `_timezone` is only filled in by `_tzset`, which `localtime` and similar calls make implicitly. Before that it holds the CRT default of 28800 (UTC-8). So unless some earlier code happened to call a localtime-family function, `Time.here` on Windows returns UTC-8 whatever the real zone is. That is a wider bug than the DST one described.
+- **Analysis:** The non-Linux/macOS branch returns `-(_timezone / 60)`. `_timezone` is the standard-time offset, so DST is never applied (the comment at :79-80 says so). Nothing in the repository calls `_tzset` or `tzset` (grep over elm-kernel, eco-kernel, system-kernel and runtime/src finds nothing). In the UCRT, `_timezone` is only filled in by `_tzset`, which `localtime` and similar calls make implicitly. Before that it holds the CRT default of 28800 (UTC-8). So unless some earlier code happened to call a localtime-family function, `Time.here` on Windows returns UTC-8 whatever the real zone is. That is a wider bug than the DST one described.
 - **Impact:** wrong local times for every Windows program that uses `Time.here`: off by one hour in summer, and possibly a constant UTC-8.
 - **Suggested fix / next step:** on Windows, call `_tzset()` and then compute the offset as Linux does, from `localtime_s` plus `_mkgmtime` or `GetTimeZoneInformation` with the DST bias. A Windows test with TZ unset settles the UTC-8 question.
 
@@ -1664,7 +1664,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### ECO-NEW-1: appDataDir fails a `Task Never`
 - **Status:** LIKELY · **Severity:** MEDIUM
-- **Where:** K/File.cpp:373 and :382 (`failString` in `appDataDirBody`); eco-kernel-cpp/src/Eco/File.elm:271-273 (`appDataDir : String -> Task Never String`); compiler/src/Utils/Main.elm:1020-1022; Builder/Stuff.elm:496
+- **Where:** K/File.cpp:373 and :382 (`failString` in `appDataDirBody`); eco-kernel/src/Eco/File.elm:271-273 (`appDataDir : String -> Task Never String`); compiler/src/Utils/Main.elm:1020-1022; Builder/Stuff.elm:496
 - **Original claim:** (new) the kernel fails a Task whose Elm error type is `Never`.
 - **Analysis:** When HOME is unset on POSIX (or APPDATA, USERPROFILE and HOME are all unset on Windows), the kernel returns a failed Task carrying a String. The Elm type promises `Never`, so no Elm code can handle it. `Task.andThen` chains skip, and the failure reaches whatever top-level handler runs a `Task Never`. Code that relies on `Never` being uninhabited (for example `never`, or `Task.onError` with a pattern over `Never`) then sees a String value. That breaks the type system's guarantee, and the program dies with an unclear error or misbehaves. The compiler reaches this path when `ECO_HOME` and `HOME` are both unset, for example in some systemd units and `env -i` runs.
 - **Impact:** the type contract is unsound. With no home the compiler fails obscurely instead of giving a clear message.
@@ -1691,7 +1691,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### CORE-09: failureReason does not escape \x1f
 - **Status:** WEAK · **Severity:** LOW
-- **Where:** S/Core/Core.cpp:150-161, `failureReason`; decoder system-kernel-cpp/src/Stream/Internal.elm:83-97 (`decodeReason`).
+- **Where:** S/Core/Core.cpp:150-161, `failureReason`; decoder system-kernel/src/Stream/Internal.elm:83-97 (`decodeReason`).
 - **Original claim:** origin and code are not escaped for the separator, so the fields can be parsed wrongly.
 - **Analysis:** The lack of escaping is real and documented (Core.hpp:115-116). The message, the only free-text field, is safe, because `decodeReason` splits on `\x1f` and re-joins everything after the second field (`String.join "\u{001F}" rest`). Every C++ caller passes a constant origin ("socket", "tls", "websocket", "stream", "codec", or `failureOrigin()`). Codes come from constants, `errnoName`, OpenSSL error-code names, `ERR_WS_*` prefixes, or the text after "read "/"write " in Conn.cpp:674-773, which is itself `errnoName` or `transport_->errCode`. None of these sources can contain `\x1f`. Elm-built reasons go through `encodeFailure` in Elm, not this function.
 - **Impact:** None reachable today. A future caller that passes free text as `code` would split the fields wrongly.
@@ -1811,7 +1811,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** WEAK · **Severity:** LOW
 - **Where:** S/WebSocket/WebSocket.cpp:450 (`cfg.maxMessage = maxMsg > 0 ? ... : 0`); WsFrame.cpp:234; WsProtocol.cpp:312
 - **Original claim:** `maxMessage = 0` (from a non-positive Elm value) makes every non-empty message fail with 1009.
-- **Analysis:** True, and intended and documented in three places. WsFrame.hpp:204-205 says "A `maxMessage` of 0 fails every checked data frame with a non-empty payload; it is not 'no limit'". The public Elm doc, system-kernel-cpp/src/WebSocket.elm:884-886, says "A value of 0 or less accepts only empty messages. It does not apply to a streamed connection". Streamed mode passes `UINT64_MAX` (WsProtocol.cpp:81).
+- **Analysis:** True, and intended and documented in three places. WsFrame.hpp:204-205 says "A `maxMessage` of 0 fails every checked data frame with a non-empty payload; it is not 'no limit'". The public Elm doc, system-kernel/src/WebSocket.elm:884-886, says "A value of 0 or less accepts only empty messages. It does not apply to a streamed connection". Streamed mode passes `UINT64_MAX` (WsProtocol.cpp:81).
 - **Impact:** Documented behaviour, not a defect.
 - **Suggested fix / next step:** None. Possibly close as by-design.
 
@@ -1827,7 +1827,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** S/Stream/StreamCodec.cpp:141-143, :153-155 `inflateRun`
 - **Original claim:** Gunzip stops after the first gzip member and rejects the rest.
-- **Analysis:** On Z_STREAM_END the codec sets `zEnded`. Any remaining or later input then returns "Junk found after end of compressed data." and the stream fails. There is no `inflateReset` for a following gzip member, so a valid multi-member file (RFC 1952 §2.2, e.g. `cat a.gz b.gz`, as produced by pigz/bgzip) fails. This matches the WHATWG DecompressionStream approach (trailing data is an error), and the behaviour is documented in system-kernel-cpp/src/Stream/Transformation.elm:279-282 ("the native backend fails the transformation").
+- **Analysis:** On Z_STREAM_END the codec sets `zEnded`. Any remaining or later input then returns "Junk found after end of compressed data." and the stream fails. There is no `inflateReset` for a following gzip member, so a valid multi-member file (RFC 1952 §2.2, e.g. `cat a.gz b.gz`, as produced by pigz/bgzip) fails. This matches the WHATWG DecompressionStream approach (trailing data is an error), and the behaviour is documented in system-kernel/src/Stream/Transformation.elm:279-282 ("the native backend fails the transformation").
 - **Impact:** Multi-member gzip input, such as concatenated logs or BGZF, cannot be decompressed. The behaviour is deliberate and documented.
 - **Suggested fix / next step:** If wanted: for `kCodecGzip` only, after Z_STREAM_END with input left, call `inflateReset` and continue when the next bytes are `1f 8b`. Otherwise close as by-design.
 
@@ -1843,7 +1843,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** LIKELY · **Severity:** LOW
 - **Where:** S/Tls/TlsContext.cpp:138-153 `makeTrustedContext`
 - **Original claim:** The `ERR_SSL_NO_CERTIFICATES` rename path is probably never taken.
-- **Analysis:** The rename happens only when `tlsTakeError` finds an empty queue (code `ERR_SSL_UNKNOWN`, :267). When no certificate is added, the read loop ends because `PEM_read_bio_X509` failed, and that call pushes `PEM_R_NO_START_LINE` (or an ASN1/base64 error for a corrupt block) onto the queue. `ERR_get_error` returns the earliest error, so the code becomes e.g. `ERR_SSL_NO_START_LINE`, even for an empty PEM string. The only way to reach `added == 0` with an empty queue is `X509_STORE_add_cert` failing without queueing an error. That does not happen for duplicates (OpenSSL ≥1.1.1 returns 1). The Elm docs advertise "NO_CERTIFICATES" as an example code (system-kernel-cpp/src/Socket/Tls.elm:328, Http/Server.elm:861), so a program matching on it would never match.
+- **Analysis:** The rename happens only when `tlsTakeError` finds an empty queue (code `ERR_SSL_UNKNOWN`, :267). When no certificate is added, the read loop ends because `PEM_read_bio_X509` failed, and that call pushes `PEM_R_NO_START_LINE` (or an ASN1/base64 error for a corrupt block) onto the queue. `ERR_get_error` returns the earliest error, so the code becomes e.g. `ERR_SSL_NO_START_LINE`, even for an empty PEM string. The only way to reach `added == 0` with an empty queue is `X509_STORE_add_cert` failing without queueing an error. That does not happen for duplicates (OpenSSL ≥1.1.1 returns 1). The Elm docs advertise "NO_CERTIFICATES" as an example code (system-kernel/src/Socket/Tls.elm:328, Http/Server.elm:861), so a program matching on it would never match.
 - **Impact:** A dead branch, and a documented code that is never produced. Users see `ERR_SSL_NO_START_LINE` instead.
 - **Suggested fix / next step:** When `added == 0`, always set `ERR_SSL_NO_CERTIFICATES` (keep the OpenSSL text in the message). A unit test calling `buildTlsClientConfig(1, "", ...)` would confirm the current code.
 
@@ -1881,7 +1881,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### STREAM-04: pipe failures always report Cancelled
 - **Status:** WEAK · **Severity:** LOW
-- **Where:** S/Stream/StreamPipe.cpp:116-139 `finishPipe` (:135), :200-215 `streamRunPipe`; Elm decoder system-kernel-cpp/src/Stream.elm:599-623 `decodeError`
+- **Where:** S/Stream/StreamPipe.cpp:116-139 `finishPipe` (:135), :200-215 `streamRunPipe`; Elm decoder system-kernel/src/Stream.elm:599-623 `decodeError`
 - **Original claim:** `pipeTo` completes with `Cancelled` even when `src` failed, so the real error is lost.
 - **Analysis:** The kernel always uses kind `kSErrCancelled`, but it passes the original reason string (`s->rReason` :211, `d->wReason` :194/:202, or the `\x02`-marked `kWritableClosed` :50). Elm `decodeError` treats kind 1 only as a carrier. It decodes the marked reason, so a resource failure becomes `Failed failure`, an ended/closed reason becomes `Closed`, and only a program reason becomes `Cancelled text` (Stream.elm:610-623). This matches the `pipeTo` documentation (Stream.elm:682-694). The real error is kept.
 - **Impact:** None. This is a misreading of the kernel/Elm error encoding.
@@ -2033,7 +2033,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### H2-01: maxConcurrentStreams 0 advertised, no cap
 - **Status:** WEAK · **Severity:** LOW
-- **Where:** S/HttpServer/Http2.cpp:340-343 (`capped`), :380-384 (`onOpen` SETTINGS); S/HttpServer/Http1.hpp:115 (field comment); system-kernel-cpp/src/Http/Server.elm:191-203, :315-322 (`limit`)
+- **Where:** S/HttpServer/Http2.cpp:340-343 (`capped`), :380-384 (`onOpen` SETTINGS); S/HttpServer/Http1.hpp:115 (field comment); system-kernel/src/Http/Server.elm:191-203, :315-322 (`limit`)
 - **Original claim:** With `maxConcurrentStreams = 0` the server advertises SETTINGS_MAX_CONCURRENT_STREAMS 0 but its own cap (`capped`, `> 0` only) enforces nothing.
 - **Analysis:** True that `capped()` ignores 0, but the advertised 0 is enforced by nghttp2 itself: `nghttp2_session_on_request_headers_received` (build/_deps/nghttp2-src/lib/nghttp2_session.c:3891-3910) refuses a new stream with REFUSED_STREAM while the setting is pending (`pending_local_max_concurrent_stream`), and with a connection PROTOCOL_ERROR after the SETTINGS ACK. So 0 does refuse every HTTP/2 request, which is exactly what the Elm docs promise (Server.elm:201-203: "A `maxConcurrentStreams` of 0 refuses every HTTP/2 request"). The Elm side sends `max 0 n` for `Just n` and -1 for `Nothing`, so -1 (no SETTINGS, no cap) and 0 are the only non-positive values. The only real defect is the field comment at Http1.hpp:115 ("0 or less sets no limit"), which contradicts Http2.hpp:24 and actual behaviour.
 - **Impact:** None at runtime; a misleading comment.
@@ -2219,7 +2219,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** WEAK · **Severity:** LOW
 - **Where:** S/WebSocket/WsHandshake.cpp:263-268 `serializeRequest`; caller WebSocket.cpp:~288-289 `wsDialBody`
 - **Original claim:** CR/LF in the target is not rejected, so headers can be injected unless Elm validates.
-- **Analysis:** It is true that the C++ code concatenates `target` raw. Header pairs are filtered by `httpHeaderValid` (:132), but the target is not. However, the only path is `WebSocket.connectWith` → `Handshake.parseUrl` (system-kernel-cpp/src/WebSocket.elm:1013; WebSocket/Internal/Handshake.elm). That parser rejects any character outside 0x21-0x7E ("invalid character", Handshake.elm:126, :167-177), so CR, LF and space cannot reach the target. Kernel functions cannot be called from user code.
+- **Analysis:** It is true that the C++ code concatenates `target` raw. Header pairs are filtered by `httpHeaderValid` (:132), but the target is not. However, the only path is `WebSocket.connectWith` → `Handshake.parseUrl` (system-kernel/src/WebSocket.elm:1013; WebSocket/Internal/Handshake.elm). That parser rejects any character outside 0x21-0x7E ("invalid character", Handshake.elm:126, :167-177), so CR, LF and space cannot reach the target. Kernel functions cannot be called from user code.
 - **Impact:** None reachable today; a latent hazard if another caller is added.
 - **Suggested fix / next step:** Optional defense in depth: reject bytes <= 0x20 or 0x7F in `serializeRequest`.
 
@@ -2883,7 +2883,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### SYNC-01: GC JSON key list hand-synced
 - **Status:** WEAK · **Severity:** LOW
-- **Where:** K/GC.cpp:24-53 (`toJson`) vs /work/eco-kernel-cpp/src/Eco/GC.elm:106-133 (`reportDecoder`)
+- **Where:** K/GC.cpp:24-53 (`toJson`) vs /work/eco-kernel/src/Eco/GC.elm:106-133 (`reportDecoder`)
 - **Original claim:** the 25 JSON keys emitted by the C++ and decoded by Elm are hand-synced and nothing checks agreement.
 - **Analysis:** The two lists currently agree exactly (kind, collected, totalNs ... trimResult, 25 keys, same spelling). The decoder requires every field (`D.field`), and a decode failure maps to `zero` with `kind = "error"` (GC.elm:97-98, 136-140). The E2E test test/eco-kernel/src/GcReportTest.elm checks `minor.kind == "minor"` and `major.kind == "major"` (lines 37-46; header says "A decode failure would surface as kind = \"error\""), so any key renamed/removed on either side fails that test. So there is a check, just indirect. Only an added C++ key that Elm does not decode would go unnoticed (harmless).
 - **Impact:** Drift would be caught by GcReportTest; no silent wrong data.
@@ -2920,7 +2920,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** E/ExportHelpers.hpp:21 (was :22)
 - **Original claim:** `<cstdio>` is included but unused.
-- **Analysis:** No stdio identifier (printf/snprintf/fwrite/fputs/fflush/FILE/stderr/stdout) appears in ExportHelpers.hpp. I also checked every elm-kernel-cpp file that includes ExportHelpers.hpp and uses stdio: each includes `<cstdio>`/`<stdio.h>` itself, so removing it breaks nothing found in this tree.
+- **Analysis:** No stdio identifier (printf/snprintf/fwrite/fputs/fflush/FILE/stderr/stdout) appears in ExportHelpers.hpp. I also checked every elm-kernel file that includes ExportHelpers.hpp and uses stdio: each includes `<cstdio>`/`<stdio.h>` itself, so removing it breaks nothing found in this tree.
 - **Impact:** Cleanup only.
 - **Suggested fix / next step:** Delete the include; a build confirms.
 
@@ -2928,7 +2928,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** E/core/Scheduler.hpp (whole file), E/core/Platform.hpp (whole file)
 - **Original claim:** both forwarding headers are included by nothing.
-- **Analysis:** Both only `#include "platform/Scheduler.hpp"`. Every kernel source includes `platform/Scheduler.hpp` directly; the bare `#include "Scheduler.hpp"` lines are all in runtime/src/platform/*.cpp and resolve to that same directory first. No CMake/script/packaging reference to `core/Scheduler.hpp` or `core/Platform.hpp` was found (elm-kernel-cpp/CMakeLists.txt lists only `.cpp` files). Platform.hpp's own doc comment says "no kernel source currently includes it". Also dead and not in the entry: E/core/Process.hpp (another forwarder to platform/Scheduler.hpp; nothing includes `"Process.hpp"`).
+- **Analysis:** Both only `#include "platform/Scheduler.hpp"`. Every kernel source includes `platform/Scheduler.hpp` directly; the bare `#include "Scheduler.hpp"` lines are all in runtime/src/platform/*.cpp and resolve to that same directory first. No CMake/script/packaging reference to `core/Scheduler.hpp` or `core/Platform.hpp` was found (elm-kernel/CMakeLists.txt lists only `.cpp` files). Platform.hpp's own doc comment says "no kernel source currently includes it". Also dead and not in the entry: E/core/Process.hpp (another forwarder to platform/Scheduler.hpp; nothing includes `"Process.hpp"`).
 - **Impact:** Cleanup only.
 - **Suggested fix / next step:** Delete both headers (and core/Process.hpp); rebuild to confirm.
 
@@ -2966,15 +2966,15 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-08: String foldl/foldr unused
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/String.cpp:129-162 (`Elm::Kernel::String::foldl`, `foldr`), declared String.hpp:110,115
+- **Where:** /work/elm-kernel/src/core/String.cpp:129-162 (`Elm::Kernel::String::foldl`, `foldr`), declared String.hpp:110,115
 - **Original claim:** The C++ `String::foldl`/`foldr` helpers have no callers.
-- **Analysis:** A grep over elm-kernel-cpp, eco-kernel-cpp, system-kernel-cpp, runtime/src and test finds no call to `String::foldl`/`foldr`. The Elm-facing `Elm_Kernel_String_foldl` export (StringExports.cpp:329) has its own loop: it snapshots the chars, roots closure and acc with `StackRootGuard`, and calls `callFoldClosure`. It does not use these helpers. The test hits in Utf8StringTest.cpp:495-498 call `StringOps::foldl/foldr` in the runtime, which is a different function. The dead helpers also carry the latent STRING-01/02 defects: `resolve(result)` on a value that may be an embedded constant, and `result` left unrooted across `func`.
+- **Analysis:** A grep over elm-kernel, eco-kernel, system-kernel, runtime/src and test finds no call to `String::foldl`/`foldr`. The Elm-facing `Elm_Kernel_String_foldl` export (StringExports.cpp:329) has its own loop: it snapshots the chars, roots closure and acc with `StackRootGuard`, and calls `callFoldClosure`. It does not use these helpers. The test hits in Utf8StringTest.cpp:495-498 call `StringOps::foldl/foldr` in the runtime, which is a different function. The dead helpers also carry the latent STRING-01/02 defects: `resolve(result)` on a value that may be an embedded constant, and `result` left unrooted across `func`.
 - **Impact:** None at runtime. Keeping them leaves two latent GC-unsafe functions that someone could start calling later.
 - **Suggested fix / next step:** Delete both functions, the `FoldFunc` typedef if nothing else uses it, and the String.hpp declarations and comments (String.hpp:14-17,21,75,110-115). That also closes STRING-01/02.
 
 ### DEAD-09: consCellChar unused
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/String.cpp:41-47 (`static u32 consCellChar`)
+- **Where:** /work/elm-kernel/src/core/String.cpp:41-47 (`static u32 consCellChar`)
 - **Original claim:** The helper `consCellChar` is unused.
 - **Analysis:** It is a file-static function, and its only occurrence in the repo is the definition. Its own comment says "Nothing calls it". `elemChar` (String.cpp:52) replaced it for the `ListCursor`-based walks.
 - **Impact:** None. It may trigger an unused-function warning.
@@ -2982,7 +2982,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-10: words ranges.empty() unreachable
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/String.cpp:310 (UTF-8 branch) and :355 (UTF-16 branch), `words`
+- **Where:** /work/elm-kernel/src/core/String.cpp:310 (UTF-8 branch) and :355 (UTF-16 branch), `words`
 - **Original claim:** The `ranges.empty()` branch in `words` is unreachable.
 - **Analysis:** `words` first trims with `StringOps::trim` (StringOps.hpp:946-966). That uses the same `isJsWhitespace` set as the scans, and an empty result returns early at String.cpp:282-285. After that, `trimmed` is non-empty and its first unit is not whitespace, so the scan always pushes at least one range. The final `i == len` iteration closes the open word. The UTF-8 branch scans bytes, which is valid because HEAP_032 guarantees UTF-8 forms are all-ASCII, so byte classification equals unit classification. Both `if (ranges.empty()) return alloc::listNil();` lines are therefore unreachable. They are also wrong in spirit: elm/core gives `[""]` for an empty result, not `[]`, but that never happens because of the early return.
 - **Impact:** None.
@@ -2990,7 +2990,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-11: static_assert(true) checks nothing
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/ListExports.cpp:426, `kernelListMapN`
+- **Where:** /work/elm-kernel/src/core/ListExports.cpp:426, `kernelListMapN`
 - **Original claim:** `static_assert(true, "n_args ∈ {2,3,4,5}")` is vacuous.
 - **Analysis:** It is literally `static_assert(true, ...)`, and `n_args` is a runtime `int`, so a static_assert could never check it. The only callers (ListExports.cpp:574, 585, 597, 611) pass the literals 2, 3, 4 and 5, so the range holds in practice. The doc comment (line 419) says "nothing checks it". An `n_args > 5` would overflow `closureSlotKinds[kMaxArgs]`, but no caller can pass one.
 - **Impact:** None today. The line is misleading.
@@ -2998,7 +2998,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-12: dead List.cpp helpers
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/List.cpp:15 (`fromArray`), :23 (`sortBy`), :49 (`sortWith`), declared in List.hpp:35,53,69; /work/elm-kernel-cpp/src/core/ListExports.cpp:112 (`listToVector`), :123 (`getConsHead`)
+- **Where:** /work/elm-kernel/src/core/List.cpp:15 (`fromArray`), :23 (`sortBy`), :49 (`sortWith`), declared in List.hpp:35,53,69; /work/elm-kernel/src/core/ListExports.cpp:112 (`listToVector`), :123 (`getConsHead`)
 - **Original claim:** `listToVector`, `getConsHead` and `List::sortBy`/`sortWith`/`fromArray` are dead.
 - **Analysis:** The entry's location is slightly off: `listToVector` and `getConsHead` are in ListExports.cpp, not List.cpp. A grep finds no caller of either outside its definition; the only similar name in use is `listToVectorU64`, used at :378. No code calls `Elm::Kernel::List::fromArray/sortBy/sortWith`, and List.hpp:12-15 says so. The `Elm_Kernel_List_sortBy/sortWith/fromArray` exports (ListExports.cpp:318, 720, 780) have their own implementations. `listToVector` is also wrong if it were ever used, because it casts unboxed element bits to `void*`. The `ListOps::sortBy/sortWith` functions in runtime are used through this wrapper only, so check them for other users before deleting.
 - **Impact:** None at runtime. List.hpp's comment admits the dead `sortBy`/`sortWith` are not stable, unlike Elm's. That is a trap if someone revives them.
@@ -3006,7 +3006,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-13: makeEncoder2_pi rooting asymmetric
 - **Status:** WEAK · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/bytes/BytesExports.cpp:713-730 (`makeEncoder2_pi`) vs :734-750 (`makeEncoder2_pf`)
+- **Where:** /work/elm-kernel/src/bytes/BytesExports.cpp:713-730 (`makeEncoder2_pi`) vs :734-750 (`makeEncoder2_pf`)
 - **Original claim:** `_pi` copies `values[1]` from an unrooted Int slot of the roots buffer; this is asymmetric with `_pf` but harmless.
 - **Analysis:** `_pi` passes `roots[2]` with mask 0x1. The GC treats only `roots[0]`, the Endianness HPointer, as a pointer root and updates it. `roots[1]` holds the raw Int, which no GC touches, so copying it back at :728 gives the original value. `roots[0]` is memcpy'd into `values[0]` after the allocation, so it is the updated pointer. `_pf` instead passes one root and stores `value` directly. Both are correct. In practice Endianness is a nullary ctor (an embedded constant), so it is not even movable.
 - **Impact:** None. This is a style inconsistency only.
@@ -3014,7 +3014,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-14: namespace read_bytes no negative-length check
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/bytes/Bytes.cpp:226-234 (`Elm::Kernel::Bytes::read_bytes`), declared Bytes.hpp:80
+- **Where:** /work/elm-kernel/src/bytes/Bytes.cpp:226-234 (`Elm::Kernel::Bytes::read_bytes`), declared Bytes.hpp:80
 - **Original claim:** The namespace `read_bytes` lacks a negative-length check but is unused.
 - **Analysis:** No caller exists anywhere; a grep for `read_bytes(` finds only the definition, the declaration and the separate `Elm_Kernel_Bytes_read_bytes` export. The export at BytesExports.cpp:579-588 is the live path and checks `offset < 0 || length < 0 || offset+length > len`. The dead version checks only `offset < 0` and `offset+length > buf_len`. A negative `length` would pass and call `BytesOps::slice` with end < start, and `offset + length` in i64 could also wrap. That latent defect cannot be reached.
 - **Impact:** None. It would become a bounds bug if someone revived the function.
@@ -3022,7 +3022,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-15: Json makeDecoder1i, jsonValueCtor unused
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/json/JsonExports.cpp:727 (`static u16 jsonValueCtor`), :930 (`static uint64_t makeDecoder1i`)
+- **Where:** /work/elm-kernel/src/json/JsonExports.cpp:727 (`static u16 jsonValueCtor`), :930 (`static uint64_t makeDecoder1i`)
 - **Original claim:** The Json helpers `makeDecoder1i` and `jsonValueCtor` are dead.
 - **Analysis:** Both are file-static, and each name occurs once in the repo, at its definition. There are no other references in json/ or elsewhere.
 - **Impact:** None, apart from unused-function warnings.
@@ -3030,7 +3030,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-16: File and Browser namespace APIs unused
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/file/File.cpp, File.hpp (`Elm::Kernel::File::*`); /work/elm-kernel-cpp/src/browser/Browser.cpp, Browser.hpp (`Elm::Kernel::Browser::*`); compiled via elm-kernel-cpp/CMakeLists.txt:187,216
+- **Where:** /work/elm-kernel/src/file/File.cpp, File.hpp (`Elm::Kernel::File::*`); /work/elm-kernel/src/browser/Browser.cpp, Browser.hpp (`Elm::Kernel::Browser::*`); compiled via elm-kernel/CMakeLists.txt:187,216
 - **Original claim:** The C++ namespace APIs for File and Browser are unused.
 - **Analysis:** No file includes `file/File.hpp` or `browser/Browser.hpp` apart from their own .cpp files. FileExports.cpp and BrowserExports.cpp include only KernelExports.h and ExportHelpers.hpp, and no code references `Kernel::File::` or `Kernel::Browser::`. Browser.hpp:4-17 states that nothing calls them and that they behave differently from the exports, for example by wrapping `element`/`document` in a Custom. File.cpp's accessors assume an alphabetical slot layout that File.cpp:11 says no compiler-built record would have. They are also stubs: `decoder()` returns an empty `DecoderPtr`.
 - **Impact:** None at runtime. They add build time, and their behaviour contradicts the real exports, which could mislead.
@@ -3038,7 +3038,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-17: s_streamHandles written never read
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/eco-kernel-cpp/src/eco-kernel/Process.cpp:31 (decl), :105 (only write), `spawnProcess`
+- **Where:** /work/eco-kernel/src/eco-kernel/Process.cpp:31 (decl), :105 (only write), `spawnProcess`
 - **Original claim:** `s_streamHandles` is dead state.
 - **Analysis:** It is referenced only at :31 and :105. Entries are added keyed by the stdin fd and are never read or erased; the comment at :29-30 says so. The map grows by one int pair per piped spawn. It does not own the fd, so the fd lifetime is managed elsewhere.
 - **Impact:** A negligible unbounded growth, one entry per `spawn` with stdin "pipe". It also gives no protection when fd numbers are reused.
@@ -3046,7 +3046,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-18: redundant POST assignments
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/eco-kernel-cpp/src/eco-kernel/Http.cpp:368-372, the `fetch` body
+- **Where:** /work/eco-kernel/src/eco-kernel/Http.cpp:368-372, the `fetch` body
 - **Original claim:** The POST-specific assignments are duplicates.
 - **Analysis:** The code is now `if (method == "POST") { req.body = ""; req.contentType = ""; }`, which is not curl setopt calls as the entry said. `HttpService::Request` default-constructs `body` and `contentType` as empty `std::string`s (runtime/src/platform/HttpService.hpp:96-97), and `req` is freshly constructed at :362. The assignments therefore change nothing, and the comment at :369 admits it. The `Content-Length: 0` behaviour comes from HttpService.
 - **Impact:** None.
@@ -3054,7 +3054,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-19: Runtime scanner unnamed
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/eco-kernel-cpp/src/eco-kernel/Runtime.cpp:91-101 (`registerGcRootScanner`); also /work/eco-kernel-cpp/src/eco-kernel/MVar.cpp:307-308 and /work/elm-kernel-cpp/src/http/HttpExports.cpp:428
+- **Where:** /work/eco-kernel/src/eco-kernel/Runtime.cpp:91-101 (`registerGcRootScanner`); also /work/eco-kernel/src/eco-kernel/MVar.cpp:307-308 and /work/elm-kernel/src/http/HttpExports.cpp:428
 - **Original claim:** The Runtime external root scanner is registered with the default name "unnamed".
 - **Analysis:** `addExternalRootScanner(ExternalRootScanner, const char* name = "unnamed")` (runtime/src/allocator/RootSet.hpp:349-350). Runtime.cpp passes only the lambda, and so do MVar.cpp and HttpExports.cpp. TimeEffectManager.cpp:106 passes "time-effects". The names feed the per-scanner minor-GC stats and event log (ThreadLocalHeap.cpp:664-668), so several scanners show up as indistinguishable "unnamed" rows.
 - **Impact:** Diagnostics only. Per-scanner GC timing cannot be attributed.
@@ -3062,7 +3062,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-20: TaskEffectManager duplicates encodeHP/decodeHP
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/core/TaskEffectManager.cpp:33-45; same copies in http/HttpEffectManager.cpp:58,65, http/HttpExports.cpp:224,230 and time/TimeEffectManager.cpp:57,64
+- **Where:** /work/elm-kernel/src/core/TaskEffectManager.cpp:33-45; same copies in http/HttpEffectManager.cpp:58,65, http/HttpExports.cpp:224,230 and time/TimeEffectManager.cpp:57,64
 - **Original claim:** TaskEffectManager has local copies of the ExportHelpers encode/decode.
 - **Analysis:** The local `encodeHP`/`decodeHP` are byte-for-byte the same union reinterpretation as `Elm::Kernel::Export::encode/decode` (ExportHelpers.hpp:26-38). There are four such duplicate pairs in total, not only in TaskEffectManager. Their behaviour is identical.
 - **Impact:** None. This is duplication only.
@@ -3070,7 +3070,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 
 ### DEAD-21: HttpEffectManager onSelfMsg double-roots
 - **Status:** CERTAIN · **Severity:** LOW
-- **Where:** /work/elm-kernel-cpp/src/http/HttpEffectManager.cpp:239 (`topRoots(&router, &selfMsg, &state)`), :246 (`msgRoots(&tracker, &progress)`), :250 (`walkRoots(&router, &progress)`), `httpOnSelfMsgEvaluator`
+- **Where:** /work/elm-kernel/src/http/HttpEffectManager.cpp:239 (`topRoots(&router, &selfMsg, &state)`), :246 (`msgRoots(&tracker, &progress)`), :250 (`walkRoots(&router, &progress)`), `httpOnSelfMsgEvaluator`
 - **Original claim:** `router` and `progress` are rooted twice.
 - **Analysis:** `router` is pushed by `topRoots` and again by `walkRoots`, and `progress` by `msgRoots` and again by `walkRoots`, all live at the same time. That is harmless. The region minor GC handles a slot listed twice: its second visit sees a Fill role and returns (NurseryRegion.cpp:587-590, "A root slot can be listed twice ... duplicate stack-map slots"). The nursery `evacuate` path returns early for slots that already point outside from-space. The extra pushes only cost two root-stack entries per call.
 - **Impact:** None, apart from a little root-stack use and confusion for readers.
@@ -3088,7 +3088,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** S/Stream/Stream.cpp:92-95, `describeErrno` (inside the anonymous namespace opened at :57)
 - **Original claim:** `describeErrno` is dead.
-- **Analysis:** A grep of system-kernel-cpp finds only the definition. It sits in an anonymous namespace, so no other translation unit can call it. Its job is done by `errnoFailureReason` (Core.hpp:119).
+- **Analysis:** A grep of system-kernel finds only the definition. It sits in an anonymous namespace, so no other translation unit can call it. Its job is done by `errnoFailureReason` (Core.hpp:119).
 - **Impact:** Dead code; likely triggers a -Wunused-function warning.
 - **Suggested fix / next step:** Delete it.
 
@@ -3120,7 +3120,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** S/Socket/SocketTables.cpp:65-71, `resumeToken(uint64_t, HPointer&)` (anonymous namespace :26-214)
 - **Original claim:** The `resumeToken` helper is unused.
-- **Analysis:** No call to `resumeToken(` exists in system-kernel-cpp. Every other match is the unrelated `ChildJob::resumeToken` field in ChildProcess. Because the function is in an anonymous namespace, no other translation unit can use it. Its rooting is correct: `resume` is guarded before `callClosure1`.
+- **Analysis:** No call to `resumeToken(` exists in system-kernel. Every other match is the unrelated `ChildJob::resumeToken` field in ChildProcess. Because the function is in an anonymous namespace, no other translation unit can use it. Its rooting is correct: `resume` is guarded before `callClosure1`.
 - **Impact:** None; dead code (and possibly an unused-function warning).
 - **Suggested fix / next step:** Delete it.
 
@@ -3136,7 +3136,7 @@ crashes), LOW (cosmetic, dead code, unreachable from well-typed Elm).
 - **Status:** CERTAIN · **Severity:** LOW
 - **Where:** S/Socket/Socket.hpp:45,49; S/Socket/Socket.cpp:180,182 (with their bodies `notImplementedBody` :35 and `doneBody` :42)
 - **Original claim:** The two stub task makers are unused.
-- **Analysis:** A grep of system-kernel-cpp shows only their declarations, definitions, and the comments that name the bodies. The kernel export tables do not reference them either, since the grep would have matched.
+- **Analysis:** A grep of system-kernel shows only their declarations, definitions, and the comments that name the bodies. The kernel export tables do not reference them either, since the grep would have matched.
 - **Impact:** None.
 - **Suggested fix / next step:** Delete both functions, their bodies, and the header declarations.
 

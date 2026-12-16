@@ -87,7 +87,7 @@ tree the next candidate is built from.
 
 **Snapshots replace git.** This container has no working git, so the loop keeps its own history
 with `benchmarks/lss-loop-snap.sh`, which copies the five source trees the loop may touch
-(`compiler/src`, `compiler/src-xhr`, `runtime/src`, `elm-kernel-cpp/src`, `eco-kernel-cpp/src`,
+(`compiler/src`, `compiler/src-xhr`, `runtime/src`, `elm-kernel/src`, `eco-kernel/src`,
 ~13 MB together) into `snapshots/lss-loop/<name>/`, and can restore the live tree to any snapshot
 byte-for-byte (content-aware copy, deletes files the step added, fresh mtimes on rewritten files,
 then a full `diff -r` that fails loudly if anything still differs). Snapshots are never
@@ -124,7 +124,7 @@ the `fe-base` row), `N` = the step number.
 0. `lss-loop-snap.sh verify <ref>` — the live tree must be byte-identical to the reference snapshot
    before a single line is changed (catches a botched revert or an edit left over from elsewhere).
 1. Implement step N in the source tree, following its plan section exactly: `compiler/src/...` for
-   the Elm steps; `runtime/src/...`, `elm-kernel-cpp/src`, `eco-kernel-cpp/src` for the C++ steps.
+   the Elm steps; `runtime/src/...`, `elm-kernel/src`, `eco-kernel/src` for the C++ steps.
    Then `lss-loop-snap.sh snap try-N "step N: <short name>"` and
    `lss-loop-snap.sh diff <ref> try-N > snapshots/lss-loop/step-N.patch`; the patch is quoted
    (size and touched files) in the entry.
@@ -236,7 +236,7 @@ benchmarks/lss-loop-snap.sh diff <ref> try-N > snapshots/lss-loop/step-N.patch
 # Phase 1.3 — candidate MLIR, compiled by the last kept compiler (untimed, cold cache)
 rm -rf "$BK/eco-stuff"
 ( cd "$BK" && ulimit -c 0 && env $ENV ./bin/eco-opt-prev make --optimize \
-    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output=bin/ecoN.mlir /work/compiler/src/Terminal/Main.elm )
 
 # Phase 1.4 — lower it to the candidate compiler
@@ -250,7 +250,7 @@ for R in 1 2 3; do
   ( cd "$BK" && ulimit -c 0 && env $ENV \
       /usr/bin/time -v -o "$ARM-r$R.time" \
       "./bin/$ARM" make --stats --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output="bin/$ARM-r$R-out.mlir" /work/compiler/src/Terminal/Main.elm \
           > "$ARM-r$R.stdout" 2> "$ARM-r$R.stderr" )
 done
@@ -386,9 +386,9 @@ or promotion increase as the warning it is.
 - `rm -rf $BK/eco-stuff` before EVERY cold run, timed or not. Never delete `~/.eco`. Exception: after
   the S3 version bump, the first build repopulates `~/.eco/0.1.2` (package downloads). Do that in an
   untimed warm-up run before the triple.
-- **Never edit `compiler/src`, `src-xhr` or `eco-kernel-cpp` while a build or triple runs.** The
+- **Never edit `compiler/src`, `src-xhr` or `eco-kernel` while a build or triple runs.** The
   harness compiles the LIVE tree; edits mid-triple show up as fake nondeterminism (S3k entry).
-- After any `eco-kernel-cpp` Elm change, move `~/.eco/0.1.2/packages/eco/kernel/1.0.0` aside: the
+- After any `eco-kernel` Elm change, move `~/.eco/0.1.2/packages/eco/kernel/1.0.0` aside: the
   local package is copied into the cache once and never refreshed.
 - **No census variables anywhere in a timed run**: no `ECO_MONO_LSS_REPORT`, `ECO_DISPATCH_STATS`,
   `ECO_MONO_LSS_QCENSUS`, `ECO_MONO_LSS_ARROW_CENSUS`, `ECO_CALL_CENSUS`, `ECO_INLINE_ALLOC`.
@@ -555,7 +555,7 @@ Entries are appended here, newest last, in the §3 format.
 | **median** | **71.03** | **27.8** | **23.6** | 13.1 | 4.10 | 1235 | 7 | 7709 | 7535932 | 13370653 | 8737024 | |
 | Δ vs S3 | +1.20 | +0.8 | −0.2 | +0.1 | +0.03 | 0 | 0 | −1 | +5,348 | (new source) | +94 | |
 
-- **Change:** `Hash::deep` in `eco-kernel-cpp/src/eco-kernel/Hash.cpp` (an allocation-free structural walk
+- **Change:** `Hash::deep` in `eco-kernel/src/eco-kernel/Hash.cpp` (an allocation-free structural walk
   mirroring `eqHelp`: strings by content, Cons/ConsChunk alike, Dicts in order, boxed = unboxed
   primitives, constants by word), exported as `Eco_Kernel_Hash_deepWith`; JS and `src-xhr` twins
   return `fallback x`; `TypeTable.hashType t = Eco.Hash.deepWith hashTypeElm t`.
@@ -571,7 +571,7 @@ Entries are appended here, newest last, in the §3 format.
   (r1/r2/r3 all differed). The cause was editing `compiler/src` (S12b) while the triple ran: the
   harness compiles the LIVE tree, so r1/r2/r3 compiled three different sources. Four repeat runs on
   a fixed tree were byte-identical. **Never edit the compiled trees while a triple runs** (§5).
-- **Trap 2:** a changed `eco-kernel-cpp` Elm module is invisible until the cached copy of the local
+- **Trap 2:** a changed `eco-kernel` Elm module is invisible until the cached copy of the local
   package is moved aside: `~/.eco/<ver>/packages/eco/kernel/1.0.0` is copied from the seed path
   ONCE (`Stuff.localPackageSource`). Move it aside after any kernel-package Elm change.
 
@@ -641,7 +641,7 @@ Entries are appended here, newest last, in the §3 format.
     last (replaces `checkInterfaceAndFinalize`/`finalizeBasedOnInterface`).
   - G9 re-audit: all 25 `File.*` evidence strings remapped to the new line numbers (diff-mapped,
     then every `file:function:a-b` range re-verified against the source; the `mime`/`name` rows and
-    the elm half of `size` cite `elm-kernel-cpp/src/file/FileExports.cpp`, which is unchanged) and
+    the elm half of `size` cite `elm-kernel/src/file/FileExports.cpp`, which is unchanged) and
     dated 2026-10-03; new `File.writeBytesAtomic` row; manifest `--update` LAST (369 pins); the check
     passes and `kernel-license-check` is green in a full `cmake --build build`.
   - New E2E tests `FileWriteBytesAtomicTest`, `FileReadBytesRoundtripTest` (run in the batched G2).
@@ -1657,7 +1657,7 @@ Same source (the Phase 2 tree), cold, interleaved (wall s; parse/check/build s):
   `ecoHT.mlir`, relowered with the 4.2 runtime). Runs: HV2 70.12 / 68.07 / 68.49, HT 71.38 / 70.99 / 70.75,
   HV2S 70.02 / 69.63 / 68.88, HTS 71.28 / 71.35 / 70.60. Max RSS (GB): HV2 7.52, HT 7.94, HV2S 7.53, HTS 8.01.
   All 12 outputs byte-identical to `ecoHT.mlir`. The Phase 5 tree needs `Hash.hash` (TypeTable buckets by the
-  stored hash), which Phase 6 hid; it was re-exposed in `system-kernel-cpp/src/Hash.elm` for these runs only.
+  stored hash), which Phase 6 hid; it was re-exposed in `system-kernel/src/Hash.elm` for these runs only.
 - `ECO_HASH_CENSUS=1` on HT: 216 M String hashes, 214 M of them repeats of the same object, 214 M under 32 units
   (UTF-8 leaves in the old generation and PermanentSpace: names); 1.9 M served by a slot. On HTS: 220.2 M of
   220.7 M served by a slot. UTF-8 leaf allocation 2757 -> 2817 MiB.

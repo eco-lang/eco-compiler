@@ -30,8 +30,8 @@ turns from documentation into a correctness dependency.
 
 | File | Change |
 | --- | --- |
-| `runtime/src/codegen/Ops.td` | `let hasFolder = 1;` on the six project ops (:648, :670, :757, :780, :847, :924). **No purity edits** — Phase 0.1 found no wrongly-`Pure` op (see Evidence; `Eco_ArrayGetOp` at :950 is correctly `[Pure]` because every array writer clones) |
-| `runtime/src/codegen/EcoOps.cpp` | New "Projection Folders" section before :1061: one shared guard + six `fold(FoldAdaptor)` impls |
+| `runtime/src/codegen/dialect/Ops.td` | `let hasFolder = 1;` on the six project ops (:648, :670, :757, :780, :847, :924). **No purity edits** — Phase 0.1 found no wrongly-`Pure` op (see Evidence; `Eco_ArrayGetOp` at :950 is correctly `[Pure]` because every array writer clones) |
+| `runtime/src/codegen/dialect/EcoOps.cpp` | New "Projection Folders" section before :1061: one shared guard + six `fold(FoldAdaptor)` impls |
 | `runtime/src/codegen/Passes/EcoFoldProject.cpp` | **NEW** — func-nested pass that applies the folders (`eco-fold-project`, env `ECO_MLIR_FOLD`) |
 | `runtime/src/codegen/Passes.h` | Declare `createEcoFoldProjectPass()` in the Stage-2 block (after :69) |
 | `runtime/src/codegen/CMakeLists.txt` | Add `Passes/EcoFoldProject.cpp` to the `set_source_files_properties` OBJECT_DEPENDS list (:277-305) **and** to `add_mlir_library(EcoPasses …)` (:354+) |
@@ -210,7 +210,7 @@ so no GNU 3-arg `match()` — use python3):
 ```bash
 python3 - <<'EOF'
 import re
-src=open('runtime/src/codegen/Ops.td').read()
+src=open('runtime/src/codegen/dialect/Ops.td').read()
 defs=re.findall(r'def (Eco_\w+)\s*:\s*Eco_Op<"([^"]+)"\s*(?:,\s*\[(.*?)\])?\s*>', src, re.S)
 pure=[d for d in defs if d[2] and re.search(r'\bPure\b', d[2])]
 print("total", len(defs), "pure", len(pure))
@@ -801,7 +801,7 @@ for r in 1 2; do
     rm -rf eco-stuff                                     # cold: no artifact cache
     /usr/bin/time -v /tmp/ecoc-$leg make --optimize \
         --kernel-package eco/compiler \
-        --local-package eco/kernel=/work/eco-kernel-cpp \
+        --local-package eco/kernel=/work/eco-kernel \
         --output=bin/ab-$leg-$r.mlir /work/compiler/src/Terminal/Main.elm \
         > /tmp/wall-$leg-$r.txt 2>&1
   done

@@ -1,4 +1,4 @@
-// Core service unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Core/): the work pool,
+// Core service unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/): the work pool,
 // the reactor's start-up, and the async-failure helpers of the kernel guards.
 //
 // The CORE-* bugs below are fixed; each check is now a plain CHECK that guards against a regression.

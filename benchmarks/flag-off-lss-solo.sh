@@ -119,7 +119,7 @@ measure() {
         /usr/bin/time -v -o "$BK/$tag.time" \
         "$STD" make --optimize \
             --kernel-package eco/compiler \
-            --local-package eco/kernel=$WORK/eco-kernel-cpp \
+            --local-package eco/kernel=$WORK/eco-kernel \
             --output="bin/$tag-out.mlir" \
             "$ENTRY" \
         > "$BK/$tag.stdout" 2> "$BK/$tag.stderr"

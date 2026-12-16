@@ -31,7 +31,7 @@ node) and inlining of small callbacks; vectorization gains are capped by the tri
 
 ## Scope
 
-**In — the five kernels** (`elm-kernel-cpp/src/core/JsArrayExports.cpp`), with their typed variants
+**In — the five kernels** (`elm-kernel/src/core/JsArrayExports.cpp`), with their typed variants
 (`KernelAbi.elm:345-360`):
 
 | Kernel | C++ signature | Callback | Order |

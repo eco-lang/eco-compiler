@@ -481,7 +481,7 @@ bitwiseIntrinsic name args =
 
 
 {-| Returns the operation for a call of eco/system's `Bitmap` kernel function `name`
-(`system-kernel-cpp/src/Bitmap.elm`) with Int arguments: `index` becomes
+(`system-kernel/src/Bitmap.elm`) with Int arguments: `index` becomes
 `eco.int.bitmap_index` and `popCount32` becomes `eco.int.popcount32`, both
 lowered to a hardware population count.
 -}

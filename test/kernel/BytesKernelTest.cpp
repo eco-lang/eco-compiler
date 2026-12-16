@@ -1,4 +1,4 @@
-// Unit tests of the Bytes kernel's extern-"C" exports (elm-kernel-cpp/src/bytes/BytesExports.cpp).
+// Unit tests of the Bytes kernel's extern-"C" exports (elm-kernel/src/bytes/BytesExports.cpp).
 //
 // read_bytes: the export `Elm_Kernel_Bytes_read_bytes` rejects a negative length (or offset), and an
 // overrun, by throwing `Elm::BytesDecodeFailure` (the decoder's Nothing). It is a pin (DEAD-14): the dead
@@ -17,8 +17,8 @@
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/BytesOps.hpp"
 #include "../../runtime/src/allocator/ElmBytesRuntime.h"

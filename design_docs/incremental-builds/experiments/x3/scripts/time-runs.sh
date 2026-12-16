@@ -16,7 +16,7 @@ for ((round=1; round<=N; round++)); do
       cd $RD
       env -i HOME=\$HOME PATH=\$PATH /usr/bin/time -v -o $R/timing/$tag.time \
         $E make --optimize --kernel-package eco/compiler \
-        --local-package eco/kernel=/tmp/inc-exp/repo/eco-kernel-cpp \
+        --local-package eco/kernel=/tmp/inc-exp/repo/eco-kernel \
         --output=$RD/out/$cfg.mlir src/Terminal/Main.elm > $R/timing/$tag.log 2>&1
       echo \$? > $R/timing/$tag.rc
     "

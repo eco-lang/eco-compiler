@@ -24,7 +24,7 @@ plan D1).
 
 ## 1. The eco dialect as input
 
-The ops are defined in `runtime/src/codegen/Ops.td` and the `Eco*Ops.td` files. The research (R1)
+The ops are defined in `runtime/src/codegen/dialect/Ops.td` and the `Eco*Ops.td` files. The research (R1)
 was a census of the dialect and of compiler output made before any lowering existed; where it and the
 code differ, the code is the reference.
 
@@ -307,8 +307,8 @@ An `is_kernel` declaration binds through `kernelBindingRules` in `JvmSymbols.cpp
 | Symbol | Java method |
 |---|---|
 | `Elm_Kernel_<Module>_<name>` | `eco.kernel.elm.<Module>.<name>` |
-| `Eco_Kernel_<Module>_<name>` | `eco.kernel.eco.<Module>.<name>` (eco/kernel, eco/system, eco/experimental: disjoint module names, one package) |
-| `Eco_System_registerManager_<Home>` | `eco.kernel.eco.Managers.registerManager_<Home>` |
+| `Eco_Kernel_<Module>_<name>` | `eco.kernel.<lib>.<Module>.<name>`: `eco` (eco/kernel), `system` (eco/system) or `experimental` (eco/experimental), one row per package listing its modules; a module in no row is an error |
+| `Eco_System_registerManager_<Home>` | `eco.kernel.system.Managers.registerManager_<Home>` |
 
 `<Module>` is the text up to the first underscore; typed suffixes (`_Int`) stay in the name. Another
 prefix is a lowering error. The descriptor comes from the MLIR type as for any function (Bool is
@@ -376,7 +376,7 @@ against the object's tag (Dict nodes 65535); `type_meta` is `nameIndex builtin f
 The ids in `arg_type_ids` and `Debug.toString_typed`'s operand index `types` and are passed
 unchanged, also for an unboxed Int, Float or Char: natively the LLVM lowering ORs the slot kind into
 bits 31:30; the JVM boxes such an operand by its SSA type and the printer reads it through the typed
-path. Self-tests: `jvm/test/runtime/TypeTableTest.java`, `PrinterTest.java`.
+path. Self-tests: `test/jvm/selftest/runtime/TypeTableTest.java`, `PrinterTest.java`.
 
 ## 6. The `.mlir` fixture suites on the JVM
 

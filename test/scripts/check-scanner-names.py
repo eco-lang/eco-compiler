@@ -11,7 +11,7 @@ Exits 1 when any call lacks a name, 0 otherwise.
 """
 import os, re, sys
 root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "..")
-DIRS = ["runtime/src", "elm-kernel-cpp/src", "eco-kernel-cpp/src", "system-kernel-cpp/src"]
+DIRS = ["runtime/src", "elm-kernel/src", "eco-kernel/src", "system-kernel/src"]
 SKIP = {"RootSet.hpp", "RootSet.cpp"}
 CALL = re.compile(r"\baddExternalRootScanner\s*\(")
 

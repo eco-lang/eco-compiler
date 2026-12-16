@@ -48,7 +48,7 @@ BENCH_DIR = REPO / "examples/benchmarks"
 BENCH_BIN = BENCH_DIR / "build/bench-sweep"
 STAGE1 = REPO / "compiler/bin/index.js"
 ECO_BOOT_NATIVE = REPO / "build/runtime/src/codegen/eco-boot-native"
-SYSTEM_PACKAGE = REPO / "system-kernel-cpp"
+SYSTEM_PACKAGE = REPO / "system-kernel"
 
 # heap-profile.py's helpers: TSV writing, results folders, local config, medians.
 _spec = importlib.util.spec_from_file_location("heap_profile", REPO / "heap-profile.py")

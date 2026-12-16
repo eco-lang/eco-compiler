@@ -2,7 +2,7 @@ module ProcessRunLargeOutputTest exposing (main)
 
 {-| PROC-07 (plans/kernel-lib-bug-fixes.md, group 07): a `ChildProcess.run` whose child writes
 more than a pipe buffer must still complete. On Windows `startCollector`
-(system-kernel-cpp/src/eco-system/ChildProcess/ChildProcess.cpp) started no collector and dropped
+(system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp) started no collector and dropped
 the pipe read ends without closing them, so the child blocked in its write once the buffer was
 full; with the 20 s limit below the run then ended killed with no output (`bytes: 0`), and each
 run leaked two CRT fds. Fixed by inspection with a Windows collector (blocking reads on two

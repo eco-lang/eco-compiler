@@ -440,7 +440,7 @@ original plan's "iterate to a fixed point" is unnecessary and is dropped.
    entry with its citation. Anything not read stays absent, which means deny-all.
    - Re-run the scan to find the list. Grep `alloc::custom`, `alloc::just`, `justKind`,
      `alloc::ok`, `alloc::err`, `nothing(`, `->ctor` and `eco_alloc_with_roots(Tag_Custom` in
-     `elm-kernel-cpp/`, `eco-kernel-cpp/`, `system-kernel-cpp/` and `runtime/src`, and walk
+     `elm-kernel/`, `eco-kernel/`, `system-kernel/` and `runtime/src`, and walk
      callers up to the `Elm_Kernel_*`/`Eco_Kernel_*` exports.
    - Effect managers are reached through registration (`onEffectsEval`/`subMapEval`/
      `cmdMapEval`), not through exports. Read each manager.
@@ -1020,7 +1020,7 @@ erasure. That means records with ≥1 field, tuples, functions, and customs with
 constructors, recursively through wrappers that erase to them. It excludes Bool, enums, lists,
 strings and the rest. Then a word is a constant exactly when it is `N`.
 
-1. **New op** `eco.is_constant : !eco.value -> i1` (`Pure`) in `codegen/Ops.td` near `get_tag`
+1. **New op** `eco.is_constant : !eco.value -> i1` (`Pure`) in `codegen/dialect/Ops.td` near `get_tag`
    (:555). It lowers to `(word & 4) != 0` (the `ptr_ind` bit, as FORBID_HEAP_001 requires). Add
    the lowering next to `GetTagOpLowering` (`EcoToLLVMControlFlow.cpp:140-169`) and a folder
    (an `eco.constant` operand folds to true). Record it as invariant **CGEN_087**.

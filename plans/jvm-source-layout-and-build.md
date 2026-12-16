@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-16
+remaining: "Steps 1-9 implemented (commit.txt); owed: the dev image rebuild and step 8's in-image checks (java -version 27, tla-check, tla-check-deep, jvm-jdk without a download); the final gates full, bootstrap, full-jvm, bootstrap-jvm, tla-check, plus jvm-e2e-forbid and the installed-tree check of step 1"
 ---
 
 # JVM source layout, kernel folder names, independent builds and one JDK
@@ -330,3 +331,22 @@ Final gates (on the user's go): `full`, `bootstrap`, `full-jvm`, `bootstrap-jvm`
   must find its bundled packages under the new name; step 1 checks an installed tree.
 - **Windows/macOS** builds are low priority (they build no JVM backend today); the presets keep their
   current options.
+
+## Implementation notes (2026-12-16)
+
+- Steps 1-9 are in the tree, one commit message per step in `commit.txt`.
+- Step 5: four helpers called across the new package lines became `public` (`ValueHash.slotHash`,
+  `ValueHash.seqDictEntryNodes`, `FNV.seqDictEqual`, `Hashed.ofBoxed`); they are the only difference in
+  the `javap` identity check (runtime jar, and 153 corpus programs lowered by the old and new `eco-jvmc`,
+  11,537 classes). The table-against-jar check is `test/scripts/jvm-check-kernel-table.py`: the module
+  rows against each library's `import Eco.Kernel.<M>` lines (not its JS files: `Liveness.js` is imported
+  by no Elm module), the two script copies (`jvm-check-kernel-abi.sh`, `jvm-e2e/report.js`) and the jar.
+  The census TSVs hold no `Eco_Kernel_` symbol, so the ABI check was also run on a census of the JVM
+  corpus's 158 `Eco_Kernel_` declarations: all resolve.
+- Step 7: `check-jvm` also runs the two kernel checks; `full-jvm`'s "rebuild the front end" deletes
+  `guida.js` (Stage 1 rebuilds, the native outputs of a dual tree are kept). `jvm-compile-corpus.sh`
+  verifies with `eco-jvmc --emit=eco-mlir` when there is no `ecoc` (a `jvm` preset tree): same dialect,
+  byte-identical text, so the JVM E2E targets run there too.
+- Found on the way: the JVM E2E self-test expected the box allow-list under `design_docs/jvm-backend/`
+  (fixed); a cold `build/test-jvm/eco-home` (after the step-1 cache wipe) can fail the first parallel
+  compiles of a run while it seeds packages (two compile-fails, both passing when rerun alone).

@@ -12,10 +12,10 @@ pieces the HTTP server and the WebSocket client already use: the `IoReactor`,
 `Conn`/`Transport`, `Socket.Tls` (OpenSSL 3), llhttp and nghttp2. HTTP/3
 follows on ngtcp2 + nghttp3. Every native HTTP user moves to it:
 
-- elm/http in user programs (`elm-kernel-cpp/src/http/HttpExports.cpp` via
+- elm/http in user programs (`elm-kernel/src/http/HttpExports.cpp` via
   `HttpService`),
 - `Eco.Http`, which the compiler uses for package downloads from
-  `package.elm-lang.org` (`eco-kernel-cpp/src/eco-kernel/Http.cpp`, the
+  `package.elm-lang.org` (`eco-kernel/src/eco-kernel/Http.cpp`, the
   "eco lane" of `HttpService`),
 - eco/system `Http.Stream` (`HttpTransfer`).
 
@@ -40,7 +40,7 @@ What this buys (none of it needs an Elm API change):
 ## Decisions
 
 - **Engines:** llhttp (HTTP/1.x responses; already vendored, v9.2.1,
-  `system-kernel-cpp/CMakeLists.txt:153-156`), nghttp2 1.70.0 (HTTP/2;
+  `system-kernel/CMakeLists.txt:153-156`), nghttp2 1.70.0 (HTTP/2;
   already vendored, `:173-217`), ngtcp2 + nghttp3 (QUIC + HTTP/3, new). All
   are C, do no I/O of their own and are driven from the reactor, as the
   server and the WebSocket client already drive llhttp and nghttp2.
@@ -85,7 +85,7 @@ What this buys (none of it needs an Elm API change):
 | HTTP server | llhttp request mode (`Http1.cpp:250`), nghttp2 server sessions (`Http2.cpp`), on the reactor. |
 | DNS | `getaddrinfo` on the SysWorkPool (`Socket.cpp:6-8, 130`). |
 | UDP | `Socket.Udp` on the reactor (`Udp.cpp`), Elm-facing. |
-| Layering | `IoReactor`, `Conn`, `Socket.Tls`, llhttp and nghttp2 live in the eco/system kernels (`system-kernel-cpp/`). **`eco` itself does not link the eco/system kernels** (`compiler/CMakeLists.txt:827-829`); it links `EcoRuntimeStatic` and the elm/eco kernels. |
+| Layering | `IoReactor`, `Conn`, `Socket.Tls`, llhttp and nghttp2 live in the eco/system kernels (`system-kernel/`). **`eco` itself does not link the eco/system kernels** (`compiler/CMakeLists.txt:827-829`); it links `EcoRuntimeStatic` and the elm/eco kernels. |
 | OpenSSL | musl bundle: Alpine 3.21, 3.3.7. glibc-output runtime: bookworm, 3.0.x. macOS: brew 3.5.9 (unpinned). |
 | Tests | elm/http E2E: `test/elm-http/src/Http*Test.elm` (redirects, timeouts, cancel, track, chunked, HTTPS…). eco/system: `Http.Stream` tests and the HTTP/2 server tests (`test/eco-system/src/HttpServerHttp2*`). |
 
@@ -113,7 +113,7 @@ every program) without making `eco` link the eco/system kernels.
    bundle file lists (`runtime/src/codegen/CMakeLists.txt` `EcoBootConfig.h`
    emission) gain `libEcoNet.a`; nghttp2 becomes one archive owned by
    `EcoNet` instead of objects merged into `libEcoSystem_WebSocket.a`
-   (`system-kernel-cpp/CMakeLists.txt:305-308`).
+   (`system-kernel/CMakeLists.txt:305-308`).
 4. **Pure move, no behaviour change**: the full Linux and macOS E2E suites,
    the bootstrap and both bundle smoke tests pass unchanged before anything
    else lands. Lazy start: the reactor thread must still only start when
@@ -410,7 +410,7 @@ the same before it becomes the default.
    zlib stays (libzip, content decoding). Remove `libcurl_static` /
    `CURL::libcurl` from the POSIX targets
    (`runtime/src/codegen/CMakeLists.txt:578-585, 673-675, 734-740`,
-   `system-kernel-cpp/CMakeLists.txt:227-237`), `libcurlStaticA` /
+   `system-kernel/CMakeLists.txt:227-237`), `libcurlStaticA` /
    `glibcCurlA` from the bundle lists (`:1391-1430, 1515`), `-lcurl` from
    `linkExecutableDarwin` (`EcoNativeDriver.cpp:683`) and the Linux link
    lines.
@@ -423,7 +423,7 @@ the same before it becomes the default.
    MIME type), the elm/http native-behaviour notes, plans/mac-keychain-trust.md
    ("HTTP in the meantime" is over).
 5. The `Eco.Http` comment about `curl_easy_perform`
-   (`eco-kernel-cpp/src/eco-kernel/Http.cpp:5`) and similar comments updated.
+   (`eco-kernel/src/eco-kernel/Http.cpp:5`) and similar comments updated.
 
 ## Order and gates
 

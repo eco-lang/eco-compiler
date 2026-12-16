@@ -6,7 +6,7 @@ The list `['a', 'b', 'c']` is logged after the round trip and compared with the 
 
 ## eco
 
-The Char counterpart of test/eco-elm-core/src/JsArrayInitializeFromListFloatUnboxedTest.elm. It exercises the `initializeFromList` and `foldr` JsArray kernel paths (elm-kernel-cpp/src/core/JsArray.cpp) on unboxed Char slots.
+The Char counterpart of test/eco-elm-core/src/JsArrayInitializeFromListFloatUnboxedTest.elm. It exercises the `initializeFromList` and `foldr` JsArray kernel paths (elm-kernel/src/core/JsArray.cpp) on unboxed Char slots.
 
 -}
 

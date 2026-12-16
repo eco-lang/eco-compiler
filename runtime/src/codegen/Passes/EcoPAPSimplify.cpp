@@ -36,8 +36,8 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../Passes.h"
 
 using namespace mlir;

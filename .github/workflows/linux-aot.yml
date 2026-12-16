@@ -37,9 +37,9 @@ on:
     paths:
       - 'compiler/**'
       - 'runtime/**'
-      - 'elm-kernel-cpp/**'
-      - 'eco-kernel-cpp/**'
-      - 'system-kernel-cpp/**'
+      - 'elm-kernel/**'
+      - 'eco-kernel/**'
+      - 'system-kernel/**'
       - 'test/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
@@ -118,7 +118,7 @@ jobs:
 
       - name: Build eco-dev image
         # INSTALL_TLA=0: CI runs no TLA+ model checks (they are local gates),
-        # so skip the JRE, the TLA+ jars and Apalache (~240 MB of downloads).
+        # so skip the TLA+ jars and Apalache (the JDK layer stays).
         run: |
           docker build --build-arg INSTALL_TLA=0 \
             --build-arg LLVM_IMAGE="${{ steps.llvm.outputs.ref }}" \
@@ -287,7 +287,7 @@ jobs:
 
       - name: Build eco-dev image
         # INSTALL_TLA=0: CI runs no TLA+ model checks (they are local gates),
-        # so skip the JRE, the TLA+ jars and Apalache (~240 MB of downloads).
+        # so skip the TLA+ jars and Apalache (the JDK layer stays).
         run: |
           docker build --build-arg INSTALL_TLA=0 \
             --build-arg LLVM_IMAGE="${{ steps.llvm.outputs.ref }}" \

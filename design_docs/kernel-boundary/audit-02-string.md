@@ -1,8 +1,8 @@
 # Kernel surface audit — `String` (elm/core)
 
-Scope: `elm-kernel-cpp/src/core/String.{hpp,cpp}`, `elm-kernel-cpp/src/core/StringExports.cpp`,
+Scope: `elm-kernel/src/core/String.{hpp,cpp}`, `elm-kernel/src/core/StringExports.cpp`,
 `runtime/src/allocator/StringOps.{hpp,cpp}`, `runtime/src/allocator/Utf8.hpp`.
-Symbol list authority: `elm-kernel-cpp/src/KernelExports.h:107-147`.
+Symbol list authority: `elm-kernel/src/KernelExports.h:107-147`.
 Background: `design_docs/theory/string_rope_representation_theory.md` (HEAP_025 / HEAP_032).
 
 ## Representation recap (load-bearing for everything below)

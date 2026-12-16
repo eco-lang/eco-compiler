@@ -390,8 +390,8 @@ Requires `Eco.MVar` to expose `MVar(..)` (constructors) — both variants alread
 
 **Files to change:**
 - `compiler/src-xhr/Eco/Runtime.elm` — Add `loadState`
-- `eco-kernel-cpp/src/Eco/Runtime.elm` — Add `loadState`
-- `eco-kernel-cpp/src/Eco/Kernel/Runtime.js` — Add `_Runtime_loadState`
+- `eco-kernel/src/Eco/Runtime.elm` — Add `loadState`
+- `eco-kernel/src/Eco/Kernel/Runtime.js` — Add `_Runtime_loadState`
 - `compiler/bin/eco-io-handler.js` — Add `Runtime.loadState` handler
 - `compiler/src/Control/Monad/State/Strict.elm` — Migrate `put` to
   `Eco.Runtime.saveState`
@@ -453,8 +453,8 @@ No Elm callers exist. Remove the dead `getStateT` handler from `bin/index.js`.
 
 **Files to change:**
 - `compiler/src-xhr/Eco/Process.elm` — Add `spawnProcess` with stdio config
-- `eco-kernel-cpp/src/Eco/Process.elm` — Add matching `spawnProcess`
-- `eco-kernel-cpp/src/Eco/Kernel/Process.js` — Add `_Process_spawnProcess`
+- `eco-kernel/src/Eco/Process.elm` — Add matching `spawnProcess`
+- `eco-kernel/src/Eco/Kernel/Process.js` — Add `_Process_spawnProcess`
 - `compiler/bin/eco-io-handler.js` — Add `Process.spawnProcess` handler, expand
   `Console.write` and `File.close` for stream handles
 - `compiler/src/System/Process.elm` — Migrate from `Impure.task` to `Eco.Process`

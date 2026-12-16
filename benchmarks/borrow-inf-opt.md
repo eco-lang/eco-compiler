@@ -85,7 +85,7 @@ for LEG in warmup measured; do
       ECO_MONO_ENGINE=subst \
       /usr/bin/time -v -o "borrowopt-$LEG.time" \
       ./bin/eco-compiler-borrowopt make --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output=bin/borrowopt-out.mlir /work/compiler/src/Terminal/Main.elm \
           > "borrowopt-$LEG.stdout" 2> "borrowopt-$LEG.stderr" )
 done

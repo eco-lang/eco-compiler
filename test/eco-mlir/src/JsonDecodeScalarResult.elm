@@ -23,7 +23,7 @@ builds its internal `Ok` with a boxed payload, but heap slot layout is fixed
 by the monomorphized type, so compiled code reads slot 0 of a
 `Result Error Int` as a raw i64. The kernel now rewraps the escaping result at
 `Json_run` and `Json_runOnString` (`rewrapEscapingResult` in
-elm-kernel-cpp/src/json/JsonExports.cpp); before that every decode here
+elm-kernel/src/json/JsonExports.cpp); before that every decode here
 returned heap-pointer bits.
 
 Each line covers a different producer of the escaping payload: the int, float

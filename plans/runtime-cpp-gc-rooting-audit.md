@@ -94,13 +94,13 @@ locals live across the call.
 - **`runtime/src/main.cpp` test helpers** `allocateInt`, `allocateConsInt`,
   `allocateRecord`, `updateRootRecord` — per design doc, mostly unrooted
   demo code. Lowest priority.
-- **Elm kernel C++** (`elm-kernel-cpp/src/**`): 22 files listed in design
+- **Elm kernel C++** (`elm-kernel/src/**`): 22 files listed in design
   doc §5.5 touch the allocator directly. Prime suspects for direct
   `Allocator::allocate` and collect-then-build: `JsonExports.cpp`,
   `BytesExports.cpp`, `core/List.cpp`, `core/ListExports.cpp`,
   `core/String.cpp`, `core/StringExports.cpp`, `core/JsArray.cpp`,
   `core/BasicsExports.cpp`, `core/Utils.cpp`.
-- **Eco kernel C++** (`eco-kernel-cpp/src/eco-kernel/**`): per design doc §5.6,
+- **Eco kernel C++** (`eco-kernel/src/eco-kernel/**`): per design doc §5.6,
   mostly thin wrappers over `alloc::*`; `File.cpp`, `MVarExports.cpp`,
   `Runtime.cpp` flagged for direct allocator use.
 
@@ -423,17 +423,17 @@ to real programs.
 
 Start with the four highest-traffic files, then fan out:
 
-6.1. `elm-kernel-cpp/src/json/JsonExports.cpp` — ADT construction for
+6.1. `elm-kernel/src/json/JsonExports.cpp` — ADT construction for
   `Json.Value`. Apply Pattern 1 uniformly.
 
-6.2. `elm-kernel-cpp/src/bytes/BytesExports.cpp` — tuple2 builders and
+6.2. `elm-kernel/src/bytes/BytesExports.cpp` — tuple2 builders and
   byte buffers around decoded values. Pattern 1 plus Pattern 2 for any
   list-of-bytes constructions.
 
-6.3. `elm-kernel-cpp/src/core/List.cpp`, `ListExports.cpp` — almost
+6.3. `elm-kernel/src/core/List.cpp`, `ListExports.cpp` — almost
   certainly collect-then-build.
 
-6.4. `elm-kernel-cpp/src/core/String.cpp`, `StringExports.cpp` — likely
+6.4. `elm-kernel/src/core/String.cpp`, `StringExports.cpp` — likely
   both patterns.
 
 6.5. Remaining files (`JsArray.cpp`, `JsArrayExports.cpp`,
@@ -448,11 +448,11 @@ Start with the four highest-traffic files, then fan out:
 
 ### Step 7 — Eco kernel C++ sweep
 
-7.1. `eco-kernel-cpp/src/eco-kernel/File.cpp` — `allocByteBuffer`,
+7.1. `eco-kernel/src/eco-kernel/File.cpp` — `allocByteBuffer`,
   `allocStringFromUTF8`, `just` wrappers. Verify caller-side rooting of
   boxed arguments passed in.
 
-7.2. `eco-kernel-cpp/src/eco-kernel/MVarExports.cpp` — `allocInt` only; no
+7.2. `eco-kernel/src/eco-kernel/MVarExports.cpp` — `allocInt` only; no
   rooting needed at the site (unboxed input), but confirm no live
   `HPointer` across it.
 
@@ -513,41 +513,41 @@ entries marked `done` are already verified above.
 | `runtime/src/allocator/BytesOps.hpp` | inline | copy-before-alloc | `append`/`slice` fixed | **done** |
 | `runtime/src/allocator/RuntimeExports.cpp` | 34 | 35 range push/pop | `eco_clone_array` fixed | **done** |
 | `runtime/src/main.cpp` | several | proper root mgmt | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/json/JsonExports.cpp` | many | inline wrap | no intervening allocs | **done** (verified safe) |
-| `elm-kernel-cpp/src/bytes/BytesExports.cpp` | 3 `allocate` | inline wrap | no intervening allocs | **done** (verified safe) |
-| `elm-kernel-cpp/src/bytes/Bytes.cpp` | via helpers | helpers root internally | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/core/List.cpp` | via helpers | full rooting | map2-5, toArray fixed | **done** |
-| `elm-kernel-cpp/src/core/ListExports.cpp` | 0 | n/a | n/a | **done** (delegates) |
-| `elm-kernel-cpp/src/core/String.cpp` | via helpers | `StackRootGuard` | `lines`/`words`/`fromList` fixed | **done** |
-| `elm-kernel-cpp/src/core/StringExports.cpp` | `eco_alloc_char` | copy-before-callback | `map`/`filter`/`any`/`all`/`fold` fixed | **done** |
-| `elm-kernel-cpp/src/core/JsArray.cpp` | `allocArray` | full rooting | all functions fixed | **done** |
-| `elm-kernel-cpp/src/core/JsArrayExports.cpp` | 0 | n/a | n/a | **done** (delegates) |
-| `elm-kernel-cpp/src/core/BasicsExports.cpp` | `allocate` | inline wrap | no intervening allocs | **done** (verified safe) |
-| `elm-kernel-cpp/src/core/Utils.cpp` | `allocInt` | immediate resolve | no intervening allocs | **done** (verified safe) |
-| `elm-kernel-cpp/src/core/PlatformExports.cpp` | via `custom` | `custom` roots internally | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/core/ProcessExports.cpp` | `allocFloat`/`allocClosure` | `StackRootGuard` | timeHP fixed | **done** |
-| `elm-kernel-cpp/src/file/File.cpp` | 0 | n/a | n/a | **done** (delegates) |
-| `elm-kernel-cpp/src/browser/Browser.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/http/Http.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/http/HttpExports.cpp` | `utf8ToElmString`, `allocClosure` | `StackRootGuard` | `createResponse` fixed | **done** |
-| `elm-kernel-cpp/src/http/HttpEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/core/TaskEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/time/TimeEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/time/TimeExports.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/json/JsonExports.cpp` | many | inline wrap | no intervening allocs | **done** (verified safe) |
+| `elm-kernel/src/bytes/BytesExports.cpp` | 3 `allocate` | inline wrap | no intervening allocs | **done** (verified safe) |
+| `elm-kernel/src/bytes/Bytes.cpp` | via helpers | helpers root internally | n/a | **done** (verified safe) |
+| `elm-kernel/src/core/List.cpp` | via helpers | full rooting | map2-5, toArray fixed | **done** |
+| `elm-kernel/src/core/ListExports.cpp` | 0 | n/a | n/a | **done** (delegates) |
+| `elm-kernel/src/core/String.cpp` | via helpers | `StackRootGuard` | `lines`/`words`/`fromList` fixed | **done** |
+| `elm-kernel/src/core/StringExports.cpp` | `eco_alloc_char` | copy-before-callback | `map`/`filter`/`any`/`all`/`fold` fixed | **done** |
+| `elm-kernel/src/core/JsArray.cpp` | `allocArray` | full rooting | all functions fixed | **done** |
+| `elm-kernel/src/core/JsArrayExports.cpp` | 0 | n/a | n/a | **done** (delegates) |
+| `elm-kernel/src/core/BasicsExports.cpp` | `allocate` | inline wrap | no intervening allocs | **done** (verified safe) |
+| `elm-kernel/src/core/Utils.cpp` | `allocInt` | immediate resolve | no intervening allocs | **done** (verified safe) |
+| `elm-kernel/src/core/PlatformExports.cpp` | via `custom` | `custom` roots internally | n/a | **done** (verified safe) |
+| `elm-kernel/src/core/ProcessExports.cpp` | `allocFloat`/`allocClosure` | `StackRootGuard` | timeHP fixed | **done** |
+| `elm-kernel/src/file/File.cpp` | 0 | n/a | n/a | **done** (delegates) |
+| `elm-kernel/src/browser/Browser.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/http/Http.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/http/HttpExports.cpp` | `utf8ToElmString`, `allocClosure` | `StackRootGuard` | `createResponse` fixed | **done** |
+| `elm-kernel/src/http/HttpEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
+| `elm-kernel/src/core/TaskEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
+| `elm-kernel/src/time/TimeEffectManager.cpp` | `allocClosure` | immediate capture | n/a | **done** (verified safe) |
+| `elm-kernel/src/time/TimeExports.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
 | `runtime/src/allocator/ElmBytesRuntime.cpp` | `allocate`, `allocString` | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/parser/Parser.cpp` | unboxed tuples | n/a | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/url/Url.cpp` | `allocString` | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/url/UrlExports.cpp` | `allocStringFromUTF8` | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/virtual-dom/VirtualDom.cpp` | `allocStringFromUTF8` | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/virtual-dom/VirtualDomExports.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `elm-kernel-cpp/src/regex/Regex.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `eco-kernel-cpp/src/eco-kernel/File.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `eco-kernel-cpp/src/eco-kernel/MVarExports.cpp` | 1 (`allocInt`) | immediate return | n/a | **done** (verified safe) |
-| `eco-kernel-cpp/src/eco-kernel/Process.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
-| `eco-kernel-cpp/src/eco-kernel/Runtime.cpp` | 0 | n/a | n/a | **done** |
-| `eco-kernel-cpp/src/eco-kernel/ExportHelpers.hpp` | 0 | n/a | n/a | **done** |
-| `eco-kernel-cpp/src/eco-kernel/KernelHelpers.hpp` | via helpers | `StackRootGuard` | `taskSucceedStringList` fixed | **done** |
-| `eco-kernel-cpp/src/eco-kernel/Http.cpp` | via helpers | `StackRootGuard` | `fetch`/`getArchive` fixed | **done** |
+| `elm-kernel/src/parser/Parser.cpp` | unboxed tuples | n/a | n/a | **done** (verified safe) |
+| `elm-kernel/src/url/Url.cpp` | `allocString` | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/url/UrlExports.cpp` | `allocStringFromUTF8` | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/virtual-dom/VirtualDom.cpp` | `allocStringFromUTF8` | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/virtual-dom/VirtualDomExports.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `elm-kernel/src/regex/Regex.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `eco-kernel/src/eco-kernel/File.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `eco-kernel/src/eco-kernel/MVarExports.cpp` | 1 (`allocInt`) | immediate return | n/a | **done** (verified safe) |
+| `eco-kernel/src/eco-kernel/Process.cpp` | via helpers | immediate return | n/a | **done** (verified safe) |
+| `eco-kernel/src/eco-kernel/Runtime.cpp` | 0 | n/a | n/a | **done** |
+| `eco-kernel/src/eco-kernel/ExportHelpers.hpp` | 0 | n/a | n/a | **done** |
+| `eco-kernel/src/eco-kernel/KernelHelpers.hpp` | via helpers | `StackRootGuard` | `taskSucceedStringList` fixed | **done** |
+| `eco-kernel/src/eco-kernel/Http.cpp` | via helpers | `StackRootGuard` | `fetch`/`getArchive` fixed | **done** |
 
 ## PR sequencing
 
@@ -563,15 +563,15 @@ relevant) before merge.
   is already mostly done; this PR fixes `ListOps.cpp` / `.hpp`,
   `StringOps.{cpp,hpp}`, `BytesOps.{cpp,hpp}`, the bridging parts of
   `RuntimeExports.cpp`, and cleans up `main.cpp`.
-- **PR 2 — `elm-kernel-cpp/src/core` + `bytes` + `json` (Step 6.1–6.4).**
+- **PR 2 — `elm-kernel/src/core` + `bytes` + `json` (Step 6.1–6.4).**
   The high-traffic kernel surface: `JsonExports.cpp`,
   `bytes/BytesExports.cpp`, `bytes/Bytes.cpp`, `core/List*`,
   `core/String*`, and any other `core/*` file that trips the updated
   detection query.
-- **PR 3 — remaining `elm-kernel-cpp` (Step 6.5).** `browser`, `http`,
+- **PR 3 — remaining `elm-kernel` (Step 6.5).** `browser`, `http`,
   `url`, `parser`, `virtual-dom`, `regex`, plus any other `core/*` that
   didn't make PR 2.
-- **PR 4 — `eco-kernel-cpp` (Step 7).** Thin; mostly a verification
+- **PR 4 — `eco-kernel` (Step 7).** Thin; mostly a verification
   pass over `File.cpp`, `MVarExports.cpp`, `Runtime.cpp`.
 
 Step 8 (detection query) lands alongside PR 0 or PR 1 and is re-run

@@ -2,7 +2,7 @@ module UdpBindNoReactorTest exposing (main)
 
 {-| SOCK-15 (plans/kernel-lib-bug-fixes.md, fix group 17): a UDP socket the reactor refused never reads.
 
-`ECO_IOR_FAIL_INIT_FOR_TEST=1` (a test hook in system-kernel-cpp/src/eco-system/Core/IoReactor.cpp,
+`ECO_IOR_FAIL_INIT_FOR_TEST=1` (a test hook in system-kernel/src/eco-system/Core/IoReactor.cpp,
 debug/test builds only) makes the IoReactor singleton's construction fail as though the event
 loop could not be created, so `ok` stays false for the life of the process. The UDP bind
 (`udpBindBody`, Socket/Udp.cpp) checks `socketIoAvailable` and fails at once with ENOSYS ("bind

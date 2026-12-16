@@ -9,7 +9,7 @@ same Float; the logged `True` is that equality check.
 
 ## eco
 
-Exercises `makeEncoder2_pf` in elm-kernel-cpp/src/bytes/BytesExports.cpp: each
+Exercises `makeEncoder2_pf` in elm-kernel/src/bytes/BytesExports.cpp: each
 encoder node is a Custom holding `(endianness_hptr, f64)`. With a wrong
 2-bit slot-kind bitmap (e.g. 2 instead of 8) the GC would skip tracing the
 endianness HPointer and misread slot 1 as boxed, corrupting the Float

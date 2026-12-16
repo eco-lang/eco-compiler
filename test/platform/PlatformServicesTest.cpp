@@ -13,7 +13,7 @@
 #include "../../runtime/src/platform/Spawn.hpp"
 #include "../../runtime/src/platform/TimerService.hpp"
 #include "../../runtime/src/platform/WaitService.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../allocator/TestHelpers.hpp"
 #include "../TestSuite.hpp"
 
@@ -771,7 +771,7 @@ void test_liveness_http_abort_queued_and_running() {
 
 // PS12: dropping a Time.every withdraws its stored tick. TimeEffectManager's
 // unsubscribe path withdraws the interval's recorded tick token with
-// withdrawParkedTimer (the test binary does not link elm-kernel-cpp, so the
+// withdrawParkedTimer (the test binary does not link elm-kernel, so the
 // manager itself is covered by the E2E test LiveTimeEveryDropTest): the hold
 // is gone at once, and the event loop ends without waiting for the interval.
 void test_liveness_time_every_drop_cancels_tick() {

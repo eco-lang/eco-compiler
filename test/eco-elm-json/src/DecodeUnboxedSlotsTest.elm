@@ -17,7 +17,7 @@ wrong sum or string:
 ## eco
 
 Exercises the slot representation chosen by `runDecoder` in
-elm-kernel-cpp/src/json/JsonExports.cpp (the `DEC_LIST` and `DEC_KEYVALUE` cases). Compiled code
+elm-kernel/src/json/JsonExports.cpp (the `DEC_LIST` and `DEC_KEYVALUE` cases). Compiled code
 reads a list head or a `keyValuePairs` tuple value of type `Int`, `Float` or `Char` as an
 unboxed slot (REP_HEAP_002 in design_docs/invariants.csv), whichever decoder produced it.
 

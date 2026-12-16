@@ -1,8 +1,8 @@
 # Kernel surface audit 04 — Json / Url / Parser / Regex / Bytes
 
-Scope: `elm-kernel-cpp/src/json/`, `src/url/`, `src/parser/ParserExports.cpp`,
+Scope: `elm-kernel/src/json/`, `src/url/`, `src/parser/ParserExports.cpp`,
 `src/regex/`, `src/bytes/`. Authoritative symbol list = the Json, Url, Parser,
-Regex, Bytes sections of `elm-kernel-cpp/src/KernelExports.h` (lines 398–549).
+Regex, Bytes sections of `elm-kernel/src/KernelExports.h` (lines 398–549).
 All line references are absolute-file:line.
 
 ## Classification legend
@@ -36,7 +36,7 @@ Bytes encoders/decoders are descriptions, not effects**:
 
 ## PART 1 + PART 2 — symbol table
 
-### Json (`elm-kernel-cpp/src/json/JsonExports.cpp`) — 35 symbols
+### Json (`elm-kernel/src/json/JsonExports.cpp`) — 35 symbols
 
 | Symbol | Signature | Class | HOF | Allocates | Part2 verdict | Notes |
 |---|---|---|---|---|---|---|
@@ -70,14 +70,14 @@ Bytes encoders/decoders are descriptions, not effects**:
 | `Json_addEntry` | `(HPtr,HPtr,HPtr) -> HPtr` | PA + PH | **HOF** | closure result + cons + Custom (:1746) | **Feasible** | Calls `func(entry)` at `:1757`; then `cons` + `ENC_ARRAY`. All three are existing eco ops. |
 | `Json_addField` | `(HPtr,HPtr,HPtr) -> HPtr` | PA + PH | – | Tuple2 + cons + Custom (:1787) | **Feasible** | Pure `eco.construct.tuple2` + `eco.construct.list` + `eco.construct.custom`. |
 
-### Url (`elm-kernel-cpp/src/url/UrlExports.cpp`) — 2 symbols
+### Url (`elm-kernel/src/url/UrlExports.cpp`) — 2 symbols
 
 | Symbol | Signature | Class | HOF | Allocates | Part2 verdict | Notes |
 |---|---|---|---|---|---|---|
 | `Url_percentEncode` | `(HPtr) -> HPtr` | PA + PH | – | 1 ElmString (`allocStringFromUTF8`, :61); plus `std::string`/`ostringstream` on the C++ heap | **Elm-source** | Pure char transform. **Semantics bug**: `shouldEncode` (:24–30) uses the RFC-3986 unreserved set, so `!*'()` get encoded; `encodeURIComponent` (what Elm's docs promise) leaves them alone. Also `std::ostringstream`+`std::hex`+`setw` per char (:49–58) — locale-dependent and very slow vs a 2-byte table. |
 | `Url_percentDecode` | `(HPtr) -> HPtr` | PA + PH | – | 1 ElmString + 1 `Just` Custom (:96–99), or the `Nothing` embedded constant | **Elm-source** | **Two semantics bugs**: (a) `'+'` → `' '` at `:88–90`; `decodeURIComponent("+") == "+"`. (b) Decoded bytes are never UTF-8-validated — raw bytes go straight to `allocStringFromUTF8`, so a bad escape yields a corrupt String instead of `Nothing`. |
 
-### Parser (`elm-kernel-cpp/src/parser/ParserExports.cpp`) — 7 symbols
+### Parser (`elm-kernel/src/parser/ParserExports.cpp`) — 7 symbols
 
 `resolveString` (:81) → `parserFlatten` (:59) → `StringOps::ensureFlat` **allocates**
 for rope/slice sources, so every one of these is a potential GC point even when
@@ -93,7 +93,7 @@ its own body allocates nothing. UTF-8/ASCII and already-flat sources bypass it.
 | `Parser_consumeBase` | `(i64,i64,HPtr) -> HPtr` | PA + PH | – | 1 Tuple2, both unboxed (`intIntTuple`, :113) | **Feasible** | `:299–312`. The tuple is already an `eco.construct.tuple2`; only the scan needs a new op. |
 | `Parser_consumeBase16` | `(i64,HPtr) -> HPtr` | PA + PH | – | 1 Tuple2, unboxed (:113) | **Feasible** | `:316–336`. Same shape. |
 
-### Regex (`elm-kernel-cpp/src/regex/RegexExports.cpp`) — 7 symbols
+### Regex (`elm-kernel/src/regex/RegexExports.cpp`) — 7 symbols
 
 **Backing library: vendored SRELL** (`#include "../../vendor/srell.hpp"`,
 `RegexExports.cpp:13`). Not `std::regex`, not PCRE. `Regex.hpp:16–19` records
@@ -112,7 +112,7 @@ why: `std::basic_regex<char16_t>` is a libstdc++ extension, libc++ ships no
 | `Regex_replaceAtMost` | `(i64,HPtr,HPtr,HPtr) -> HPtr` | PA + PH | **HOF** | Match records + result ElmString (:396) | **Hard-Infeasible** | `eco_apply_closure` at `:378`. Snapshots the subject to a C-stack `std::string` **before** rooting begins (`:330`) so GC can't invalidate it — good pattern. Same char-index bug via `createMatch`. |
 | `Regex_splitAtMost` | `(i64,HPtr,HPtr) -> HPtr` | PA + PH | – | one ElmString per part + cons cells | **Hard-Infeasible** | Same `std::deque` rooting idiom (`:422`, `:442`, `:451`). |
 
-### Bytes (`elm-kernel-cpp/src/bytes/BytesExports.cpp`) — 26 header symbols + 2 BF hooks
+### Bytes (`elm-kernel/src/bytes/BytesExports.cpp`) — 26 header symbols + 2 BF hooks
 
 `KernelExports.h:469` labels this section "STUBS". **Stale** — it is fully
 implemented. `alloc::nothing()` is `empty()` — an *embedded constant*
@@ -186,7 +186,7 @@ implemented. `alloc::nothing()` is `empty()` — an *embedded constant*
 
 2. **Three whole files are compiled but unreachable, and they *are* the stubs.**
    `src/bytes/Bytes.cpp`, `src/regex/Regex.cpp`, `src/url/Url.cpp` are listed in
-   `elm-kernel-cpp/CMakeLists.txt:192,252,277` but nothing in the tree references
+   `elm-kernel/CMakeLists.txt:192,252,277` but nothing in the tree references
    `Elm::Kernel::{Bytes,Regex,Url}::*`. `Bytes.cpp:108–113` (`decode` → `nothing()`)
    and `Regex.cpp:50–52,73–95` (`fromStringWith` → "TODO … For now return Nothing",
    `findAtMost`/`replaceAtMost`/`splitAtMost` → explicit stubs) are the real stubs.

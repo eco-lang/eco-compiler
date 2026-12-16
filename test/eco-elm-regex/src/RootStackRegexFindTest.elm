@@ -9,7 +9,7 @@ length 70,000.
 ## eco
 
 A GC shadow-root-stack pin for the bounded-rooting work (plans/kernel-root-stack-bounded-rooting.md). `Elm_Kernel_Regex_findAtMost` in
-elm-kernel-cpp/src/regex/RegexExports.cpp once pushed one root record per match; 70,000 matches
+elm-kernel/src/regex/RegexExports.cpp once pushed one root record per match; 70,000 matches
 is more than the 65,536 records the shadow stack holds.
 
 -}

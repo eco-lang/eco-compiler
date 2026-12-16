@@ -81,8 +81,8 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "dialect/EcoDialect.h"
+#include "dialect/EcoOps.h"
 #include "Passes.h"
 #include "EcoBackend.h"
 #include "EcoPipeline.h"

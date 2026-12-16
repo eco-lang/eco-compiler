@@ -11,8 +11,8 @@ Excluded on purpose: review item (B)1, kernel `modBy 0` throwing while the CGEN_
 lowering yields 0. That divergence is deliberate. The separate wrap-up item about `modBy`'s
 exception escaping an `extern "C"` export without `ECO_KERNEL_GUARD` is kept (ABI-01).
 
-Path abbreviations: `E/` = `/work/elm-kernel-cpp/src/`, `K/` = `/work/eco-kernel-cpp/src/eco-kernel/`,
-`S/` = `/work/system-kernel-cpp/src/eco-system/`.
+Path abbreviations: `E/` = `/work/elm-kernel/src/`, `K/` = `/work/eco-kernel/src/eco-kernel/`,
+`S/` = `/work/system-kernel/src/eco-system/`.
 
 Entries marked **FIXED on master** were fixed by code that landed on master (found while rebasing,
 2026-11-04); they are kept so the numbering stays stable.

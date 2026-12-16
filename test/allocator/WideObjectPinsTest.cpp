@@ -14,8 +14,8 @@
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "TestHelpers.hpp"
 #include "../TestSuite.hpp"
 #include <csignal>

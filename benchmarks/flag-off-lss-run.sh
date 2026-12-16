@@ -137,7 +137,7 @@ measure() {
         /usr/bin/time -v -o "$BK/$tag.time" \
         "$compiler" make --optimize \
             --kernel-package eco/compiler \
-            --local-package eco/kernel=$WORK/eco-kernel-cpp \
+            --local-package eco/kernel=$WORK/eco-kernel \
             --output="bin/$tag.mlir" \
             "$ENTRY" \
         > "$BK/$tag.stdout" 2> "$BK/$tag.stderr"
@@ -226,7 +226,7 @@ if [ "${1:-}" = setup ]; then
         /usr/bin/time -v -o "$BK/std-subst.time" \
         "$SEED" make --optimize \
             --kernel-package eco/compiler \
-            --local-package eco/kernel=$WORK/eco-kernel-cpp \
+            --local-package eco/kernel=$WORK/eco-kernel \
             --output=bin/std-subst.mlir \
             "$ENTRY" \
         > "$BK/std-subst.stdout" 2> "$BK/std-subst.stderr" || {

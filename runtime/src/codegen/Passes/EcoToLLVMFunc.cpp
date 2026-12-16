@@ -15,8 +15,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "EcoToLLVMInternal.h"
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 

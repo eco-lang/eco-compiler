@@ -108,7 +108,7 @@ branches or commits yourself.
 
 ### 1.1 Hashing in SeqDict and SeqSet
 
-- SeqDict (`system-kernel-cpp/src/SeqDict.elm`) hashes keys with `FNV.hash` (the same kernel,
+- SeqDict (`system-kernel/src/SeqDict.elm`) hashes keys with `FNV.hash` (the same kernel,
   `Eco.Kernel.FNV.hash`, as `Hash.hash`). The exposed operations that hash a key are:
   `get` (:181), `member` (:253), `insert` (:266), `remove` (:457), `update` (:565), `updateIfExists`
   (:589), and `singleton` (via `insert`). Each passes the number to a worker that takes it:
@@ -131,7 +131,7 @@ branches or commits yourself.
   ~36 ms of repeated hashing (~27 %). seqdict-longkey-reuse (294 ms) ~6.5 ms (~2 %).
   seqdict-intern and seqdict-multi-lookup: ~0 (repeats already merged; their Strings are short).
 - **The compiler does not use SeqDict or `FNV.hash`.** It hashes with eco/kernel's `Eco.Hash`
-  (`stringWithSeed`, `string64`: its own FNV-style definitions, `eco-kernel-cpp/src/Eco/Hash.elm`)
+  (`stringWithSeed`, `string64`: its own FNV-style definitions, `eco-kernel/src/Eco/Hash.elm`)
   through its own `Data.HashMap` (`compiler/src/Data/HashMap.elm`). That map already takes
   caller-computed hashes (`getHashed`, `insertNew`), the explicit style of Part A. So the
   compiler's self-build measures what each branch **costs**, not what it gains, unless Part B also
@@ -234,7 +234,7 @@ What each branch measures, exactly as the base did:
 
 M1. **Scripts** in `local-dev/hashreuse/` (gitignored; survives branch switches). Copy and adapt
 from `/tmp/seqwork` if it still exists, otherwise write them from these descriptions:
-- `eco`: wrapper, `exec /work/build/compiler/build-kernel/bin/eco "$@" --local-package=eco/system=/work/system-kernel-cpp`.
+- `eco`: wrapper, `exec /work/build/compiler/build-kernel/bin/eco "$@" --local-package=eco/system=/work/system-kernel`.
 - `bench-full.sh OUT.json [run.mjs args]`: `cd examples/benchmarks`, move `eco-stuff` aside to
   `/tmp/eco-stuff-<date>`, run `ECO=<wrapper> node run.mjs --skip-elm "$@"`, then wrap
   `build/results.json` with `about`, `recorded`, `eco` (binary path and mtime) and `host` into
@@ -289,7 +289,7 @@ The two branches share one worktree, so after the user switches branches:
 
 ### 3.1 API and code
 
-`system-kernel-cpp/src/Hash.elm` becomes:
+`system-kernel/src/Hash.elm` becomes:
 
 ```elm
 module Hash exposing (hash, Hashed, hashed, value, hashOf)
@@ -415,7 +415,7 @@ overridden (`compiler/kernel-overrides/SeqDictEquality.js`), but that does not i
   `Hasher::string` / `stringHash` in §7. Expected: ~25-35 % on seqdict-prefixkey.
 - **A1. Hash.elm** as in §3.1.
 - **A2. Twins** in SeqDict.elm and SeqSet.elm; whitelist entries; the `eco-system-docs` target
-  (`cmake --build build --target eco-system-docs`) must still build `system-kernel-cpp/docs.json`
+  (`cmake --build build --target eco-system-docs`) must still build `system-kernel/docs.json`
   with stock elm. That checks the docs and the types.
 - **A3. Tests** in a new `test/eco-system/src/SeqDictHashedTest.elm`, a `main` that prints `CHECK:`
   lines like its neighbours (copy the structure of SeqDictHashOnceTest.elm), with
@@ -501,7 +501,7 @@ compares the size **including** the tail word). Codegen has its own copy of the 
 
 **4.1.3 Every allocation writes the slot as 0** (fresh payload is not zeroed), through one helper
 `initStringHashSlot(void* s)`, called right after the header is written. Find the sites with
-`grep -rn "Tag_String\b\|Tag_StringUtf8Leaf\|Tag_StringSlice\|Tag_StringRope\|Tag_StringUtf8View\|Tag_LargeStringHeader" runtime/src elm-kernel-cpp/src eco-kernel-cpp/src system-kernel-cpp/src --include=*.cpp --include=*.hpp`.
+`grep -rn "Tag_String\b\|Tag_StringUtf8Leaf\|Tag_StringSlice\|Tag_StringRope\|Tag_StringUtf8View\|Tag_LargeStringHeader" runtime/src elm-kernel/src eco-kernel/src system-kernel/src --include=*.cpp --include=*.hpp`.
 The list verified on 2026-11-24 (and in plans/seq-data-structures-performance.md D5 step 3):
 - HeapHelpers.hpp `allocString` (:402), `allocStringBlank` (:449), `makeSlice` (~:2247);
 - StringOps.cpp `makeSlice` (:29), `makeRope` (:80), `makeUtf8View` (:114), `makeUtf8LeafFromBytes`
@@ -511,7 +511,7 @@ The list verified on 2026-11-24 (and in plans/seq-data-structures-performance.md
 - ThreadLocalHeap.cpp `initHeaderForTag` (:117-126; it derives the length from the byte size, so
   invert `flatStringByteSize` correctly there);
 - `Allocator::allocLargeString` (the large header);
-- elm-kernel-cpp BytesExports.cpp (:670). (The grep also lists `case Tag_String:` readers in
+- elm-kernel BytesExports.cpp (:670). (The grep also lists `case Tag_String:` readers in
   Utils.cpp and ParserExports.cpp; those are not allocations.)
 Any site the grep shows that is not on this list gets the helper too. Add the new site to this list
 in the progress log.
@@ -850,7 +850,7 @@ choice between them is the user's: the table states both gains and both costs si
   `memberHashed`, `insertHashed`, `removeHashed`, `updateHashed`, `updateIfExistsHashed` (copies
   of the plain bodies; plain functions unchanged). `SeqSet.elm`: `memberHashed`, `insertHashed`,
   `removeHashed`. `InlineSimplify.defaultWhitelist`: the seven twins of the whitelisted wrappers.
-  `system-kernel-cpp/docs.json` regenerated (`eco-system-docs`, stock elm type-checks the package).
+  `system-kernel/docs.json` regenerated (`eco-system-docs`, stock elm type-checks the package).
   Benchmarks: SeqLargeKeys.elm `benchPrefixKeyHashed`, `benchLongKeyReuseHashed`,
   `benchInternHashed`, `benchSetPrefixRounds` (15,000 keys; 5,000 ran in 12 ms) and
   `benchSetPrefixRoundsHashed`, registered in Bench.elm; README paragraph.

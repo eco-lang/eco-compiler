@@ -8,7 +8,7 @@ This is **Eco**, an Elm compiler optimizing and runtime system. It consists of:
 
 1. **Compiler** (`compiler/`): An Elm compiler written in Elm that generates MLIR
 2. **Runtime** (`runtime/`): A C++20 code generation backend that lowers the MLIR via LLVM, and a runtime with garbage collection.
-3. **Elm Kernel C++** (`elm-kernel-cpp/`): C++ implementations of Elm's kernel functions
+3. **Elm Kernel C++** (`elm-kernel/`): C++ implementations of Elm's kernel functions
 
 ## Invariants
 
@@ -69,8 +69,13 @@ cmake --preset build
 # Configure build (Debug: full assertions + stats + kernel tracing)
 cmake --preset dev
 
-# Configure build (Release: static musl, shippable binary)
+# Configure build (Release: static musl, shippable binary; no JVM backend)
 cmake --preset release
+
+# One backend only: JVM (build-jvm, ECO_NATIVE_BACKEND=OFF) or native
+# (build-native, ECO_JVM_BACKEND=OFF)
+cmake --preset jvm
+cmake --preset native
 ```
 
 Run `cmake --list-presets` for the full set (also `mac-build`,
@@ -138,4 +143,13 @@ cmake --build build --target check
 # To filter and just run a subset of the tests
 TEST_FILTER=elm cmake --build build --target full
 TEST_FILTER=codegen cmake --build build --target full
+```
+
+The JVM backend has its own gates (`docs/jvm-backend.md`, `docs/build-targets.md`):
+
+```bash
+cmake --build build --target eco-jvm        # guida + eco-jvmc + the runtime jar
+cmake --build build --target check-jvm      # fast JVM tests
+cmake --build build --target full-jvm       # rebuild Stage 1, check-jvm, JVM E2E + stress, .jar output tests
+cmake --build build --target bootstrap-jvm  # the compiler's self-build on the JVM
 ```

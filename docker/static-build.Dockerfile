@@ -128,7 +128,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 #     the glibc/gcc CRT objects (crti.o/crtbeginS.o/...) are discovered from
 #     this gcc install at configure time. /usr/lib/llvm-21/bin goes first on
 #     PATH so the `build` preset's plain clang/clang++ are LLVM 21.
-#   - libssl-dev: eco-kernel-cpp does find_package(OpenSSL REQUIRED) under
+#   - libssl-dev: eco-kernel does find_package(OpenSSL REQUIRED) under
 #     the vendored-statics path (Debian's OpenSSL 3 statics are PIC).
 #   - zlib1g-dev: headers for the vendored curl/libzip builds (the libz.a
 #     archive itself is vendored by CMake — Debian's is NOT PIC).

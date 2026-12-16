@@ -14,7 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "EcoToLLVMInternal.h"
-#include "../EcoDialect.h"
+#include "../dialect/EcoDialect.h"
 
 using namespace mlir;
 using namespace eco::detail;

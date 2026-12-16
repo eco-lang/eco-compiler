@@ -47,7 +47,7 @@ Classification rules (first rule that matches wins):
    C1 direct-call-arg    operand of an invokestatic on eco/program/P* (callee parameter !eco.value)
    R1 return             jvm.return in an ordinary method (result !eco.value)
    J1 join               block argument (goto/if operands)
-   H1 hash               eco/kernel/eco/ValueHash.hash (boxed hash of a value)
+   H1 hash               eco/runtime/ValueHash.hash (boxed hash of a value)
    G1 global             putstatic (eco.store_global / CAF slot)
    F1 heap-slot          putfield / invokespecial_init of a shape or other class (a boxed slot)
    W1 wide-generic       operand of Rt.record/Rt.custom(Object[]): a layout wider than 125 slots
@@ -269,7 +269,7 @@ def classify_method(m, eco_kinds, counts, patterns, notes):
         if owner == 'eco/runtime/Closure':
             return ('O1', 'runtime-arg[Closure.' + member + ']')
         if owner.startswith('eco/kernel/'):
-            if owner == 'eco/kernel/eco/ValueHash':
+            if owner == 'eco/runtime/ValueHash':
                 return ('H1', 'hash')
             return ('K1', 'kernel-arg[' + owner.split('/')[-1] + '.' + member + ']')
         if owner == 'eco/runtime/ListOps' or owner == 'eco/runtime/ListBuilder':
@@ -584,7 +584,7 @@ def main(argv):
     if m1 in (None, 'none'):
         say('M1: not requested')
     elif not os.path.exists(m1):
-        say('M1: missing (%s); not built here (target eco-compiler-jar / jvm-bootstrap make it)' % m1)
+        say('M1: missing (%s); not built here (target eco-jar / jvm-bootstrap make it)' % m1)
     else:
         dst = os.path.join(opts['cache'], 'm1', os.path.basename(m1).replace('.mlir', '') + '.jvm.mlir')
         err = lower(snap, stamp, m1, dst)

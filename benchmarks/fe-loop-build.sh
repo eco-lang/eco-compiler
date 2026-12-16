@@ -9,7 +9,7 @@ ENV="ECO_MONO_ENGINE=solver ECO_MONO_LSS=1"
 ulimit -c 0
 rm -rf "$BK/eco-stuff"; touch ~/.eco/$REGVER/packages/registry.dat 2>/dev/null
 ( cd "$BK" && env $ENV ./bin/eco-opt-prev make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp --output=bin/eco$N.mlir \
+    --local-package eco/kernel=/work/eco-kernel --output=bin/eco$N.mlir \
     /work/compiler/src/Terminal/Main.elm > build-$N.log 2>&1 ); rc=$?
 echo "phase1.3 rc=$rc"; [ $rc = 0 ] || { tail -30 $BK/build-$N.log; exit 1; }
 $BOOT "$BK/bin/eco$N.mlir" -o "$BK/bin/eco-opt$N" > $BK/lower-$N.log 2>&1; rc=$?

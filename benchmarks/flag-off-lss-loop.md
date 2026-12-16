@@ -78,7 +78,7 @@ env ECO_MONO_ENGINE=solver ECO_DISPATCH_STATS=1 ECO_MONO_LSS_REPORT=1 \
   /usr/bin/time -v -o fN.time \
   ./bin/eco-opt-solo-census make --optimize \
       --kernel-package eco/compiler \
-      --local-package eco/kernel=/work/eco-kernel-cpp \
+      --local-package eco/kernel=/work/eco-kernel \
       --output=bin/fN-out.mlir \
       /work/compiler/src/Terminal/Main.elm \
   > fN.stdout 2> fN.stderr

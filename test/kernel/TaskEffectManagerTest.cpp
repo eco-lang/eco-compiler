@@ -1,4 +1,4 @@
-// Unit tests of the Task effect manager's registrar (elm-kernel-cpp/src/core/TaskEffectManager.cpp).
+// Unit tests of the Task effect manager's registrar (elm-kernel/src/core/TaskEffectManager.cpp).
 //
 // closures-rooted-across-a-minor (TASK-01): `eco_register_task_effect_manager` held each closure it allocates in
 // an unrooted local across the next `allocClosure`, which may collect. A minor collection that falls after

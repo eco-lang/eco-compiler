@@ -107,8 +107,8 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/SubtargetFeature.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "dialect/EcoDialect.h"
+#include "dialect/EcoOps.h"
 #include "Passes.h"
 #include "EcoBackend.h"
 #include "EcoPipeline.h"

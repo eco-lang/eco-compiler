@@ -183,7 +183,7 @@ Parent: [verification.md](verification.md).
 - `test/elm/`, `test/elm-core/` and the other `test/elm-*/` packages, `test/eco-kernel/`, `test/eco-system/`: the corpus. `test/eco-system/EcoSystemTest.hpp`: the system suite's runner.
 - `test/stress-elm/main.cpp`, `test/stress-elm/StressElmTest.hpp`, `test/stress-elm/src/StressHarness.elm`: the stress binary and harness.
 - `test/scripts/run-js-e2e.js`, `test/aot_e2e_main.cpp`, `test/mlir_equivalence_main.cpp`: the JavaScript, AOT and equivalence runners.
-- `test/scripts/run-jvm-e2e.js`, `test/scripts/jvm-e2e/directives.js`, `test/jvm/manifest.tsv`, `jvm/test/hosts/TestHosts.java`: the JVM runner, its directive reader, its tier manifest and its port hosts (JVM_TEST_001 to JVM_TEST_003).
+- `test/scripts/run-jvm-e2e.js`, `test/scripts/jvm-e2e/directives.js`, `test/jvm/manifest.tsv`, `test/jvm/hosts/TestHosts.java`: the JVM runner, its directive reader, its tier manifest and its port hosts (JVM_TEST_001 to JVM_TEST_003).
 - `test/conformance/autobahn.sh`, `test/conformance/h2spec.sh`, `test/conformance/h2spec-baseline.txt`: the conformance scripts and baseline.
 - `test/TestServerConfig.hpp`, `test/TestHttpServer.hpp`: the HTTP test server and its addresses (`ECO_TEST_HTTP_URL`, `ECO_TEST_HTTPS_URL`).
 - `test/kernel/`, `test/eco-system-core/`: C++ unit tests kept beside the corpus. `test/fixtures/`: the manual hang reproduction.

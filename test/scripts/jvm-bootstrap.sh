@@ -16,7 +16,7 @@
 #
 # Everything lives under $OUT (default build/compiler/build-jvm). Each stage compiles cold in its
 # own project directory (stage1/, stage2/: the elm.json of build-kernel and links to compiler/src,
-# the generated version module and eco-kernel-cpp/src; their eco-stuff is deleted first) with its
+# the generated version module and eco-kernel/src; their eco-stuff is deleted first) with its
 # own ECO_HOME (eco-home-1/, -2/, -3/), seeded afresh from ECO_SEED without any package's
 # compiled artifacts, so each host builds every cache it reads with its own kernels. The
 # environment is cleared (env -i) except HOME, PATH and ECO_HOME. Wall time and peak memory of
@@ -70,8 +70,8 @@ compile_args() {
     local config=("--config=$PROFILE")
     case "$1" in *.jar) config=() ;; esac
     echo make --optimize --kernel-package eco/compiler \
-        --local-package "eco/kernel=$REPO/eco-kernel-cpp" \
-        --local-package "eco/system=$REPO/system-kernel-cpp" \
+        --local-package "eco/kernel=$REPO/eco-kernel" \
+        --local-package "eco/system=$REPO/system-kernel" \
         "${config[@]}" "--output=$1" src/Terminal/Main.elm
 }
 
@@ -85,7 +85,7 @@ fresh_project() {
     cp "$REPO/compiler/cmake/bootstrap/build-kernel/elm.json" "$dir/elm.json"
     ln -s "$REPO/compiler/src" "$dir/src"
     ln -s "$VERSION_DIR" "$dir/version"
-    ln -s "$REPO/eco-kernel-cpp/src" "$dir/src-kernel"
+    ln -s "$REPO/eco-kernel/src" "$dir/src-kernel"
     cp -a "$ECO_SEED" "$home/0.2.0"
     find "$home/0.2.0/packages" \( -name artifacts.dat -o -name typed-artifacts.dat \) -delete
 }

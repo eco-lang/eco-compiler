@@ -1,7 +1,7 @@
 module ProcessRunHugeDurationTest exposing (main)
 
 {-| A `ChildProcess.run` whose `runDuration` is longer than any timer can wait means no limit
-(system-kernel-cpp/src/ChildProcess.elm `RunDuration`). Since the timer service maps a delay it
+(system-kernel/src/ChildProcess.elm `RunDuration`). Since the timer service maps a delay it
 cannot represent to 1 ms (TIME-08), a run with `Milliseconds` beyond 2147483647 ms (Node's timer
 range) used to have its child killed at once; now it runs to its end. The largest delay that is
 still a limit, 2147483647 ms, is honoured as one and does not fire either.

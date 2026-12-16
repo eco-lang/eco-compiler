@@ -1078,7 +1078,7 @@ only before `loadProgram` returns, or for a unit the parked mutator demanded. `s
 return from `main` run on the mutator (`System.exit`, `eco_terminate_process`, the host's return),
 and a parked mutator calls neither, so at every such exit `inFlight` is already 0 and idle compile
 threads wait on the scheduler's condition variable without touching LLVM. Step 11 checks the
-premise with a grep for `exit(` in `runtime/src` and `system-kernel-cpp/src` for any call that can
+premise with a grep for `exit(` in `runtime/src` and `system-kernel/src` for any call that can
 run on a thread other than the mutator (UNVERIFIED until then); if one exists, 08 defines
 `eco_set_before_exit_hook` in `RuntimeExports.{h,cpp}` under 15's name and signature and calls
 `finishForExit` from it, and 15 reuses it.
@@ -1557,7 +1557,7 @@ Files: `EcoLazyEngine.cpp`, `EcoUnitLowering.cpp`, `EcoUnitScheduler.cpp`; `JitL
    (Design 18), `currentLoweringFunction`, `finishForExit` wiring, the late-failure default.
 
 2. The exit premise of Design 12 ("Why 08 needs no before-exit hook"): `grep -rn
-   '\b_\?exit(' runtime/src system-kernel-cpp/src elm-kernel-cpp/src` and, for each call, whether it
+   '\b_\?exit(' runtime/src system-kernel/src elm-kernel/src` and, for each call, whether it
    can run on a thread other than the mutator; the result goes into NOTES.txt, and a call that can
    adds `eco_set_before_exit_hook` to this step (Design 12).
 

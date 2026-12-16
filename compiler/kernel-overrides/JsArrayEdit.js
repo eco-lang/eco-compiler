@@ -8,7 +8,7 @@ package elm/core 1.0.5
 // has them as Elm_Kernel_JsArray_unsafeInsert and Elm_Kernel_JsArray_removeIndex (JsArrayExports.cpp). Each
 // returns a new array, built in one pass; `unsafeInsert` puts `val` at `idx`, `removeIndex` leaves `idx` out.
 // Derived from lamdera/containers' JsArray2 kernel (BSD-3-Clause, Copyright (c) 2018, Robin Heggelund Hansen);
-// the licence is in system-kernel-cpp/README.md.
+// the licence is in system-kernel/README.md.
 var _JsArray_unsafeInsert = F3(function(idx, val, arr) {
     var length = arr.length;
     var result = new Array(length + 1);

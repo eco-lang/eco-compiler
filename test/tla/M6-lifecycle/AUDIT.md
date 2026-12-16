@@ -294,8 +294,8 @@ still needs the guard for CR-013.
     `releaseOldGenBlock` (M7);
   - `runtime/src/codegen/eco_entry.cpp`: `atexitPrintStats` and its `std::atexit` registration.
 - `census`: `OldGenSpace.cpp`, `NurseryTenure.cpp`, `Allocator.cpp`, `ThreadLocalHeap.cpp`.
-- `grep`, three separate patterns (no alternation) over `runtime/src`, `eco-kernel-cpp` and
-  `elm-kernel-cpp`: `pthread_atfork`, `std::atexit`, `fork(`. A new registration or fork site
+- `grep`, three separate patterns (no alternation) over `runtime/src`, `eco-kernel` and
+  `elm-kernel`: `pthread_atfork`, `std::atexit`, `fork(`. A new registration or fork site
   changes the prepare order or the `Forker` premise.
 
 ## 2026-09-29 — wave 2: the fork harness and trace validation (plan §8, §9 step 8)
@@ -590,7 +590,7 @@ CR-015 shape, `pool_host_fork_*` rows). No new atomic, thread, job kind or fork-
 ## 2026-10-09 — plans/spawn-not-fork.md: Eco.Process spawns with posix_spawn, no runtime fork() left (test/tla/README.md "The canary")
 
 Pin `F.fork` (grep) moved, new hash prefix `e3b0c44298fc`: the grep now matches nothing. The two
-`fork()` calls in `eco-kernel-cpp/src/eco-kernel/Process.cpp` (`spawn`, `spawnProcess`) were replaced
+`fork()` calls in `eco-kernel/src/eco-kernel/Process.cpp` (`spawn`, `spawnProcess`) were replaced
 by `Elm::platform::spawnChild` (posix_spawnp; SYS_007), so no runtime or kernel source calls `fork()`.
 M6 models a fork as an action of an arbitrary thread (the host or an embedder), with HEAP_075's
 prepare/parent/child layers and the child continuing on the forker's heap. That is unchanged and is still
@@ -599,7 +599,7 @@ pthread_atfork handler (pinned by test/platform/SpawnTest.cpp S1), so a spawn is
 sense. No fork handler, lock, layer or lifecycle state changed.
 **Verdict: no model change needed.**
 
-## 2026-10-06 — eco-kernel-cpp/src/eco renamed to src/eco-kernel (test/tla/README.md "The canary")
+## 2026-10-06 — eco-kernel/src/eco renamed to src/eco-kernel (test/tla/README.md "The canary")
 
 Pin `F.fork` (grep) moved, new hash prefix `a6e632eaf3ea`. The kernel C++ directory was renamed so
 it no longer collides with `src/Eco` on case-insensitive filesystems. The grep still finds the same
@@ -672,10 +672,10 @@ No code defect: the code's behaviour was correct, the model was incomplete. **Ve
 ## 2026-11-04 — `F.atexit` / `F.atfork` / `F.fork` widened to eco/system (test/tla/README.md "The canary")
 
 Pin fired: grep `F.atexit` (M6), new hash prefix **b5e7ee7962e3**. `F.atfork` and `F.fork` did not change (no
-`pthread_atfork` or `fork(` call in `system-kernel-cpp/src`; eco/system starts children with `posix_spawn`).
+`pthread_atfork` or `fork(` call in `system-kernel/src`; eco/system starts children with `posix_spawn`).
 
 Change: the canary row fix of M1's 2026-11-04 entry (`F.externalRoots`), applied to the three exit and fork
-greps: `footprint-greps.txt` now also globs `system-kernel-cpp/src/*/*/*.cpp` and `*.hpp`. No code changed; the
+greps: `footprint-greps.txt` now also globs `system-kernel/src/*/*/*.cpp` and `*.hpp`. No code changed; the
 grep now sees two existing, never-audited exit handlers:
 - `Terminal/Terminal.cpp`: `std::atexit(&restoreAtExit)`, registered once by `setRaw(true)` the first time raw mode
   goes on. The handler makes one `tcsetattr(0, TCSADRAIN, ...)` while raw mode is on.
@@ -774,3 +774,10 @@ touches no heap object. In embedding, `atexitStopEcoThread` (registered after it
 runs. MAPPING.md's row of other `std::atexit` handlers names it. No atomic step, lock, shared location of a modelled
 protocol or memory order changes. **Verdict: no model change needed.**
 
+
+## 2026-12-16: kernel folders renamed (plans/jvm-source-layout-and-build.md step 1) — grep F.atexit `c661849373d7`
+
+Change: `elm-kernel-cpp/`, `eco-kernel-cpp/` and `system-kernel-cpp/` are now `elm-kernel/`, `eco-kernel/` and
+`system-kernel/`. The census lines of F.atexit are the same source lines in the same files; only the path prefix of
+each line, and the folder names in footprint-greps.txt, changed. No source line, atomic step, lock, shared location
+of a modelled protocol or memory order changes. **Verdict: no model change needed.**

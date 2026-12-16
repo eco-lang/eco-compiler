@@ -33,7 +33,7 @@ Then use the runner in place of `eco-boot-2-runner.js`:
 ```bash
 node --stack-size=65536 bin/eco-boot-2-o3-runner.js make \
     --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=bin/eco-compiler.mlir \
     /work/compiler/src/Terminal/Main.elm
 ```

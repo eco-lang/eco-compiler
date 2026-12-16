@@ -1,7 +1,7 @@
 //===- IntArith.hpp - Elm Int add, sub, mul and pow ------------------------===//
 //
 // The bodies of Elm's Int `+`, `-`, `*` and `^` as the kernel calls them: `Elm_Kernel_Basics_add_Int`,
-// `sub_Int`, `mul_Int` and `pow_Int` (elm-kernel-cpp core/BasicsExports.cpp), and the runtime helper
+// `sub_Int`, `mul_Int` and `pow_Int` (elm-kernel core/BasicsExports.cpp), and the runtime helper
 // `eco_int_pow` that `eco.int.pow` lowers to (RuntimeExports.cpp). They live here, header-only and
 // `constexpr`, so that one definition serves both callers and a test can evaluate them in a constant
 // expression, where the compiler rejects any undefined behaviour.

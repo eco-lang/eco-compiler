@@ -50,8 +50,8 @@ function probe() {
   fs.writeFileSync(path.join(dir, "elm.json"), JSON.stringify(elmJson, null, 4));
   const r = spawnSync(process.execPath, [
     ECO, "make", path.join(ROOT, "test/compiler-io/IoProbe.elm"), "--output=probe.js",
-    "--local-package", "eco/kernel=" + path.join(ROOT, "eco-kernel-cpp"),
-    "--local-package", "eco/system=" + path.join(ROOT, "system-kernel-cpp"),
+    "--local-package", "eco/kernel=" + path.join(ROOT, "eco-kernel"),
+    "--local-package", "eco/system=" + path.join(ROOT, "system-kernel"),
   ], { cwd: dir, encoding: "utf8", timeout: 600000, maxBuffer: 1 << 26 });
   assert.strictEqual(r.status, 0, "building IoProbe failed:\n" + clean((r.stdout || "") + (r.stderr || "")));
   fs.writeFileSync(path.join(dir, "run.js"), 'const { Elm } = require("./probe.js");\nElm.IoProbe.init();\n');

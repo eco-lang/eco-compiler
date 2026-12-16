@@ -170,7 +170,7 @@ Code:
 - `runtime/src/allocator/NurserySpace.cpp`: closure tracing at `Tag_Closure`.
 - `compiler/src/Compiler/GenerateMlir/Functions.elm`: `generateClosureFuncWithClones` and `generateGenericCloneFunc`. `Lambdas.elm` does the same for nested lambdas.
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: `generateCall`, `generateGenericApply`, `generateUnknownSegmentationCall`, `generateFastDispatchCall`, `applyByStages` and `generateClosure`.
-- `runtime/src/codegen/Ops.td`: `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` and `eco.project.closure`.
+- `runtime/src/codegen/dialect/Ops.td`: `eco.papCreate`, `eco.papCreateGroup`, `eco.papExtend` and `eco.project.closure`.
 
 Invariants (`design_docs/invariants.csv`):
 

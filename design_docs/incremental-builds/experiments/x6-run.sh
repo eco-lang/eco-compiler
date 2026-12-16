@@ -9,7 +9,7 @@ REPO=/tmp/inc-exp/repo; BK=$REPO/build/compiler/build-kernel
 OUT=/tmp/inc-exp/results/x6
 R=/tmp/inc-exp/runs/x6-$TGT; mkdir -p "$R/bin"
 [ -f "$R/elm.json" ] || cp -p "$BK/elm.json" "$R/elm.json"; ln -sfn /tmp/inc-exp/x6-subject-src "$R/src"
-ln -sfn "$REPO/eco-kernel-cpp/src" "$R/src-kernel"; ln -sfn "$BK/share" "$R/share"
+ln -sfn "$REPO/eco-kernel/src" "$R/src-kernel"; ln -sfn "$BK/share" "$R/share"
 F=/tmp/inc-exp/x6-subject-src/Compiler/Generate/MLIR/Names.elm
 case $SC in
   cold) rm -rf "$R/eco-stuff" ;;
@@ -20,6 +20,6 @@ esac
 if [ $TGT = mlir ]; then O=bin/out.mlir; else O=bin/out; fi
 cd "$R"
 flock /tmp/inc-exp/heavy.lock /usr/bin/time -v -o "$OUT/$TAG.time" "$ECO" make --stats --optimize \
-  --kernel-package eco/compiler --local-package eco/kernel=$REPO/eco-kernel-cpp \
+  --kernel-package eco/compiler --local-package eco/kernel=$REPO/eco-kernel \
   --output=$O src/Terminal/Main.elm > "$OUT/$TAG.log" 2>&1
 echo "$TAG exit=$? wall=$(grep Elapsed $OUT/$TAG.time | awk -F': ' '{print $2}') rss=$(grep 'Maximum resident' $OUT/$TAG.time | awk -F': ' '{print $2}')"

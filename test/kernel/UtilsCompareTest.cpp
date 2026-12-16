@@ -1,4 +1,4 @@
-// Unit tests of the Utils kernel's ordering (elm-kernel-cpp/src/core/Utils.cpp) on mixed slot layouts.
+// Unit tests of the Utils kernel's ordering (elm-kernel/src/core/Utils.cpp) on mixed slot layouts.
 //
 //   mixed-float-list-heads (UTILS-02): `compareListElem` (now `compareMixedSlot`) ordered a boxed Float against
 //   an unboxed Float with the raw `<` / `==`, not `compareFloat` (NaN equal to NaN and above every number). So
@@ -19,8 +19,8 @@
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"

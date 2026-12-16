@@ -6,8 +6,10 @@
 # For every (symbol, signature) in the census kernel TSV, the symbol is bound by the same table as
 # runtime/src/codegen/jvm/JvmSymbols.cpp (kernelBindingRules), in the same order:
 #   Elm_Kernel_<Module>_<name>          -> public static eco.kernel.elm.<Module>.<name>
-#   Eco_Kernel_<Module>_<name>          -> public static eco.kernel.eco.<Module>.<name>
-#   Eco_System_registerManager_<Home>   -> public static eco.kernel.eco.Managers.registerManager_<Home>
+#   Eco_Kernel_<Module>_<name>          -> public static eco.kernel.<lib>.<Module>.<name>, <lib> by the
+#                                          module table: eco (Crash GC Hash MVar NativeDriver),
+#                                          experimental (Dynamic JsonAuto), system (the rest, listed)
+#   Eco_System_registerManager_<Home>   -> public static eco.kernel.system.Managers.registerManager_<Home>
 # (Module is the text up to the first underscore; suffixes such as _Int stay part of the name). Any
 # other prefix is reported as UNBOUND. The descriptor is derived from the signature exactly as the
 # lowering derives it (runtime/src/codegen/jvm/JvmTypes.cpp descOf, JvmSymbols.cpp): i64 -> J (long),
@@ -61,20 +63,32 @@ function javaName(n) {
 # Sets cls and name for symbol sym by the binding table; returns 0 when no row matches.
 function bind(sym,    rest, p) {
     if (index(sym, "Elm_Kernel_") == 1) { rest = substr(sym, 12); pkg = "eco.kernel.elm." }
-    else if (index(sym, "Eco_Kernel_") == 1) { rest = substr(sym, 12); pkg = "eco.kernel.eco." }
+    else if (index(sym, "Eco_Kernel_") == 1) { rest = substr(sym, 12); pkg = "" }
     else if (index(sym, "Eco_System_registerManager_") == 1) {
         rest = substr(sym, 28)
         if (rest == "") return 0
-        cls = "eco.kernel.eco.Managers"; name = javaName("registerManager_" rest)
+        cls = "eco.kernel.system.Managers"; name = javaName("registerManager_" rest)
         return 1
     } else return 0
     p = index(rest, "_")
     if (p <= 1 || p == length(rest)) return 0
+    if (pkg == "") {
+        # The module table (JvmSymbols.cpp): a module in no row is unbound.
+        if (!(substr(rest, 1, p - 1) in ecoPkg)) return 0
+        pkg = ecoPkg[substr(rest, 1, p - 1)]
+    }
     cls = pkg substr(rest, 1, p - 1)
     name = javaName(substr(rest, p + 1))
     return 1
 }
 BEGIN {
+    n = split("Crash GC Hash MVar NativeDriver", m, " ")
+    for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.eco."
+    n = split("Bitmap ChildProcess Dom FileSystem FNV HttpServer HttpStream SeqDictTrie Socket Stream System " \
+              "Terminal Tls WebSocket", m, " ")
+    for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.system."
+    n = split("Dynamic JsonAuto", m, " ")
+    for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.experimental."
     n = split("abstract assert boolean break byte case catch char class const continue default do double " \
               "else enum extends final finally float for goto if implements import instanceof int interface " \
               "long native new package private protected public return short static strictfp super switch " \

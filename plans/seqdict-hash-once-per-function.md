@@ -27,7 +27,7 @@ or data structures is plans/hash-reuse-explicit-vs-cached.md (§11).
 
 ### 1.1 The wrappers
 
-`system-kernel-cpp/src/SeqDict.elm`:
+`system-kernel/src/SeqDict.elm`:
 
 | function | body |
 |---|---|
@@ -37,7 +37,7 @@ or data structures is plans/hash-reuse-explicit-vs-cached.md (§11).
 | `remove key dict` | `removeWithHash (FNV.hash key) key (rebuildOnOverflow dict)` |
 
 `update` and `updateIfExists` bind `hash = FNV.hash key` once already. `SeqSet.member`, `insert`
-and `remove` (`system-kernel-cpp/src/SeqSet.elm`, `import SeqDict as Dict`) call the SeqDict ones,
+and `remove` (`system-kernel/src/SeqSet.elm`, `import SeqDict as Dict`) call the SeqDict ones,
 so an inlined `SeqSet.member` contains an inlined `SeqDict.member`.
 
 ### 1.2 How the hash is represented
@@ -51,7 +51,7 @@ so an inlined `SeqSet.member` contains an inlined `SeqDict.member`.
   chain are as expensive as a whole hash. Merging at the Mono level, before the chain is generated,
   covers every key shape at once.
 - **As a function value** (`List.map FNV.hash`), it calls the kernel `Eco_Kernel_FNV_hash`
-  (system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:14), which returns `eco_hash_value`.
+  (system-kernel/src/eco-system/FNV/FNVExports.cpp:14), which returns `eco_hash_value`.
 
 ### 1.3 Inlining today
 
@@ -234,7 +234,7 @@ In `compiler/src/Compiler/IR/Kernel/Facts.elm`, in `rows`, next to the `( "Eco",
   , { auditedPure
         | params = [ PBorrowed ]
         , gcAlloc = GcNone
-        , evidence = "system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp:14-16; runtime/src/allocator/ValueHash.cpp:464-468 (eco_hash_value), :307 (Hasher), :224-233 (census only)"
+        , evidence = "system-kernel/src/eco-system/FNV/FNVExports.cpp:14-16; runtime/src/allocator/ValueHash.cpp:464-468 (eco_hash_value), :307 (Hasher), :224-233 (census only)"
     }
   )
 ```
@@ -483,7 +483,7 @@ self-build (`--no-cache`, eco-stuff moved aside), N = 3, at base and after A4 (c
   canonical (alias-resolved) bound expression, and the alias rules of 6.1 (cleared in closures, root
   deletion at binders). Its NaN clause does not apply to hash calls (an Int result).
 - `design_docs/theory/runtime/value-hash.md`: one paragraph on the merge.
-- `system-kernel-cpp/src/SeqDict.elm` module comment: callers get one hash per key per function.
+- `system-kernel/src/SeqDict.elm` module comment: callers get one hash per key per function.
 
 Exit: A1-A4 tests green, the measurements of 7.2 recorded, docs updated, and the full gate before the
 commit (the user runs it, or asks for it).

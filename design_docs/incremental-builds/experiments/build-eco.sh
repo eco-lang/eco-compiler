@@ -12,14 +12,14 @@ V=/tmp/inc-exp/variants/$NAME
 mkdir -p "$V/bin"
 [ -f "$V/elm.json" ] || cp -p "$BK/elm.json" "$V/elm.json"
 ln -sfn "$SRC" "$V/src"
-ln -sfn "$REPO/eco-kernel-cpp/src" "$V/src-kernel"
+ln -sfn "$REPO/eco-kernel/src" "$V/src-kernel"
 ln -sfn "$BK/share" "$V/share"
 COMPILER=${ECO_BUILD_COMPILER:-$BK/bin/eco-compiler-boot}
 cd "$V"
 echo "[build-eco] $NAME: front end ($COMPILER)"
 flock /tmp/inc-exp/heavy.lock /usr/bin/time -v -o "$V/time-fe.txt" \
   "$COMPILER" make --optimize --kernel-package eco/compiler \
-  --local-package eco/kernel=$REPO/eco-kernel-cpp \
+  --local-package eco/kernel=$REPO/eco-kernel \
   --output=bin/eco.mlir src/Terminal/Main.elm > "$V/fe.log" 2>&1 || { tail -40 "$V/fe.log"; exit 1; }
 [ "$NOLINK" = "--no-link" ] && { echo "[build-eco] mlir only: $V/bin/eco.mlir"; exit 0; }
 echo "[build-eco] $NAME: lower"

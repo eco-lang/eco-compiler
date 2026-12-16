@@ -4,7 +4,7 @@ import os, re, json, glob, collections
 SUBJECT = "/tmp/inc-exp/subject/src"
 PKGROOT = os.path.expanduser("~/.elm/0.19.1/packages")
 ELMJSON = "/tmp/inc-exp/repo/build/compiler/build-kernel/elm.json"
-KERNELSRC = "/tmp/inc-exp/repo/eco-kernel-cpp/src"
+KERNELSRC = "/tmp/inc-exp/repo/eco-kernel/src"
 IMPORT_RE = re.compile(r"^import\s+([A-Z][A-Za-z0-9_.]*)", re.M)
 
 

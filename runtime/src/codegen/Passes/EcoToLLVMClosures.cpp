@@ -58,8 +58,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "EcoToLLVMInternal.h"
 
 #include "../../allocator/Heap.hpp"

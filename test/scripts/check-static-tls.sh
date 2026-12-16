@@ -5,8 +5,8 @@
 # in static TLS block" (the PR #17 literal table, 8.3 KB; the WebSocket mask pool, 4 KB).
 #
 # Sums the defined TLS symbols (readelf -s type TLS) of the archives a program links: the runtime's
-# EcoRuntimeStatic, EcoEntryStatic, EcoEmbedStatic and EcoNodeGlue, and every kernel archive (elm-kernel-cpp
-# ElmKernel_*, eco-kernel-cpp EcoKernel_*, system-kernel-cpp EcoSystem_*). The sum over all of them bounds any
+# EcoRuntimeStatic, EcoEntryStatic, EcoEmbedStatic and EcoNodeGlue, and every kernel archive (elm-kernel
+# ElmKernel_*, eco-kernel EcoKernel_*, system-kernel EcoSystem_*). The sum over all of them bounds any
 # one program. Fails if it exceeds 1,024 B or if one symbol exceeds 512 B (as LiteralTable's static_assert);
 # keep a large per-thread buffer on the heap behind a thread_local pointer instead.
 #
@@ -18,8 +18,8 @@ total_max=1024
 symbol_max=512
 archives=$(ls "$build"/runtime/src/codegen/libEcoRuntimeStatic.a "$build"/runtime/src/codegen/libEcoEntryStatic.a \
                "$build"/runtime/src/codegen/libEcoEmbedStatic.a "$build"/runtime/src/codegen/libEcoNodeGlue.a \
-               "$build"/elm-kernel-cpp/libElmKernel_*.a "$build"/eco-kernel-cpp/libEcoKernel_*.a \
-               "$build"/system-kernel-cpp/libEcoSystem_*.a 2>/dev/null)
+               "$build"/elm-kernel/libElmKernel_*.a "$build"/eco-kernel/libEcoKernel_*.a \
+               "$build"/system-kernel/libEcoSystem_*.a 2>/dev/null)
 [ -n "$archives" ] || { echo "no runtime or kernel archives under $build (build first)"; exit 2; }
 for a in $archives; do
     readelf -sW "$a" 2>/dev/null | awk -v a="${a#$root/}" '

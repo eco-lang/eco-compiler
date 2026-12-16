@@ -1435,8 +1435,8 @@ with its temporary folder moved to a scratch folder for the run.
 # sources; the converse does not hold for files outside the list (the build configuration, LLVM).
 set -euo pipefail
 cd /work
-find compiler/src compiler/scripts runtime/src elm-kernel-cpp eco-kernel-cpp system-kernel-cpp \
-     experimental-kernel-cpp examples/benchmarks/src examples/system/src \
+find compiler/src compiler/scripts runtime/src elm-kernel eco-kernel system-kernel \
+     experimental-kernel examples/benchmarks/src examples/system/src \
      \( -name eco-stuff -o -name elm-stuff -o -name node_modules -o -name build \) -prune \
      -o -type f -print0 \
   | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16
@@ -1519,14 +1519,14 @@ STAGE1 = ["node", f"{ROOT}/compiler/bin/index.js"]
 DEV_FLAGS_FILE = f"{ROOT}/local-dev/bench-dev-history/bin/dev-native-flags.sh"
 ECO_RUN_DEFAULT = f"{ROOT}/build/runtime/src/codegen/eco-run"   # sub-plan 03's build-tree path
 LLVM_ASSERTIONS = os.path.join(BIN, "llvm-assertions.sh")        # D-9
-SYS = f"eco/system={ROOT}/system-kernel-cpp"
-EXP = f"eco/experimental={ROOT}/experimental-kernel-cpp"
+SYS = f"eco/system={ROOT}/system-kernel"
+EXP = f"eco/experimental={ROOT}/experimental-kernel"
 PROGRAMS = {
     # name: project dir (copied to /tmp, except the compiler's), source, front-end extra flags
     "hello": (f"{ROOT}/examples/system", "src/Hello.elm", ["--local-package", SYS]),
     "bench": (f"{ROOT}/examples/benchmarks", "src/Bench.elm", ["--local-package", SYS, "--local-package", EXP]),
     "compiler": (f"{ROOT}/build/compiler/build-kernel", f"{ROOT}/compiler/src/Terminal/Main.elm",
-                 ["--kernel-package", "eco/compiler", "--local-package", f"eco/kernel={ROOT}/eco-kernel-cpp"]),
+                 ["--kernel-package", "eco/compiler", "--local-package", f"eco/kernel={ROOT}/eco-kernel"]),
 }
 # Bench sizes of the two long probes: about 40 s each on the aot executable of optimized mode.
 # Set once by the plan's step 4 (calibration); 0 = not calibrated, and the probe refuses to run.
@@ -1553,7 +1553,7 @@ PROBES = {
                                                      "--output={tmp}/cm.mlir", "--local-package", SYS],
                                       None, "out", "hello-project", "{tmp}/cm.mlir", 0),
     ("compiler", "self"): Probe("work-large", ["make", "--optimize", "--kernel-package", "eco/compiler",
-                                               "--local-package", f"eco/kernel={ROOT}/eco-kernel-cpp",
+                                               "--local-package", f"eco/kernel={ROOT}/eco-kernel",
                                                "--builddir={bd}", "--output={tmp}/self.mlir",
                                                f"{ROOT}/compiler/src/Terminal/Main.elm"],
                                 None, "out", "compiler-project", "{tmp}/self.mlir", 12),
@@ -2498,8 +2498,8 @@ done
 case "$out" in *.js) echo "eco-run-wrap: JS output not supported" >&2; exit 2 ;; esac
 mlir="$out.mlir"
 node /work/compiler/bin/index.js make "$src" ${optimize[@]+"${optimize[@]}"} --output="$mlir" \
-  --local-package=eco/system=/work/system-kernel-cpp \
-  --local-package=eco/experimental=/work/experimental-kernel-cpp ${rest[@]+"${rest[@]}"}
+  --local-package=eco/system=/work/system-kernel \
+  --local-package=eco/experimental=/work/experimental-kernel ${rest[@]+"${rest[@]}"}
 abs=$(cd "$(dirname "$mlir")" && pwd)/$(basename "$mlir")
 printf '#!/bin/sh\nexec "%s" %s "%s" -- "$@"\n' "$ECO_RUN" "${RUN_WRAP_FLAGS:-}" "$abs" > "$out"
 chmod +x "$out"

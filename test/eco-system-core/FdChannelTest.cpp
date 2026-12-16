@@ -1,4 +1,4 @@
-// FdChannel unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Core/FdChannel.cpp), next
+// FdChannel unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/FdChannel.cpp), next
 // to the ones in EcoSystemCoreTest.cpp.
 //
 // FD-01: when poll answered POLLNVAL for the channel's fd and fcntl said the fd was closed (someone

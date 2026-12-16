@@ -15,7 +15,7 @@ replaces, its tests and its exit check.
 Read before starting: design_docs/invariants.csv (HEAP_010 constants, HEAP_026 large strings, HEAP_030 old-gen
 compaction, HEAP_046 decoded kinds, HEAP_086 tagged words, FORBID_HEAP_005 word comparison, MONO_032 kernel
 visibility, CGEN_036 type ids, CGEN_072 gc-leaf calls, VDOM_004 non-allocating readers), and
-`elm-kernel-cpp/src/json/JsonExports.cpp` lines 88-140 (the ctor ids).
+`elm-kernel/src/json/JsonExports.cpp` lines 88-140 (the ctor ids).
 
 ## What it achieves
 
@@ -136,7 +136,7 @@ step 0.1 adds a `maxCtorIndex = 0xFFEF` check.
 
 Native `==` on a `Value` is `ValueEq` → `eco.value.eq` → `Elm_Kernel_Utils_equal` (the compiler specialises `==` only
 for Int, Float, Char, Bool and String, Intrinsics.elm:521-599). It reaches `eqHelp`'s Custom case
-(elm-kernel-cpp/src/core/Utils.cpp:694-714) only after faster checks: the compiled inline test, which gives false
+(elm-kernel/src/core/Utils.cpp:694-714) only after faster checks: the compiled inline test, which gives false
 for a constant against any heap word other than Empty (EcoBackend.cpp:2726-2747); `equalRespectingConstants`
 (UtilsExports.cpp:107-117); `resolveAndCompare` (Utils.cpp:116-131), which also compares every boxed slot of an
 ordinary Elm record, tuple, list or Custom; and `eqHelp`'s own constant test (:582) and heap-tag test (:598-604).
@@ -215,7 +215,7 @@ answers. (Following them would also have needed every `==` fast path changed, an
 
 ## Components
 
-### Lexer core (`elm-kernel-cpp/src/json/JsonLex.hpp`, header only)
+### Lexer core (`elm-kernel/src/json/JsonLex.hpp`, header only)
 
 - Templated on the input unit (`uint8_t` for ASCII-only Strings and host UTF-8, `uint16_t` for UTF-16 Strings)
   and on a sink. Three input modes: ASCII bytes (a `Utf8Leaf` or `Utf8View`, whose bytes are all below 0x80,
@@ -355,10 +355,10 @@ Exit: nlohmann is out of parsing, encoding and `Json_run`. Measure: parsing 200+
    integer-versus-number distinction (:43, :141).
 4. Ports and flags use the parser's host UTF-8 entry and the writer's `std::string` entry.
 5. Delete the step 1 leftovers (`hideLoneSurrogates`, `OrderedDomBuilder`, `parseJson`,
-   `dedupeObject`/`putInJsKeyOrder`), `elm-kernel-cpp/vendor/nlohmann` and the include at HeapConfigJson.cpp:24.
-   `test/gc-heap-tsan/CMakeLists.txt` (29, 39, 56, 79) adds the whole `elm-kernel-cpp/vendor` directory, not
+   `dedupeObject`/`putInJsKeyOrder`), `elm-kernel/vendor/nlohmann` and the include at HeapConfigJson.cpp:24.
+   `test/gc-heap-tsan/CMakeLists.txt` (29, 39, 56, 79) adds the whole `elm-kernel/vendor` directory, not
    nlohmann by name: keep those lines if the TSan build needs SRELL. Keep `VENDOR_INCLUDE_DIR`
-   (elm-kernel-cpp/CMakeLists.txt:10, still used by SRELL). Update `elm-kernel-cpp/LIBRARY_DEPENDENCIES.md`,
+   (elm-kernel/CMakeLists.txt:10, still used by SRELL). Update `elm-kernel/LIBRARY_DEPENDENCIES.md`,
    `design_docs/theory/kernels/elm-kernel.md` and, if one names nlohmann, the third-party licence list.
 6. Tests: K20's payload tests (KernelExportsTest.cpp:837-895) unchanged; heap-config tests; invalid UTF-8 from a
    host.
@@ -418,7 +418,7 @@ Requires plans/dynamic.md steps 0-6: the `Dynamic` form and its runtime C++ API 
 function-bearing lists), the walker and the builder. The Dynamic plan's step 5.3 also tests that a polymorphic
 arity-0 CAF over `witness` (this step's `decoder`) is specialized per type.
 
-1. Module `system-kernel-cpp/src/Json/Auto.elm`, exposed in `system-kernel-cpp/elm.json`, written in Elm over
+1. Module `system-kernel/src/Json/Auto.elm`, exposed in `system-kernel/elm.json`, written in Elm over
    Dynamic, with a small kernel called as `Eco.Kernel.JsonAuto` (eco/system's own kernels use the `Eco.Kernel`
    prefix, as `Hash.elm` does; an `Elm.Kernel.<Home>` reference is taken as an elm/core kernel):
    ```elm
@@ -450,7 +450,7 @@ arity-0 CAF over `witness` (this step's `decoder`) is specialized per type.
    `IR/Mono.elm:869-945`), so the `Dynamic.from` and `witness` inside them get concrete types; Json.Auto needs no
    compiler work of its own beyond 5.4.
 2. Doc comments say "native only" and describe the JS behaviour (docs come from the Elm comments,
-   `system-kernel-cpp/scripts/make-docs-package.js`).
+   `system-kernel/scripts/make-docs-package.js`).
 3. JS kernel `src/Eco/Kernel/JsonAuto.js`, importing `Elm.Kernel.Json exposing (fail, wrap)` as `Dom.js` imports
    elm/json's kernel: `decoder` is `function(type) { return __Json_fail("Json.Auto is supported only in native
    builds"); }`; `fromDynamic` is `function(d) { return __Json_wrap({ $eco: "Json.Auto.encode is supported only in
@@ -474,12 +474,12 @@ arity-0 CAF over `witness` (this step's `decoder`) is specialized per type.
    the decoder's results share one representation and one id, and the step 6 fallback builds only plain forms.
    Types only encoded keep their optimised representations (`from` is `Transparent`). (Superseded by step 7.2:
    decoded types keep their optimised forms too.)
-6. Native kernel `elm-kernel-cpp/src/json/JsonAutoExports.cpp`, exporting `Eco_Kernel_JsonAuto_*`. It lives in
-   elm-kernel-cpp, not as an `eco_system_module`, because it needs the Json kernel's forms, `jsonFloat`, the
-   decoder interpreter and `JsonMapping.hpp`, and eco/system libraries can't link elm-kernel-cpp
-   (`system-kernel-cpp/CMakeLists.txt:27-30`); the Dynamic API it uses is in the runtime library, which
-   elm-kernel-cpp already uses. Check that `check-kernel-homes.sh` and `check-kernel-c-symbols.sh` accept an
-   `Eco_Kernel_` symbol defined in elm-kernel-cpp (the JS side stays `system-kernel-cpp/src/Eco/Kernel/JsonAuto.js`),
+6. Native kernel `elm-kernel/src/json/JsonAutoExports.cpp`, exporting `Eco_Kernel_JsonAuto_*`. It lives in
+   elm-kernel, not as an `eco_system_module`, because it needs the Json kernel's forms, `jsonFloat`, the
+   decoder interpreter and `JsonMapping.hpp`, and eco/system libraries can't link elm-kernel
+   (`system-kernel/CMakeLists.txt:27-30`); the Dynamic API it uses is in the runtime library, which
+   elm-kernel already uses. Check that `check-kernel-homes.sh` and `check-kernel-c-symbols.sh` accept an
+   `Eco_Kernel_` symbol defined in elm-kernel (the JS side stays `system-kernel/src/Eco/Kernel/JsonAuto.js`),
    and adjust them if not, keeping their intent:
    - `fromDynamic` decides by the value's JSON, not only its type, and returns a JSON view only for an array or
      object (the invariant in the representation table):
@@ -512,7 +512,7 @@ arity-0 CAF over `witness` (this step's `decoder`) is specialized per type.
 
 Exit: in-memory round trips are O(1) natively; the JS stubs behave as specified.
 
-### Step 6. Json.Auto: the JSON side of a Dynamic (`elm-kernel-cpp/src/json/JsonTyped.cpp`)
+### Step 6. Json.Auto: the JSON side of a Dynamic (`elm-kernel/src/json/JsonTyped.cpp`)
 
 All type-driven reading and building goes through the Dynamic plan's shared walker and builder; this step adds the
 JSON mapping and teaches every Value reader the view.
@@ -638,7 +638,7 @@ Two rules bound every item:
 
 #### 7.1 Shapes: shared key arrays, seeded keys, field caches, a leaner Json.Auto tape decoder
 
-All in `elm-kernel-cpp/src/json/JsonExports.cpp` unless named; line numbers are of 2026-12-07.
+All in `elm-kernel/src/json/JsonExports.cpp` unless named; line numbers are of 2026-12-07.
 
 1. **Shared key arrays** (`HeapSink`, its `endObject`).
    - Add to `HeapSink`: `RootedSlots shapeKeys_` (keys array forms), `std::vector<std::vector<uint32_t>> shapeIds_`
@@ -936,7 +936,7 @@ Then the user decided O1-O4 (O1 C: aeson tagged custom types; O2 A; O3 A; O4 B: 
 the mapping in 6.1, `fromDynamic` (custom types are never scalars now), step 5.4 and the tests follow.
 
 After the Dynamic plan was lowered against the code (2026-12-07): step 5 needs Dynamic's steps 0-6; `decoderFor`
-passes the witness's Int id through `Dynamic.Internal`; the Json.Auto C++ kernel moves into elm-kernel-cpp
+passes the witness's Int id through `Dynamic.Internal`; the Json.Auto C++ kernel moves into elm-kernel
 (eco/system libraries can't link it); `encode` writes the sentinel for functions too (`Dynamic.from` accepts every
 type), while `decoder` at a function-bearing type stays a compile error.
 
@@ -947,10 +947,10 @@ Steps 0-6 are in the tree. Where the code differs from the text above, and why:
 - **Order.** Step 1's intermediate converter was skipped: the parser, writer and builders went straight to the
   step 3 forms, so `JsonCtors.hpp` became `runtime/src/allocator/JsonValue.hpp` (the forms, readers, the id table
   `json::kInt` 0xFFF0 ... `json::kEncObjectEnd` 0xFFF9, and `json::kDecAuto` 23). It is in the runtime, not
-  elm-kernel-cpp, because `ValueHash.cpp` reads it.
-- **The Json.Auto kernel lives in eco/system** (`system-kernel-cpp/src/eco-system/JsonAuto/`, an ordinary
-  `eco_system_module`), not in elm-kernel-cpp as step 5.6 said: an `Eco_Kernel_JsonAuto_` symbol defined under
-  elm-kernel-cpp/src makes `check-kernel-homes.sh` see the `JsonAuto` home twice. Instead the mapping and the Value
+  elm-kernel, because `ValueHash.cpp` reads it.
+- **The Json.Auto kernel lives in eco/system** (`system-kernel/src/eco-system/JsonAuto/`, an ordinary
+  `eco_system_module`), not in elm-kernel as step 5.6 said: an `Eco_Kernel_JsonAuto_` symbol defined under
+  elm-kernel/src makes `check-kernel-homes.sh` see the `JsonAuto` home twice. Instead the mapping and the Value
   constructors moved to the runtime (`allocator/JsonMapping.hpp/.cpp`: `makeInt`, `makeFloat` (NaN null),
   `buildArrayForm`, `buildObjectForm`, `makeView`, `fromTyped`, `expandView`, the `Node`/`Cursor` readers and
   `json::equal`), which the eco/system kernel, elm/json's kernel, `Utils.cpp` and `ValueHash.cpp` all reach. The

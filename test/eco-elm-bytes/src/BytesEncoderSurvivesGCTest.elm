@@ -8,7 +8,7 @@ five thousand strings, and only then are the encoders combined with
 
 ## eco
 
-Exercises `makeEncoder2_pi` in elm-kernel-cpp/src/bytes/BytesExports.cpp: each
+Exercises `makeEncoder2_pi` in elm-kernel/src/bytes/BytesExports.cpp: each
 encoder node is a Custom holding `(endianness_hptr, i64)`. With a wrong
 2-bit slot-kind bitmap (e.g. 2 instead of 4) the GC would skip tracing the
 endianness HPointer, leaving a stale reference

@@ -145,7 +145,7 @@ code writes only live tags, which do not move; it does compare with `Tag_Forward
 `static_assert` in `EcoToLLVMHeap.cpp` checks it) and `Elm::Tag_Forward` in `EcoBackend.cpp`.
 `TAG_BITS` 5 leaves room (28 of 32 values used).
 
-**Elm side** (`system-kernel-cpp/src/Hash.elm`), declared as a kernel-produced type the way
+**Elm side** (`system-kernel/src/Hash.elm`), declared as a kernel-produced type the way
 `JsArray2` is (`type JsArray2 a = JsArray2 a`, never constructed in Elm):
 
 ```elm
@@ -181,17 +181,17 @@ hashOf =
   heap Custom, not a bare tagged word. H8 measures this; follow-up F1 (§6) can narrow both.
 - **The kernels are new, in eco/system's `FNV` kernel module** (`Eco.Kernel.FNV`, which `Hash.elm`
   already imports). `Eco.Kernel.Hash` is taken: it is the compiler's eco/kernel module
-  (`eco-kernel-cpp/src/eco-kernel/HashExports.cpp`), and kernel symbols are global.
+  (`eco-kernel/src/eco-kernel/HashExports.cpp`), and kernel symbols are global.
   - `Eco_Kernel_FNV_hashed(HPtr v) -> HPtr`: compute `h = eco_hash_value(v)` (allocates nothing),
     then allocate an `ElmHashed` with `v` rooted (`eco_alloc_with_roots(Tag_Hashed,
     sizeof(ElmHashed), roots, 1, 0x1)`, as `StringOps::makeSlice` does), write `hash`, `reserved`,
     `value` (from `roots[0]`: the collection may have moved it), return it.
   - `Eco_Kernel_FNV_value(HPtr hd) -> HPtr`: the `value` field.
   - `Eco_Kernel_FNV_hashOf(HPtr hd) -> int64_t`: the `hash` field.
-  - JavaScript twins in `system-kernel-cpp/src/Eco/Kernel/FNV.js` (§2.5).
+  - JavaScript twins in `system-kernel/src/Eco/Kernel/FNV.js` (§2.5).
   Native calls of `value` at a known type are inline loads (F4, done 2026-11-25). `hashOf` was removed
   from the API on 2026-11-25 (§11): `Hash.hash` of a `Hashed` gives the same number, also inline.
-- **`==`:** `eqHelp` (`elm-kernel-cpp/src/core/Utils.cpp`) gets a `Tag_Hashed` arm: two `Hashed` are
+- **`==`:** `eqHelp` (`elm-kernel/src/core/Utils.cpp`) gets a `Tag_Hashed` arm: two `Hashed` are
   equal when their hashes are equal and their values are `==` (the same-pointer shortcut at the top
   of `eqHelp` covers identical objects). Its default arm returns `false` for an unknown tag, so the
   arm is required.
@@ -284,7 +284,7 @@ cons ty set =
   `generateTypedHash`, `hashNodeOps`, `hashAggregateOps`, `hashGateOps`, `hashMixOp` in
   `compiler/src/Compiler/GenerateMlir/Expr.elm` (`HashPlan = HashPrim String MlirType | HashTuple ..
   | HashRecord .. | HashWalk`). Ops `Eco_HashOp`, `Eco_HashMixOp`, `Eco_HashWalkOp`,
-  `Eco_HashFinishOp` (`runtime/src/codegen/Ops.td`); `HashMixOp::verify` (`EcoOps.cpp`);
+  `Eco_HashFinishOp` (`runtime/src/codegen/dialect/Ops.td`); `HashMixOp::verify` (`EcoOps.cpp`);
   `HashMixOpLowering`, `HashWalkOpLowering` and `eco.hash`'s lowering, with the inline primitive
   mixing in `valuehash::mixPrimitive` (`Passes/EcoToLLVMArith.cpp`; its `float` arm normalises only
   -0.0); `getOrCreateHashWalk`, `getOrCreateHashMixString` (`Passes/EcoToLLVMRuntime.cpp`,
@@ -302,16 +302,16 @@ cons ty set =
   `checkChild` / `checkOGChild`), `NurseryParallel.cpp` (`tagHasChildren`; `evacuateP`, inside the
   pinned region `TLA-REGION(NP.scanEntryP)`), `OldGenSpace.cpp` (mark `greyH`; fix-up `fixHPointer`),
   `HeapChildWalk.hpp`, `NurseryChildWalk.hpp` (two sites), `GCStats.cpp` (kind name),
-  `RuntimeExports.cpp` (printer), `ValueHash.cpp` (walker), `elm-kernel-cpp/src/core/Utils.cpp`
+  `RuntimeExports.cpp` (printer), `ValueHash.cpp` (walker), `elm-kernel/src/core/Utils.cpp`
   (`eqHelp`).
 - **Allocation:** `eco_alloc_with_roots(tag, size, roots, n, mask)` (`StringOps::makeSlice`).
-- **Kernel-produced Elm types:** `type JsArray2 a = JsArray2 a` (`system-kernel-cpp/src/JsArray2.elm`),
+- **Kernel-produced Elm types:** `type JsArray2 a = JsArray2 a` (`system-kernel/src/JsArray2.elm`),
   `kernelOwned` entry `( "eco/system:JsArray2", "JsArray2" )` and the kernel rows
   `( ( "JsArray2", n ), Inspects [ ( "eco/system:JsArray2", "JsArray2" ) ] )` in `Visibility.elm`;
   `scripts/check-kernel-opaque.py` lists single-constructor types in kernel-importing modules.
   `Visibility.elm` lists FNV's kernels as `( "FNV", [ "hash" ] )`.
 - **`FNV.hash`:** `Eco_Kernel_FNV_hash` = `eco_hash_value`
-  (`system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp`). KernelFacts row `( "Eco", "FNV", "hash" )`
+  (`system-kernel/src/eco-system/FNV/FNVExports.cpp`). KernelFacts row `( "Eco", "FNV", "hash" )`
   in `compiler/src/Compiler/IR/Kernel/Facts.elm` ("a bounded read-only walk ... allocates nothing").
   No license.
 - **Licensing:** a `TypeFaithful` row in `compiler/src/Compiler/Monomorphize/Solver/KernelSetFacts.elm`
@@ -391,9 +391,9 @@ gates run once, at the end (H10), and only on the USER's go-ahead.
    - `HeapChildWalk.hpp` (`visit(h->value)`), `NurseryChildWalk.hpp` (both sites).
    - `GCStats.cpp`: `"Hashed"`.
    - Any other switch that `grep -rn "case Tag_StringSlice\|case Tag_ByteBufferSlice"` over `runtime/src`,
-     `elm-kernel-cpp/src`, `eco-kernel-cpp/src` and `system-kernel-cpp/src` finds and that is not
+     `elm-kernel/src`, `eco-kernel/src` and `system-kernel/src` finds and that is not
      String- or Bytes-specific.
-4. `elm-kernel-cpp/src/core/Utils.cpp` `eqHelp`: a `Tag_Hashed` arm (both tags `Tag_Hashed`, else
+4. `elm-kernel/src/core/Utils.cpp` `eqHelp`: a `Tag_Hashed` arm (both tags `Tag_Hashed`, else
    `false`): `return ha->hash == hb->hash && <compare ha->value with hb->value one level deeper,
    through the same path the Tuple/Custom arms use for a boxed field, including the depth-100
    deferral>`. Add the matching `Tag_Hashed` case wherever `Utils.cpp` dispatches equality on tags
@@ -407,7 +407,7 @@ gates run once, at the end (H10), and only on the USER's go-ahead.
    written before publication and never written again; hash = Hash.hash of value (value-hash.md v5),
    never 0; value is its only traced field; header.unboxed and header.size are 0. Tag_Hashed sits
    before Tag_Free (Tag_Free 26, Tag_Forward 27).", refs
-   `runtime/src/allocator/Heap.hpp|system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp|runtime/src/allocator/ValueHash.cpp|elm-kernel-cpp/src/core/Utils.cpp`.
+   `runtime/src/allocator/Heap.hpp|system-kernel/src/eco-system/FNV/FNVExports.cpp|runtime/src/allocator/ValueHash.cpp|elm-kernel/src/core/Utils.cpp`.
 7. **TLA+ canary.** Read `test/tla/README.md` "The canary" before this step (CLAUDE.md). After the
    edits, run the canary (`test/scripts/check-tla-manifest.sh .`); it will name the pins whose code
    changed (at least `NP.scanEntryP`). For each: confirm the change only adds a case that traces one
@@ -425,12 +425,12 @@ gates run once, at the end (H10), and only on the USER's go-ahead.
 
 ### H3. The kernels and the Elm type
 
-1. `system-kernel-cpp/src/eco-system/FNV/FNVExports.cpp`: `Eco_Kernel_FNV_hashed`,
+1. `system-kernel/src/eco-system/FNV/FNVExports.cpp`: `Eco_Kernel_FNV_hashed`,
    `Eco_Kernel_FNV_value`, `Eco_Kernel_FNV_hashOf` (§2.2). Update the file's header comment.
-2. `system-kernel-cpp/src/Eco/Kernel/FNV.js`: `_FNV_hashed`, `_FNV_value`, `_FNV_hashOf` (as `F`-wrapped
+2. `system-kernel/src/Eco/Kernel/FNV.js`: `_FNV_hashed`, `_FNV_value`, `_FNV_hashOf` (as `F`-wrapped
    kernel values only if the file's other exports are; they take one argument), and the two
    `_FNV_hashHelp` / `_FNV_hash` changes of §2.5.
-3. `system-kernel-cpp/src/Hash.elm`: §2.2's declaration and three functions, with doc comments (the
+3. `system-kernel/src/Hash.elm`: §2.2's declaration and three functions, with doc comments (the
    stored hash is `Hash.hash` of the value; hashing a value that contains a `Hashed` costs O(1) for
    that part; `==` and `Debug.toString` see the value). Add them to `exposing` and `@docs`.
 4. `Visibility.elm`: `kernelOwned` gets `( "eco/system:Hash", "Hashed" )` with a comment
@@ -642,13 +642,13 @@ Per plans/kernel-parametricity-license.md §2 (procedure §2.1, checklists A-C) 
    ```
 
    Add `"eco/system:SeqDict.lookup"` to `InlineSimplify.defaultWhitelist` (with `get`, `member`).
-2. `system-kernel-cpp/src/HashedDict.elm`: `type HashedDict k v = HashedDict (SeqDict (Hashed k) v)`;
+2. `system-kernel/src/HashedDict.elm`: `type HashedDict k v = HashedDict (SeqDict (Hashed k) v)`;
    every SeqDict function (`empty, singleton, insert, update, updateIfExists, remove, get, lookup,
    isEmpty, member, size, unorderedEquals, union, intersect, diff, merge, toList, fromList, keys,
    values, foldl, foldr, map, filter, filterMap, partition`), each unwrapping, calling the SeqDict
    function and rewrapping, with `Hashed k` for `k`. Module doc: what a `Hashed` key buys (§1.2,
    including the hit-compare caveat), insertion order, `Debug.toString` shows internals.
-3. `system-kernel-cpp/src/HashedSet.elm`: `type HashedSet a = HashedSet (SeqDict (Hashed a) ())`;
+3. `system-kernel/src/HashedSet.elm`: `type HashedSet a = HashedSet (SeqDict (Hashed a) ())`;
    SeqSet's API (`empty, singleton, insert, remove, isEmpty, member, size, unorderedEquals, union,
    intersect, diff, toList, fromList, map, foldl, foldr, filter, partition`) over the SeqDict, plus:
 
@@ -670,8 +670,8 @@ Per plans/kernel-parametricity-license.md §2 (procedure §2.1, checklists A-C) 
    `map : (Hashed a -> Hashed b) -> HashedSet a -> HashedSet b` by folding into a new set (as
    SeqSet's `map` does). `unorderedEquals` as SeqSet's.
 4. `elm.json`: add `HashedDict` and `HashedSet` to `exposed-modules`. Regenerate `docs.json`: `node
-   system-kernel-cpp/scripts/make-docs-package.js`, then stock `elm make --docs=docs.json` inside the
-   generated `.docs-package`, and copy the result over `system-kernel-cpp/docs.json` (the script's
+   system-kernel/scripts/make-docs-package.js`, then stock `elm make --docs=docs.json` inside the
+   generated `.docs-package`, and copy the result over `system-kernel/docs.json` (the script's
    header describes the flow). `/work/ecosyskernel` is absent; if it returns, it needs the same API
    as `Debug.todo` stubs (memory "ECO/SYSTEM API REFACTOR").
 5. Tests (both backends):

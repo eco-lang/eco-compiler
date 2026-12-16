@@ -18,7 +18,7 @@ The first five cases call `Elm.Kernel.*` names directly, in a module built with
 `makeKernelModule`. Such a name is a kernel reference only when the module
 belongs to a kernel package (see `findVarQual` in
 `Compiler.Canonicalize.Expression`); elsewhere it is not found. Every kernel
-they name is one the C++ kernel exports (`elm-kernel-cpp/src/KernelExports.h`);
+they name is one the C++ kernel exports (`elm-kernel/src/KernelExports.h`);
 it has list kernels for `map2` and the sorts, but none for `map` or `foldl`.
 The other fourteen call the `List` and `Basics` functions in a module built
 with `makeModule`, which imports only `Basics` and `List`. `List.reverse`,

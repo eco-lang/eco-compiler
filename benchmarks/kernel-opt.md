@@ -137,7 +137,7 @@ for ROUND in 1 2; do
         ECO_MONO_ENGINE=subst \
         /usr/bin/time -v -o "$ARM-r$ROUND.time" \
         "./bin/$ARM" make --optimize --kernel-package eco/compiler \
-            --local-package eco/kernel=/work/eco-kernel-cpp \
+            --local-package eco/kernel=/work/eco-kernel \
             --output="bin/$ARM-r$ROUND-out.mlir" /work/compiler/src/Terminal/Main.elm \
             > "$ARM-r$ROUND.stdout" 2> "$ARM-r$ROUND.stderr" )
   done

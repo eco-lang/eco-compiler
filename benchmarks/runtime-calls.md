@@ -87,7 +87,7 @@ rm -rf "$BK/eco-stuff"                                  # clean cache again → 
     ECO_MONO_LSS_REPORT=1 ECO_DISPATCH_STATS=1 \
     /usr/bin/time -v -o timing.txt \
     ./bin/eco-compiler-solver make --optimize --kernel-package eco/compiler \
-        --local-package eco/kernel=/work/eco-kernel-cpp \
+        --local-package eco/kernel=/work/eco-kernel \
         --output=bin/out.mlir /work/compiler/src/Terminal/Main.elm  2> census.log )
 
 # Symbolize the top-N evaluators (runtime dispatch census):
@@ -163,7 +163,7 @@ singleton stamps, built with the stamp counter (E0.4) on. Build recipe (repeatab
 BK=build/compiler/build-kernel
 # 1. front-end under solver -> LSS-stamped MLIR (12,066,630 B):
 ( cd "$BK" && rm -rf eco-stuff && ECO_MONO_ENGINE=solver ./bin/eco-compiler make \
-    --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output=bin/eco-compiler-solver.mlir /work/compiler/src/Terminal/Main.elm )
 # 2. lower WITH the fast-counter emission on (E0.4 fires at stamped sites):
 ECO_LSS_DISPATCH_SITE_COUNTERS=1 build/runtime/src/codegen/eco-boot-native \
@@ -171,7 +171,7 @@ ECO_LSS_DISPATCH_SITE_COUNTERS=1 build/runtime/src/codegen/eco-boot-native \
 # 3. census the resulting binary (ECO_MONO_ENGINE = the workload's engine):
 ( cd "$BK" && rm -rf eco-stuff && ECO_MONO_ENGINE=subst ECO_DISPATCH_STATS=1 \
     ./bin/eco-compiler-solver make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp --output=bin/eco-compiler-boot.mlir \
+    --local-package eco/kernel=/work/eco-kernel --output=bin/eco-compiler-boot.mlir \
     /work/compiler/src/Terminal/Main.elm 2> census.log )
 ```
 

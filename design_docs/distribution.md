@@ -65,8 +65,8 @@ eco-0.1.0-x86_64-linux-musl/
 │        ├─ libEcoKernel_*.a                   (11)
 │        └─ libEcoSystem_*.a                   (12)
 └─ share/eco/
-   ├─ kernel/eco-kernel-cpp/                   (the eco/kernel Elm package sources)
-   ├─ system/system-kernel-cpp/                (the eco/system Elm package sources)
+   ├─ kernel/eco-kernel/                   (the eco/kernel Elm package sources)
+   ├─ system/system-kernel/                (the eco/system Elm package sources)
    └─ examples/{system,benchmarks,cpp-ports}/  (example projects)
 ```
 

@@ -53,8 +53,8 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../../allocator/Heap.hpp" // LIST_CHUNK_MIN_ELEMS
 #include "../Passes.h"
 

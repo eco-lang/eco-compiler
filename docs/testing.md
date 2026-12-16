@@ -27,7 +27,7 @@ PATH="$PWD/build/toolchain/bin:$PATH" \
 `elm-test-rs` discovers the `elm` compiler via `PATH`, hence the prefix.
 
 `eco-system-elm-tests` runs the pure-Elm tests of the `eco/system` package
-(`system-kernel-cpp/tests`) the same way.
+(`system-kernel/tests`) the same way.
 
 ## 2. End-to-end tests (`full` / `check`)
 
@@ -154,7 +154,17 @@ commands that drive them.
 
 The JVM backend ([jvm-backend.md](jvm-backend.md)) runs the same corpus on a
 second target, with its own runners. None of them is part of `check` or
-`full` (unless `full` is configured with `-DECO_FULL_JVM=ON`) or of CI.
+`full` (unless `full` is configured with `-DECO_FULL_JVM=ON`) or of CI. The
+JVM gates mirror the native ones:
+
+```bash
+cmake --build build --target check-jvm        # the fast JVM tests (kernel table and ABI, class files, dialect, lowering, self-tests, fixtures)
+cmake --build build --target full-jvm         # rebuild Stage 1, check-jvm, jvm-e2e-full, jvm-e2e-stress, run-jar-output-tests
+cmake --build build --target bootstrap-jvm    # the compiler's self-build on the JVM (M1 == M2, jar1 == jar2 == jar3)
+```
+
+They also run in a tree without the native backend (`cmake --preset jvm`,
+then `--build build-jvm`). The single runners:
 
 ```bash
 cmake --build build --target jvm-e2e-full     # E2E tier e2e: the 22 registered suites, 1,921 tests
@@ -198,6 +208,6 @@ the JsArray kernel casts an array) and `test/scripts/check-jvm-cons-tail-writes.
 (a list cell's tail is written only by the runtime's forward list builders,
 JVM_REP_010) and `test/scripts/check-jvm-chunk-views.sh` (no exact-class test of a
 list cell, chunk views made only through `Shapes`, JVM_LIST_003) and
-`test/scripts/check-jvm-no-ffm.sh` (no class built from `jvm/` makes a native call: no FFM, no JNI,
+`test/scripts/check-jvm-no-ffm.sh` (no class built from the Java sources makes a native call: no FFM, no JNI,
 no `Module.isNativeAccessEnabled`, no `@SuppressWarnings("restricted")`, JVM_IO_003); [jvm-backend.md](jvm-backend.md), "Other JVM tests", lists the
 rest.

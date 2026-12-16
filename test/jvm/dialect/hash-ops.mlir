@@ -1,6 +1,6 @@
 // The value-hash ops as the JVM lowering emits them (EcoToJvmHash.cpp; JVM phase 5 H10): over the
 // lowering fixtures hash-mix.mlir, hash-walk.mlir and hashed-view.mlir, each op is one jvm.invokestatic
-// of a typed helper of eco.kernel.eco.HashOps (or ValueHash's existing entry points), with the operand
+// of a typed helper of eco.runtime.HashOps (or ValueHash's existing entry points), with the operand
 // at its JVM type (no box for an Int, Float, Char or i1 Bool); eco.hash.walk's packed result is
 // unpacked with a mask (the state) and an arithmetic shift (the items, which may be negative); a
 // hash_slot construct is the layout's generated <Layout>$H class; ECO_HASH_INLINE=0 sends a Hashed
@@ -12,26 +12,26 @@
 // RUN: ECO_HASH_INLINE=0 %eco-jvmc %S/../lowering/hash-mix.mlir --emit=jvm-mlir -o - | %FileCheck %s --check-prefix=NOINL
 //
 // CHECK-LABEL: jvm.method @main
-// CHECK: @"eco/kernel/eco/HashOps"::@mixMarker({{.*}}) "(JI)J" : (i64, i32) -> i64
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@mixInt({{.*}}) "(JJ)J" : (i64, i64) -> i64
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@mixString({{.*}}) "(JLjava/lang/Object;)J"
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@finish({{.*}}) "(J)J"
-// CHECK: @"eco/kernel/eco/ValueHash"::@hash({{.*}}) "(Ljava/lang/Object;)J"
-// CHECK: @"eco/kernel/eco/HashOps"::@mixFloat({{.*}}) "(JD)J" : (i64, f64) -> i64
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@mixChar({{.*}}) "(JI)J" : (i64, i32) -> i64
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@mixBool({{.*}}) "(JI)J" : (i64, i32) -> i64
+// CHECK: @"eco/runtime/HashOps"::@mixMarker({{.*}}) "(JI)J" : (i64, i32) -> i64
+// CHECK-NEXT: @"eco/runtime/HashOps"::@mixInt({{.*}}) "(JJ)J" : (i64, i64) -> i64
+// CHECK-NEXT: @"eco/runtime/HashOps"::@mixString({{.*}}) "(JLjava/lang/Object;)J"
+// CHECK-NEXT: @"eco/runtime/HashOps"::@finish({{.*}}) "(J)J"
+// CHECK: @"eco/runtime/ValueHash"::@hash({{.*}}) "(Ljava/lang/Object;)J"
+// CHECK: @"eco/runtime/HashOps"::@mixFloat({{.*}}) "(JD)J" : (i64, f64) -> i64
+// CHECK-NEXT: @"eco/runtime/HashOps"::@mixChar({{.*}}) "(JI)J" : (i64, i32) -> i64
+// CHECK-NEXT: @"eco/runtime/HashOps"::@mixBool({{.*}}) "(JI)J" : (i64, i32) -> i64
 // CHECK: @"eco/program/shapes/CustomJ$H"::@"<init>"
-// CHECK: @"eco/kernel/eco/HashOps"::@view({{.*}}) "(Ljava/lang/Object;)Ljava/lang/Object;"
-// CHECK: @"eco/kernel/eco/HashOps"::@mixBoolWord({{.*}}) "(JLjava/lang/Object;)J"
-// CHECK: @"eco/kernel/eco/HashOps"::@mixHashed({{.*}}) "(JLjava/lang/Object;)J"
-// CHECK: @"eco/kernel/eco/HashOps"::@hashHashed({{.*}}) "(Ljava/lang/Object;)J"
-// CHECK-NEXT: @"eco/kernel/eco/ValueHash"::@hashInt({{.*}}) "(J)J"
-// CHECK-NEXT: @"eco/kernel/eco/HashOps"::@hashBool({{.*}}) "(I)J" : (i32) -> i64
-// CHECK: @"eco/kernel/eco/HashOps"::@hashString({{.*}}) "(Ljava/lang/Object;)J"
-// CHECK-NOT: @"eco/kernel/eco/HashOps"::@walk
+// CHECK: @"eco/runtime/HashOps"::@view({{.*}}) "(Ljava/lang/Object;)Ljava/lang/Object;"
+// CHECK: @"eco/runtime/HashOps"::@mixBoolWord({{.*}}) "(JLjava/lang/Object;)J"
+// CHECK: @"eco/runtime/HashOps"::@mixHashed({{.*}}) "(JLjava/lang/Object;)J"
+// CHECK: @"eco/runtime/HashOps"::@hashHashed({{.*}}) "(Ljava/lang/Object;)J"
+// CHECK-NEXT: @"eco/runtime/ValueHash"::@hashInt({{.*}}) "(J)J"
+// CHECK-NEXT: @"eco/runtime/HashOps"::@hashBool({{.*}}) "(I)J" : (i32) -> i64
+// CHECK: @"eco/runtime/HashOps"::@hashString({{.*}}) "(Ljava/lang/Object;)J"
+// CHECK-NOT: @"eco/runtime/HashOps"::@walk
 //
 // WALK-LABEL: jvm.method @main
-// WALK: jvm.invokestatic @"eco/kernel/eco/HashOps"::@walk({{.*}}) "(JJLjava/lang/Object;I)J" : (i64, i64, {{.*}}, i32) -> i64
+// WALK: jvm.invokestatic @"eco/runtime/HashOps"::@walk({{.*}}) "(JJLjava/lang/Object;I)J" : (i64, i64, {{.*}}, i32) -> i64
 // WALK-NEXT: jvm.lconst 4294967295
 // WALK-NEXT: jvm.land
 // WALK: jvm.lshr
@@ -47,6 +47,6 @@
 // NOINL-NOT: @mixHashed
 // NOINL-NOT: @hashHashed
 // NOINL-NOT: @hashBool
-// NOINL: @"eco/kernel/eco/HashOps"::@walk({{.*}}) "(JJLjava/lang/Object;I)J"
+// NOINL: @"eco/runtime/HashOps"::@walk({{.*}}) "(JJLjava/lang/Object;I)J"
 // NOINL-NEXT: jvm.lconst 4294967295
 // NOINL-NEXT: jvm.land

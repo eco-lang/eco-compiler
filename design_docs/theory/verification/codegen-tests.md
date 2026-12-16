@@ -161,7 +161,7 @@ Parent: [verification.md](verification.md).
 - `test/codegen/gen_wide_fixtures.py`, `test/codegen/gen_wide_limit_fixtures.py`: the wide-object generators.
 - `test/codegen/run_llvm_statepoint_probes.sh`, `test/codegen/llvm_statepoint_struct_return_*.mlir`: the upstream probes.
 - `runtime/src/codegen/ecoc.cpp`, `runtime/src/codegen/EcoRunner.cpp`, `runtime/src/codegen/EcoPipeline.cpp`, `runtime/src/codegen/Passes/`: the compiler driver, the in-process runner and the passes under test.
-- `runtime/src/codegen/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`, `Passes/SpanToLLVM.cpp`: the span operations and their lowering.
+- `runtime/src/codegen/dialect/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`, `Passes/SpanToLLVM.cpp`: the span operations and their lowering.
 - `runtime/src/codegen/EcoBackend.cpp`: where `ECO_CAPHOIST_VALIDATE` and `ECO_GCFREE_VALIDATE` are read.
 - Fixtures to read first: `test/codegen/value_tuple2.mlir` (absence check), `test/codegen/caphoist_plan_stale_k.mlir` (forged plan, `UNSETENV`), `test/codegen/reach_basic.mlir` (option forwarding), `test/codegen/construct_record_2048_rejected.mlir` and `test/codegen/invalid_pap_arity_2048.mlir` (limit rejections), `test/span-codegen/span_read_u16_be.mlir` (round trip).
 - `test/scripts/run-jvm-fixtures.js`, `test/scripts/jvm-fixtures/`, `test/jvm/fixtures-manifest.tsv`, `design_docs/jvm-backend/lowering.md §6`: the fixtures on the JVM (JVM_TEST_004).

@@ -2,7 +2,7 @@
 //
 // One representation of a `Json.Value`, built by Json.Encode, by the parser and by Json.Auto alike, and read
 // by every reader: the decoder interpreter, the writer, `json/JsonRead` (HtmlWriter, VirtualDom), `==`
-// (elm-kernel-cpp core/Utils.cpp) and the value hash (ValueHash.cpp). plans/json-value-native-representation.md
+// (elm-kernel core/Utils.cpp) and the value hash (ValueHash.cpp). plans/json-value-native-representation.md
 // and HEAP_093 describe it:
 //
 //   null                  the null-cons word of `kNull` (100), an embedded constant
@@ -57,7 +57,7 @@ constexpr u16 kEncArrayEnd = 0xFFF8;
 constexpr u16 kEncObjectEnd = 0xFFF9;
 
 /// The ctor of a Json.Auto decoder node, `{ type id }` (unboxed Int), which elm/json's decoder interpreter
-/// (elm-kernel-cpp JsonExports.cpp) runs and eco/system's `Json.Auto` kernel builds. It follows the 23 `DEC_*`
+/// (elm-kernel JsonExports.cpp) runs and eco/system's `Json.Auto` kernel builds. It follows the 23 `DEC_*`
 /// ctors of the interpreter.
 constexpr u16 kDecAuto = 23;
 

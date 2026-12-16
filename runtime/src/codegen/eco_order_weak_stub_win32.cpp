@@ -1,6 +1,6 @@
 // Windows fallback definition for `Eco_Kernel_Order_register_gc_roots`.
 //
-// The real definition is in elm-kernel-cpp (`UtilsExports.cpp`). Some binaries
+// The real definition is in elm-kernel (`UtilsExports.cpp`). Some binaries
 // link without it, so their callers declare the symbol weak and call it only
 // when its address is non-null. On ELF and Mach-O an unresolved weak symbol is
 // null. On Windows the callers declare it as an ordinary `extern "C"` function

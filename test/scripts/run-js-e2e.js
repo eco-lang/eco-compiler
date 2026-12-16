@@ -9,8 +9,8 @@
 //   node test/scripts/run-js-e2e.js --project <name> --record <TestName>
 //
 // Projects (default: all, in this order; projectSpecs below):
-//   eco-system       test/eco-system, compiled with --local-package eco/system=<repo>/system-kernel-cpp
-//                    and eco/experimental=<repo>/experimental-kernel-cpp
+//   eco-system       test/eco-system, compiled with --local-package eco/system=<repo>/system-kernel
+//                    and eco/experimental=<repo>/experimental-kernel
 //   elm-conformance  test/elm-conformance, stock elm packages only (elm/core, elm/json,
 //                    elm/regex, elm/bytes, elm/url, elm/parser, elm/time): the Elm-vs-eco
 //                    conformance tests, which the native harness
@@ -427,8 +427,8 @@ function launcher(name) {
 // Char equality whose debug-mode answer differs from --optimize throws (patchModeGuard);
 // `allowSkipJs: false` makes a `-- SKIP-JS:` line a failure.
 function projectSpecs(repo) {
-    const pkgDir = path.join(repo, 'system-kernel-cpp');
-    const expDir = path.join(repo, 'experimental-kernel-cpp');
+    const pkgDir = path.join(repo, 'system-kernel');
+    const expDir = path.join(repo, 'experimental-kernel');
     return [
         { name: 'eco-system', dir: path.join(repo, 'test', 'eco-system'),
           localPackages: ['eco/system=' + pkgDir, 'eco/experimental=' + expDir],

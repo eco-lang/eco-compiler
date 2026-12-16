@@ -1,7 +1,7 @@
 //===- EcoToJvmEquality.cpp - typed equality methods for eco.value.eq -------===//
 //
 // See EcoToJvmEquality.h. The semantic specification is
-// jvm/runtime/src/eco/runtime/Structural.java (`equal`, `leaf`, `nested`, the family loops).
+// runtime/jvm/src/eco/runtime/Structural.java (`equal`, `leaf`, `nested`, the family loops).
 //
 //===----------------------------------------------------------------------===//
 

@@ -113,7 +113,7 @@ All declared in `EcoToLLVMRuntime.cpp:173–258`, all **without** `gcLeaf` (so R
 | `eco_scratch_mark()` | Push a mark on the scratch stack | RT | NO | gc-leaf stamped at `EcoBackend.cpp:2511–2513`; emitted by `EcoListTemplate.cpp:556–605,798–856`. |
 | `eco_scratch_push_boxed(v)` / `_push_scalar(bits, kind)` | Accumulate an element | RT | NO | gc-leaf (same site). Entries are external GC roots. |
 | `eco_scratch_finish(mark, next, kind)` / `_finish_fwd(mark, rest, kind)` | Build the chunk/cells, pop to mark | ALLOC / RT | NO | **Not** gc-leaf — allocates and statepoints normally. |
-| `eco_scratch_abandon(mark)` | Discard above mark | RT | never emitted by codegen | Kernel-only (`elm-kernel-cpp/src/json/JsonExports.cpp:669`). |
+| `eco_scratch_abandon(mark)` | Discard above mark | RT | never emitted by codegen | Kernel-only (`elm-kernel/src/json/JsonExports.cpp:669`). |
 
 ### G. Arithmetic / string / array / order helpers emitted by codegen
 
@@ -121,7 +121,7 @@ All declared in `EcoToLLVMRuntime.cpp:173–258`, all **without** `gcLeaf` (so R
 |---|---|---|---|---|
 | `eco_int_pow(base, exp)` | Integer exponentiation | **P (truly pure)** | NO — real call | gc-leaf, `EcoToLLVMRuntime.cpp:907`; emitted `EcoToLLVMArith.cpp:201`. Reads/writes nothing. Prime candidate for `memory(none) willreturn nounwind speculatable`. |
 | `asin` / `acos` / `atan` / `atan2` | libm | **P** | NO | gc-leaf, `:1055–1070`. Only LLVM's own `InferFunctionAttrs` (via TargetLibraryInfo, in the Cgu `-O2` leg) can add attrs, and only because the names are recognised libcalls. |
-| `Eco_Runtime_getOrderLT/EQ/GT()` | Interned `Order` singletons | **PH (constant after init)** | NO — three real calls per compare | gc-leaf, `:919,924,929`; emitted unconditionally and `select`-ed at `EcoToLLVMArith.cpp:1011–1013`. Defined `elm-kernel-cpp/src/core/UtilsExports.cpp:135–137` as a single global load. |
+| `Eco_Runtime_getOrderLT/EQ/GT()` | Interned `Order` singletons | **PH (constant after init)** | NO — three real calls per compare | gc-leaf, `:919,924,929`; emitted unconditionally and `select`-ed at `EcoToLLVMArith.cpp:1011–1013`. Defined `elm-kernel/src/core/UtilsExports.cpp:135–137` as a single global load. |
 | `Elm_Kernel_Utils_equal(a,b)` | Structural equality (string-case lowering) | E (may GC) | NO | `:913` — **not** gc-leaf. |
 | `elm_string_from_int` / `elm_string_from_double` | Int/Float → String | PA | NO | `:952,957`; emitted `EcoToLLVMHeap.cpp:1534,1551`. |
 | `elm_array_empty`, `_singleton_{int,float,char,box}`, `_push_{int,float,char,box}`, `_slice`, `_append_n` | Persistent array ops | PA | NO | `:962–1012`; emitted `EcoToLLVMHeap.cpp:1418,1438–1444,1468–1474,1494,1512`. |

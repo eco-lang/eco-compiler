@@ -10,8 +10,8 @@ Both packages give each module the same three files: an Elm wrapper with the pub
 
 The library code lives in three top-level directories, all of which take part in the build:
 
-- `eco-kernel-cpp/` is the package `eco/kernel`.
-- `system-kernel-cpp/` is the package `eco/system`.
+- `eco-kernel/` is the package `eco/kernel`.
+- `system-kernel/` is the package `eco/system`.
 - `examples/system/` is an application on top of `eco/system`: small programs such as a `cat`, an `ls`, TCP and UDP echo servers, a TLS client, an HTTP echo server and a WebSocket chat. Beside it, `examples/benchmarks/` holds compute benchmarks that build under both Eco and the official Elm compiler, and `examples/cpp-ports/` an Elm program run inside a C++ host through ports.
 
 ## The compiler's IO layer
@@ -51,7 +51,7 @@ An asynchronous body takes these steps, in this order:
 
 The second half runs on the eco thread. Each service registers itself with the scheduler as a source of asynchronous events, and the scheduler drains the source's queue of finished results. For each one the drain builds the heap result or the error tuple, roots it, resumes the parked task with it, and releases the hold. It does each of these exactly once per token.
 
-The file system's pool submission shows the first half in one function. It comes from `system-kernel-cpp/src/eco-system/FileSystem/FileSystem.cpp`, trimmed where marked:
+The file system's pool submission shows the first half in one function. It comes from `system-kernel/src/eco-system/FileSystem/FileSystem.cpp`, trimmed where marked:
 
 ```cpp
 HPointer fsPoolSubmit(FsOp op, FsKind kind, HPointer captured, HPointer resume) {
@@ -110,7 +110,7 @@ A program can ask to be told when nothing is left to wait for. The notice starts
 
 The JavaScript target of `eco/system` exists so that one end-to-end test suite checks both targets, and that suite is the library's specification. Its stream implementation is a port of the C++ stream state machine rather than a wrapper over the standard JavaScript streams, because only one state machine in two languages gives the same answers to the same tests. Where the targets really differ, a test carries a directive that skips it on JavaScript or runs it only on Linux. The differences are marked in the tests and never hidden inside an Elm wrapper.
 
-The JVM backend is a third target of the same Elm layer, with Java ports of both libraries' C++ kernels in `jvm/kernel/src/eco/kernel/eco/` and the services in `jvm/kernel/src/eco/kernel/io/` ([jvm-backend.md](../backend/jvm-backend.md)). It keeps this library's design: blocking work on service threads that hand plain values back to the one eco thread, a single socket reactor, holds for liveness, handle ids that are never reused, one errno mapping with the native texts, directory listings in byte order (JVM_SCHED_002, JVM_SCHED_003, JVM_IO_001 to JVM_IO_007). The same end-to-end suite runs on it. Where the JVM cannot reproduce a native behaviour (inotify, a descriptor's identity after a rename, the peer pid of a Unix socket, libcurl's HTTP/2) the JVM value is documented and the test still passes, or carries a `-- SKIP-JVM:` line with its reason.
+The JVM backend is a third target of the same Elm layer, with Java ports of both libraries' C++ kernels in `eco-kernel/jvm/src/eco/kernel/eco/` and `system-kernel/jvm/src/eco/kernel/system/`, and the services in `system-kernel/jvm/src/eco/kernel/system/io/` ([jvm-backend.md](../backend/jvm-backend.md)). It keeps this library's design: blocking work on service threads that hand plain values back to the one eco thread, a single socket reactor, holds for liveness, handle ids that are never reused, one errno mapping with the native texts, directory listings in byte order (JVM_SCHED_002, JVM_SCHED_003, JVM_IO_001 to JVM_IO_007). The same end-to-end suite runs on it. Where the JVM cannot reproduce a native behaviour (inotify, a descriptor's identity after a rename, the peer pid of a Unix socket, libcurl's HTTP/2) the JVM value is documented and the test still passes, or carries a `-- SKIP-JVM:` line with its reason.
 
 Platform fixes keep documented behavior the same everywhere. Connecting to a Unix socket path that is not a socket reports connection refused on both targets, although some systems report that the path is not a socket.
 
@@ -148,15 +148,15 @@ Parent: [kernels.md](kernels.md). Sibling: [elm-kernel.md](elm-kernel.md). Relat
 
 Code and documents:
 
-- `system-kernel-cpp/README.md`, `system-kernel-cpp/elm.json`, `system-kernel-cpp/src/System.elm`, `system-kernel-cpp/src/Stream.elm`: the public shape of `eco/system`.
-- `system-kernel-cpp/src/eco-system/Core/`: `Core.hpp` (guards such as `ECO_SYSTEM_ASYNC_GUARD` and `ECO_SYSTEM_BODY_GUARD`, rooting templates), `SysWorkPool.hpp`, `FdChannel.hpp` (stream pollers), `IoReactor.hpp`; also `SignalService` and `WatchService`.
-- `system-kernel-cpp/src/eco-system/FileSystem/FileSystem.cpp` (`fsPoolSubmit`, `fsComplete`): the asynchronous body pattern.
-- `system-kernel-cpp/src/eco-system/Socket/`, `HttpServer/` (`Http1.hpp`, `Http2.hpp`), `HttpStream/`, `WebSocket/`, `Tls/`, `Stream/`: protocol layers.
-- `system-kernel-cpp/src/Eco/Kernel/`: JavaScript kernels, including `Liveness.js`.
-- `system-kernel-cpp/CMakeLists.txt`: vendored llhttp, nghttp2, OpenSSL 3, libcurl, zlib and libzip.
+- `system-kernel/README.md`, `system-kernel/elm.json`, `system-kernel/src/System.elm`, `system-kernel/src/Stream.elm`: the public shape of `eco/system`.
+- `system-kernel/src/eco-system/Core/`: `Core.hpp` (guards such as `ECO_SYSTEM_ASYNC_GUARD` and `ECO_SYSTEM_BODY_GUARD`, rooting templates), `SysWorkPool.hpp`, `FdChannel.hpp` (stream pollers), `IoReactor.hpp`; also `SignalService` and `WatchService`.
+- `system-kernel/src/eco-system/FileSystem/FileSystem.cpp` (`fsPoolSubmit`, `fsComplete`): the asynchronous body pattern.
+- `system-kernel/src/eco-system/Socket/`, `HttpServer/` (`Http1.hpp`, `Http2.hpp`), `HttpStream/`, `WebSocket/`, `Tls/`, `Stream/`: protocol layers.
+- `system-kernel/src/Eco/Kernel/`: JavaScript kernels, including `Liveness.js`.
+- `system-kernel/CMakeLists.txt`: vendored llhttp, nghttp2, OpenSSL 3, libcurl, zlib and libzip.
 - `scripts/make-docs-package.js`: the documentation copy.
 - `test/scripts/check-kernel-homes.sh`: rejects `eco/system` kernel homes that collide with other kernel homes.
-- `eco-kernel-cpp/src/Eco/`, `eco-kernel-cpp/src/eco-kernel/File.cpp`, `TaskBinding.hpp`, `KernelHelpers.hpp`, `ExportHelpers.hpp`: the `eco/kernel` pattern (`makeBinding`, `makeAsyncBinding`).
+- `eco-kernel/src/Eco/`, `eco-kernel/src/eco-kernel/File.cpp`, `TaskBinding.hpp`, `KernelHelpers.hpp`, `ExportHelpers.hpp`: the `eco/kernel` pattern (`makeBinding`, `makeAsyncBinding`).
 - `compiler/scripts/make-stage1-kernels.js`, `compiler/scripts/post-process-stock-elm.js`: how a compiler built by stock `elm make` (stage 1, the elm-test bundle) gets these packages: generated stock-Elm copies whose kernel references are stubs, then the real JavaScript kernels linked in (`plans/stage1-direct-kernel-linking.md`).
 - `runtime/src/platform/Liveness.hpp` (`LivenessHold`), `TaskBinding.hpp`, `Spawn.hpp`: runtime pieces these libraries use. Setting `ECO_LIVENESS_REPORT=1` prints the holds still open.
 - `compiler/src/Compiler/GenerateMlir/Functions.elm` (`ecoSystemManagers`, manager registration), `compiler/src/Compiler/IR/Runtime/EcoEnvironment.elm` (environment flags), `compiler/src/Compiler/Elm/Package.elm` (`isKernel`: which packages may hold kernels).

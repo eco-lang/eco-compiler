@@ -31,8 +31,8 @@
 
 #include <cstdint>
 #include "EcoToLLVMInternal.h"
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../../allocator/Heap.hpp"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"

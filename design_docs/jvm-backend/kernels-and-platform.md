@@ -10,9 +10,9 @@ Related: [README.md](README.md), [lowering.md](lowering.md) (binding table, type
 [values-and-shapes.md](values-and-shapes.md), [closures-and-calls.md](closures-and-calls.md),
 [strings-bytes-lists.md](strings-bytes-lists.md). The native design is
 `design_docs/theory/runtime/scheduler-and-services.md`; documented differences from native are tabled in
-`design_docs/theory/backend/jvm-backend.md` (JVM_E8_001). Code: `jvm/kernel/src/eco/kernel/`, with
-`EcoMain`, `Rt` and `Closure` in `jvm/runtime/src/eco/runtime/`; self-tests in `jvm/test/kernel/`,
-`jvm/test/eco/kernel/` and `jvm/test/hosts/`.
+`design_docs/theory/backend/jvm-backend.md` (JVM_E8_001). Code: `<lib>-kernel/jvm/src/eco/kernel/`, with
+`EcoMain`, `Rt` and `Closure` in `runtime/jvm/src/eco/runtime/`; self-tests in `test/jvm/selftest/kernel/`,
+`test/jvm/selftest/eco/kernel/` and `test/jvm/hosts/`.
 
 ## 1. The kernel surface
 
@@ -33,13 +33,16 @@ every manager is C++, on the JVM each is Java (§2.5). Retired kernels and the n
 | Package | Contents |
 |---|---|
 | `eco.kernel.elm` | a class per elm/\* kernel module; helpers `bytes`, `json`, `regex`, `time`, `http`, `html` |
-| `eco.kernel.eco` | a class per eco/kernel, eco/system and eco/experimental module; helper `dynamic`; `Managers` |
-| `eco.kernel.platform` | scheduler, tasks, managers, ports, port JSON, flags (§2) |
-| `eco.kernel.io` | `Errno`, `HandleTable`, `Ref`, `Signals`, `Args`; `stream`, `fs`, `proc`, `net`, `http`, `httpclient`, `ws` (§3) |
+| `eco.kernel.eco` | a class per eco/kernel module |
+| `eco.kernel.system` | a class per eco/system module; `Managers`, `Hashed` |
+| `eco.kernel.experimental` | a class per eco/experimental module; helper `dynamic` |
+| `eco.runtime.platform` | scheduler, tasks, managers, ports, port JSON, flags (§2) |
+| `eco.kernel.system.io` | `Errno`, `HandleTable`, `Ref`, `Signals`, `Args`; `stream`, `fs`, `proc`, `net`, `http`, `httpclient`, `ws` (§3) |
 
 `kernelBindingRules` (`runtime/src/codegen/jvm/JvmSymbols.cpp`) binds `Elm_Kernel_<Module>_<name>` to
-`eco.kernel.elm.<Module>.<name>`, `Eco_Kernel_<Module>_<name>` to `eco.kernel.eco.<Module>.<name>` and
-`Eco_System_registerManager_<Home>` to `eco.kernel.eco.Managers.registerManager_<Home>` (JVM_KERN_001,
+`eco.kernel.elm.<Module>.<name>`, `Eco_Kernel_<Module>_<name>` to `eco.kernel.<lib>.<Module>.<name>` (`<lib>` the package of the library that
+owns the module, by the table's module rows) and
+`Eco_System_registerManager_<Home>` to `eco.kernel.system.Managers.registerManager_<Home>` (JVM_KERN_001,
 JVM_KERN_002; see [lowering.md](lowering.md)). RA proposed a separate `eco.kernel.system` package because
 `File`, `Http` and `Process` exist under both prefixes; but the prefixes already map to different packages
 and the eco modules' names are disjoint, so one package serves all three eco trees.
@@ -113,7 +116,7 @@ the stack: `eco.stack.mb`, 1 GiB by default, against native's 64 MiB) are docume
 
 ## 2. The platform
 
-`eco.kernel.platform` ports `Scheduler.cpp`, `TimerService.cpp`, `PlatformRuntime.cpp` and `PortRuntime.cpp`.
+`eco.runtime.platform` ports `Scheduler.cpp`, `TimerService.cpp`, `PlatformRuntime.cpp` and `PortRuntime.cpp`.
 Its public API is frozen: additions only.
 
 ### 2.1 Threads
@@ -236,7 +239,7 @@ the init command's payloads; a class that cannot be made exits 127, as the nativ
 `Ports`: `names`, `exists`, `isIncoming`, `typeId`, `subscribe`/`unsubscribe` (listeners on the eco
 thread), `send(name, value[, typeId])` returning `SEND_QUEUED`, `SEND_NOT_A_PORT` or `SEND_REJECTED`, and
 `lastError`. The program does not wait for its host; a host that will send later from another thread holds
-a HOST hold. The runner's hosts, including the echo bounce, are `jvm/test/hosts/TestHosts.java`.
+a HOST hold. The runner's hosts, including the echo bounce, are `test/jvm/hosts/TestHosts.java`.
 
 **PortJson** ports `test/support/EcoJsonDriver.hpp` (`toJson`, `fromJson`, `flagsFromJson`, `typeText`)
 with its refusal texts byte for byte, for hosts bridging ports of different types; `Json.Value` goes through
@@ -256,7 +259,7 @@ Array, `Json.Value`, Bytes and Dynamic flags, the native refusal exits 134. Self
 
 ### 3.1 From the native services to Java
 
-`eco.kernel.io` ports each native service with its contract and drops what exists only for the native heap
+`eco.kernel.system.io` ports each native service with its contract and drops what exists only for the native heap
 (root scanners, heap-generation resets):
 
 | Native | Java (thread) |
@@ -363,7 +366,7 @@ boundaries were published first as contracts, frozen except for additions.
 
 ### 4.1 The sockets connection API
 
-`eco.kernel.io.net`, a 1:1 port of the native reactor, `Conn`, `ConnProtocol` and `ListenerHandler`, so the
+`eco.kernel.system.io.net`, a 1:1 port of the native reactor, `Conn`, `ConnProtocol` and `ListenerHandler`, so the
 C++ protocol code of HTTP/1, HTTP/2 and WebSocket ports directly.
 
 - **Reactor.** `NetReactor.instance()`, `ok()`, `submit(Runnable)`, `nowMs()` from any thread; `add`,
@@ -386,7 +389,7 @@ C++ protocol code of HTTP/1, HTTP/2 and WebSocket ports directly.
 
 ### 4.2 The WebSocket transport
 
-`eco.kernel.io.ws` publishes `WsTransport`, `WsEndpoint`, `H2Tunnel`, `H2StreamPort`, `H2PendingUpgrade`
+`eco.kernel.system.io.ws` publishes `WsTransport`, `WsEndpoint`, `H2Tunnel`, `H2StreamPort`, `H2PendingUpgrade`
 and `WsHandshakes`. A `WsTransport` is a TCP or TLS byte connection handed to WebSocket code, callable from
 any thread: `attach(Receiver)` (`onData`, `onEof`, `onError(errno, reason)`, `onClosed`, serialised and in
 order), `write(bytes, done)` in order and non-blocking, `outbound()`, `setReadPaused` for back-pressure,
@@ -423,5 +426,5 @@ faces' operations fail as cancelled with `detachReason`. For `WebSocket.dial`, `
 timeoutMs, tlsOrNull, callback)` works from any thread, calls back on the reactor with Socket's messages
 (`"connect ECONNREFUSED 127.0.0.1:1234"`), and returns a `Dial` whose `cancel()` reports success; TLS
 settings come from `TlsConfig.client`. `io.ws` reaches these only through `WsNet`'s connector and take-over
-function, which `eco.kernel.eco.WebSocket` fills when it loads; the defaults (`WsNet.JDK`, a
+function, which `eco.kernel.system.WebSocket` fills when it loads; the defaults (`WsNet.JDK`, a
 `SocketTransport` over `java.net.Socket`/`SSLSocket`, and "no such connection") serve the self-tests.

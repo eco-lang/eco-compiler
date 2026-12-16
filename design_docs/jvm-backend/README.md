@@ -88,13 +88,14 @@ methods), so a jar needs no launch grant (JVM_IO_003, JVM_IO_004).
 
 The code lives in two trees:
 
-- `jvm/runtime/src/eco/runtime/`: values, shapes, closures, arrays, strings, equality, hashing,
-  the printer and `EcoMain`.
-- `jvm/kernel/src/eco/kernel/`:
-  - `elm/`: the elm/* packages;
-  - `eco/`: eco/kernel, eco/system and eco/experimental;
-  - `platform/`: event loop, managers and ports;
-  - `io/`: service threads behind files, processes, sockets, TLS, HTTP and WebSocket.
+- `runtime/jvm/src/eco/runtime/`: values, shapes, closures, arrays, strings, equality, hashing,
+  the printer and `EcoMain`; `platform/` (`eco.runtime.platform`): event loop, managers and ports.
+- each kernel folder's `jvm/src/eco/kernel/`, one package per library:
+  - `elm-kernel`: `elm/`, the elm/* packages;
+  - `eco-kernel`: `eco/`, eco/kernel;
+  - `system-kernel`: `system/`, eco/system, and `system/io/`: service threads behind files,
+    processes, sockets, TLS, HTTP and WebSocket;
+  - `experimental-kernel`: `experimental/`, eco/experimental.
 
 Each kernel is a port of its C++ file. It is not a port of the JavaScript original, and not a
 wrapper around the nearest JDK call (E6). Both trees build into one stored
@@ -242,18 +243,18 @@ The op set is listed in [lowering.md](lowering.md).
 |---|---|
 | `compiler/src/Compiler/Config.elm` | `jvmProfile`, `forJvm`, the §2.4 switches |
 | `compiler/src/Builder/Eco/Config.elm`, `compiler/src/Terminal/Make.elm` | `loadForJar`, the `Jar` output |
-| `eco-kernel-cpp/src/Eco/NativeDriver.elm` (+ JS/C++ kernels) | `lowerToJar` per host |
+| `eco-kernel/src/Eco/NativeDriver.elm` (+ JS/C++ kernels) | `lowerToJar` per host |
 | `runtime/src/codegen/jvm/` | class-file and jar writer, conversion, `eco-jvmc`, `EcoJvmDriverStatic`; `dialect/`: the `jvm` dialect, passes, emitter |
-| `jvm/runtime/src/`, `jvm/kernel/src/` | Java runtime and kernels (`jvm/README.md`) |
-| `jvm/kernel/tools/`, `jvm/tools/boxcensus/` | twin-table and Unicode/regex table generators; the box census agent |
-| `jvm/test/`, `jvm/bootstrap/` | Java self-tests and runner port hosts; self-build targets |
+| `runtime/jvm/src/`, `<lib>-kernel/jvm/src/` | Java runtime and kernels (`runtime/jvm/README.md`) |
+| `runtime/jvm/tools/`, `elm-kernel/jvm/tools/`, `test/jvm/tools/boxcensus/` | shape-family and twin-table generators; Unicode/regex table generators; the box census agent |
+| `test/jvm/selftest/`, `test/jvm/hosts/`, `compiler/cmake/JvmBootstrap.cmake` | Java self-tests; runner port hosts; self-build targets |
 | `test/jvm/` | E2E manifest, profile file, fixtures manifest, `jvm_corpus.py`, `census/`, `box-allowlist.md`, fixtures, bootstrap smoke list |
 | `test/scripts/` | `run-jvm-e2e.js`, `run-jvm-fixtures.js`, `jvm-compile-corpus.sh`, `jvm-bootstrap.sh`, `jvm-check-kernel-abi.sh`, box census scripts, source guards |
 
 ### 3.2 The JDK
 
 The backend targets Java 27, the newest release when the work began. `ECO_JVM_JAVA_RELEASE` in
-`jvm/CMakeLists.txt` sets `javac --release`. The JDK is an Eclipse Temurin build, pinned in
+`cmake/EcoJvm.cmake` sets `javac --release`. The JDK is an Eclipse Temurin build, pinned in
 `deps/versions.env` (`JDK_FEATURE`, `JDK_VERSION`, one SHA-256 per platform); `scripts/deps.sh jdk`
 repins it.
 
@@ -273,21 +274,23 @@ to `full`.
 
 | Defined in | Targets |
 |---|---|
-| `jvm/CMakeLists.txt` | `jvm-jdk`, `jvm-runtime`, `jvm-kernel-twins`, `jvm-selftest`, `jvm-box-census` |
+| `cmake/EcoJdk.cmake`, `runtime/jvm/CMakeLists.txt` | `jvm-jdk`; `jvm-runtime`, `jvm-kernel-twins` |
+| `test/jvm/CMakeLists.txt` | `jvm-selftest`, `jvm-box-census` |
 | `runtime/src/codegen/jvm/` | `EcoJvmClassFile`, `EcoJvmDriverStatic`, `eco-jvmc`, `jvm-classfile-test`, `jvm-lowering-test`, `jvm-dialect-tool`, `jvm-dialect-test` |
 | `test/CMakeLists.txt` | `jvm-e2e` (gate G1), `jvm-e2e-full`, `jvm-e2e-stress`, `jvm-e2e-forbid`, `jvm-e2e-compile`, `jvm-fixtures` |
 | `compiler/CMakeLists.txt` | `run-jar-output-tests`, `run-eco-jar-output-tests`, `run-eco-quick-jar-output-tests` |
-| `jvm/bootstrap/CMakeLists.txt` | `eco-compiler-jvm-mlir`, `eco-compiler-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2`, `jvm-bootstrap` |
+| `compiler/cmake/JvmBootstrap.cmake` | `eco-compiler-jvm-mlir`, `eco-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2`, `jvm-bootstrap`, `bootstrap-jvm` |
+| `CMakeLists.txt` | `eco-jvm`, `check-jvm`, `full-jvm` |
 
 ## 4. The self-build on the JVM
 
-`test/scripts/jvm-bootstrap.sh` runs the steps below, one per `jvm/bootstrap/` target
+`test/scripts/jvm-bootstrap.sh` runs the steps below, one per `compiler/cmake/JvmBootstrap.cmake` target
 (JVM_BOOT_001). Each compile uses the native bootstrap's command line.
 
 | Step | Target | What it does |
 |---|---|---|
 | J1a | `eco-compiler-jvm-mlir` | Stage 1 (JS) compiles the compiler under `--config` profile: M1 |
-| J1b | `eco-compiler-jar` | `eco-jvmc --bundle-runtime` lowers M1: jar1 |
+| J1b | `eco-jar` | `eco-jvmc --bundle-runtime` lowers M1: jar1 |
 | smoke | `jvm-bootstrap-smoke` | jar1 and Stage 1 compile `test/jvm/bootstrap-smoke.tsv` under default, profile and `.jar`; the outputs must be identical |
 | J2 | `eco-compiler-jvm-stage2` | jar1 compiles the compiler: M2, then jar2 |
 | J2j | (same) | jar1 runs `make --output=eco-compiler-3.jar`, with the embedded profile and a subprocess `eco-jvmc`: jar3 |
@@ -383,7 +386,7 @@ row fails the check (JVM_TEST_004). Details are in [lowering.md](lowering.md).
 
 ### 5.3 Self-tests and source guards
 
-`jvm-selftest` runs the Java self-tests in `jvm/test/`. These are plain `main` programs, many of
+`jvm-selftest` runs the Java self-tests in `test/jvm/selftest/`. These are plain `main` programs, many of
 them oracle tests that compare a fast path with the plain implementation it replaced, over random
 values. `jvm-classfile-test`, `jvm-lowering-test` and `jvm-dialect-test` cover the C++ side.
 
@@ -402,7 +405,7 @@ Shell guards enforce rules that types cannot:
 Natively, no program boxes an Int, Float or Char (REP_BOX_002). On the JVM the box census measures
 boxing (JVM_TEST_005):
 
-- **Agent.** `build/jvm/eco-box-census.jar` (`jvm/tools/boxcensus/README.md`) rewrites each `eco/`
+- **Agent.** `build/jvm/eco-box-census.jar` (`test/jvm/tools/boxcensus/README.md`) rewrites each `eco/`
   class at load and counts box operations by site and cause.
 - **Static census.** `jvm-box-census-static.py` covers generated code.
 - **Kernel report.** `check-jvm-kernel-boxing.sh` reports on the runtime jar.

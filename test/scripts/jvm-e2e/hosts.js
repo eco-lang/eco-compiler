@@ -1,7 +1,7 @@
 // hosts.js — the Java port hosts of the JVM E2E runner (test/scripts/run-jvm-e2e.js;
-// plans/jvm-phase2-03-runner.md step 5). The sources are jvm/test/hosts/**/*.java (the twins of
+// plans/jvm-phase2-03-runner.md step 5). The sources are test/jvm/hosts/**/*.java (the twins of
 // ElmE2ETestBase.hpp installPortEchoBounce and test/aot_port_host.cpp); every file under
-// jvm/test/hosts/resources/ is copied into the class directory as is (META-INF/services entries
+// test/jvm/hosts/resources/ is copied into the class directory as is (META-INF/services entries
 // that attach the hosts at start-up). They are compiled once per change of their sources or of the
 // classpath they compile against (--classpath-prepend dirs + the runtime jar), into
 // <build>/test-jvm/hosts/<key>/ (built under a temporary name and renamed, so concurrent runners
@@ -13,8 +13,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-// The host class (jvm/test/hosts/TestHosts.java), attached through the platform's system property
-// (eco.kernel.platform.Ports.HOST_PROPERTY, design_docs/jvm-backend/kernels-and-platform.md §2.6).
+// The host class (test/jvm/hosts/TestHosts.java), attached through the platform's system property
+// (eco.runtime.platform.Ports.HOST_PROPERTY, design_docs/jvm-backend/kernels-and-platform.md §2.6).
 const HOST_CLASS = 'hosts.TestHosts';
 const hostOpts = () => ['-Deco.port.host=' + HOST_CLASS];
 
@@ -46,7 +46,7 @@ function cpStamp(p) {
 
 // -> {cp, opts, describe} or null (no host sources). Throws on a compile error.
 async function prepare(opts, h) {
-    const root = path.join(opts.repoRoot, 'jvm', 'test', 'hosts');
+    const root = path.join(opts.repoRoot, 'test', 'jvm', 'hosts');
     const resources = path.join(root, 'resources');
     const sources = listFiles(root, (p) => p.endsWith('.java') && !p.startsWith(resources + path.sep));
     if (!sources.length) return null;

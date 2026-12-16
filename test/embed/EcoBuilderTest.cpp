@@ -13,7 +13,7 @@
 #include "../../runtime/src/allocator/TypeGraph.hpp"
 #include "../../runtime/src/embed/EcoValue.hpp"
 #include "../../runtime/include/eco/eco_embed.h"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../allocator/TestHelpers.hpp"
 #include "../allocator/TypeGraphFixture.hpp"
 

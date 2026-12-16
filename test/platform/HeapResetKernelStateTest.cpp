@@ -26,7 +26,7 @@
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../eco-kernel-cpp/src/eco-kernel/MVar.hpp"
+#include "../../eco-kernel/src/eco-kernel/MVar.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"

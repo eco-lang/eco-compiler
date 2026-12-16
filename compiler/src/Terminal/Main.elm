@@ -270,7 +270,7 @@ make =
                 |> Terminal.more
                     (Terminal.flag "local-package"
                         Make.localPackage
-                        "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel-cpp). May be given more than once."
+                        "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel). May be given more than once."
                     )
                 |> Terminal.more
                     (Terminal.onOff "text-mlir"

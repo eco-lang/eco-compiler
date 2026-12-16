@@ -1,7 +1,7 @@
 # JVM backend: strings, bytes and lists
 
 How the JVM backend represents and operates on Elm Strings, value hashes, `elm/bytes` values and lists,
-and the research behind each decision. Code: `jvm/runtime/src/eco/runtime/`, `jvm/kernel/src/eco/kernel/`
+and the research behind each decision. Code: `runtime/jvm/src/eco/runtime/`, `<lib>-kernel/jvm/src/eco/kernel/`
 and `runtime/src/codegen/jvm/`. Related pages: [README.md](README.md) (pipeline, the JVM profile,
 testing), [lowering.md](lowering.md), [values-and-shapes.md](values-and-shapes.md) (shape and cell
 classes, boxing), [closures-and-calls.md](closures-and-calls.md) and
@@ -115,7 +115,7 @@ first) and back with `Rt.fromJavaString` (`EStrs.fromJava`), which is fine at ed
 per-Char loops. Text entering or leaving as bytes (files, streams, sockets, HTTP, `Bytes` codecs, ports)
 never passes through a `java.lang.String`: `EStrs.fromUtf8` is native's lenient decoder,
 `fromUtf8Strict` is `Bytes.Decode.string`'s strict one (null on malformed input), and `utf8Length`,
-`writeUtf8`, `toUtf8` and `eco.kernel.io.stream.Utf8Text` encode (`Utf8Text` walks rope leaves and joins a
+`writeUtf8`, `toUtf8` and `eco.kernel.system.io.stream.Utf8Text` encode (`Utf8Text` walks rope leaves and joins a
 pair split across two). `EStr` is a `CharSequence` with content `equals` and `hashCode` (the value hash),
 so kernels may key Java maps with Elm Strings; `ERope` has the same `equals`/`hashCode` but is flattened
 before any JDK API sees it.
@@ -179,7 +179,7 @@ the hash of short-lived slices await a user decision (`plans/jvm-phase5-00-maste
 
 ### 2.2 The walker
 
-`eco.kernel.eco.ValueHash` ports native `ValueHash.cpp` (definition v6) behind `FNV.hash`, `Hash.hashed`
+`eco.runtime.ValueHash` ports native `ValueHash.cpp` (definition v6) behind `FNV.hash`, `Hash.hashed`
 and every `SeqDict`, `SeqSet`, `HashedDict` and `HashedSet`, bit-exact with native for the same
 representation (JVM_KERN_004). The JVM profile's representation differs from native's default (no erased
 wrappers, nullable Maybe or tagged unions), so a value hashes as a native build with that representation
@@ -195,7 +195,7 @@ Under `hashIntrinsic` and `hashedSpine` (on in the JVM profile) the compiler emi
 `eco.hashed.value`, and for `Hash.hashed (Ctor ...)` a construct carrying `hash_slot` plus
 `eco.hashed.view`; `hashedSpine` adds `<f>$hashed` workers, ordinary functions to the JVM.
 `EcoToJvmHash.cpp` lowers each op to one `invokestatic` of a helper of a few dozen bytes that HotSpot
-inlines: `ValueHash.hashInt/hashFloat/hashChar/hash` and `eco.kernel.eco.HashOps` (JVM_HASH_001). Helpers
+inlines: `ValueHash.hashInt/hashFloat/hashChar/hash` and `eco.runtime.HashOps` (JVM_HASH_001). Helpers
 are not kernel symbols. A running state is a u32 zero-extended in a `long`; `eco.hash.walk`'s two results
 come back packed (items in bits 32-63, signed; state in 0-31) and are unpacked by mask and arithmetic
 shift. Each helper is exactly the walker's step (CGEN_095): a key hashed by a chain in one function and by
@@ -484,13 +484,13 @@ that budget therefore gets its templates outlined as private static helpers (`<m
 **Test modes.** Forced-chunk mode (`-Deco.lists.forceChunks=true`) chunks every producer from one element,
 splits runs at random, makes one run in five cells, and rechunks map results; the E2E and stress tiers must
 match normal mode. `-Deco.lists.viewCount=true` counts views made after a chunk's first, exposing missed
-consumers. Self-tests: `jvm/test/runtime/{ChunkEquivTest,ChunkBuilderRangeTest,ListOpsTest}.java`.
+consumers. Self-tests: `test/jvm/selftest/runtime/{ChunkEquivTest,ChunkBuilderRangeTest,ListOpsTest}.java`.
 
 ## 7. Tests
 
-Self-tests: `jvm/test/runtime/EStrsTest.java` (thresholds, a 1,000,000-leaf rope, the hash against
-`java.util.zip.CRC32C`), `jvm/test/eco/runtime/{EStrOracleTest,StringSearchTest,StrCheckTest,StructuralAgreementTest}.java`,
-`jvm/test/eco/kernel/eco/HashOpsTest.java`, `jvm/test/kernel/BytesTest.java`. Fixtures in
+Self-tests: `test/jvm/selftest/runtime/EStrsTest.java` (thresholds, a 1,000,000-leaf rope, the hash against
+`java.util.zip.CRC32C`), `test/jvm/selftest/eco/runtime/{EStrOracleTest,StringSearchTest,StrCheckTest,StructuralAgreementTest}.java`,
+`test/jvm/selftest/eco/runtime/HashOpsTest.java`, `test/jvm/selftest/kernel/BytesTest.java`. Fixtures in
 `test/jvm/lowering/` and `test/jvm/dialect/` ([lowering.md](lowering.md)): `string*`, `uncons-fusion`,
 `hash*`, `hashed-*`, `value-eq-*`, `array*`, `list*`, `tuple-forward`, `bytes-spans`, `span-error-*`.
 E2E: the tier under `--strings-check` and under forced chunks; `UnconsFusionTest`,

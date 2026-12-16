@@ -1,4 +1,4 @@
-// Unit tests of the Int arithmetic kernel exports (elm-kernel-cpp/src/core/Basics) and the runtime helper
+// Unit tests of the Int arithmetic kernel exports (elm-kernel/src/core/Basics) and the runtime helper
 // `eco_int_pow`.
 //
 // Wrapping and pow (BASICS-01, BASICS-02, BASICS-NEW-1): the defect (signed-overflow UB in Int add/sub/mul/pow)
@@ -17,7 +17,7 @@
 #include "../ForkedChild.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../../runtime/src/allocator/RuntimeExports.h"
 
 #include <cstdint>

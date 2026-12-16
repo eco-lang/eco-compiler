@@ -134,7 +134,7 @@ code moved verbatim (Linux/macOS behavior unchanged).
      which the UCRT supports for basic cases) — diagnostics-only, can be
      minimal in v1.
    - `signal(SIGPIPE, SIG_IGN)` → no-op on Windows.
-9. **Process spawning** (`eco-kernel-cpp/src/eco-kernel/Process.cpp`):
+9. **Process spawning** (`eco-kernel/src/eco-kernel/Process.cpp`):
    fork/execvp/pipe/waitpid → `CreateProcessW` + `CreatePipe` +
    `WaitForSingleObject`/`GetExitCodeProcess`. Self-contained module; the
    WaitService SIGCHLD logic becomes a waiter thread or
@@ -146,7 +146,7 @@ code moved verbatim (Linux/macOS behavior unchanged).
    eco/system `ChildProcess` both use it, and `WaitService` waits per child on
    its process handle. The test harnesses spawn their children through it too
    (SYS_008), so Windows gets parallel, crash-isolated, timeout-killed tests.
-10. **File I/O** (`eco-kernel-cpp/src/eco-kernel/File.cpp`):
+10. **File I/O** (`eco-kernel/src/eco-kernel/File.cpp`):
     `stat`/`S_ISDIR`/`opendir`/`readdir`/`access` →
     `std::filesystem` (`status`, `directory_iterator`, `perms`) — this
     also simplifies the POSIX side. Use UTF-8 throughout: embed a UTF-8

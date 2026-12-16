@@ -36,7 +36,7 @@ for pkgdir in "$REPO"/test/*/; do
         mkdir -p "$OUT/logs"
         ( cd "$shadow" && ECO_REPORT_STAGING=1 "$COMPILER" make --optimize --debug \
               --builddir=staging-census --kernel-package eco/compiler \
-              --local-package "eco/kernel=$REPO/eco-kernel-cpp" \
+              --local-package "eco/kernel=$REPO/eco-kernel" \
               --output="$OUT/out.mlir" "src/$stem.elm" ) > "$log" 2>&1
         if grep -aq '^lss gencall:' "$log"; then
             grep -a -E '^lss gencall:' "$log" | sed "s|^|$pkg/$stem |" >> "$OUT/lines.txt"

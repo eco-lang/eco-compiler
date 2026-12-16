@@ -1,4 +1,4 @@
-// Terminal unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Terminal/).
+// Terminal unit tests of eco-system-core-test (system-kernel/src/eco-system/Terminal/).
 //
 //   TERM-04  Raw mode on stdin was put back only by `std::atexit` and the SIGINT/SIGTERM listeners
 //            (Terminal.cpp `setRaw`), so a fatal end, `Eco::Kernel::reportFatal` (std::abort), left

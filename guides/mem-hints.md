@@ -465,7 +465,7 @@
 
   **Part 1: Add `dropMVar` to the kernel MVar API**
 
-  In `eco-kernel-cpp/src/Eco/Kernel/MVar.js`, add:
+  In `eco-kernel/src/Eco/Kernel/MVar.js`, add:
   ```javascript
   var _MVar_drop = function(id) {
       return __Scheduler_binding(function(callback) {

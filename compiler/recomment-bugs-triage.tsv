@@ -59,7 +59,7 @@ S1	src/Mlir/Pretty.elm:626	3	Any escape other than \n \t \" \\ loses its backsla
 S1	src/Mlir/Pretty.elm:631	1	Any escape other than \n \t \" \\ loses its backslash. The parser turns a raw carriage return in a multi-line Elm s
 S2	CMakeLists.txt:75-77	2	compiler/CMakeLists.txt:75-77 says the generated src/Compiler/Elm/Version_Build.elm is .gitignored and must never b
 S2	bin/eco-io-handler.js:189	1	Console.readAll: each call adds new 'data' and 'end' listeners to process.stdin. If readAll is called a second time
-S2	bin/eco-io-handler.js:292	3	File.lock and File.unlock are TODO no-ops that succeed immediately, here and in both kernels (eco-kernel-cpp File.j
+S2	bin/eco-io-handler.js:292	3	File.lock and File.unlock are TODO no-ops that succeed immediately, here and in both kernels (eco-kernel File.j
 S2	bin/eco-io-handler.js:536	1	Runtime.loadState answers `global._ecoReplState || null`, so a saved falsy JSON value (false, 0, "") is returned as
 S2	bin/eco-io-handler.js:556	1	MVar.drop deletes the MVar without answering its queued waiters, so a read, take or put still waiting on a dropped 
 S2	bin/eco-io-handler.js:587	2	Http.fetch with a URL that `new URL` rejects throws synchronously. The eco-io route answers 500, and Eco.Http.fetch
@@ -286,7 +286,7 @@ S2	GenCallCensus.elm:115	2	Parameter names for the `param` tag are collected ove
 S2	InlineSimplify.elm:594	2	matchType keeps a variable's first binding and ignores a conflicting later one; determines then accepts the call if
 S2	InlineSimplify.elm:1869	1	freshenBody freshens each parameter type with its own Fresh.freshenType call (fresh variable mapping per call), sep
 S2	KernelFacts.elm:321-328	3	hoistable = cseSafe, so allocating cseSafe rows (List.cons, Json.wrap, String.cons, JsArray.empty, Basics.add boxed
-S2	KernelFacts.elm:431	1	lookupSymbol gives Eco_Kernel_MVar_put_Int/_Float/_Char the ("MVar","put") row. Those exports (eco-kernel-cpp/src/e
+S2	KernelFacts.elm:431	1	lookupSymbol gives Eco_Kernel_MVar_put_Int/_Float/_Char the ("MVar","put") row. Those exports (eco-kernel/src/e
 S2	KernelFacts.elm:528	1	The Utils.notEqual row has no devirtualization registration (DevirtNo), while Utils.equal is DevirtAt 2. The origin
 S2	KernelFacts.elm:810	2	The MVar.put and MVar.read rows (:810-821) say GcFixed 1, but eco-kernel- cpp/src/eco-kernel/MVar.cpp read/put allo
 S2	KernelFacts.elm:815	1	The MVar.put row (and MVar.read at :821) is GcFixed 1, but each call allocates a closure and a Task_Binding, two ob

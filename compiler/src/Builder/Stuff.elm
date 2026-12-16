@@ -361,9 +361,9 @@ in `<prefix>/bin` and the packages under `<prefix>/share/eco`.
 -}
 bundledPackages : List ( Pkg.Name, FilePath )
 bundledPackages =
-    [ ( Pkg.ecoKernel, "../share/eco/kernel/eco-kernel-cpp" )
-    , ( Pkg.ecoSystem, "../share/eco/system/system-kernel-cpp" )
-    , ( Pkg.ecoExperimental, "../share/eco/experimental/experimental-kernel-cpp" )
+    [ ( Pkg.ecoKernel, "../share/eco/kernel/eco-kernel" )
+    , ( Pkg.ecoSystem, "../share/eco/system/system-kernel" )
+    , ( Pkg.ecoExperimental, "../share/eco/experimental/experimental-kernel" )
     ]
 
 

@@ -1,3 +1,7 @@
+# The native backend's tests (the `test`, stress-test, mlir-equivalence and aot-e2e-runner binaries
+# and their package links); the JVM backend's E2E targets follow, under ECO_JVM_BACKEND.
+if(ECO_NATIVE_BACKEND)
+
 include_directories(../runtime/src/allocator/)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -254,8 +258,8 @@ endif()
 # uses this to anchor the compiler's cwd, so eco-stuff/ and elm-stuff/ land
 # under ${CMAKE_BINARY_DIR}/test/<pkg>/ rather than in the source tree.
 #
-# REPO_ROOT locates the in-tree eco/elm kernel packages (eco-kernel-cpp/,
-# elm-kernel-cpp/) so EcoKernelTest / StressElmTest can pass them via
+# REPO_ROOT locates the in-tree eco/elm kernel packages (eco-kernel/,
+# elm-kernel/) so EcoKernelTest / StressElmTest can pass them via
 # --local-package eco/kernel=... — replaces an older hardcoded /work path
 # (the Docker image's source root) that fails outside the container.
 target_compile_definitions(test PRIVATE
@@ -568,11 +572,19 @@ add_custom_target(run-aot-e2e
 )
 endif() # NOT WIN32 (mlir-equivalence + aot-e2e-runner)
 
+endif() # ECO_NATIVE_BACKEND (native tests)
+
+# The JVM self-tests and the box census agent (test/jvm/CMakeLists.txt: jvm-selftest,
+# jvm-box-census), before the E2E targets below that depend on jvm-box-census.
+if(ECO_JVM_BACKEND)
+    add_subdirectory(jvm)
+endif()
+
 # The JVM backend's E2E runner (plans/jvm-backend-07-e2e-runner.md, plans/jvm-phase2-03-runner.md),
 # a sibling of run-js-e2e: test/scripts/run-jvm-e2e.js compiles each selected test of
-# test/jvm/manifest.tsv under the JVM profile (through test/scripts/jvm-compile-corpus.sh, so it needs
-# ecoc too), lowers it with eco-jvmc, runs it on the pinned JDK with the in-process HTTP test server
-# and the Java port hosts (jvm/test/hosts), and matches its directives; report in
+# test/jvm/manifest.tsv under the JVM profile (through test/scripts/jvm-compile-corpus.sh, which
+# verifies with ecoc, or with eco-jvmc in a tree without the native backend), lowers it with eco-jvmc, runs it on the pinned JDK with the in-process HTTP test server
+# and the Java port hosts (test/jvm/hosts), and matches its directives; report in
 # build/test-jvm/report.tsv (+ .suites.tsv, .buckets.txt, .kernels.tsv).
 #   jvm-e2e          phase 1's gate G1 (961 tests)
 #   jvm-e2e-full     tier e2e: the 22 suites the native `test` binary registers (1,919 tests)
@@ -666,4 +678,6 @@ endif()
 
 # Weak-memory companions W1-W5 of the GC's TLA+ models: the genmc-check target
 # (test/genmc/CMakeLists.txt; option ECO_GENMC).
-add_subdirectory(genmc)
+if(ECO_NATIVE_BACKEND)
+    add_subdirectory(genmc)
+endif()

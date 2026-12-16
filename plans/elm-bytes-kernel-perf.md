@@ -6,7 +6,7 @@ remaining: "C2 streaming StringOps visitor for slice/rope strings in writeEncode
 
 # elm/bytes C++ kernel performance plan
 
-Fourteen perf items uncovered while auditing `elm-kernel-cpp/src/bytes/*` and
+Fourteen perf items uncovered while auditing `elm-kernel/src/bytes/*` and
 `runtime/src/allocator/{BytesOps,ElmBytesRuntime}.*`. The audit notes are the
 authoritative description of each item; this file lays out an implementation
 order, scoping decisions, and acceptance criteria so the changes can land
@@ -71,7 +71,7 @@ first so a baseline win is locked in even if a later phase has to be reverted.
   `allocLargeByteBuffer` calls into the allocator.
 
 ### A6. Item 6 — `Bytes::read_string` consolidation
-- File: `elm-kernel-cpp/src/bytes/Bytes.cpp:248-272`.
+- File: `elm-kernel/src/bytes/Bytes.cpp:248-272`.
 - The export-side `Elm_Kernel_Bytes_read_string`
   (`BytesExports.cpp:579-668`) is the production path: it does
   count-then-fill in one allocation. The `Bytes::read_string` C++ helper

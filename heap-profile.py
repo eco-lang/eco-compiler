@@ -64,7 +64,7 @@ ECO_COMPILER_MLIR = REPO_ROOT / "build/compiler/build-kernel/bin/eco-compiler.ml
 ECO_COMPILER_OBJ = REPO_ROOT / "build/compiler/build-kernel/bin/eco-compiler.o"
 BUILD_KERNEL = REPO_ROOT / "build/compiler/build-kernel"
 ECO_BOOT_2_RUNNER = BUILD_KERNEL / "bin/eco-boot-2-runner.js"
-ECO_KERNEL_CPP = REPO_ROOT / "eco-kernel-cpp"
+ECO_KERNEL_CPP = REPO_ROOT / "eco-kernel"
 ELM_ENTRY = REPO_ROOT / "compiler/src/Terminal/Main.elm"
 COMPILER_SRC = REPO_ROOT / "compiler/src"
 RUNTIME_SRC = REPO_ROOT / "runtime/src"
@@ -540,7 +540,7 @@ def _full_bootstrap_to_stage6() -> None:
 def _newest_archive_mtime(tree: Path) -> float:
     """Newest static archive the link step pulls from `tree`."""
     newest = 0.0
-    for sub in ("runtime", "elm-kernel-cpp", "eco-kernel-cpp"):
+    for sub in ("runtime", "elm-kernel", "eco-kernel"):
         root = tree / sub
         if root.is_dir():
             for a in root.rglob("*.a"):
@@ -1379,7 +1379,7 @@ def run_once(*, name: str, rep: int, change: str, cfg_path: Path,
         str(ECO_COMPILER), "make",
         "--optimize",
         "--kernel-package", "eco/compiler",
-        "--local-package", f"eco/kernel={REPO_ROOT}/eco-kernel-cpp",
+        "--local-package", f"eco/kernel={REPO_ROOT}/eco-kernel",
         "--output=bin/eco-compiler-boot.mlir",
         str(ELM_ENTRY),
     ]

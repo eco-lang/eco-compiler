@@ -239,7 +239,7 @@ Code:
 - `runtime/src/platform/Spawn.hpp`, `Spawn.cpp`: child processes.
 - `runtime/src/codegen/eco_entry.cpp`, `runtime/src/embed/eco_embed.cpp`: the eco thread's entry points.
 - `runtime/src/allocator/Heap.hpp`: the Process and Task layouts, `ID_BITS`.
-- `elm-kernel-cpp/src/EffectManagerRegistry.cpp`, `elm-kernel-cpp/src/core/TaskEffectManager.cpp`, `elm-kernel-cpp/src/http/HttpExports.cpp`: the elm/* managers, and the per-message drain for HTTP progress.
+- `elm-kernel/src/EffectManagerRegistry.cpp`, `elm-kernel/src/core/TaskEffectManager.cpp`, `elm-kernel/src/http/HttpExports.cpp`: the elm/* managers, and the per-message drain for HTTP progress.
 - `test/platform/PlatformServicesTest.cpp`, `test/platform/SpawnTest.cpp`: timer cancellation, wait lanes, quiescence listeners, subscription holds during dispatch, spawning without fork.
 - `ECO_LIVENESS_REPORT=1`: lists open holds by site at exit and during long idle waits. Builds with `!NDEBUG` or `ECO_HEAP_VALIDATE` keep the hold census.
 

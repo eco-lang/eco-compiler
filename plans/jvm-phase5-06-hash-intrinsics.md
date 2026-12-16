@@ -30,7 +30,7 @@ The flags are on in the profile, all gates pass, and `Mono.hashChild`-style keys
 
 ## As built (2026-12-13)
 
-Built: `jvm/kernel/src/eco/kernel/eco/HashOps.java` (the typed helpers), `ValueHash` without pattern
+Built: `runtime/jvm/src/eco/runtime/HashOps.java` (the typed helpers), `ValueHash` without pattern
 switches (instanceof chains, split under 325 bytes), `runtime/src/codegen/jvm/EcoToJvmHash.cpp` (every
 op, `ECO_HASH_INLINE=0` honoured), the `$H` subclasses in `EcoToJvmShapes.cpp` with the interface
 `eco.runtime.HashSlot`, fixtures `hash`, `hash-mix`, `hash-walk`, `hashed-view`, `hashed-worker` and

@@ -8,7 +8,7 @@ remaining: "full gate and bootstrap GREEN; AOT, JS-override, stress and heap-val
 
 ## 1. Why
 
-`JsArray2` (`system-kernel-cpp/src/JsArray2.elm`, `src/Eco/Kernel/JsArray2.js`,
+`JsArray2` (`system-kernel/src/JsArray2.elm`, `src/Eco/Kernel/JsArray2.js`,
 `src/eco-system/JsArray2/JsArray2Exports.cpp`) is elm/core's `JsArray` plus two operations SeqDict
 and `Kv` need, `unsafeInsert` and `removeIndex`. It is the same heap object (`Tag_Array`, an
 `ElmArray`) and the same JavaScript array, and 14 of its 16 C++ exports forward to an
@@ -32,7 +32,7 @@ Yes in eco's own compiler, as far as the code shows. Not yet in the Stage 1 stoc
 confirms both.
 
 - **Resolving the import.** eco/system is always compiled as a package, from `~/.eco` or with
-  `--local-package`; no `elm.json` in the repo lists `system-kernel-cpp/src` as a source directory.
+  `--local-package`; no `elm.json` in the repo lists `system-kernel/src` as a source directory.
   The package crawl in `Builder/Deps/Details.elm:2096` accepts a kernel import in a kernel package
   (author `eco` is a kernel author, `Compiler.Elm.Package.isKernel`). When the package has no
   `.js` file for it, the crawl records it as `SKernelForeign` (`:2195`), the elm/core kernel.
@@ -44,12 +44,12 @@ confirms both.
   from elm/core's `Array`: `KernelSetFacts` `("Elm","JsArray",_)`, `KernelAbi` `("JsArray",_,_)`
   and `Intrinsics` `"JsArray"`. That is strictly better than today's all-boxed `JsArray2` ABI.
 - **Native linking.** `EcoSystem_JsArray2` already links `ElmKernel_JsArray`, and every native
-  program links elm-kernel-cpp, so the `Elm_Kernel_JsArray_*` symbols are there.
+  program links elm-kernel, so the `Elm_Kernel_JsArray_*` symbols are there.
 - **JS backend.** A foreign `Elm.Kernel.JsArray` reference emits `_JsArray_*` and pulls in
   elm/core's `JsArray.js` chunk, as for `Array`. W0 checks that `GraphAssembly.addOptKernel` finds
   it from another package.
 - **Stage 1 (stock `elm make`) does not support it today.**
-  - `system-kernel-cpp/scripts/stock-elm-rewrite.js` stubs only `import Eco.Kernel.*`. Stock Elm
+  - `system-kernel/scripts/stock-elm-rewrite.js` stubs only `import Eco.Kernel.*`. Stock Elm
     rejects `import Elm.Kernel.*` outside `elm/*`, so the generated copy of the module would not
     compile.
   - `link-stock-elm-kernels.js` already resolves `_Home_name` to the elm/core kernel for an
@@ -67,7 +67,7 @@ elm/core's `JsArray` has no `unsafeInsert` or `removeIndex`. W0 measured three w
   but leaves a second array kernel behind.
 - **C. Add them to elm/core's `JsArray` kernel.** **Chosen (2026-11-30).**
   - **Native:** `Elm_Kernel_JsArray_unsafeInsert` and `Elm_Kernel_JsArray_removeIndex` join
-    `elm-kernel-cpp/src/core/JsArrayExports.cpp`. The code moves from `JsArray2Exports.cpp`, with
+    `elm-kernel/src/core/JsArrayExports.cpp`. The code moves from `JsArray2Exports.cpp`, with
     its `copyArray`.
   - **JS:** a kernel override, `compiler/kernel-overrides/JsArrayEdit.js` (`requires
     Elm.Kernel.JsArray`, `package elm/core 1.0.5`), defines `_JsArray_unsafeInsert` and
@@ -88,9 +88,9 @@ elm/core's `JsArray` has no `unsafeInsert` or `removeIndex`. W0 measured three w
 | W1 | **Stage 1 support for `Elm.Kernel.*` in eco packages.** Land the W0 prototype (`w1-prototype.diff`, plus the override-aware link check):<br>• `stock-elm-rewrite.js` stubs `(Eco\|Elm).Kernel.<Home>.<fn>` and drops both import forms.<br>• `make-stage1-kernels.js` records `"author": "Elm"` on those `kernels.json` entries.<br>• `link-stock-elm-kernels.js` replaces such a stub with `var <global> = _<Home>_<fn>;` and links no kernel file for it. It fails clearly when the name is defined neither by the stock output's kernel code nor by a kernel override; overrides are applied after linking, so it must consult them.<br>Add cases to `compiler/tests/Stage1/LinkedKernelsTest.elm` and to the scripts' own tests. |
 | W2 | **The two kernel functions in elm/core's kernel.**<br>• Native: `Elm_Kernel_JsArray_unsafeInsert(int64_t, HPtr, HPtr)` and `Elm_Kernel_JsArray_removeIndex(int64_t, HPtr)` in `JsArrayExports.cpp`, declared in `KernelExports.h`. Their ABI is what W0 found the compiler emits: Int raw, everything else boxed, as `JsArray2`'s today.<br>• Re-audit `JsArrayExports.cpp` (`kernel-license-audit.csv`, then `check-kernel-license-manifest.sh --update`).<br>• JS: the override `JsArrayEdit.js`, then regenerate `Compiler/GenerateJs/KernelOverride/Files.elm` with `gen-kernel-overrides.mjs`.<br>• Unit tests next to the existing `JsArray` export tests, covering index 0, middle and end, an empty array, and each element kind (HEAP_046: inserting into an empty array binds its kind). |
 | W3 | **Replace the module.**<br>• Rename `JsArray2.elm` to `JsArray.elm`, still not exposed; elm/core's module is `Elm.JsArray`, so the name is free. Its type is `type JsArray a = JsArray a`, and all 16 functions are `Elm.Kernel.JsArray.<fn>`.<br>• Update `SeqDict.elm`, `Kv.elm` and `SeqDictTrie.elm` (imports and type names), and the comments of the `SeqDictTrie` kernels.<br>• Profile JS `kv-churn` (`node --cpu-prof`) for the +16 % that `sysK` showed (§6), and record whether option C changes it. |
-| W4 | **Delete JsArray2.**<br>• Remove `src/Eco/Kernel/JsArray2.js` and `src/eco-system/JsArray2/`.<br>• Remove its `eco_system_module` and `foreach` entry in `system-kernel-cpp/CMakeLists.txt`, and `JsArray2` from the module list at `runtime/src/codegen/CMakeLists.txt:932`. |
+| W4 | **Delete JsArray2.**<br>• Remove `src/Eco/Kernel/JsArray2.js` and `src/eco-system/JsArray2/`.<br>• Remove its `eco_system_module` and `foreach` entry in `system-kernel/CMakeLists.txt`, and `JsArray2` from the module list at `runtime/src/codegen/CMakeLists.txt:932`. |
 | W5 | **Compiler tables.**<br>• `Intrinsics.elm`: remove `jsArray2Intrinsic` and the `"JsArray2"` branches. `arrayElementType` keeps `"JsArray"`, which now also matches eco/system's type.<br>• `Visibility.elm` (**required, not tidy-up**: without it option C is up to 39 % slower natively, §6): drop the `JsArray2` kernel entry. Add `unsafeInsert` and `removeIndex` to `JsArray`'s entry, and `("eco/system:JsArray", "JsArray")` to its `Inspects` list and to `kernelOwned`. Drop `("eco/system:JsArray2", "JsArray2")`.<br>• `KernelSetFacts`: add `TypeFaithful { scope = Transports }` rows for `("Elm", "JsArray", "unsafeInsert")` and `("Elm", "JsArray", "removeIndex")`, with one audit line each in `compiler/src/Compiler/Monomorphize/Solver/kernel-license-audit.csv`. Both keep nothing between calls and create no function values. Without the rows their calls are fully poisoned (every function-capable position ⊤), which is no worse than `JsArray2` today but loses the precision the other 14 `JsArray` licences give eco/system.<br>• Replace `IntrinsicsJsArray2Test.elm` with the equivalent cases for a `JsArray` call from eco/system. |
-| W6 | **Docs.**<br>• `design_docs/elm_kernel_functions.csv`: drop the 16 `JsArray2` rows and add the two `JsArray` rows.<br>• `design_docs/invariants.csv` KERN_009: the node type is now `JsArray (Slot k v)`.<br>• `system-kernel-cpp/README.md` lines 51–52 and 120: keep the licence attribution for the derived code.<br>• Regenerate eco/system's `docs.json`.<br>• Drop candidate H from plans/direct-call-more-kernels.md.<br>• Update plans that cite `JsArray2` only where they describe current state. |
+| W6 | **Docs.**<br>• `design_docs/elm_kernel_functions.csv`: drop the 16 `JsArray2` rows and add the two `JsArray` rows.<br>• `design_docs/invariants.csv` KERN_009: the node type is now `JsArray (Slot k v)`.<br>• `system-kernel/README.md` lines 51–52 and 120: keep the licence attribution for the derived code.<br>• Regenerate eco/system's `docs.json`.<br>• Drop candidate H from plans/direct-call-more-kernels.md.<br>• Update plans that cite `JsArray2` only where they describe current state. |
 
 W5's `Visibility` entries must land in the same commit as W3. W1 and W2 are independent, and both
 must land before W3, because Stage 1 builds the compiler with `Kv`. W3–W6 form one commit, so that

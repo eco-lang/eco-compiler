@@ -27,9 +27,9 @@ on:
     paths:
       - 'compiler/**'
       - 'runtime/**'
-      - 'elm-kernel-cpp/**'
-      - 'eco-kernel-cpp/**'
-      - 'system-kernel-cpp/**'
+      - 'elm-kernel/**'
+      - 'eco-kernel/**'
+      - 'system-kernel/**'
       - 'test/**'
       - 'cmake/**'
       - 'CMakeLists.txt'

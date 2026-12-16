@@ -5,12 +5,12 @@
 # range-for may walk a directory_iterator (its `operator++` throws: use `it.increment(ec)`). A range-for is
 # recognised when it walks a directory_iterator expression or a variable that the same file initialises from one.
 #
-# Scope: eco-kernel-cpp/src/eco-kernel/*.cpp and system-kernel-cpp/src/eco-system/**/*.cpp. A statement
+# Scope: eco-kernel/src/eco-kernel/*.cpp and system-kernel/src/eco-system/**/*.cpp. A statement
 # is read from the call to the next ';', so a call split over several lines is seen whole.
 #
 # Exit 0 = clean, 1 = throwing calls found.
 root=${1:-.}
-files=$(find "$root/eco-kernel-cpp/src/eco-kernel" "$root/system-kernel-cpp/src/eco-system" -name '*.cpp' 2>/dev/null)
+files=$(find "$root/eco-kernel/src/eco-kernel" "$root/system-kernel/src/eco-system" -name '*.cpp' 2>/dev/null)
 [ -n "$files" ] || { echo "no sources found under $root"; exit 2; }
 
 hits=$(awk '

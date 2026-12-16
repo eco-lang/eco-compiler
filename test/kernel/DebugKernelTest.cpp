@@ -1,4 +1,4 @@
-// Unit tests of the Debug kernel (elm-kernel-cpp/src/core/Debug).
+// Unit tests of the Debug kernel (elm-kernel/src/core/Debug).
 //
 // todo-message-under-capture (DEBUG-01): Elm_Kernel_Debug_todo wrote its message with eco_output_text and then
 // called exit(1). Under output capture (eco_set_output_stream, which the JIT runner and the harness install) the
@@ -14,7 +14,7 @@
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 
 #include <sstream>
 #include <string>

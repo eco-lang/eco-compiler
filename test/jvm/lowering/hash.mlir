@@ -1,5 +1,5 @@
 // eco.hash (hand-written fixtures only; JVM profile hashIntrinsic=false): every kind gives the native
-// numbers (EcoToLLVMArith.cpp HashOpLowering; the Java walker is eco.kernel.eco.ValueHash).
+// numbers (EcoToLLVMArith.cpp HashOpLowering; the Java walker is eco.runtime.ValueHash).
 // Expected output: native `ecoc -emit=jit` (2026-12-12), its banner lines aside.
 // CHECK: [eco.dbg] 263071662
 // CHECK: [eco.dbg] 593676089

@@ -18,7 +18,7 @@
 #include "../../runtime/src/allocator/SnapshotSpace.hpp"
 #include "../../runtime/src/allocator/StringOps.hpp"
 #include "../../runtime/src/allocator/TypeGraph.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "TestHelpers.hpp"
 #include "TypeGraphFixture.hpp"
 

@@ -66,7 +66,7 @@ while read -r name; do echo "$n $name"; n=$((n + 1)); done < "$LIST" \
     | xargs -P "$NPAR" -n 2 bash -c 'compile_one "$0" "$1"'
 
 ( cd /work/examples/system && ECO_REPORT_LSS=1 node /work/compiler/bin/index.js make \
-    src/Hello.elm --optimize --local-package eco/kernel=/work/eco-kernel-cpp \
+    src/Hello.elm --optimize --local-package eco/kernel=/work/eco-kernel \
     --output="$OUT/__Hello.mlir" ) >"$OUT/__Hello.log" 2>&1
 
 ( cd "$OUT" && sha256sum -- *.mlir | sort -k2 ) > "$OUTROOT/$TAG.manifest"

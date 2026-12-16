@@ -12,7 +12,7 @@ mkdir -p "$TMP" "$OUT"
 ulimit -c 0
 # 1. text MLIR: the candidate compiles its own source (it is at its fixed point, so this is its own code).
 ( cd $BK && rm -rf eco-stuff && touch ~/.eco/0.2.0/packages/registry.dat && env ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 \
-    ./bin/eco-opt$ID make --text-mlir --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    ./bin/eco-opt$ID make --text-mlir --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output="$TMP/text.mlir" /work/compiler/src/Terminal/Main.elm > "$TMP/text.log" 2>&1 ) || { echo "text mlir failed"; tail "$TMP/text.log"; }
 python3 - "$TMP/text.mlir" "$RE" > "$OUT/mlir.txt" <<'EOF'
 import re, sys

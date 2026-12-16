@@ -4,7 +4,7 @@ module NativeDriverEmptyBytesTest exposing (main)
 an empty `Bytes`.
 
 A 0-byte file read with `FileSystem.readFile` is the embedded empty-Bytes constant (HEAP_014).
-`lowerAndLinkBytesBody` (eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp) passes it straight to
+`lowerAndLinkBytesBody` (eco-kernel/src/eco-kernel/NativeDriver.cpp) passes it straight to
 `Allocator::resolve`, which must never see an embedded constant: an assertion abort (asserts on)
 or a wild read. Fixed, the Task fails cleanly (empty MLIR, or the weak stub's rc=-1). The JS
 backend always fails this Task ("not available in the JS bootstrap").

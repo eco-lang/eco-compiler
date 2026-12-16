@@ -26,7 +26,7 @@
 #include "../../runtime/src/allocator/SnapshotSpace.hpp"
 #include "../../runtime/src/embed/EcoValue.hpp"
 #include "../../runtime/src/platform/PortRuntime.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 
 #include <eco/eco_embed.h>
 

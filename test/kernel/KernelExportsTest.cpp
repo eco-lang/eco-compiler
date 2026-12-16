@@ -1,6 +1,6 @@
 // Kernel extern-"C" ABI tests (plan: string-bytes-testing-gap.md, Phase K).
 //
-// Exercises the compiler-facing kernel ABI in elm-kernel-cpp/.../BytesExports.cpp
+// Exercises the compiler-facing kernel ABI in elm-kernel/.../BytesExports.cpp
 // and StringExports.cpp directly, without going through the compiler: the encoder
 // serializer, the decoder read_* functions, the closure-driven string ops, and
 // the ElmBytesRuntime accessors. See ElmBytesRuntime.h / KernelExports.h.
@@ -12,10 +12,10 @@
 #include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/allocator/BytesOps.hpp"
 #include "../../runtime/src/allocator/StringOps.hpp"
-#include "../../elm-kernel-cpp/src/core/Utils.hpp"
+#include "../../elm-kernel/src/core/Utils.hpp"
 #include "../../runtime/src/allocator/ElmBytesRuntime.h"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "../allocator/TestHelpers.hpp"
 #include "../TestSuite.hpp"
 #include <cmath>

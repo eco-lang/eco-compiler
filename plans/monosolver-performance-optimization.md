@@ -100,7 +100,7 @@ copy (`_Utils_update`, via `liftIO`'s `{ s | store = … }`). If the per-item mu
 store and the inner ops run in plain `IO`, that drops to ~1 allocation (just the `(store,a)` tuple): the
 `Ok`-box and the whole-`S` copy disappear, and the copied record shrinks from `S`'s ~25 fields toward ~11.
 Irreducible floor remains the one `IO` tuple/bind + `Array.set` path-copies (eco's `unsafeSet` copies, no
-RC-1 in-place — verified `elm-kernel-cpp/src/core/JsArrayExports.cpp:225`), so this is a REAL-BUT-PARTIAL win.
+RC-1 in-place — verified `elm-kernel/src/core/JsArrayExports.cpp:225`), so this is a REAL-BUT-PARTIAL win.
 
 **Design (avoids polluting the typechecker — the key constraint).** `memo`/`revMemo`/`varEnv`/`numberMulti`/
 `localMulti` are monomorphization-only; the type inferencer's `IO.State` must not carry them (that would

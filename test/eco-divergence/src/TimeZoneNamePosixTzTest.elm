@@ -1,7 +1,7 @@
 module TimeZoneNamePosixTzTest exposing (main)
 
 {-| TIME-06 (plans/kernel-lib-bug-fixes.md): `Time.getZoneName` with a POSIX-rule `TZ`.
-Before the fix `getTimezoneName` (elm-kernel-cpp/src/time/TimeExports.cpp) returned any non-empty `TZ` as the zone
+Before the fix `getTimezoneName` (elm-kernel/src/time/TimeExports.cpp) returned any non-empty `TZ` as the zone
 name, so eco answered `Name "CET-1CEST,M3.5.0,M10.5.0/3"`, which is not a zone name. Decision D30:
 `TZ` is a `Name` only when it is IANA-shaped (or names a file under the zoneinfo directory), else
 the `Offset` fallback, here the CET/CEST offset of the moment (60 or 120 minutes). Node gives

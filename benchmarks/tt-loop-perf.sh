@@ -10,7 +10,7 @@ TMP=/tmp/claude-1000/-work/12c9e1d9-8a98-4a74-a85d-e83aa540543f/scratchpad/tt-pe
 OUT=/work/local-dev/typetable-hash-loop/$ID
 rm -rf "$TMP"; mkdir -p "$TMP" "$OUT"
 cd $BK && rm -rf eco-stuff && touch ~/.eco/0.2.0/packages/registry.dat
-sudo -n perf record -F 999 -g -o "$TMP/perf.data" -- sudo -u dev env ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 bash -c "ulimit -c 0; exec ./bin/eco-opt$ID make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp --output=$TMP/out.mlir /work/compiler/src/Terminal/Main.elm" > "$TMP/run.log" 2>&1
+sudo -n perf record -F 999 -g -o "$TMP/perf.data" -- sudo -u dev env ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 bash -c "ulimit -c 0; exec ./bin/eco-opt$ID make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel --output=$TMP/out.mlir /work/compiler/src/Terminal/Main.elm" > "$TMP/run.log" 2>&1
 echo "perf rc=$?"
 sudo -n chown -R dev "$TMP"
 # One line per symbol: "overhead% samples symbol" (perf pads the columns and ends each line with "- -").

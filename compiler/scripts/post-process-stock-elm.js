@@ -24,8 +24,8 @@ const lib = require("./kernel-overrides-lib.js");
 
 const REPO = path.resolve(__dirname, "../..");
 const KERNEL_DIRS = [
-    path.join(REPO, "system-kernel-cpp/src/Eco/Kernel"),
-    path.join(REPO, "eco-kernel-cpp/src/Eco/Kernel"),
+    path.join(REPO, "system-kernel/src/Eco/Kernel"),
+    path.join(REPO, "eco-kernel/src/Eco/Kernel"),
 ];
 const DEFAULT_GENERATED = path.join(REPO, "build/compiler/build-xhr/src-stage1");
 

@@ -30,7 +30,11 @@ checks at once: `test/tla/run_models.py --tier deep --config lemma/ --jobs 10`.
 Tools: `java` on PATH and `tla2tools.jar`, found through `--jar`, `$TLA2TOOLS_JAR` or
 `$TLA_TOOLS_DIR/tla2tools.jar`. The dev image (`docker/eco-dev.Dockerfile`) has both: the jar is
 vendored at `docker/vendor/tla2tools.jar` (TLC 2026.09.25, rev 8f4bc8b) and the rest are pinned
-downloads. Images built with `--build-arg INSTALL_TLA=0`, as GitHub CI's are, have neither.
+downloads. Images built with `--build-arg INSTALL_TLA=0`, as GitHub CI's are, have no TLA+ tools.
+The models are checked with the JVM backend's pinned JDK (`deps/versions.env` `JDK_FEATURE`,
+`JDK_VERSION`: Temurin 27), the dev image's only Java, which it installs at `/opt/jdk-27` and links
+onto PATH as `java` (its TLA+ layer needs `INSTALL_JDK=1`). Outside the image any Java 21+ on PATH
+runs TLC and Apalache (Apalache 0.62 needs class file 65); that is documented, not enforced.
 The targets fail with a clear message when the tools are missing; they never skip.
 `-DECO_TLA=OFF` leaves them undefined.
 
@@ -301,7 +305,7 @@ it was also a row of `design_docs/invariants.csv`).
   removed lines.
 
 **What it checks:** the hashes; that every `TLA-REGION` marker in `runtime/src` and
-`elm-kernel-cpp/src` is pinned (and every pinned region exists); that every model in `models.txt`
+`elm-kernel/src` is pinned (and every pinned region exists); that every model in `models.txt`
 (and every W driver family in `test/genmc/drivers.txt`) has a pin, and every pin names a known
 model; that every footprint row appears in some model's MAPPING.md; and that every allocator file
 with a concurrency line has a census pin.

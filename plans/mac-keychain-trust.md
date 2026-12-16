@@ -58,13 +58,13 @@ meantime").
 
 | Area | Today | Problem |
 |---|---|---|
-| TLS socket trust | `makeSystemContext` (`system-kernel-cpp/src/eco-system/Tls/TlsContext.cpp:83-115`): `SSL_CERT_FILE`/`SSL_CERT_DIR`, else `SSL_CTX_set_default_verify_paths`, else the first existing probe file (`/etc/ssl/cert.pem` on macOS). Static OpenSSL 3 from brew's keg. | Keychain-only roots (MDM, corporate proxy, user-added) are not trusted; Keychain distrust is ignored. |
+| TLS socket trust | `makeSystemContext` (`system-kernel/src/eco-system/Tls/TlsContext.cpp:83-115`): `SSL_CERT_FILE`/`SSL_CERT_DIR`, else `SSL_CTX_set_default_verify_paths`, else the first existing probe file (`/etc/ssl/cert.pem` on macOS). Static OpenSSL 3 from brew's keg. | Keychain-only roots (MDM, corporate proxy, user-added) are not trusted; Keychain distrust is ignored. |
 | TLS handshake thread | `TlsTransport::handshake()` (`TlsTransport.cpp:63-100`), driven by `Conn::runHandshake()` (`Conn.cpp:320-341`) on the **reactor thread**; returns 1 with `wantRead`/`wantWrite` to wait for the socket. | A blocking SecTrust evaluation (it may fetch OCSP/CRL or missing intermediates) would stall every socket. |
 | HTTP clients | elm/http and `Eco.Http` through `HttpService` (`runtime/src/platform/HttpService.cpp`), `Http.Stream` through `HttpTransfer`; on macOS both are Apple's `/usr/lib/libcurl.dylib` (`-lcurl`, `EcoNativeDriver.cpp:682`). | Out of this plan's reach (Apple's LibreSSL inside curl); handled by plans/native-http-client.md. |
 
 ## Step 1 — Apple trust verifier
 
-New `system-kernel-cpp/src/eco-system/Tls/AppleTrust.{hpp,cpp}`, compiled
+New `system-kernel/src/eco-system/Tls/AppleTrust.{hpp,cpp}`, compiled
 only `if(APPLE)`, next to `TlsContext`.
 
 1. **`evaluateChain(STACK_OF(X509)* chain, const std::string& host,
@@ -149,7 +149,7 @@ only `if(APPLE)`, next to `TlsContext`.
    once the reactor is quiesced).
 5. **Server side unchanged** (servers don't verify clients in v1).
 6. **JS backend.** No change: Node's `tls.getCACertificates('system')`
-   (`system-kernel-cpp/src/Eco/Kernel/Tls.js:19-20`) is Node's business.
+   (`system-kernel/src/Eco/Kernel/Tls.js:19-20`) is Node's business.
 
 ## Step 3 — Tests and CI
 

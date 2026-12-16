@@ -17,7 +17,7 @@
 #include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/allocator/TypeGraph.hpp"
 #include "../../runtime/src/allocator/ValueHash.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "TestHelpers.hpp"
 #include "TypeGraphFixture.hpp"
 

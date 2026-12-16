@@ -69,7 +69,7 @@ MODELS="$TLA/models.txt"
 CENSUS_DIR="$TLA/census"
 DRIVERS="$ROOT/test/genmc/drivers.txt"
 # Where TLA-REGION markers may live, and the directory the census must cover.
-MARKER_DIRS="runtime/src elm-kernel-cpp/src"
+MARKER_DIRS="runtime/src elm-kernel/src"
 CENSUS_ROOT="runtime/src/allocator"
 # The concurrency regex (parent plan 7.1), in a form awk takes without escapes.
 CONC_RE='std::atomic|atomic_ref|memory_order|compare_exchange|fetch_(add|sub|or|and)|[.]exchange[(]|atomic_thread_fence|mutex|lock_guard|unique_lock|condition_variable|SpinMutex|pthread_atfork|std::thread'

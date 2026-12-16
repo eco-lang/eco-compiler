@@ -30,7 +30,7 @@ heap-profiles/
 *.so
 *.dylib
 
-# Elm compiler package-artifact caches (eco-kernel-cpp/{,typed-}artifacts.dat).
+# Elm compiler package-artifact caches (eco-kernel/{,typed-}artifacts.dat).
 # These are in-tree and gitignored; excluding them keeps a host build's stale
 # caches from leaking into the Docker build context via `COPY . .`.
 *.dat

@@ -4,7 +4,7 @@
 #
 # Lists every primitive box site (Long.valueOf, Double.valueOf, ElmChar.of, Rt.boxInt/Float/Char,
 # new Long/Double; autoboxing compiles to valueOf) in the compiled classes of the runtime jar under
-# eco/kernel/ and eco/runtime/, with the cause the run-time census gives it (jvm/tools/boxcensus
+# eco/kernel/ and eco/runtime/, with the cause the run-time census gives it (test/jvm/tools/boxcensus
 # Rules: KJ kernel, KI Java-internal table or formatting, RC closure runtime, RJ runtime, S1 shape
 # accessor) and the allow-list entry that covers it, if any. A REPORT, not a gate: the run-time
 # census (the agent) sees every box by construction, so no box can escape it; this list is the

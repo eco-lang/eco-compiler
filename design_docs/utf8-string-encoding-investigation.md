@@ -96,7 +96,7 @@ sites with **three different validation strictnesses**:
 |---|---|---|
 | `elm_utf8_decode` (fusion ABI) | ElmBytesRuntime.cpp:208 | **strict** — rejects overlong, surrogate range, > U+10FFFF |
 | `BytesOps::decodeUtf8` | BytesOps.cpp:91 | structural only (continuation bytes, truncation) |
-| `read_string` (**the actual `Bytes.Decode.string` path**) | elm-kernel-cpp/src/bytes/Bytes.cpp:247 | **none — garbage in, garbage units out** |
+| `read_string` (**the actual `Bytes.Decode.string` path**) | elm-kernel/src/bytes/Bytes.cpp:247 | **none — garbage in, garbage units out** |
 | `allocStringFromUTF8` (HTTP/ports/JSON ingest) | HeapHelpers.hpp:490 | lenient — skips invalid lead bytes |
 | encoders: `elm_utf8_copy`, `BytesOps::encodeUtf8`, `writeEncoder ENC_UTF8`, `toStdString` | 4 sites | n/a — lone surrogates emitted as 3-byte **WTF-8** sequences |
 | width counters: `elm_utf8_width`, `Bytes::getStringWidth`, `BytesExports getStringWidth` | 3 sites | n/a — lone surrogate counted as 3 bytes (consistent with encoders) |
@@ -793,7 +793,7 @@ slice/uncons fallbacks, (c) invalid-UTF-8 `Decode.string` bug-compatibility,
 ## Appendix A — operation catalog (implementation sites)
 
 Elm module: `~/.eco/0.1.0/packages/elm/core/1.0.5/src/String.elm`; kernel
-wrappers `elm-kernel-cpp/src/core/{String.cpp,StringExports.cpp}`; logic in
+wrappers `elm-kernel/src/core/{String.cpp,StringExports.cpp}`; logic in
 `runtime/src/allocator/StringOps.{hpp,cpp}`.
 
 | Op | Impl | Flatten behavior today | UTF-8 class (§3) |

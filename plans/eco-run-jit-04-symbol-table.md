@@ -239,16 +239,16 @@ NoAliasScopeDeclOp PowOp PtrMaskOp SinOp SqrtOp`. `tan` is `sin x / cos x`
 Only `acos`/`asin`/`atan`/`atan2` are in the hand table; the rest come from the process search.
 
 **Static constructors.** There are some, contrary to the first draft of this plan:
-`elm-kernel-cpp/src/http/HttpExports.cpp:1017-1021` runs `curl_global_init` from an
+`elm-kernel/src/http/HttpExports.cpp:1017-1021` runs `curl_global_init` from an
 `__attribute__((constructor))` and `curl_global_cleanup` from a destructor; `MVar.cpp.o`,
 `TimeEffectManager.cpp.o` and `Stream.cpp.o` have `.init_array` sections. Each lives in a member
 that defines JIT-prefixed exports, so the table pulls it and the constructor runs. Consequence:
 every JIT host process now runs `curl_global_init` (OpenSSL set-up) at start, while a native
 program does so only if it links `Http` (a start-up cost for 01's baselines). All named
 registration goes through JIT-prefixed functions: `eco_register_all_effect_managers`
-(`elm-kernel-cpp/src/EffectManagerRegistry.cpp:13`), `Eco_Kernel_register_all_gc_roots`
-(`eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:82`), `Eco_Kernel_Order_register_gc_roots`
-(`elm-kernel-cpp/src/core/UtilsExports.cpp:219`), `Eco_System_registerManager_<Module>`.
+(`elm-kernel/src/EffectManagerRegistry.cpp:13`), `Eco_Kernel_register_all_gc_roots`
+(`eco-kernel/src/eco-kernel/MVarExports.cpp:82`), `Eco_Kernel_Order_register_gc_roots`
+(`elm-kernel/src/core/UtilsExports.cpp:219`), `Eco_System_registerManager_<Module>`.
 
 **CMake order.** The top level adds `test` (`CMakeLists.txt:665`), then `runtime/src/codegen`
 (671), then the kernel directories (674-684). Code in `runtime/src/codegen` cannot test
@@ -1084,7 +1084,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
    ```
 
 8. Top-level `CMakeLists.txt`, inside `if(NOT ECO_FRONTEND_ONLY)`, after
-   `add_subdirectory(experimental-kernel-cpp)` (line 684):
+   `add_subdirectory(experimental-kernel)` (line 684):
 
    ```cmake
        # The JIT symbol table, generated from the archives above
@@ -1710,7 +1710,7 @@ Windows: the test link changes too (**UNVERIFIED**, `windows-low-priority`).
 ### Step 6. Documentation and the invariant row
 
 - `design_docs/invariants.csv`: append the row in "Invariants and documentation".
-- `elm-kernel-cpp/src/http/HttpExports.cpp:848`: "Each `Elm.Kernel.Http` export is also registered
+- `elm-kernel/src/http/HttpExports.cpp:848`: "Each `Elm.Kernel.Http` export is also registered
   for the JIT in `RuntimeSymbols.cpp`" becomes "is in the generated JIT symbol table
   (`cmake/EcoGenJitSymbols.cmake`)".
 - `runtime/src/allocator/RuntimeExports.cpp:400`: "RuntimeSymbols.cpp maps it for the JIT"

@@ -67,9 +67,9 @@ export REPO OUT JAVA JVM_OPTS GUIDA_JS_PATH ECO_COMPILER_CP ECO_JVMC ECO_JVM_RUN
 # The --local-package flags of each suite's native *Test.hpp (as jvm-compile-corpus.sh suite_flags).
 suite_flags() {
     case "$1" in
-        eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel-cpp --local-package eco/system=$REPO/system-kernel-cpp" ;;
-        eco-system) echo "--local-package eco/system=$REPO/system-kernel-cpp --local-package eco/experimental=$REPO/experimental-kernel-cpp" ;;
-        elm-http) echo "--local-package eco/system=$REPO/system-kernel-cpp" ;;
+        eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel --local-package eco/system=$REPO/system-kernel" ;;
+        eco-system) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel" ;;
+        elm-http) echo "--local-package eco/system=$REPO/system-kernel" ;;
         *) echo "" ;;
     esac
 }

@@ -9,9 +9,9 @@
 #include "ListSortKernelTest.hpp"
 
 #include "../allocator/TestHelpers.hpp"
-#include "../../elm-kernel-cpp/src/DirectCall.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/core/Utils.hpp"
+#include "../../elm-kernel/src/DirectCall.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/core/Utils.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
 

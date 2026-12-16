@@ -1113,7 +1113,7 @@ Each decode builds `papCreate(Bench_lambda_1694$cap, k)` (fn/`CapsJ`), calls the
 `Bytes.Decode.unsignedInt8` CAF, builds `papCreate(Bench_lambda_5434$cap, readU8, f)` (the
 `Decode.map` closure, `CapsO2`) and a `Decoder` (`CustomO`). It then calls
 **`Elm_Kernel_Bytes_decode`** = `eco.kernel.elm.Bytes.decode`, and does `get_tag`/project on the
-result. `Bytes.decode` (`/work/jvm/kernel/src/eco/kernel/elm/Bytes.java:169`) calls
+result. `Bytes.decode` (`/work/elm-kernel/jvm/src/eco/kernel/elm/Bytes.java:169`) calls
 `((Closure) decoder).call_OJ_O(bytes, 0L)`, catches `DecodeFailure`, checks `instanceof Tuple2`, and
 returns `Shapes.customOfSlot(0, t, 1)` (a `Just`). `Bench_lambda_5434$cap` calls the inner decoder
 `Elm_Kernel_Bytes_read_u8` → `Reads.u8` → `Tuple2JJ(offset+1, byte)`, applies `f`, and builds another
@@ -1363,9 +1363,9 @@ All timed and profiled runs ran under `flock $W/heavy.lock`.
   written, boxed or hashed on either side. **The report's hypothesis ("monomorphic call sites that C2
   inlines across the generic codec; natively indirect calls per field") is wrong for this workload.**
   There are no per-field calls, and natively there is no indirect call in the loop at all.
-- **The algorithm is the same on both sides.** `jvm/kernel/src/eco/kernel/eco/dynamic/*.java` is a
+- **The algorithm is the same on both sides.** `experimental-kernel/jvm/src/eco/kernel/experimental/dynamic/*.java` is a
   line-by-line port of `runtime/src/allocator/{TypeGraph,JsonMapping}.cpp` and
-  `elm-kernel-cpp/src/json/JsonExports.cpp`: the same `nodeOfSlot` → `view` → `makeView` interpreter
+  `elm-kernel/src/json/JsonExports.cpp`: the same `nodeOfSlot` → `view` → `makeView` interpreter
   and the same `decodeAuto` short-cut. So this is not bucket (b). The Java port is even somewhat
   *worse*: it heap-allocates `Slot`, `View` and `Node` objects and a varargs `Object[]`.
 - **Where the gap comes from** (82 → 23 ns per iteration; numbers in §4):
@@ -1651,8 +1651,8 @@ From `-XX:+PrintCompilation` plus `CompileCommand=PrintInlining` (`pi.log`):
 ```
 @ 20 Bench_lambda_883 inline (hot)
   @ 8 Json_Auto_encode_$_1302 inline
-    @ 5 eco.kernel.eco.Dynamic::from_typed inline → Dynamic::make → Walker$Slot::<init>, Shapes::customJO inline
-    @ 8 eco.kernel.eco.JsonAuto::fromDynamic inline → Dynamic::slotOf, Walker$Slot::of inline
+    @ 5 eco.kernel.experimental.Dynamic::from_typed inline → Dynamic::make → Walker$Slot::<init>, Shapes::customJO inline
+    @ 8 eco.kernel.experimental.JsonAuto::fromDynamic inline → Dynamic::slotOf, Walker$Slot::of inline
       @ 4 JsonMapping::fromTyped inline
         @ 1 JsonMapping::nodeOfSlot (358 bytes)   failed to inline: hot method too big
         @ 4 JsonMapping::valueOf inline → makeView → Shapes::customJO inline
@@ -1739,7 +1739,7 @@ profiled `DEC_AUTO` path; every other decoder kind is an uncommon trap (`call �
 The hot path is about 70 instructions:
 
 - check the decoder's klass (CustomJ), then `tag ∈ [5,10)?` and `tag == 23`
-- devirtualise `JsonValue.autoSupport()` with a klass guard (`cmp r10d, metadata('eco/kernel/eco/JsonAuto$1')`)
+- devirtualise `JsonValue.autoSupport()` with a klass guard (`cmp r10d, metadata('eco/kernel/experimental/JsonAuto$1')`)
 - inline `AutoDecode.decodeAuto`: `view.tag == 65525 && view.typeId == typeId`
 - allocate the varargs `Object[1]` inline (TLAB)
 - `call Families.custom` to build the `Ok`; this one is not inlined, 9.6 % of the main thread
@@ -2184,7 +2184,7 @@ What happened to:
   in xmm registers and the subsequent `String.length t` and `String.left 1 t` read them directly.
   Confirmed by GC counts: 9 young GCs with default flags vs 33 with `-XX:-EliminateAllocations`.
 - **`String.left 1`**: no allocation by design: `EStrs.copyRange` returns `ASCII1[b[o]]` for k==1
-  (`jvm/runtime/src/eco/runtime/EStrs.java:68`, `:880`). This is a kernel algorithm, not a JIT
+  (`runtime/jvm/src/eco/runtime/EStrs.java:68`, `:880`). This is a kernel algorithm, not a JIT
   trick.
 - **the closure for the foldl lambda**: never created (eco-jvmc lowering), `Bench_lambda_2260` inlined.
 - **type dispatch**: one class-pointer compare per object, with uncommon traps for the other
@@ -3271,7 +3271,7 @@ faults after G1 heap expansion (§3.4).
 The report's hypothesis ("String building is in-place growth of byte arrays on the JVM;
 natively more copying through the String builders") is **refuted**. Native string work is
 about 10 ms/run, and `String.fromList` is a two-pass, exact-size UTF-8 fill
-(elm-kernel-cpp/src/core/String.cpp:50).
+(elm-kernel/src/core/String.cpp:50).
 
 ### 6. What eco native would need (ranked by payoff for this workload)
 
@@ -4498,7 +4498,7 @@ matters more than instruction count.
 `javap -c -p` (`P5.javap`, `P14.javap`, `P0.javap`):
 
 - `tokenFor` does `new CustomO(tag, f0)` for Word, Sym and Group. **CustomO is the single generic
-  one-boxed-field class** (`jvm/runtime/src/eco/runtime/shape/CustomO.java`: `extends Custom { final
+  one-boxed-field class** (`runtime/jvm/src/eco/runtime/shape/CustomO.java`: `extends Custom { final
   Object f0; }`, tag in `Custom.tag`). Gap is `Rt.nullCons(3)`, an interned `NullCons`. Group is
   `new ConsO(Word"a", new ConsO(Gap, Empty))` wrapped in a CustomO. No class per constructor exists.
 - `score` is `Rt.getTag(t)` then `tableswitch {0,1,2}`, then `checkcast CustomO; getfield f0`.
@@ -4952,7 +4952,7 @@ allocated (≈ 2 KB and 2 objects per round: the two 1 Ki-unit spoiled affixes),
 #### Java kernel
 
 `String.startsWith` → `eco.kernel.elm.String.startsWith` → `EStrs.startsWith`
-(jvm/runtime/src/eco/runtime/EStrs.java:1678-1700):
+(runtime/jvm/src/eco/runtime/EStrs.java:1678-1700):
 
 ```java
 return regionEq(flatOf(s), 0, flatOf(prefix), 0, m);       // endsWith: regionEq(flatOf(s), n - m, ...)

@@ -17,7 +17,7 @@ get as close to the default Node.js stack size (`--stack-size=984`) as possible.
   timeout 300 node --max-old-space-size=15000 --stack-size=65536 \
       bin/eco-boot-2-runner.js make \
       --optimize --kernel-package eco/compiler \
-      --local-package eco/kernel=/work/eco-kernel-cpp \
+      --local-package eco/kernel=/work/eco-kernel \
       --output=bin/eco-compiler.mlir \
       /work/compiler/src/Terminal/Main.elm
   ```
@@ -55,7 +55,7 @@ cd /work/build/compiler/build-kernel
 timeout 300 node --max-old-space-size=15000 --stack-size=$NEXT_LIMIT --prof \
     bin/eco-boot-2-runner.js make \
     --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=bin/eco-compiler.mlir \
     /work/compiler/src/Terminal/Main.elm
 ```

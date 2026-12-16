@@ -4,8 +4,8 @@
 # Exits 0 when every file compiles, 1 otherwise. `check` and `full` run it after the build.
 #
 # Flags: the compile command of a reference source in the build tree (`ninja -t compdb`), default
-# system-kernel-cpp/src/eco-system/Core/Core.cpp; a file overrides it with a line
-#   // STATIC-ASSERT-REF: <repo-relative source, e.g. elm-kernel-cpp/src/time/Time.cpp>
+# system-kernel/src/eco-system/Core/Core.cpp; a file overrides it with a line
+#   // STATIC-ASSERT-REF: <repo-relative source, e.g. elm-kernel/src/time/Time.cpp>
 # Every kernel and runtime source directory is added to the include path as well.
 #
 # Usage: sh test/scripts/run-static-asserts.sh [<build-dir>] [<name-substring>]
@@ -61,8 +61,8 @@ print(shlex.split(d[0]['command'])[0] if d else 'clang++')" 2>/dev/null || echo 
 fi
 
 extra="-std=gnu++20 -I$root/runtime/src -I$root/runtime/src/allocator -I$root/runtime/src/platform
--I$root/runtime/src/codegen -I$build/runtime/src/codegen/include -I$root/elm-kernel-cpp/src
--I$root/eco-kernel-cpp/src -I$root/system-kernel-cpp/src -I$root/test"
+-I$root/runtime/src/codegen -I$build/runtime/src/codegen/include -I$root/elm-kernel/src
+-I$root/eco-kernel/src -I$root/system-kernel/src -I$root/test"
 
 ok=0
 bad=0
@@ -72,7 +72,7 @@ for f in "$dir"/*.cpp; do
     name=$(basename "$f")
     case "$name" in *"$filter"*) ;; *) continue ;; esac
     ref=$(sed -n 's|^// STATIC-ASSERT-REF: *||p' "$f" | head -n 1)
-    ref=${ref:-system-kernel-cpp/src/eco-system/Core/Core.cpp}
+    ref=${ref:-system-kernel/src/eco-system/Core/Core.cpp}
     flags=$(ref_flags "$ref")
     if [ -z "$flags" ]; then
         echo "note: $name: no compile command for $ref in $build; using default flags"

@@ -1244,7 +1244,7 @@ alone on the machine:
 
 ```sh
 cd /work/examples/benchmarks && ulimit -c 0
-LP="--local-package eco/system=/work/system-kernel-cpp --local-package eco/experimental=/work/experimental-kernel-cpp"
+LP="--local-package eco/system=/work/system-kernel --local-package eco/experimental=/work/experimental-kernel"
 for k in jitlink rtdyld; do
   ECO_JIT_LINKER=$k /usr/bin/time -v $C/eco-run -O2 --report-lowering --program-name=eco \
     $B/compiler/build-kernel/bin/eco-compiler-boot.mlir -- make src/Bench.elm --optimize $LP \
@@ -1272,7 +1272,7 @@ File: `docker/static-build.Dockerfile`, after 03's `eco-run` smoke block:
 # link on compile threads; the eh-frame registration reaches the libunwind that C++ exceptions and
 # 14's check walk use.
 RUN cd /tmp/eco-smoke && cp -r /eco/test/elm-bytes elmbytes && cd elmbytes \
- && L="--local-package eco/system=/eco/system-kernel-cpp --local-package eco/experimental=/eco/experimental-kernel-cpp" \
+ && L="--local-package eco/system=/eco/system-kernel --local-package eco/experimental=/eco/experimental-kernel" \
  && for t in DecodeInsufficientBytesTest DecodeFailTest DecodeLoopTest; do \
       ../bin/eco make src/$t.elm --optimize --debug $L --output=$t.mlir \
       && ECO_JIT_LINKER=jitlink ECO_GC_WALK_CHECK=1 \

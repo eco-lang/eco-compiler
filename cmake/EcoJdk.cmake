@@ -1,7 +1,7 @@
 # The pinned JDK of the JVM backend (plans/jvm-backend-01-toolchain.md): an Eclipse Temurin
 # release, deps/versions.env JDK_FEATURE / JDK_VERSION / JDK_SHA256_<OS>_<ARCH>.
 #
-# Included (from jvm/CMakeLists.txt), it fetches nothing. It defines
+# Included (from cmake/EcoJvm.cmake), it fetches nothing. It defines
 #
 #   target jvm-jdk      makes the JDK present: downloads the host's Temurin archive into
 #                       build/toolchain/cache/, checks its SHA-256 and unpacks it to

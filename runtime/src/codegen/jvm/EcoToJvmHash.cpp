@@ -5,7 +5,7 @@
 // (Passes/EcoToLLVMArith.cpp: HashOpLowering 1090-1143, HashMixOpLowering 1151-1208,
 // HashWalkOpLowering 1214-1240, HashedValueOpLowering 1247-1281, HashedViewOpLowering 1287-1314,
 // HashFinishOpLowering 1319-1330); on the JVM each is one invokestatic of a small typed helper
-// that HotSpot inlines: the kernel class eco.kernel.eco.HashOps, or eco.kernel.eco.ValueHash for
+// that HotSpot inlines: the kernel class eco.runtime.HashOps, or eco.runtime.ValueHash for
 // the kinds that were already its entry points. Each helper is the walker's step (CGEN_095), so a
 // typed chain, the walker and a hash slot give the same number.
 //
@@ -36,9 +36,9 @@ namespace eco::jvm {
 
 namespace {
 
-constexpr const char *HashOpsC = "eco/kernel/eco/HashOps";
-constexpr const char *ValueHashC = "eco/kernel/eco/ValueHash";
-constexpr const char *FnvC = "eco/kernel/eco/FNV";
+constexpr const char *HashOpsC = "eco/runtime/HashOps";
+constexpr const char *ValueHashC = "eco/runtime/ValueHash";
+constexpr const char *FnvC = "eco/kernel/system/FNV";
 constexpr const char *ObjToJ = "(Ljava/lang/Object;)J";
 
 // valuehash::inlineEnabled (EcoToLLVMArith.cpp:1071): false when ECO_HASH_INLINE is "0".

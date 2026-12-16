@@ -23,8 +23,8 @@ inline std::unique_ptr<ElmE2EBase::ElmE2EParallelTestSuite> buildStressElmTestSu
     // test/CMakeLists.txt (= CMAKE_SOURCE_DIR), so this works regardless of
     // the CWD.
     std::string extraFlags =
-        std::string(" --local-package eco/kernel=") + REPO_ROOT + "/eco-kernel-cpp" +
-        " --local-package eco/system=" + REPO_ROOT + "/system-kernel-cpp";
+        std::string(" --local-package eco/kernel=") + REPO_ROOT + "/eco-kernel" +
+        " --local-package eco/system=" + REPO_ROOT + "/system-kernel";
     return ElmE2EBase::buildTestSuite("stress-elm", "Elm Stress E2E",
                                       "stress-elm/", extraFlags, flags);
 }

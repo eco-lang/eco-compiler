@@ -1529,7 +1529,7 @@ int main(int argc, char* argv[]) {
     auto elmBytesTests = ElmBytesTest::buildElmBytesTestSuite();
 
     // Eco kernel E2E tests (direct Eco.MVar etc.) — compiled with
-    // --local-package eco/kernel so imports resolve to eco-kernel-cpp.
+    // --local-package eco/kernel so imports resolve to eco-kernel.
     auto ecoKernelTests = EcoKernelTest::buildEcoKernelTestSuite();
 
     // eco/system E2E tests — compiled with --local-package eco/system; run in

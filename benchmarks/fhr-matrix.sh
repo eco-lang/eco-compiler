@@ -21,7 +21,7 @@ for r in $(seq 1 "$ROUNDS"); do
     env -u ECO_HEAP_CONFIG -u ECO_GC_POINTS ECO_REPORT_GC=1 $envs \
       /work/benchmarks/mem-trace.sh -o "$OUT/$name-r$r" -w bin/eco-2 -- \
       bin/eco make --optimize --kernel-package eco/compiler \
-        --local-package eco/kernel=/work/eco-kernel-cpp --output=bin/eco-2 \
+        --local-package eco/kernel=/work/eco-kernel --output=bin/eco-2 \
         /work/compiler/src/Terminal/Main.elm
     rc=$?
     if [ -z "$REF" ] && [ -f bin/eco-2 ]; then REF="$OUT/eco-2.ref"; cp -p bin/eco-2 "$REF"; fi

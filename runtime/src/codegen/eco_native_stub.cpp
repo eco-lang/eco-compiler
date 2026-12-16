@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include <stddef.h>
+#include <string.h>
 
 extern "C" {
 
@@ -33,13 +34,22 @@ __attribute__((weak)) int eco_native_lower_and_link_bytes(
     return -1;
 }
 
-// Returns -1, writing an empty message into `errBuf` when it has room.
+// Returns -1, writing into `errBuf` (truncated to fit, when it has room) that this binary was built
+// without the JVM backend: the strong definition (EcoJvmNativeAPI.cpp) is linked only when
+// ECO_JVM_BACKEND is on (the `native` and `release` presets turn it off).
 __attribute__((weak)) int eco_jvm_lower_to_jar(const char * /*mlirPath*/,
                                                const char * /*jarPath*/,
                                                const char * /*runtimeJar*/,
                                                char *errBuf, size_t errBufLen) {
+    static const char kMsg[] =
+        "this eco was built without the JVM backend (ECO_JVM_BACKEND=OFF), so it cannot write .jar output";
     if (errBuf != NULL && errBufLen > 0) {
-        errBuf[0] = '\0';
+        size_t n = sizeof(kMsg) - 1;
+        if (n >= errBufLen) {
+            n = errBufLen - 1;
+        }
+        memcpy(errBuf, kMsg, n);
+        errBuf[n] = '\0';
     }
     return -1;
 }

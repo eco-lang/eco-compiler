@@ -120,7 +120,7 @@ tree the next candidate is built from.
 
 **Snapshots replace git.** This container has no working git, so the loop keeps its own history
 with `benchmarks/lss-loop-snap.sh`, which copies the five source trees the loop may touch
-(`compiler/src`, `compiler/src-xhr`, `runtime/src`, `elm-kernel-cpp/src`, `eco-kernel-cpp/src`,
+(`compiler/src`, `compiler/src-xhr`, `runtime/src`, `elm-kernel/src`, `eco-kernel/src`,
 ~13 MB together) into `snapshots/lss-loop/<name>/`, and can restore the live tree to any snapshot
 byte-for-byte (content-aware copy, deletes files the step added, fresh mtimes on rewritten files,
 then a full `diff -r` that fails loudly if anything still differs). Snapshots are never
@@ -254,7 +254,7 @@ benchmarks/lss-loop-snap.sh diff <ref> try-N > snapshots/lss-loop/step-N.patch
 # Phase 1.3 — candidate MLIR, compiled by the last kept compiler (untimed, cold cache)
 rm -rf "$BK/eco-stuff"
 ( cd "$BK" && ulimit -c 0 && env $ENV ./bin/eco-opt-prev make --optimize \
-    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output=bin/ecoN.mlir /work/compiler/src/Terminal/Main.elm )
 
 # Phase 1.4 — lower it to the candidate compiler
@@ -268,7 +268,7 @@ for R in 1 2 3; do
   ( cd "$BK" && ulimit -c 0 && env $ENV \
       /usr/bin/time -v -o "$ARM-r$R.time" \
       "./bin/$ARM" make --optimize --kernel-package eco/compiler \
-          --local-package eco/kernel=/work/eco-kernel-cpp \
+          --local-package eco/kernel=/work/eco-kernel \
           --output="bin/$ARM-r$R-out.mlir" /work/compiler/src/Terminal/Main.elm \
           > "$ARM-r$R.stdout" 2> "$ARM-r$R.stderr" )
 done
@@ -2403,7 +2403,7 @@ vs `keep-SG4`).
 This step fixes the 24 register entries plus CR-039, which a model row found (register:
 `plans/threaded-gc-concurrency-register.md`). It is a runtime-only step built exactly like LB3:
 `ecoSG4.mlir` was lowered against the changed runtime to `eco-optREGFIX`. `compiler/src`,
-`compiler/src-xhr`, `elm-kernel-cpp/src` and `eco-kernel-cpp/src` are byte-identical to `keep-LB3`.
+`compiler/src-xhr`, `elm-kernel/src` and `eco-kernel/src` are byte-identical to `keep-LB3`.
 
 The runtime was built clean in `build/` (`ninja -t clean` of all 42 runtime/kernel archives and
 `eco-boot-native`, 255 files, then a rebuild with `CCACHE_DISABLE=1`). The configuration is the same

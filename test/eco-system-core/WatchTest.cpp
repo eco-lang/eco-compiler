@@ -1,6 +1,6 @@
-// File watch unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/FileSystem/WatchService.cpp).
+// File watch unit tests of eco-system-core-test (system-kernel/src/eco-system/FileSystem/WatchService.cpp).
 //
-// The WATCH-* guards drive Fs::WatchService (system-kernel-cpp/src/eco-system/FileSystem/WatchService.cpp)
+// The WATCH-* guards drive Fs::WatchService (system-kernel/src/eco-system/FileSystem/WatchService.cpp)
 // directly: add / drain / hasEvents. In inotify mode records are turned into events only in `drain`, so the
 // test decides exactly when the watches for new directories are added, which makes the cases deterministic.
 // The service picks its mode once, at its first `instance()`, from ECO_SYSTEM_WATCH_POLL, so every case runs in

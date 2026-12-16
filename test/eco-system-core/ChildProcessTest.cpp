@@ -1,7 +1,7 @@
-// ChildProcess unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/ChildProcess/).
+// ChildProcess unit tests of eco-system-core-test (system-kernel/src/eco-system/ChildProcess/).
 //
 // PROC-06: exception after parkResume leaks the job's hold. `childProcessRunBody`
-//   (system-kernel-cpp/src/eco-system/ChildProcess/ChildProcess.cpp) inserts the job, parks the
+//   (system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp) inserts the job, parks the
 //   resume and gives its hold to the job, then starts the collector, arms the runDuration timer and
 //   submits the wait. An exception in that window (OOM in the timer closure, the wait thread) goes
 //   to ECO_SYSTEM_ASYNC_GUARD, which fails the Task but, with `counted` false, leaves the hold to a

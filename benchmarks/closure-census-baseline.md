@@ -76,7 +76,7 @@ Key confirmations against the plan's diagnosis:
 ## H2 matrix (2026-07-13, JS-hosted compiler self-compile to MLIR)
 
 Workload: `build/compiler/build-kernel` (`src/Terminal/Main.elm`,
-`--local-package eco/kernel=/work/eco-kernel-cpp`,
+`--local-package eco/kernel=/work/eco-kernel`,
 `NODE_OPTIONS=--max-old-space-size=12288`). "Warm" = second consecutive run
 of the same config (a config flip rewrites `d.dat` and forces a full
 front-end recompile, so interleaved runs are cold-only).
@@ -436,7 +436,7 @@ The "OPEN — flag-on stability" crash above is resolved. It was TWO distinct GC
 use-after-frees, both latent, both exposed by ECO_ARITY_RAISE, and NEITHER in the
 front end (the "newly-collapsed IR" suspicion above was wrong):
 
-1. `Elm_Kernel_JsArray_initialize_Int` (elm-kernel-cpp) decoded and
+1. `Elm_Kernel_JsArray_initialize_Int` (elm-kernel) decoded and
    `StackRootGuard`-rooted its by-value `closure` AFTER `allocArrayBuilder` (a GC
    point), so the kernel's private copy went stale across a minor GC. Fixed by
    rooting before the alloc, matching the boxed `Elm_Kernel_JsArray_initialize`.

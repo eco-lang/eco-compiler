@@ -17,10 +17,10 @@
 #    its one reader of the field itself is the list-cursor step of an scf.while walk (JVM_CGEN_012,
 #    `getfield tail; astore n; aload n; ifnull`), which treats null as a view whose run continues.
 #
-# How: compiles jvm/runtime/src + jvm/kernel/src, then jvm/test against them, disassembles every class
-# (javap -c -p) and fails on any such instruction where it is not allowed. Self-tests may name cell
-# classes (they check classes on purpose) but not construct views. Extra arguments are program jars or
-# class directories, scanned with nothing allowed.
+# How: compiles runtime/jvm/src + <lib>-kernel/jvm/src, then test/jvm/selftest and test/jvm/hosts
+# against them, disassembles every class (javap -c -p) and fails on any such instruction where it is
+# not allowed. Self-tests may name cell classes (they check classes on purpose) but not construct
+# views. Extra arguments are program jars or class directories, scanned with nothing allowed.
 #
 # Usage: test/scripts/check-jvm-chunk-views.sh [--no-tail-getfield] [jar-or-class-dir ...]
 #   JDK   default build/toolchain/jdk (javac and javap from its bin/)
@@ -48,8 +48,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/classes" "$tmp/test-classes" "$tmp/extra"
 
 # 1. Compile the runtime, the kernels and the self-tests.
-find "$ROOT/jvm/runtime/src" "$ROOT/jvm/kernel/src" -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
-find "$ROOT/jvm/test" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
+find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
+find "$ROOT/test/jvm/selftest" "$ROOT/test/jvm/hosts" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
 if ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/classes" "@$tmp/src.txt" > "$tmp/javac.txt" 2>&1 ||
    ! { [[ ! -s "$tmp/test.txt" ]] ||
        "$JAVAC" --release 27 -encoding UTF-8 -nowarn -cp "$tmp/classes" -d "$tmp/test-classes" "@$tmp/test.txt" \

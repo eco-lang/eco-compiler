@@ -17,7 +17,7 @@
 #include "../../runtime/src/allocator/StringOps.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
-#include "../../elm-kernel-cpp/src/core/String.hpp"
+#include "../../elm-kernel/src/core/String.hpp"
 #include "TestHelpers.hpp"
 #include <rapidcheck.h>
 #include <cstring>

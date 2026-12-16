@@ -1,4 +1,4 @@
-// HTTP server unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/HttpServer/), next to
+// HTTP server unit tests of eco-system-core-test (system-kernel/src/eco-system/HttpServer/), next to
 // the wire-format and protocol tests in EcoSystemCoreTest.cpp.
 //
 // HTTPSRV-06: `HttpSrv::listenOn` mapped every getaddrinfo failure to "ENOTFOUND" (HttpServerService.cpp,

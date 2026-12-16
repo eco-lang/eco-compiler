@@ -107,6 +107,51 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN git clone --depth=1 https://github.com/brendangregg/FlameGraph.git /opt/FlameGraph
 
 # ============================================================
+# The JDK of the JVM backend (plans/jvm-backend-01-toolchain.md): the Eclipse
+# Temurin release deps/versions.env pins (JDK_FEATURE, JDK_VERSION,
+# JDK_SHA256_LINUX_<ARCH>), read from that file so the pin is written once and
+# no build argument is needed. Installed under /opt/jdk-<JDK_FEATURE>, with
+# ECO_JDK_HOME pointing at it: cmake/EcoJdk.cmake then uses it (after checking
+# its feature release) instead of fetching the same JDK into the build tree.
+# It is the image's only Java (plans/jvm-source-layout-and-build.md, "One JDK"):
+# JAVA_HOME points at it and `java` is linked into /usr/local/bin, for the TLA+
+# tools below (tlc, sany, pcal, tlatex and apalache-mc call `java`; Apalache
+# needs Java 21+).
+#
+# --build-arg INSTALL_JDK=0 skips it, and then INSTALL_TLA must be 0 too (the
+# TLA+ layer fails otherwise). ECO_JDK_HOME is still set, so configure such an
+# image's build with -DECO_JDK_HOME= (fetch the JDK) or -DECO_JVM_BACKEND=OFF.
+# ============================================================
+ARG INSTALL_JDK=1
+COPY deps/versions.env /tmp/eco-versions.env
+# `java` is symlinked into /usr/local/bin rather than put on PATH, because the
+# ENV PATH near the end of this file replaces PATH wholesale.
+RUN set -eu; \
+    if [ "${INSTALL_JDK}" != "1" ]; then rm /tmp/eco-versions.env; exit 0; fi; \
+    . /tmp/eco-versions.env; \
+    rm /tmp/eco-versions.env; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) JDK_ARCH=x64;     JDK_SHA256="${JDK_SHA256_LINUX_X64}" ;; \
+      arm64) JDK_ARCH=aarch64; JDK_SHA256="${JDK_SHA256_LINUX_AARCH64}" ;; \
+      *) echo "no JDK pinned for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    JDK_TAG="jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')"; \
+    JDK_FILE="OpenJDK${JDK_FEATURE}U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz"; \
+    curl -fsSL -o /tmp/jdk.tgz \
+      "https://github.com/adoptium/temurin${JDK_FEATURE}-binaries/releases/download/${JDK_TAG}/${JDK_FILE}"; \
+    echo "${JDK_SHA256}  /tmp/jdk.tgz" | sha256sum -c -; \
+    mkdir -p "/opt/jdk-${JDK_FEATURE}"; \
+    tar -xzf /tmp/jdk.tgz -C "/opt/jdk-${JDK_FEATURE}" --strip-components=1; \
+    rm /tmp/jdk.tgz; \
+    [ "/opt/jdk-${JDK_FEATURE}" = /opt/jdk-27 ] \
+      || { echo "JDK_FEATURE is ${JDK_FEATURE}: update ECO_JDK_HOME below" >&2; exit 1; }; \
+    /opt/jdk-27/bin/javac -version; \
+    ln -s /opt/jdk-27/bin/java /usr/local/bin/java; \
+    java -version
+ENV ECO_JDK_HOME=/opt/jdk-27
+ENV JAVA_HOME=/opt/jdk-27
+
+# ============================================================
 # TLA+ / PlusCal toolchain for the GC concurrency models
 # (plans/threaded-gc-tla-verification.md §3).
 #
@@ -115,18 +160,19 @@ RUN git clone --depth=1 https://github.com/brendangregg/FlameGraph.git /opt/Flam
 #                               IOUtils modules are what trace validation reads)
 #   apalache-mc                 symbolic checker (inductive invariants, larger
 #                               parameters); needs Java 21+ (class file 65)
-#   Temurin 21 JRE              bookworm only ships openjdk-17, which cannot
-#                               load Apalache 0.62.x, so the JRE comes from
-#                               Adoptium. TLC runs on it too.
+#   Java                        the JDK layer above (the JVM backend's pin,
+#                               Java 27; bookworm only ships openjdk-17, which
+#                               cannot load Apalache 0.62.x). INSTALL_TLA=1
+#                               needs INSTALL_JDK=1.
 #   tlapm                       TLAPS proof manager, OPT-IN: the upstream tarball
 #                               is ~880 MB and is a rolling pre-release, so it
 #                               cannot be SHA-pinned. Build with
 #                               --build-arg INSTALL_TLAPS=1
 #   graphviz                    renders TLC -dump dot state graphs
 #
-# --build-arg INSTALL_TLA=0 skips all of the above. GitHub CI builds the image
-# that way (linux-aot.yml): it runs no model checks, and tla-canary in ALL is a
-# plain sh hash check that needs none of these tools.
+# --build-arg INSTALL_TLA=0 skips all of the above (the JDK layer stays). GitHub
+# CI builds the image that way (linux-aot.yml): it runs no model checks, and
+# tla-canary in ALL is a plain sh hash check that needs none of these tools.
 #
 # tla2tools.jar is VENDORED (docker/vendor/tla2tools.jar). Every other download
 # except TLAPS is SHA256-pinned, like compiler/cmake/toolchain.cmake. SHAs
@@ -150,34 +196,12 @@ ARG TLA_COMMUNITY_MODULES_SHA256=3d9a282c360e90d55e9bbe99caa2987d508fef1556d6527
 ARG APALACHE_VERSION=0.62.2
 ARG APALACHE_SHA256=765f610537281a0f25b8c30f2554f19523e2859c824e80e62276653ee23c10e2
 ARG INSTALL_TLAPS=0
-ARG TEMURIN_VERSION=21.0.12.1+1
-ARG TEMURIN_SHA256_AMD64=2413149700df0f7d440500a84a8f764c535f21e5a5e87d38328b64eec2c5b500
-ARG TEMURIN_SHA256_ARM64=14be1f35ebdbd1f6e8d57eb911a3ffb74d6d9aa255abc5daf2b1302002cf2cf2
 
 RUN [ "${INSTALL_TLA}" = "1" ] || exit 0; \
+    [ "${INSTALL_JDK}" = "1" ] \
+      || { echo "INSTALL_TLA=1 needs INSTALL_JDK=1: the TLA+ tools run on the JDK layer's java" >&2; exit 1; }; \
     apt-get update && apt-get install -y --no-install-recommends graphviz \
  && rm -rf /var/lib/apt/lists/*
-
-# Symlinked into /usr/local/bin rather than put on PATH, because the ENV PATH
-# near the end of this file replaces PATH wholesale.
-RUN set -eu; \
-    [ "${INSTALL_TLA}" = "1" ] || exit 0; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) JRE_ARCH=x64;     JRE_SHA256="${TEMURIN_SHA256_AMD64}" ;; \
-      arm64) JRE_ARCH=aarch64; JRE_SHA256="${TEMURIN_SHA256_ARM64}" ;; \
-      *) echo "no Temurin JRE pinned for $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    JRE_TAG="jdk-$(echo "${TEMURIN_VERSION}" | sed 's/+/%2B/')"; \
-    JRE_FILE="OpenJDK21U-jre_${JRE_ARCH}_linux_hotspot_$(echo "${TEMURIN_VERSION}" | tr + _).tar.gz"; \
-    curl -fsSL -o /tmp/jre.tgz \
-      "https://github.com/adoptium/temurin21-binaries/releases/download/${JRE_TAG}/${JRE_FILE}"; \
-    echo "${JRE_SHA256}  /tmp/jre.tgz" | sha256sum -c -; \
-    mkdir -p /opt/java; \
-    tar -xzf /tmp/jre.tgz -C /opt/java --strip-components=1; \
-    rm /tmp/jre.tgz; \
-    ln -s /opt/java/bin/java /usr/local/bin/java; \
-    java -version
-ENV JAVA_HOME=/opt/java
 
 COPY docker/vendor/tla2tools.jar /tmp/tla2tools.jar
 RUN set -eu; \
@@ -225,44 +249,6 @@ RUN set -eu; \
     rm -rf /tmp/tla-smoke /tmp/SANY*
 
 ENV TLA_TOOLS_DIR=/opt/tlaplus
-
-# ============================================================
-# The JDK of the JVM backend (plans/jvm-backend-01-toolchain.md): the Eclipse
-# Temurin release deps/versions.env pins (JDK_FEATURE, JDK_VERSION,
-# JDK_SHA256_LINUX_<ARCH>), read from that file so the pin is written once and
-# no build argument is needed. Installed under /opt/jdk-<JDK_FEATURE>, with
-# ECO_JDK_HOME pointing at it: cmake/EcoJdk.cmake then uses it (after checking
-# its feature release) instead of fetching the same JDK into the build tree.
-# Nothing is put on PATH: `java` stays the TLA+ layer's JRE above, and eco's
-# build reaches this JDK only through ECO_JDK_HOME.
-#
-# --build-arg INSTALL_JDK=0 skips it. ECO_JDK_HOME is still set, so configure
-# such an image's build with -DECO_JDK_HOME= (fetch the JDK) or
-# -DECO_JVM_BACKEND=OFF.
-# ============================================================
-ARG INSTALL_JDK=1
-COPY deps/versions.env /tmp/eco-versions.env
-RUN set -eu; \
-    if [ "${INSTALL_JDK}" != "1" ]; then rm /tmp/eco-versions.env; exit 0; fi; \
-    . /tmp/eco-versions.env; \
-    rm /tmp/eco-versions.env; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) JDK_ARCH=x64;     JDK_SHA256="${JDK_SHA256_LINUX_X64}" ;; \
-      arm64) JDK_ARCH=aarch64; JDK_SHA256="${JDK_SHA256_LINUX_AARCH64}" ;; \
-      *) echo "no JDK pinned for $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    JDK_TAG="jdk-$(echo "${JDK_VERSION}" | sed 's/+/%2B/')"; \
-    JDK_FILE="OpenJDK${JDK_FEATURE}U-jdk_${JDK_ARCH}_linux_hotspot_$(echo "${JDK_VERSION}" | tr + _).tar.gz"; \
-    curl -fsSL -o /tmp/jdk.tgz \
-      "https://github.com/adoptium/temurin${JDK_FEATURE}-binaries/releases/download/${JDK_TAG}/${JDK_FILE}"; \
-    echo "${JDK_SHA256}  /tmp/jdk.tgz" | sha256sum -c -; \
-    mkdir -p "/opt/jdk-${JDK_FEATURE}"; \
-    tar -xzf /tmp/jdk.tgz -C "/opt/jdk-${JDK_FEATURE}" --strip-components=1; \
-    rm /tmp/jdk.tgz; \
-    [ "/opt/jdk-${JDK_FEATURE}" = /opt/jdk-27 ] \
-      || { echo "JDK_FEATURE is ${JDK_FEATURE}: update ECO_JDK_HOME below" >&2; exit 1; }; \
-    /opt/jdk-27/bin/javac -version
-ENV ECO_JDK_HOME=/opt/jdk-27
 
 # GenMC (the C11 model checker of test/genmc, target genmc-check) is NOT in this
 # image: it is an opt-in layer, docker/eco-dev-genmc.Dockerfile (built FROM this

@@ -1,11 +1,11 @@
-> **Follow-on (2026-12-02):** [span-fusion.md](span-fusion.md) generalizes this design's cursor from Bytes to every contiguous run (Strings, JsArrays, list chunks) as the `eco.span.*` ops, which replace `eco.bf`. The `bf` dialect described here is now the `eco.bf.*` family of the eco dialect (`runtime/src/codegen/EcoBFOps.td`).
+> **Follow-on (2026-12-02):** [span-fusion.md](span-fusion.md) generalizes this design's cursor from Bytes to every contiguous run (Strings, JsArrays, list chunks) as the `eco.span.*` ops, which replace `eco.bf`. The `bf` dialect described here is now the `eco.bf.*` family of the eco dialect (`runtime/src/codegen/dialect/EcoBFOps.td`).
 
 ## Constraints / what I can ground in *your* repo vs extrapolate
 
 I can see (from the uploaded repo inventory + docs) that:
 - The compiler is written in Elm and has an MLIR backend split across `compiler/src/Compiler/Generate/MLIR/*`  and a monomorphization stage that includes `Compiler/Generate/Monomorphize/KernelAbi.elm` .
 - The runtime/MLIR side has an `EcoDialect` + `EcoToLLVM` pass pipeline under `runtime/src/codegen/*` .
-- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel-cpp/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
+- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
 - There is allocator/runtime infrastructure for bytes at `runtime/src/allocator/BytesOps.cpp/.hpp` , but it is **not currently linked** into `EcoRunner` in the `runtime/src/codegen/CMakeLists.txt` snippet you shared (it links `StringOps.cpp`, `ListOps.cpp`, but not `BytesOps.cpp`) .
 
 I **cannot** see the contents of those source files in the uploaded material (only names/paths), so where I’d normally provide exact line-level diffs, I instead provide:
@@ -17,7 +17,7 @@ I **cannot** see the contents of those source files in the uploaded material (on
 This is still implementable incrementally and is “complete” in the sense that it covers every subsystem that must change (compiler recognition → IR → MLIR dialect → lowering → runtime ABI → build + symbol registration), consistent with the design you posted .
 - The compiler is written in Elm and has an MLIR backend split across `compiler/src/Compiler/Generate/MLIR/*`  and a monomorphization stage that includes `Compiler/Generate/Monomorphize/KernelAbi.elm` .
 - The runtime/MLIR side has an `EcoDialect` + `EcoToLLVM` pass pipeline under `runtime/src/codegen/*` .
-- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel-cpp/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
+- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
 - There is allocator/runtime infrastructure for bytes at `runtime/src/allocator/BytesOps.cpp/.hpp` , but it is **not currently linked** into `EcoRunner` in the `runtime/src/codegen/CMakeLists.txt` snippet you shared (it links `StringOps.cpp`, `ListOps.cpp`, but not `BytesOps.cpp`) .
 
 I **cannot** see the contents of those source files in the uploaded material (only names/paths), so where I’d normally provide exact line-level diffs, I instead provide:
@@ -29,7 +29,7 @@ I **cannot** see the contents of those source files in the uploaded material (on
 This is still implementable incrementally and is “complete” in the sense that it covers every subsystem that must change (compiler recognition → IR → MLIR dialect → lowering → runtime ABI → build + symbol registration), consistent with the design you posted .
 - The compiler is written in Elm and has an MLIR backend split across `compiler/src/Compiler/Generate/MLIR/*`  and a monomorphization stage that includes `Compiler/Generate/Monomorphize/KernelAbi.elm` .
 - The runtime/MLIR side has an `EcoDialect` + `EcoToLLVM` pass pipeline under `runtime/src/codegen/*` .
-- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel-cpp/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
+- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
 - There is allocator/runtime infrastructure for bytes at `runtime/src/allocator/BytesOps.cpp/.hpp` , but it is **not currently linked** into `EcoRunner` in the `runtime/src/codegen/CMakeLists.txt` snippet you shared (it links `StringOps.cpp`, `ListOps.cpp`, but not `BytesOps.cpp`) .
 
 I **cannot** see the contents of those source files in the uploaded material (only names/paths), so where I’d normally provide exact line-level diffs, I instead provide:
@@ -41,7 +41,7 @@ I **cannot** see the contents of those source files in the uploaded material (on
 This is still implementable incrementally and is “complete” in the sense that it covers every subsystem that must change (compiler recognition → IR → MLIR dialect → lowering → runtime ABI → build + symbol registration), consistent with the design you posted .
 - The compiler is written in Elm and has an MLIR backend split across `compiler/src/Compiler/Generate/MLIR/*`  and a monomorphization stage that includes `Compiler/Generate/Monomorphize/KernelAbi.elm` .
 - The runtime/MLIR side has an `EcoDialect` + `EcoToLLVM` pass pipeline under `runtime/src/codegen/*` .
-- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel-cpp/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
+- There is already a *bytes kernel package* stubbed in C++ at `elm-kernel/src/bytes/BytesExports.cpp` and wired via `RuntimeSymbols.cpp` , .
 - There is allocator/runtime infrastructure for bytes at `runtime/src/allocator/BytesOps.cpp/.hpp` , but it is **not currently linked** into `EcoRunner` in the `runtime/src/codegen/CMakeLists.txt` snippet you shared (it links `StringOps.cpp`, `ListOps.cpp`, but not `BytesOps.cpp`) .
 
 I **cannot** see the contents of those source files in the uploaded material (only names/paths), so where I’d normally provide exact line-level diffs, I instead provide:

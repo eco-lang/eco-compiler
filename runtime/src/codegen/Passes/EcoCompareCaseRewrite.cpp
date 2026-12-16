@@ -30,7 +30,7 @@
 //
 // The tag numbers are LT = 0, EQ = 1, GT = 2. Nothing in this file checks them;
 // they must agree with the constructor ids the compiler gives `Basics.Order`
-// and with the `Order` constants in elm-kernel-cpp's Utils.cpp.
+// and with the `Order` constants in elm-kernel's Utils.cpp.
 //
 // EQ is the final else, not a third test. For Float the tests are Float's total
 // order (CGEN_086), as `eco.float.cmp_order`'s lowering computes it: LT is `a < b`
@@ -60,8 +60,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../Passes.h"
 
 #include "llvm/ADT/SmallVector.h"

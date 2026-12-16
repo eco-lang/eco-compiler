@@ -6,7 +6,7 @@
 // never one per element or per level.
 //
 //   - `buildElmArray`: `Array_elm_builtin length startShift tree tail`, the shape `Array.fromList` gives.
-//     (The Json kernel has its own copy, `buildElmArrayFromElements` in elm-kernel-cpp JsonExports.cpp,
+//     (The Json kernel has its own copy, `buildElmArrayFromElements` in elm-kernel JsonExports.cpp,
 //     which can switch to this one when that file is next rewritten.)
 //   - `dictFromSorted`: a balanced red-black tree from entries sorted by key.
 //   - `compareComparable`: Elm's `compare` on Int, Float, Char, String, and Lists and tuples of them, read

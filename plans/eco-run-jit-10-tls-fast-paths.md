@@ -1002,7 +1002,7 @@ Then the compiler-sized run, as 09's step 3 (needs the bootstrap outputs
 
 ```sh
 cd /work/examples/benchmarks
-LP="--local-package eco/system=/work/system-kernel-cpp --local-package eco/experimental=/work/experimental-kernel-cpp"
+LP="--local-package eco/system=/work/system-kernel --local-package eco/experimental=/work/experimental-kernel"
 ECO_JIT_LINKER=jitlink /usr/bin/time -v $C/eco-run -O2 --program-name=eco \
   $B/compiler/build-kernel/bin/eco-compiler-boot.mlir -- make src/Bench.elm --optimize $LP \
   --output=/tmp/eco-jit-10/bench-jit.mlir 2>&1 | tee /tmp/eco-jit-10/s6-compiler-jit.txt

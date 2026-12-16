@@ -8,7 +8,7 @@ The array holds the zero-padded strings "0000000" to "4299999", encoded with
 ## eco
 
 A GC shadow-root-stack pin for the bounded-rooting work (plans/kernel-root-stack-bounded-rooting.md). The list and array decoders in
-elm-kernel-cpp/src/json/JsonExports.cpp once rooted their results in 64-element chunks: n/64
+elm-kernel/src/json/JsonExports.cpp once rooted their results in 64-element chunks: n/64
 records, which overflows the 65,536-record shadow stack above 64 x 65,536 = 4,194,304 elements.
 4,300,000 is above that, and also above the chunk-chain cap (`chunkChainFits` in
 runtime/src/allocator/HeapHelpers.hpp, a quarter of the 128 MB nursery).

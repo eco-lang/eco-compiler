@@ -222,8 +222,8 @@ test("a program without the Bytes kernel gets no _Bytes_read_string override", (
 // test/eco-system's dependencies, with eco/system and eco/experimental as local packages, as
 // run-js-e2e.js compiles it.
 const SYSTEM_ELM_JSON = JSON.parse(fs.readFileSync(path.join(REPO, "test/eco-system/elm.json"), "utf8"));
-const SYSTEM_PACKAGE = ["--local-package", "eco/system=" + path.join(REPO, "system-kernel-cpp"),
-    "--local-package", "eco/experimental=" + path.join(REPO, "experimental-kernel-cpp")];
+const SYSTEM_PACKAGE = ["--local-package", "eco/system=" + path.join(REPO, "system-kernel"),
+    "--local-package", "eco/experimental=" + path.join(REPO, "experimental-kernel")];
 
 // No Debug (--optimize rejects it): the results go out through a port. `checks` is a top-level value,
 // built when the program loads, after the override section.

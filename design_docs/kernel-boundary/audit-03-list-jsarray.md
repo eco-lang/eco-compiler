@@ -1,8 +1,8 @@
 # Kernel surface audit — List & JsArray
 
-Scope: `elm-kernel-cpp/src/core/{List.hpp,List.cpp,ListExports.cpp,JsArray.hpp,JsArray.cpp,JsArrayExports.cpp}`,
+Scope: `elm-kernel/src/core/{List.hpp,List.cpp,ListExports.cpp,JsArray.hpp,JsArray.cpp,JsArrayExports.cpp}`,
 `runtime/src/allocator/ListOps.{hpp,cpp}`. Authoritative symbol list = List + JsArray sections of
-`elm-kernel-cpp/src/KernelExports.h:153-174` and `:234-287`.
+`elm-kernel/src/KernelExports.h:153-174` and `:234-287`.
 
 Ground truth for "hot vs dead" is the linked self-compile object
 `/work/build/compiler/build-kernel/bin/eco-stage9.o` (relocation counts per symbol, `objdump -r`).

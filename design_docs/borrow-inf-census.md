@@ -233,7 +233,7 @@ allocation mass), which is explicitly **v2 backlog item 2**
 ## 3. U0.3 — Kernel audit + counting-obligation checklist
 
 All rows below were **re-verified against the actual C++ source**
-(elm-kernel-cpp / runtime). Corrections vs the plan are flagged **⚠**.
+(elm-kernel / runtime). Corrections vs the plan are flagged **⚠**.
 Audit criterion (§12.2): *reads argument heap data; never stores the arg
 or an interior pointer into a result/global; result shares no identity
 unless declared `resultAliases`.*

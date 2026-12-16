@@ -54,7 +54,7 @@
 #define ECO_TO_LLVM_INTERNAL_H
 
 #include "EcoSlotCastBarriers.h"
-#include "../EcoOps.h"  // eco::isEcoCharType / kEcoCharBits (Char = i32)
+#include "../dialect/EcoOps.h"  // eco::isEcoCharType / kEcoCharBits (Char = i32)
 
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"

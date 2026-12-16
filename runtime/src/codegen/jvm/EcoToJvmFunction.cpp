@@ -11,8 +11,8 @@
 
 #include "Passes/EcoCaseDispatch.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"

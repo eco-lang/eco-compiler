@@ -1,8 +1,8 @@
 # Elm's Kernels in C++
 
-Elm's kernel functions are implemented in `elm-kernel-cpp/`, a C++ library that takes the place of the JavaScript files behind the published Elm packages: core, json, bytes, parser, regex, time, url, http and virtual-dom, with file and browser present but mostly asserting, because they need a browser to host them. Each kernel function becomes a C-linkage function, such as `Elm_Kernel_List_cons`, that takes the arguments its JavaScript original takes and returns the same shape of result, so the unmodified Elm packages run on it. The library decides only what each kernel means. The runtime decides how strings, lists and bytes are stored, and the compiler decides how each kernel is called. What is left to the C++ is a set of obligations that no type checker sees: keep every heap pointer it holds registered with the collector while anything can allocate, call Elm functions only through the runtime's generic entry, and do a task's IO only when the scheduler runs the task. Where the compiler relies on a claim about which functions a kernel can call, or on a real type given to a kernel, the files that support the claim are pinned by hash, and the build fails when one of them changes until someone checks the claim again.
+Elm's kernel functions are implemented in `elm-kernel/`, a C++ library that takes the place of the JavaScript files behind the published Elm packages: core, json, bytes, parser, regex, time, url, http and virtual-dom, with file and browser present but mostly asserting, because they need a browser to host them. Each kernel function becomes a C-linkage function, such as `Elm_Kernel_List_cons`, that takes the arguments its JavaScript original takes and returns the same shape of result, so the unmodified Elm packages run on it. The library decides only what each kernel means. The runtime decides how strings, lists and bytes are stored, and the compiler decides how each kernel is called. What is left to the C++ is a set of obligations that no type checker sees: keep every heap pointer it holds registered with the collector while anything can allocate, call Elm functions only through the runtime's generic entry, and do a task's IO only when the scheduler runs the task. Where the compiler relies on a claim about which functions a kernel can call, or on a real type given to a kernel, the files that support the claim are pinned by hash, and the build fails when one of them changes until someone checks the claim again.
 
-The JVM backend has a Java port of every one of these packages in `jvm/kernel/src/eco/kernel/elm/`, which follows the C++ function by function rather than the JavaScript, and where the JDK differs carries its own code: a port of the SRELL regex engine, the JSON number rules, the float text, the libcurl behaviour of the HTTP client, and a String representation of its own (`EStr`/`ERope` with native's UTF-16 semantics, thresholds and CRC32C hash, never `java.lang.String`), which the String, Parser, Json, Bytes and Url kernels work on directly ([jvm-backend.md](../backend/jvm-backend.md), JVM_KERN_002, JVM_KERN_003, JVM_IO_009, JVM_STR_001 to JVM_STR_006). A change to a C++ kernel's observable behaviour therefore has a Java twin to change with it.
+The JVM backend has a Java port of every one of these packages in `elm-kernel/jvm/src/eco/kernel/elm/`, which follows the C++ function by function rather than the JavaScript, and where the JDK differs carries its own code: a port of the SRELL regex engine, the JSON number rules, the float text, the libcurl behaviour of the HTTP client, and a String representation of its own (`EStr`/`ERope` with native's UTF-16 semantics, thresholds and CRC32C hash, never `java.lang.String`), which the String, Parser, Json, Bytes and Url kernels work on directly ([jvm-backend.md](../backend/jvm-backend.md), JVM_KERN_002, JVM_KERN_003, JVM_IO_009, JVM_STR_001 to JVM_STR_006). A change to a C++ kernel's observable behaviour therefore has a Java twin to change with it.
 
 ## The packages stay stock
 
@@ -48,7 +48,7 @@ Virtual DOM nodes are ordinary heap custom types. `eco/system`'s HTTP server can
 
 The collector is precise and moves young objects by copying them. For compiled Elm frames it finds the live pointers from the stack maps LLVM builds, but a local variable in C++ kernel code appears in no stack map. A kernel that holds heap pointers across an allocation, or across a call into Elm (which can allocate), registers them as roots first. Otherwise they point at the old copy after the next collection.
 
-A higher-order kernel shows the whole pattern: copy out what the loop needs, register the values that survive each call, and read them back after every call. `String.foldl`, from `elm-kernel-cpp/src/core/StringExports.cpp`:
+A higher-order kernel shows the whole pattern: copy out what the loop needs, register the values that survive each call, and read them back after every call. `String.foldl`, from `elm-kernel/src/core/StringExports.cpp`:
 
 ```cpp
 HPtr Elm_Kernel_String_foldl(HPtr closure, HPtr acc, HPtr str) {
@@ -131,18 +131,18 @@ Parent: [kernels.md](kernels.md). Related: [garbage-collector.md](../runtime/gar
 
 Code:
 
-- `elm-kernel-cpp/src/KernelExports.h`: every exported symbol and its calling convention. Its Bytes and Regex sections are labeled stubs but are full implementations.
-- `elm-kernel-cpp/src/ExportHelpers.hpp`: argument conversions, `Export::toPtr` and boxed Bool.
-- `elm-kernel-cpp/CMakeLists.txt`, `runtime/src/codegen/CMakeLists.txt` (`ECO_ELM_KERNEL_MODS`): per-module libraries and the module list.
-- `elm-kernel-cpp/src/core/StringExports.cpp`, `ListExports.cpp`, `Utils.cpp`, `UtilsExports.cpp`, `JsArrayExports.cpp`: the core data kernels, closure calls and rooting patterns.
-- `elm-kernel-cpp/src/core/BasicsExports.cpp`: typed siblings and the boxed fallback.
-- `elm-kernel-cpp/src/core/CharExports.cpp`: Char masking and the reason for it.
-- `elm-kernel-cpp/src/json/JsonExports.cpp`: heap-resident JSON values, decoders and encoders.
-- `elm-kernel-cpp/src/regex/RegexExports.cpp`: the regex side table.
-- `elm-kernel-cpp/src/bytes/BytesExports.cpp`: the decode interpreter and failure unwinding.
-- `elm-kernel-cpp/src/http/HttpExports.cpp`, `HttpEffectManager.cpp`, `elm-kernel-cpp/src/time/TimeExports.cpp`, `TimeEffectManager.cpp`, `elm-kernel-cpp/src/core/ProcessExports.cpp`: effect shape, threads and holds. `time/Time.cpp` holds unused asserting stubs, and `core/Process.cpp` is empty on purpose.
-- `elm-kernel-cpp/src/virtual-dom/`: node layout, constructors, attribute filters and the HTML writer.
-- `elm-kernel-cpp/vendor/`: SRELL. HTTP uses libcurl with OpenSSL. `elm-kernel-cpp/LIBRARY_DEPENDENCIES.md` is the catalog written before implementation and names other libraries.
+- `elm-kernel/src/KernelExports.h`: every exported symbol and its calling convention. Its Bytes and Regex sections are labeled stubs but are full implementations.
+- `elm-kernel/src/ExportHelpers.hpp`: argument conversions, `Export::toPtr` and boxed Bool.
+- `elm-kernel/CMakeLists.txt`, `runtime/src/codegen/CMakeLists.txt` (`ECO_ELM_KERNEL_MODS`): per-module libraries and the module list.
+- `elm-kernel/src/core/StringExports.cpp`, `ListExports.cpp`, `Utils.cpp`, `UtilsExports.cpp`, `JsArrayExports.cpp`: the core data kernels, closure calls and rooting patterns.
+- `elm-kernel/src/core/BasicsExports.cpp`: typed siblings and the boxed fallback.
+- `elm-kernel/src/core/CharExports.cpp`: Char masking and the reason for it.
+- `elm-kernel/src/json/JsonExports.cpp`: heap-resident JSON values, decoders and encoders.
+- `elm-kernel/src/regex/RegexExports.cpp`: the regex side table.
+- `elm-kernel/src/bytes/BytesExports.cpp`: the decode interpreter and failure unwinding.
+- `elm-kernel/src/http/HttpExports.cpp`, `HttpEffectManager.cpp`, `elm-kernel/src/time/TimeExports.cpp`, `TimeEffectManager.cpp`, `elm-kernel/src/core/ProcessExports.cpp`: effect shape, threads and holds. `time/Time.cpp` holds unused asserting stubs, and `core/Process.cpp` is empty on purpose.
+- `elm-kernel/src/virtual-dom/`: node layout, constructors, attribute filters and the HTML writer.
+- `elm-kernel/vendor/`: SRELL. HTTP uses libcurl with OpenSSL. `elm-kernel/LIBRARY_DEPENDENCIES.md` is the catalog written before implementation and names other libraries.
 - `runtime/src/allocator/`: string, list and bytes operations, allocation and roots.
 - `runtime/src/platform/TaskBinding.hpp`, `runtime/src/platform/Liveness.hpp`, `EffectManagerRegistry.cpp`: task bindings, holds and effect manager registration.
 - `compiler/src/Compiler/GenerateMlir/KernelAbi.elm` (`deriveKernelInstanceAbi`), `compiler/src/Compiler/IR/Kernel/Facts.elm`, `compiler/src/Compiler/Monomorphize/Solver/KernelSetFacts.elm`: the compiler's half of the contract.

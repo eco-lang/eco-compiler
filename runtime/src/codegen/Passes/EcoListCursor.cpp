@@ -72,7 +72,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "../Passes.h"
-#include "../EcoOps.h"  // eco::getEcoCharType (Char = i32)
+#include "../dialect/EcoOps.h"  // eco::getEcoCharType (Char = i32)
 #include "EcoParallel.h"
 
 #include <cstdlib>

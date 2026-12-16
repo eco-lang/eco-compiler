@@ -1,4 +1,4 @@
-// Unit tests of the JsArray kernel entry points (elm-kernel-cpp/src/core/JsArrayExports.cpp), called directly.
+// Unit tests of the JsArray kernel entry points (elm-kernel/src/core/JsArrayExports.cpp), called directly.
 // The compiler never reaches the boxed `unsafeSet`/`push` roots with a primitive array, and elm/core masks every
 // index to 0..31, so no Elm program can show the first three; `push_int` into a boxed array also has an E2E
 // trigger (test/elm-conformance/src/ArrayMapDebugLogKindTest.elm, ARRAY-NEW-1). Each case asserts the fixed
@@ -29,8 +29,8 @@
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"

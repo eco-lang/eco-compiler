@@ -72,7 +72,7 @@ self-compile is configured for a large heap.
 Run from the build-kernel working directory:
 
     BK=build/compiler/build-kernel
-    KERNEL=$PWD/eco-kernel-cpp
+    KERNEL=$PWD/eco-kernel
     ENTRY=$PWD/compiler/src/Terminal/Main.elm
     export NODE_OPTIONS="--max-old-space-size=12000"
 

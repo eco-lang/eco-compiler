@@ -53,7 +53,7 @@ extern "C" __attribute__((weak)) void Eco_Kernel_register_all_gc_roots();
 extern "C" __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
 #endif
 
-#include "EcoDialect.h"
+#include "dialect/EcoDialect.h"
 #include "Passes.h"
 #include "EcoBackend.h"
 #include "EcoPipeline.h"

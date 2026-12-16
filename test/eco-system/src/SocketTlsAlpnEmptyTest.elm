@@ -3,7 +3,7 @@ module SocketTlsAlpnEmptyTest exposing (main)
 {-| HEAP-01 (plans/kernel-lib-bug-fixes.md, group 10): a TLS client offering an empty ALPN name.
 
 The literal `""` is the embedded empty-String constant (HEAP_014). `listToStringVector`
-(eco-kernel-cpp/src/eco-kernel/KernelHelpers.hpp), which `tlsConnectBody` uses for the ALPN list,
+(eco-kernel/src/eco-kernel/KernelHelpers.hpp), which `tlsConnectBody` uses for the ALPN list,
 passes each element to `Allocator::resolve`, which must never see an embedded constant: an
 assertion abort (asserts on) or a wild read. Fixed, the name reaches `buildTlsClientConfig`,
 which rejects an empty name with EINVAL (`SocketError InvalidInput`), as the JS backend

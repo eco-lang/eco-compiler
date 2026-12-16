@@ -7,7 +7,7 @@
 # Exit 0 = none, 1 = dead guards present.
 root=${1:-.}
 dirs=""
-for d in elm-kernel-cpp/src eco-kernel-cpp/src system-kernel-cpp/src runtime/src; do
+for d in elm-kernel/src eco-kernel/src system-kernel/src runtime/src; do
     [ -d "$root/$d" ] && dirs="$dirs $root/$d"
 done
 [ -n "$dirs" ] || { echo "no source dirs under $root"; exit 2; }

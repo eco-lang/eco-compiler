@@ -22,13 +22,13 @@ native access").
 
 | Class | libc functions | Used by | Existing fallback |
 |---|---|---|---|
-| `jvm/kernel/src/eco/kernel/io/Posix.java` | `posix_spawn`, `posix_spawnp`, `posix_spawn_file_actions_{init,destroy,adddup2,addchdir_np}`, `posix_spawnattr_{init,destroy,setflags,setsigdefault,setsigmask}`, `sigemptyset`, `sigaddset`, `waitid`, `waitpid`, `kill`, `pipe2`, `open`, `read`, `write`, `close`, `poll`, `statx`, the `environ` symbol | `io/proc/Child.java`, `io/proc/ChildJobs.java`, `io/fs/FsOps.java` | `ProcessBuilder`; `Process` streams; `destroy`/`destroyForcibly`; estimated `st_blksize`/`st_blocks` |
-| `jvm/kernel/src/eco/kernel/eco/Terminal.java` (nested `Native`) | `isatty`, `ioctl(TIOCGWINSZ)`, `tcgetattr`, `tcsetattr` | the Terminal kernel | `isatty` from `/proc/self/fd`, size and raw mode through `stty` |
+| `system-kernel/jvm/src/eco/kernel/system/io/Posix.java` | `posix_spawn`, `posix_spawnp`, `posix_spawn_file_actions_{init,destroy,adddup2,addchdir_np}`, `posix_spawnattr_{init,destroy,setflags,setsigdefault,setsigmask}`, `sigemptyset`, `sigaddset`, `waitid`, `waitpid`, `kill`, `pipe2`, `open`, `read`, `write`, `close`, `poll`, `statx`, the `environ` symbol | `io/proc/Child.java`, `io/proc/ChildJobs.java`, `io/fs/FsOps.java` | `ProcessBuilder`; `Process` streams; `destroy`/`destroyForcibly`; estimated `st_blksize`/`st_blocks` |
+| `system-kernel/jvm/src/eco/kernel/system/Terminal.java` (nested `Native`) | `isatty`, `ioctl(TIOCGWINSZ)`, `tcgetattr`, `tcsetattr` | the Terminal kernel | `isatty` from `/proc/self/fd`, size and raw mode through `stty` |
 
 The kernels only ever send SIGTERM or SIGKILL (`Child.signal`), and `ProcessHandle` covers both.
 
 Not in scope, because none of them is a C call:
-- `eco.kernel.io.Signals` (`sun.misc.Signal` by reflection);
+- `eco.kernel.system.io.Signals` (`sun.misc.Signal` by reflection);
 - `UnixPeers` (`jdk.net.ExtendedSocketOptions.SO_PEERCRED`, a supported JDK API);
 - reads of `/proc/self/{environ,status,exe}` in `System.java` and `GC.java`.
 
@@ -71,7 +71,7 @@ The JDK has no API for any of the following. Each becomes, or stays, a documente
 native access (`--no-native-access`, and `-Deco.posix=off` for the self-tests):
 - the JVM E2E full tier and stress;
 - `jvm-selftest`;
-- `jvm/test/kernel/ChildProcessTest.java` and `SystemCoreTest.java`.
+- `test/jvm/selftest/kernel/ChildProcessTest.java` and `SystemCoreTest.java`.
 
 Record:
 - every failure and output difference, grouped by the table above;
@@ -107,7 +107,7 @@ Take this to the user for P3. If the list is empty, P3 is moot.
   - `EcoJvmDriver.cpp:435`, the manifest attribute, and its jar-output test expectation, which is a
     test contract change for the user;
   - `test/scripts/run-jvm-e2e.js` (`nativeAccessOpts`);
-  - `jvm/CMakeLists.txt` (`jvm-selftest`);
+  - `test/jvm/CMakeLists.txt` (`jvm-selftest`);
   - `examples/benchmarks/run.mjs` (`jvmBase`);
   - `test/scripts/jvm-bootstrap.sh` and the J2 line in `design_docs/jvm-backend/strings-bytes-lists.md §1.1`.
 - Add `test/scripts/check-jvm-no-ffm.sh`. It fails if any class built from `jvm/` references
@@ -147,7 +147,7 @@ Take this to the user for P3. If the list is empty, P3 is moot.
 
 ## Order and owners
 
-After the phase 6 regression fixes (P6-06) land. One owner for `jvm/kernel/src/eco/kernel/io/**` and
+After the phase 6 regression fixes (P6-06) land. One owner for `system-kernel/jvm/src/eco/kernel/system/io/**` and
 `Terminal.java`. One owner for the launch files (step 3), the C++ manifest change included. The rules in
 `/tmp/jvm6/IMPL.md` apply (heavy lock, staging, no install before the gates pass, tests not edited
 without approval).

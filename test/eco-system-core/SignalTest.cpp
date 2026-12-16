@@ -1,4 +1,4 @@
-// SignalService unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Core/SignalService.cpp),
+// SignalService unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/SignalService.cpp),
 // next to the ones in EcoSystemCoreTest.cpp.
 //
 // SIG-03: `SignalService::addListener` subscribed first and then `push_back`ed; a throwing

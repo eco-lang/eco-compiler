@@ -26,8 +26,8 @@
 #include "../../runtime/src/allocator/PermanentSpace.hpp"
 #include "../../runtime/src/allocator/RootSet.hpp"
 #include "../../runtime/src/allocator/ThreadLocalHeap.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "TestHelpers.hpp"
 #include "../TestSuite.hpp"
 #include <chrono>

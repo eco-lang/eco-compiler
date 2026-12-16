@@ -27,14 +27,14 @@ on:
     paths:
       - 'compiler/**'
       - 'runtime/**'
-      - 'elm-kernel-cpp/**'
-      - 'eco-kernel-cpp/**'
+      - 'elm-kernel/**'
+      - 'eco-kernel/**'
       - 'test/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - 'CMakePresets.json'
       - 'version.txt'
-      - 'system-kernel-cpp/**'
+      - 'system-kernel/**'
       - 'deps/**'
       - 'scripts/deps.sh'
       - '.github/actions/fetch-llvm/**'
@@ -95,7 +95,7 @@ jobs:
       - name: Install dependencies
         run: |
           # libzip is vendored via FetchContent on APPLE (see
-          # eco-kernel-cpp/CMakeLists.txt) so brew's libzip is not needed.
+          # eco-kernel/CMakeLists.txt) so brew's libzip is not needed.
           # openssl@3 provides the static libssl.a/libcrypto.a linked into eco
           # and user programs. pkgconf is still useful for kernel curl/ssl
           # probes. rapidcheck is a configure-time dep of the test tree
@@ -341,7 +341,7 @@ jobs:
       - name: Install dependencies
         run: |
           # libzip is vendored via FetchContent on APPLE (see
-          # eco-kernel-cpp/CMakeLists.txt) so brew's libzip is not needed.
+          # eco-kernel/CMakeLists.txt) so brew's libzip is not needed.
           # openssl@3 provides the static libssl.a/libcrypto.a linked into eco
           # and user programs. pkgconf is still useful for kernel curl/ssl
           # probes. rapidcheck is a configure-time dep of the test tree

@@ -14,7 +14,7 @@ check. Line numbers are as of 2026-12-07; re-find them by the names given.
 Read before starting: design_docs/invariants.csv (MONO_009, MONO_021, MONO_032, CGEN_035, CGEN_036, CGEN_038,
 KERN_006, REP_ABI_001, HEAP_010, HEAP_029, HEAP_044, HEAP_046, HEAP_086, HEAP_091, FORBID_HEAP_005),
 `design_docs/theory/compiler/mlir-generation.md` (the debug type table), and the `Debug.toString` path this plan
-copies: `GenerateMlir/Expr.elm:4241-4297` and `elm-kernel-cpp/src/core/DebugExports.cpp:55-66`.
+copies: `GenerateMlir/Expr.elm:4241-4297` and `elm-kernel/src/core/DebugExports.cpp:55-66`.
 
 ## What it achieves
 
@@ -134,7 +134,7 @@ their optimised representations; v3 functions (`apply`) and `build` for user opa
 
 ## Kernels
 
-All C++ exports are `extern "C"` in `system-kernel-cpp/src/eco-system/Dynamic/DynamicExports.cpp`, under
+All C++ exports are `extern "C"` in `system-kernel/src/eco-system/Dynamic/DynamicExports.cpp`, under
 `ECO_KERNEL_GUARD`, with the ABI of REP_ABI_001 (Int `int64_t`, everything else a 64-bit word, Bool
 `alloc::elmTrue()`/`elmFalse()` encoded, never a C `bool`, `check-kernel-abi-bool.sh`).
 
@@ -228,7 +228,7 @@ to tell Dict, Set, Array, Maybe or a kernel type apart except by guessing from c
    ```
    and to `EcoTypeGraph`: `const EcoTypeMeta* meta; uint32_t meta_count; uint32_t padding;` with
    `static_assert(sizeof(EcoTypeGraph) == 96)`. `meta == nullptr` means "no metadata" (hand-written test tables).
-2. `runtime/src/codegen/Ops.td:529-552`: add `OptionalAttr<ArrayAttr>:$type_meta` to `Eco_TypeTableOp`.
+2. `runtime/src/codegen/dialect/Ops.td:529-552`: add `OptionalAttr<ArrayAttr>:$type_meta` to `Eco_TypeTableOp`.
 3. `TypeTable.elm`: a `typeMeta` accumulator next to the five existing ones; for each `processType` entry emit
    `[id, nameIdx or -1, firstItem, count, builtin, flags]`:
    - names: `MCustom (ModuleName.Canonical _ m) n args` gives `m ++ "." ++ n`, interned with
@@ -298,8 +298,8 @@ The MLIR split needs no work: the split runs after `eco.type_table` became LLVM 
 
 ### Step 2. The runtime C++ API
 
-In the runtime library, not in the eco/system kernel: eco/system libraries never link each other or elm-kernel-cpp
-(`system-kernel-cpp/CMakeLists.txt:27-30`), and Json.Auto's kernel must use this API.
+In the runtime library, not in the eco/system kernel: eco/system libraries never link each other or elm-kernel
+(`system-kernel/CMakeLists.txt:27-30`), and Json.Auto's kernel must use this API.
 
 1. New `runtime/src/allocator/DynamicHeap.hpp`, namespace `Elm::dyn`:
    ```cpp
@@ -322,7 +322,7 @@ In the runtime library, not in the eco/system kernel: eco/system libraries never
    (`check-root-bounded.py`).
 3. `runtime/src/allocator/ElmCoreContainers.hpp` (namespace `Elm::alloc`), for the builder (step 6):
    - move `buildElmArrayFromElements` and its helpers `jsArrayFromValues`, `jsArrayFromSlice`, `makeArrayNode`
-     from `elm-kernel-cpp/src/json/JsonExports.cpp:626-690` (now `static`) and point `JsonExports.cpp` at it;
+     from `elm-kernel/src/json/JsonExports.cpp:626-690` (now `static`) and point `JsonExports.cpp` at it;
    - `dictFromSorted(const RootedElems& kv, size_t base, size_t n, u8 keyKind, u8 valKind)`: a balanced
      red-black tree, recursing on index ranges (depth ≤ ⌈log2 n⌉ + 1), subtrees first, each result pushed on one
      `RootedSlots` scratch stack (not a `StackRootGuard` per level); a node is
@@ -332,7 +332,7 @@ In the runtime library, not in the eco/system kernel: eco/system libraries never
    - `compareComparable(Unboxable a, u8 ka, Unboxable b, u8 kb, uint32_t typeId)`: Elm `compare` for the
      comparable types (Int; Float with `compareFloat`'s rules, Utils.hpp:84-88; Char; String via
      `StringOps::compare`, StringOps.hpp:2179; List element by element with a cursor; tuples slot by slot). The
-     runtime can't call elm-kernel-cpp's `Utils::cmp3` (Utils.cpp:503). A parity unit test against `cmp3`.
+     runtime can't call elm-kernel's `Utils::cmp3` (Utils.cpp:503). A parity unit test against `cmp3`.
 4. Tests: `test/allocator/DynamicHeapTest.cpp` (model on `TaggedWordGcTest.cpp`): a Dynamic with an `ElmInt`
    payload against one built from a raw child (`dynamicOfSlot`), `==` and `eco_hash_value` equal; a tagged payload
    and the same address with another tag, unequal; a spare word against Empty, unequal; different ids, unequal;
@@ -343,10 +343,10 @@ In the runtime library, not in the eco/system kernel: eco/system libraries never
 
 ### Step 3. The modules, kernels and JS stubs
 
-Template: `system-kernel-cpp/src/Hash.elm` (annotated wrappers over `Eco.Kernel.FNV`), `FNVExports.cpp`,
+Template: `system-kernel/src/Hash.elm` (annotated wrappers over `Eco.Kernel.FNV`), `FNVExports.cpp`,
 `DomExports.cpp` (`ECO_KERNEL_GUARD`, `enc`/`dec`), `Eco/Kernel/Dom.js` (imports of package constructors).
 
-1. `system-kernel-cpp/elm.json`: add `"Dynamic"` and `"Dynamic.Type"` to `exposed-modules`. `Dynamic.Internal`
+1. `system-kernel/elm.json`: add `"Dynamic"` and `"Dynamic.Type"` to `exposed-modules`. `Dynamic.Internal`
    is not exposed.
 2. `src/Dynamic/Internal.elm` declares `type Dynamic = Dynamic` (a dummy, as elm/json's `Decoder`),
    `type Witness a = Witness Int`, `type Type = Type Int`, and wraps every kernel in an annotated top-level
@@ -416,7 +416,7 @@ Template: `system-kernel-cpp/src/Hash.elm` (annotated wrappers over `Eco.Kernel.
    `__List_Nil`. Under JS `to` returns `Err NotSupported`, `inspect` `SOpaque`, `describe` `TOpaque`, and `==`
    compares payloads (no ids exist).
 6. `src/eco-system/Dynamic/DynamicExports.cpp`: the exports in the Kernels table over `Elm::dyn` and `Elm::tg`;
-   helpers in an anonymous namespace (`check-kernel-c-symbols.sh`). `system-kernel-cpp/CMakeLists.txt`: add
+   helpers in an anonymous namespace (`check-kernel-c-symbols.sh`). `system-kernel/CMakeLists.txt`: add
    `eco_system_module(Dynamic POSIX src/eco-system/Dynamic/DynamicExports.cpp)` near :323.
    `runtime/src/codegen/CMakeLists.txt:842`: add `Dynamic` to `ECO_SYSTEM_MODS` (that one list drives the link
    into eco, the JIT and AOT test binaries, eco-boot-native and the bundle).
@@ -440,7 +440,7 @@ Template: `system-kernel-cpp/src/Hash.elm` (annotated wrappers over `Eco.Kernel.
    emitted outside the Facts lookup; check that adding `_typed` changes nothing for it). No `KernelSetFacts` rows:
    rule 2 (`KernelSetFacts.elm:66-68`, erasure into a parameterless opaque type) refuses `from` a licence, and
    the rest take no functions; so no licence CSV rows either.
-9. `system-kernel-cpp/README.md:11-17` says every module works under JS: change it to name Dynamic (and later
+9. `system-kernel/README.md:11-17` says every module works under JS: change it to name Dynamic (and later
    Json.Auto) as native only; add `Dynamic` to the module list (:20-63). Regenerate the checked-in `docs.json`
    (`pnpm docs:check`). Doc comments on every exposed function say "native only" and describe the JS behaviour.
 10. Exit: eco builds; `check-kernel-homes.sh`, `check-kernel-abi-bool.sh`, `check-kernel-c-symbols.sh` and
@@ -634,7 +634,7 @@ Implemented as above, with these differences from the text, each for a reason fo
   item...]`; the items do not share `func_args`.
 - `CTOR_SEQDICT` stays in `SeqDictLayout.hpp` (`check-ctor-tags.sh` reads it there); the one distinctness
   `static_assert` lives there too, where every reserved tag is visible. `Heap.hpp` defines `CTOR_DYNAMIC` and
-  `CTOR_RESERVED_MIN` and lists the range. The comment in `elm-kernel-cpp/src/core/Utils.cpp` is unchanged:
+  `CTOR_RESERVED_MIN` and lists the range. The comment in `elm-kernel/src/core/Utils.cpp` is unchanged:
   that file is pinned by the kernel licence manifest, and a comment edit would need re-audit rows for every
   kernel licensed against it.
 - `buildElmArray` is a copy in `ElmCoreContainers.hpp`, not a move out of `JsonExports.cpp` (also pinned);
@@ -683,7 +683,7 @@ Lowering (four investigations of the code), changed:
   Elm) defined; the types and kernel wrappers live in a non-exposed `Dynamic.Internal`.
 - Kernels return only primitives, lists and Dynamics; `Shape`, `TypeDesc`, `Result` and `Error` are built in Elm.
   `equal` and `hash` are Elm.
-- The C++ API lives in the runtime library (eco/system libraries can't link each other or elm-kernel-cpp); Dict-key
+- The C++ API lives in the runtime library (eco/system libraries can't link each other or elm-kernel); Dict-key
   comparison is a runtime comparator; the Array builder moves to the runtime.
 - Visibility: `Inspects [Dynamic]` (the `FNV.hashed` precedent), not `Transparent`; no `KernelSetFacts` rows (rule
   2 refuses `from`) and so no licence CSV rows.

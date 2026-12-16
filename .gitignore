@@ -10,7 +10,6 @@ chat_logs/
 rag-cli
 settings.json
 .crag.json
-elm-kernel/
 .ccache/
 __pycache__/
 heap-profile.local.json

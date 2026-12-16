@@ -13,8 +13,8 @@
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"

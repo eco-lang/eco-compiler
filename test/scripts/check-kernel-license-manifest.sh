@@ -38,8 +38,8 @@
 #      `TypeFaithful` rows of KernelSetFacts.elm plus the rows of
 #      KernelIntrinsics.elm, every pinned path is repo-relative, and no row
 #      pins the other kernel tree's C++ (an `Elm` row nothing under
-#      eco-kernel-cpp/ or system-kernel-cpp/, an `Eco` row nothing under
-#      elm-kernel-cpp/).
+#      eco-kernel/ or system-kernel/, an `Eco` row nothing under
+#      elm-kernel/).
 #   3. AUDIT: every row of either table has an audit line, every audit line
 #      names a row, a license's first audit carries the class:, entry:,
 #      type:, B1:, B2: and B3: markers and a `Positional` row's carries
@@ -227,8 +227,8 @@ fi
 
 tail -n +2 "$FILES_CSV" | awk -F, '
     $2 ~ /^\// || $2 !~ /\// { print "  " $1 ": " $2 " is not a repo-relative path" }
-    $1 ~ /^Elm\./ && ($2 ~ /^eco-kernel-cpp\// || $2 ~ /^system-kernel-cpp\//) { print "  " $1 " pins the eco kernel C++ " $2 }
-    $1 ~ /^Eco\./ && $2 ~ /^elm-kernel-cpp\// { print "  " $1 " pins the elm kernel C++ " $2 }
+    $1 ~ /^Elm\./ && ($2 ~ /^eco-kernel\// || $2 ~ /^system-kernel\//) { print "  " $1 " pins the eco kernel C++ " $2 }
+    $1 ~ /^Eco\./ && $2 ~ /^elm-kernel\// { print "  " $1 " pins the elm kernel C++ " $2 }
 ' > "$TMP/paths"
 if [ -s "$TMP/paths" ]; then
     fail "bad pinned paths:"

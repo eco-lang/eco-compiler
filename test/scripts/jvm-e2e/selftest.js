@@ -251,9 +251,14 @@ function runnerCases(opts) {
             { cls: 'eco.kernel.eco.Hash', method: 'combine_Int', desc: '(JDII)Ljava/lang/Object;' });
         eq('binding, no result', B.binding('Elm_Kernel_A_b', '', '()').desc, '()V');
         eq('binding, manager registration', B.binding('Eco_System_registerManager_System', '', '!eco.value'),
-            { cls: 'eco.kernel.eco.Managers', method: 'registerManager_System', desc: '()Ljava/lang/Object;' });
+            { cls: 'eco.kernel.system.Managers', method: 'registerManager_System', desc: '()Ljava/lang/Object;' });
         eq('binding, Java reserved word gets _', B.binding('Eco_Kernel_MVar_new', '', '!eco.value').method, 'new_');
         eq('binding, other prefix', B.binding('Foo_bar', '', 'i64').cls, null);
+        eq('binding, eco/system module', B.binding('Eco_Kernel_FileSystem_read', '', '!eco.value').cls,
+            'eco.kernel.system.FileSystem');
+        eq('binding, eco/experimental module', B.binding('Eco_Kernel_JsonAuto_x', '', '!eco.value').cls,
+            'eco.kernel.experimental.JsonAuto');
+        eq('binding, Eco_Kernel_ module in no row', B.binding('Eco_Kernel_Nope_x', '', 'i64').cls, null);
         const gen = path.join(tmp, 'T.gen.mlir');
         fs.writeFileSync(gen, '  "func.func"() <{function_type = (i64, !eco.value) -> !eco.value, sym_name = "Elm_Kernel_A_f", sym_visibility = "private"}> ({\n' +
             '  ^bb0(%a: i64, %b: !eco.value):\n    "eco.return"(%b) : (!eco.value) -> ()\n  }) {is_kernel = true} : () -> ()\n' +
@@ -486,10 +491,10 @@ function boxCases(opts) {
     const o3 = R.parseArgs(['--suite', 'elm', '--box-census']);
     eq('--box-census, a suite: in the run directory', o3.boxCensusOut, path.join(o3.runDir, 'box-census.tsv'));
     eq('--box-forbid default allow-list', R.parseArgs(['--box-forbid']).boxForbid,
-        path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md'));
+        path.join(opts.repoRoot, 'test', 'jvm', 'box-allowlist.md'));
     eq('enforced by default (sub-plan 09)', R.parseArgs([]).enforceBoxes, true);
     eq('--no-enforce-boxes', R.parseArgs(['--no-enforce-boxes']).enforceBoxes, false);
-    eq('allow-list default', R.parseArgs([]).boxAllow, path.join(opts.repoRoot, 'design_docs', 'jvm-backend', 'box-allowlist.md'));
+    eq('allow-list default', R.parseArgs([]).boxAllow, path.join(opts.repoRoot, 'test', 'jvm', 'box-allowlist.md'));
     eq('--box-allow none', R.parseArgs(['--box-allow', 'none']).boxAllow, null);
     eq('--enforce-boxes', R.parseArgs(['--enforce-boxes']).enforceBoxes, true);
     eq('agent default', R.parseArgs([]).boxAgent, path.join(R.parseArgs([]).buildDir, 'jvm', 'eco-box-census.jar'));

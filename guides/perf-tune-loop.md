@@ -24,7 +24,7 @@ cd /work/build/compiler/build-kernel
   <BINARY> make \
     --optimize \
     --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=/work/bench/out.mlir \
     /work/compiler/src/Terminal/Main.elm
 ```
@@ -96,7 +96,7 @@ cd /work/build/compiler/build-kernel
 # (a) current-best compiles the CHANGED source to MLIR (this proves the edit compiles).
 find eco-stuff -name '*.ecot' -delete; find eco-stuff -name '*.eci' -delete
 /work/bench/eco-current make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=/work/bench/cand.mlir /work/compiler/src/Terminal/Main.elm   # rc must be 0
 
 # (b) lower the changed MLIR to a native binary that EMBEDS the change.
@@ -116,7 +116,7 @@ before spending an E2E run: have the candidate reproduce itself and diff the MLI
 ```bash
 find eco-stuff -name '*.ecot' -delete; find eco-stuff -name '*.eci' -delete
 /work/bench/eco-cand make --optimize --kernel-package eco/compiler \
-    --local-package eco/kernel=/work/eco-kernel-cpp \
+    --local-package eco/kernel=/work/eco-kernel \
     --output=/work/bench/cand2.mlir /work/compiler/src/Terminal/Main.elm
 cmp /work/bench/cand.mlir /work/bench/cand2.mlir   # native fixed point: must be identical
 ```

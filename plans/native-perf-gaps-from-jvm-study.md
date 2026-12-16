@@ -220,7 +220,7 @@ Change:
    `toCode`, `toLower`, `toUpper`, `toLocaleLower`, `toLocaleUpper`. Each row is
    `{ auditedPure | params = [ PBorrowed ], gcAlloc = GcNone, evidence = "..." }`, as the Bitmap
    rows are. `auditedPure` alone keeps `gcAlloc = GcUnbounded`, which is not gc-leaf. The evidence
-   cites `elm-kernel-cpp/src/core/CharExports.cpp`, `Char.cpp` and
+   cites `elm-kernel/src/core/CharExports.cpp`, `Char.cpp` and
    `runtime/src/allocator/CaseMap.hpp`. The review confirmed all six take and return scalars, look
    up static tables, never allocate, never call back, and are total (`fromCode` maps invalid code
    points to U+FFFD). No `_Char` suffix rule applies: these names have no ABI suffix.
@@ -691,9 +691,9 @@ Compiled Elm allocates with an inline bump (HEAP_034). The C++ runtime and kerne
   133-140); every other tag goes to `initHeaderForTagSlow` (`ThreadLocalHeap.cpp:112`);
 - `Allocator::wrap` is out of line, with assertions (`Allocator.cpp` around line 1187).
 
-The hot users are `consChunkView`, `makeOk` (`elm-kernel-cpp/src/json/JsonExports.cpp` around line
+The hot users are `consChunkView`, `makeOk` (`elm-kernel/src/json/JsonExports.cpp` around line
 113), `makeView` (`runtime/src/allocator/JsonMapping.cpp` around lines 83-88), the Dynamic objects
-(`experimental-kernel-cpp/src/eco-experimental/Dynamic/DynamicExports.cpp`), and the cons fallback
+(`experimental-kernel/src/eco-experimental/Dynamic/DynamicExports.cpp`), and the cons fallback
 of `eco_scratch_finish`.
 
 Change (after the P0.4 row on what is left):
@@ -930,7 +930,7 @@ per-type equality (`valueEqTypes`) does not exist on this branch.
 
 Change:
 1. Profile `Elm_Kernel_Utils_equal` on this case and remove overhead that is not needed. The depth
-   guards (deferral past depth 100, `elm-kernel-cpp/src/core/Utils.cpp` around line 627; bug UTILS-05
+   guards (deferral past depth 100, `elm-kernel/src/core/Utils.cpp` around line 627; bug UTILS-05
    in `eco-lib-bugs.md`) are stack safety: keep them, or replace them with an
    explicit stack, never drop them.
 2. If equality still costs more than about 5 ns per iteration, write a design note for

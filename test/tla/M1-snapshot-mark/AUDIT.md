@@ -975,3 +975,10 @@ census lines that left TypeGraph.cpp are those functions' `g_graph.load(std::mem
 are the one acquire load in `graph()`, which the others now call. The same atomic, the same acquire loads at the
 same points of the same readers; `setGraph`'s release store and `g_graphGeneration` are unchanged. The graph is
 still static program data that no collector reads. **Verdict: no model change needed.**
+
+## 2026-12-16: kernel folders renamed (plans/jvm-source-layout-and-build.md step 1) — grep F.externalRoots `aa2c1da831f4`
+
+Change: `elm-kernel-cpp/`, `eco-kernel-cpp/` and `system-kernel-cpp/` are now `elm-kernel/`, `eco-kernel/` and
+`system-kernel/`. The census lines of F.externalRoots are the same source lines in the same files; only the path prefix of
+each line, and the folder names in footprint-greps.txt, changed. No source line, atomic step, lock, shared location
+of a modelled protocol or memory order changes. **Verdict: no model change needed.**

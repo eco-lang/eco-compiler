@@ -155,8 +155,8 @@ here forbids them):
 | reporting style | `compiler/src/Builder/Reporting.elm` | `quiet : Task Never Style` (constructor `Quiet (MVar Bool)`) |
 | registry policy | `compiler/src/Builder/Deps/Registry.elm` | `RegistryPolicy` gains `NormalQuiet` |
 | errors | `compiler/src/Builder/Reporting/Exit.elm` | `MakeRunNoMain ModuleName.Raw`, `MakeCannotRun FilePath String` |
-| kernel entries | `eco-kernel-cpp/src/Eco/NativeDriver.elm` | `runJit : Settings -> Launch -> Task String Never`, `type alias Launch`, `type Cache = CacheIn String \| NoCache`, `processId : Task Never Int`, `runSupported : Task String ()` |
-| kernel exports | `eco-kernel-cpp/src/eco-kernel/KernelExports.h` | `HPtr Eco_Kernel_NativeDriver_runJit(int64_t optLevel, HPtr mlirPath, HPtr programName, HPtr cacheDir, HPtr guestArgs)`, `HPtr Eco_Kernel_NativeDriver_processId()`, `HPtr Eco_Kernel_NativeDriver_runSupported()` |
+| kernel entries | `eco-kernel/src/Eco/NativeDriver.elm` | `runJit : Settings -> Launch -> Task String Never`, `type alias Launch`, `type Cache = CacheIn String \| NoCache`, `processId : Task Never Int`, `runSupported : Task String ()` |
+| kernel exports | `eco-kernel/src/eco-kernel/KernelExports.h` | `HPtr Eco_Kernel_NativeDriver_runJit(int64_t optLevel, HPtr mlirPath, HPtr programName, HPtr cacheDir, HPtr guestArgs)`, `HPtr Eco_Kernel_NativeDriver_processId()`, `HPtr Eco_Kernel_NativeDriver_runSupported()` |
 | C ABI | `runtime/src/codegen/EcoNativeAPI.h` | `int eco_native_run_jit(const char *mlirPath, const char *programName, const char *cacheDir, int optLevel, const char *const *guestArgs, size_t guestArgCount, char *errBuf, size_t errBufLen)` |
 | launcher library | `runtime/src/platform/EcoRunLaunch.hpp` (new, header-only) | `eco::platform::locateEcoRun`, `ecoRunArgv`, `staleHandOffFiles`, `replaceProcess`, `runUnsupportedReason`, `runUnsupportedHere`, `kRunUnsupportedOnWindows` |
 | C ABI body | `runtime/src/codegen/EcoRunLaunch.cpp` (new, in `EcoNativeDriverStatic`) | defines `eco_native_run_jit` |
@@ -246,8 +246,8 @@ here forbids them):
 
 - `Eco.NativeDriver.lowerAndLink : Settings -> String -> String -> String -> Task String ()`
   calls `Eco.Kernel.NativeDriver.lowerAndLink` with the three Ints first
-  (`eco-kernel-cpp/src/Eco/NativeDriver.elm:73-81`). Its JavaScript twin fails the Task
-  (`eco-kernel-cpp/src/Eco/Kernel/NativeDriver.js:13-18`).
+  (`eco-kernel/src/Eco/NativeDriver.elm:73-81`). Its JavaScript twin fails the Task
+  (`eco-kernel/src/Eco/Kernel/NativeDriver.js:13-18`).
 - The C++ kernel copies its arguments into a Task binding (`NativeDriver.cpp:105-122`: strings
   rooted with `Elm::StackRootGuard`, `alloc::tuple3(unboxedInt x3, 0x7)`, `alloc::tuple3(boxed x3,
   0)`, `alloc::tuple2`); the body converts them and calls `eco_native_lower_and_link` (`:35-69`).
@@ -261,7 +261,7 @@ here forbids them):
   (step 5 uses `0x10`). The `lowerAndLink` case is a code bug for the user, outside the series
   (M35q): no plan of the series fixes it, and by the project's rule it is exposed by a failing
   test before it is fixed.
-- A zero-argument Task kernel: `Eco.Kernel.GC.minorGC` (`eco-kernel-cpp/src/Eco/GC.elm:79`;
+- A zero-argument Task kernel: `Eco.Kernel.GC.minorGC` (`eco-kernel/src/Eco/GC.elm:79`;
   `GC.cpp:61-71` `makeBinding<minorBody>(Elm::alloc::unit())`; export `GCExports.cpp:9-10`; JS
   `Eco/Kernel/GC.js:46-48`). `succeedInt` exists (`TaskBinding.hpp:57`).
 - `listToStringVector` reads an Elm `List String` without allocating (`KernelHelpers.hpp:243-253`).
@@ -309,7 +309,7 @@ here forbids them):
   (eventfd), `:411-414` (kqueue + `FD_CLOEXEC`), `Core/FdChannel.cpp:628` (pipes),
   `FileSystem/WatchService.cpp:167` (inotify), `Stream/Stream.cpp:1187` (`F_DUPFD_CLOEXEC`),
   `Core/SocketUtil.cpp:104-131`, `runtime/src/platform/Spawn.cpp:476` (all under
-  `system-kernel-cpp/src/eco-system/` except the last). Two exceptions, both diagnostic logs of the
+  `system-kernel/src/eco-system/` except the last). Two exceptions, both diagnostic logs of the
   runtime: `ECO_GC_EVENT_LOG` is opened with `fopen(path, "w")` (`runtime/src/allocator/GCStats.cpp:2487`)
   and `ECO_LARGE_PTR_TRACE` with `open` without `O_CLOEXEC`
   (`runtime/src/allocator/ThreadLocalHeap.cpp:221`). macOS: third-party fds are not reliably
@@ -687,7 +687,7 @@ the user adds it). The refusal stays as the behaviour of a build with `ECO_RUN_W
 ### The kernel entries
 
 ```elm
--- eco-kernel-cpp/src/Eco/NativeDriver.elm
+-- eco-kernel/src/Eco/NativeDriver.elm
 
 {-| Where `eco-run` keeps compiled objects between runs, or no cache at all. -}
 type Cache
@@ -1442,8 +1442,8 @@ build/runtime/src/codegen/include/eco/EcoBootConfig.h` shows the build root.
 
 ### Step 5. The kernel entries
 
-Files: `eco-kernel-cpp/src/Eco/NativeDriver.elm`, `eco-kernel-cpp/src/Eco/Kernel/NativeDriver.js`,
-`eco-kernel-cpp/src/eco-kernel/NativeDriver.{hpp,cpp}`, `NativeDriverExports.cpp`,
+Files: `eco-kernel/src/Eco/NativeDriver.elm`, `eco-kernel/src/Eco/Kernel/NativeDriver.js`,
+`eco-kernel/src/eco-kernel/NativeDriver.{hpp,cpp}`, `NativeDriverExports.cpp`,
 `KernelExports.h`, `compiler/src/Compiler/IR/Kernel/Visibility.elm`,
 `design_docs/elm_kernel_functions.csv`.
 
@@ -1455,7 +1455,7 @@ Files: `eco-kernel-cpp/src/Eco/NativeDriver.elm`, `eco-kernel-cpp/src/Eco/Kernel
    Windows when `eco` was built with the CMake option `ECO_RUN_WINDOWS=OFF` (the default is ON),
    succeeds otherwise, and always succeeds in the JavaScript `eco` (M25, M31 U2). Update the
    module comment.
-2. JavaScript (`eco-kernel-cpp/src/Eco/Kernel/NativeDriver.js`, after `_NativeDriver_lowerAndLinkBytes`):
+2. JavaScript (`eco-kernel/src/Eco/Kernel/NativeDriver.js`, after `_NativeDriver_lowerAndLinkBytes`):
 
    ```js
    var _NativeDriver_runJit = F5(function (optLevel, mlirPath, programName, cacheDir, guestArgs) {
@@ -1479,9 +1479,9 @@ Files: `eco-kernel-cpp/src/Eco/NativeDriver.elm`, `eco-kernel-cpp/src/Eco/Kernel
    The header comment's import list already has `binding`, `succeed`, `fail` and `Tuple0`
    (`NativeDriver.js:1-4`); update the file comment (three new entries; what each does in JS).
    `F5` is the Elm runtime's arity helper, as `F6` for `lowerAndLink`'s twin (`NativeDriver.js:13`)
-   and `F2` for `lowerAndLinkBytes`'s (`:20`); `system-kernel-cpp/src/Eco/Kernel/WebSocket.js` and
+   and `F2` for `lowerAndLinkBytes`'s (`:20`); `system-kernel/src/Eco/Kernel/WebSocket.js` and
    `HttpServer.js` already use `F5`.
-3. C++, `eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp`. Add `#include
+3. C++, `eco-kernel/src/eco-kernel/NativeDriver.cpp`. Add `#include
    "../../../runtime/src/platform/EcoRunLaunch.hpp"`, `<vector>`, and `<unistd.h>` (POSIX) or
    `<process.h>` (Windows). In the `extern "C"` block (`:22-28`) declare `eco_native_run_jit` with
    the signature of `EcoNativeAPI.h`. In the anonymous namespace:
@@ -1599,9 +1599,9 @@ Files: `eco-kernel-cpp/src/Eco/NativeDriver.elm`, `eco-kernel-cpp/src/Eco/Kernel
    (the lists are in alphabetical order).
 6. CSV rows after line 13 (`design_docs/elm_kernel_functions.csv`), same columns as rows 12-13;
    `<line>` is the line of each export in `NativeDriverExports.cpp` after the edit:
-   `eco/kernel,Eco.Kernel.NativeDriver.processId,yes,eco/kernel,Transparent,,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp processIdBody: succeedInt of the process id; no arguments."`,
-   `eco/kernel,Eco.Kernel.NativeDriver.runJit,yes,eco/kernel,Transparent,,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp: the level (an unboxed Int), three Strings and a List String copied out before eco_native_run_jit; replaces the process or fails with a String."` and
-   `eco/kernel,Eco.Kernel.NativeDriver.runSupported,yes,eco/kernel,Transparent,,eco-kernel-cpp/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp runSupportedBody: succeeds Unit, or fails with a String on Windows without ECO_RUN_WINDOWS (M25). The JS twin always succeeds."`.
+   `eco/kernel,Eco.Kernel.NativeDriver.processId,yes,eco/kernel,Transparent,,eco-kernel/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp processIdBody: succeedInt of the process id; no arguments."`,
+   `eco/kernel,Eco.Kernel.NativeDriver.runJit,yes,eco/kernel,Transparent,,eco-kernel/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp: the level (an unboxed Int), three Strings and a List String copied out before eco_native_run_jit; replaces the process or fails with a String."` and
+   `eco/kernel,Eco.Kernel.NativeDriver.runSupported,yes,eco/kernel,Transparent,,eco-kernel/src/eco-kernel/NativeDriverExports.cpp:<line>,"NativeDriver.cpp runSupportedBody: succeeds Unit, or fails with a String on Windows without ECO_RUN_WINDOWS (M25). The JS twin always succeeds."`.
 
 Check: `cmake --build build --target guida` (Stage 1 links the twins, stock `elm make`);
 `cmake --build build --target EcoKernel_NativeDriver ecoc test stress-test` (the table of 04 now
@@ -1784,7 +1784,7 @@ the compiler's Elm sources are globbed at configure time without `CONFIGURE_DEPE
            |> Terminal.more (Terminal.onOff "debug" "With --optimize, allow uses of `Debug` in the program.")
            |> Terminal.more (Terminal.onOff "optimize" "Build in optimized mode instead of dev mode: slower to compile, faster to run. Refuses uses of `Debug` unless --debug is also given.")
            |> Terminal.more (Terminal.flag "builddir" Make.buildDir "Specify a subdirectory under eco-stuff/<version>/ for build artifacts. Dev-mode builds keep theirs in its dev/ folder, so the name dev is reserved.")
-           |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel-cpp). May be given more than once.")
+           |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel). May be given more than once.")
            |> Terminal.more (Terminal.flag "config" Make.configFlag "Path to an eco-config.json with tunable compiler settings (default: eco-config.json beside elm.json).")
            |> Terminal.more (Terminal.onOff "stats" "Print front-end timing stats to stderr before the program starts.")
            |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run.")
@@ -2116,7 +2116,7 @@ New `test/scripts/eco-run-front.test.js` (`node:test`, modelled on
 `os.tmpdir()` (prefix `eco-run-front-`), run with
 `spawnSync(process.execPath, [<repo>/compiler/bin/index.js, "run", ...])` (`compiler/bin/index.js`
 reads `GUIDA_JS_PATH`). Every `run` passes
-`--local-package=eco/system=<repo>/system-kernel-cpp`, as `compiler-io.test.js:51-56` does for
+`--local-package=eco/system=<repo>/system-kernel`, as `compiler-io.test.js:51-56` does for
 its probe. The `elm.json` the test writes:
 
 ```json
@@ -2136,7 +2136,7 @@ its probe. The `elm.json` the test writes:
 ```
 
 (versions from `test/eco-system/elm.json`; the indirect set is `eco/system`'s dependencies,
-`system-kernel-cpp/elm.json`, plus `elm/file`, which `elm/http` 2.0.0 needs). **Verify first**:
+`system-kernel/elm.json`, plus `elm/file`, which `elm/http` 2.0.0 needs). **Verify first**:
 `ECO_HOME` stays the user's, so the package cache is shared with the other suites; if Stage 1
 reports a missing or conflicting dependency for this `elm.json`, copy the exact `indirect` list
 it asks for into the test and record it here. `ECO_RUN_BIN` names `eco-run` when the build has
@@ -2183,7 +2183,7 @@ New `test/scripts/check-eco-run-cli.sh <repo-root> <build-dir> <eco-run> <eco>`,
 `PASS`/`FAIL eco-run-cli/<name>`, `ulimit -c 0`, work dir `<build>/test/eco-run-cli`, wiped at
 start, exit status 1 when any case failed. `ECO=${ECO_RUN_CLI_ECO:-<eco>}`; a missing `$ECO` fails
 at once with a message naming it. Every `eco run` passes
-`--local-package=eco/system=<repo-root>/system-kernel-cpp`. One project with the `elm.json` of the
+`--local-package=eco/system=<repo-root>/system-kernel`. One project with the `elm.json` of the
 Stage 1 test, sources written by the script:
 
 - `Hello.elm`: logs `hello`.
@@ -2295,7 +2295,7 @@ Documents and comments to update:
 
 - `design_docs/theory/compiler/build-driver.md:116`: `Terminal/Main.elm`, `Terminal/Run.elm`,
   `Terminal/Make.elm` and the hand-over through `Eco.NativeDriver.runJit`.
-- `eco-kernel-cpp/src/Eco/NativeDriver.elm` module comment; `NativeDriver.hpp` file comment;
+- `eco-kernel/src/Eco/NativeDriver.elm` module comment; `NativeDriver.hpp` file comment;
   `KernelExports.h` NativeDriver section comment (`:173-181`); `Eco/Kernel/NativeDriver.js` file
   comment.
 - `runtime/src/codegen/EcoNativeAPI.h` and `eco_native_stub.cpp` file comments (three functions).

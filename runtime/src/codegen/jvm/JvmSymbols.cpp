@@ -2,11 +2,12 @@
 
 #include "JvmSymbols.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "llvm/ADT/StringSet.h"
 
+#include <algorithm>
 #include <set>
 
 namespace eco::jvm {
@@ -60,20 +61,27 @@ std::string signatureOf(FuncSym &s) {
 } // namespace
 
 // The kernel binding table (E1, plans/jvm-phase2-00-master.md). Every prefix the compiler emits
-// for an is_kernel declaration has one row; a symbol no row matches is an error. Checked by
-// test/scripts/jvm-check-kernel-abi.sh, which carries the same table.
+// for an is_kernel declaration has a row (Eco_Kernel_ one per package, with its modules); a symbol
+// no row matches is an error. Checked by test/scripts/jvm-check-kernel-abi.sh, which carries the
+// same table, and against the jar by test/scripts/jvm-check-kernel-table.sh.
 const std::vector<KernelBindingRule> &kernelBindingRules() {
     static const std::vector<KernelBindingRule> rules = {
-        // elm/* kernels (elm-kernel-cpp): Elm_Kernel_<Module>_<name>.
-        {"Elm_Kernel_", "eco/kernel/elm/", "", ""},
-        // eco/kernel, eco/system and eco/experimental kernels (eco-kernel-cpp, system-kernel-cpp,
-        // experimental-kernel-cpp): Eco_Kernel_<Module>_<name>. The three packages' module names
-        // are disjoint, so one package serves them all.
-        {"Eco_Kernel_", "eco/kernel/eco/", "", ""},
+        // elm/* kernels (elm-kernel): Elm_Kernel_<Module>_<name>.
+        {"Elm_Kernel_", "eco/kernel/elm/", "", "", {}},
+        // eco/kernel, eco/system and eco/experimental kernels (eco-kernel, system-kernel,
+        // experimental-kernel): Eco_Kernel_<Module>_<name>, in the package of the library that
+        // owns <Module> (plans/jvm-source-layout-and-build.md D3). Every module is listed: one in no
+        // row is an error, so a new kernel module cannot bind into the wrong package. The table is
+        // checked against the jar by test/scripts/jvm-check-kernel-table.sh.
+        {"Eco_Kernel_", "eco/kernel/eco/", "", "", {"Crash", "GC", "Hash", "MVar", "NativeDriver"}},
+        {"Eco_Kernel_", "eco/kernel/system/", "", "",
+         {"Bitmap", "ChildProcess", "Dom", "FileSystem", "FNV", "HttpServer", "HttpStream", "SeqDictTrie",
+          "Socket", "Stream", "System", "Terminal", "Tls", "WebSocket"}},
+        {"Eco_Kernel_", "eco/kernel/experimental/", "", "", {"Dynamic", "JsonAuto"}},
         // The eco/system effect-manager hooks, Eco_System_registerManager_<Home with . as _>
         // (Compiler.GenerateMlir.Functions.ecoSystemRegisterManagerSymbol), called from
         // @__eco_register_ports: one class, a method per home.
-        {"Eco_System_registerManager_", "", "eco/kernel/eco/Managers", "registerManager_"},
+        {"Eco_System_registerManager_", "", "eco/kernel/system/Managers", "registerManager_", {}},
     };
     return rules;
 }
@@ -107,6 +115,7 @@ static std::string kernelMethodName(llvm::StringRef fname) {
 }
 
 std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &method) {
+    std::string unlistedModule; // set when the prefix has rows but none lists the module
     for (const KernelBindingRule &r : kernelBindingRules()) {
         if (!symbol.starts_with(r.prefix)) {
             continue;
@@ -124,13 +133,23 @@ std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &
         if (mod.empty() || fname.empty()) {
             return "kernel @" + symbol.str() + " does not name a module and a function";
         }
+        if (!r.modules.empty() && std::find(r.modules.begin(), r.modules.end(), mod.str()) == r.modules.end()) {
+            unlistedModule = mod.str();
+            continue;
+        }
         owner = r.package + mod.str();
         method = kernelMethodName(fname);
         return "";
     }
+    if (!unlistedModule.empty()) {
+        return "kernel @" + symbol.str() + " is not available on the JVM (module " + unlistedModule +
+               " is in no row of the kernel binding table)";
+    }
     std::string known;
     for (const KernelBindingRule &r : kernelBindingRules()) {
-        known += (known.empty() ? "" : ", ") + r.prefix + "*";
+        if (known.find(r.prefix + "*") == std::string::npos) {
+            known += (known.empty() ? "" : ", ") + r.prefix + "*";
+        }
     }
     return "kernel @" + symbol.str() + " is not available on the JVM (no binding rule for its prefix; bound: " +
            known + ")";

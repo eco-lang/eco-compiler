@@ -85,7 +85,7 @@ these accessors. Equality, compare, hashing, Debug.toString and the TypeGraph vi
   `customFields`, `customSlotKind`, and the Record ones), so the C++ compiler finds every
   site.
 - **Sites to convert:** about 140 `ctor` reads and about 390 `values` uses in `runtime/src`,
-  `elm-kernel-cpp/src` and `system-kernel-cpp/src`. These counts include Tuple and Closure uses,
+  `elm-kernel/src` and `system-kernel/src`. These counts include Tuple and Closure uses,
   which do not change.
 - **Codegen.** `layout::CustomCtorOffset`, `CustomFieldsOffset`, `RecordUnboxedOffset` and
   `RecordFieldsOffset` (EcoToLLVMInternal.h) are used at 35 sites in EcoToLLVMHeap /

@@ -1,7 +1,7 @@
 // zlib feeding unit tests of eco-system-core-test: the WebSocket Deflater
-// (system-kernel-cpp/src/eco-system/WebSocket/WsDeflate.cpp) and the Codec streams.
+// (system-kernel/src/eco-system/WebSocket/WsDeflate.cpp) and the Codec streams.
 //
-// ZLIB-01: `ws::Deflater::chunk` (system-kernel-cpp/src/eco-system/WebSocket/WsDeflate.cpp) hands
+// ZLIB-01: `ws::Deflater::chunk` (system-kernel/src/eco-system/WebSocket/WsDeflate.cpp) hands
 // zlib the whole input with `avail_in = static_cast<uInt>(n)`, a 32-bit field, so a message of 4 GiB
 // or more is silently truncated to its size modulo 2^32. The guard deflates (2^32 + 4096) zero
 // bytes from an untouched anonymous MAP_NORESERVE mapping (the shared zero page: no RSS), inflates

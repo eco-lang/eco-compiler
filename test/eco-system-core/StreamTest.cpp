@@ -1,6 +1,6 @@
-// Stream unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Stream/).
+// Stream unit tests of eco-system-core-test (system-kernel/src/eco-system/Stream/).
 //
-// STREAM-07: `maybeErase` (system-kernel-cpp/src/eco-system/Stream/Stream.cpp) erases a pair only when
+// STREAM-07: `maybeErase` (system-kernel/src/eco-system/Stream/Stream.cpp) erases a pair only when
 // both sides are Closed, so a pair whose side ended Errored (a read or write error on its channel) stays
 // in the stream table for the rest of the run, with its channel and its scanned closure words. The test
 // errors many mapped sources (read ECONNRESET) and text channel sinks (write EPIPE), checks that each

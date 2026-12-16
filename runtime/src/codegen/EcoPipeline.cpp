@@ -23,7 +23,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 
-#include "EcoDialect.h"
+#include "dialect/EcoDialect.h"
 
 using namespace mlir;
 

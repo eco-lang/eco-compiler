@@ -52,7 +52,7 @@ Elm's `Int` is a JavaScript number, a double. This gives:
   other base gives `0` (so `2 ^ -1 == 0` and `0 ^ -1 == 0`). This follows The Definition of
   Standard Elm, ruling A43; it is computed branch-free in `Elm::ecoIntPowNegative`
   (`runtime/src/allocator/IntArith.hpp`).
-- `x // 0 == 0`, and `minInt // -1` wraps to `minInt` (CGEN_084, `elm-kernel-cpp/src/core/Basics.cpp`, `idiv`).
+- `x // 0 == 0`, and `minInt // -1` wraps to `minInt` (CGEN_084, `elm-kernel/src/core/Basics.cpp`, `idiv`).
 - `truncate`, `round`, `floor` and `ceiling` all return the full 64-bit result.
 - Float → Int of NaN or ±Infinity, or of a value outside the i64 range: *TODO: decide the
   result.* Today `Basics::truncate` does `static_cast<long long>(std::trunc(x))`, which is
@@ -185,7 +185,7 @@ confirmed, add an E2E test (`(nan, nan) == (nan, nan)` is `False`, both shared a
 
 Elm throws a runtime error ("Trying to use `(==)` on functions") unless the two operands are the
 same function object. eco returns `True` for the same closure object and `False` otherwise
-(`elm-kernel-cpp/src/core/Utils.cpp`, `eqHelp`, `Tag_Closure`), at any depth: functions nested in
+(`elm-kernel/src/core/Utils.cpp`, `eqHelp`, `Tag_Closure`), at any depth: functions nested in
 records, custom types, `Maybe` and `Dict` values compare the same way. This is decided (D24 of
 `plans/kernel-lib-bug-fixes.md`) and fits the total-functions principle, but a program that crashes
 in Elm runs on in eco. The type checker does not reject it. Pinned by
@@ -349,7 +349,7 @@ Elm's `Parser.int` and `Parser.number` accumulate the digits in a JS double, so 
 in every base: `0x7FFFFFFFFFFFFFFF` gives `Ok 9223372036854775807`, `0xFFFFFFFFFFFFFFFF` and 64
 binary ones give `Ok -1`, `0x10000000000000000` gives `Ok 0`, and the decimal
 `99999999999999999999` gives `Ok 7766279631452241919`. The kernel computes it unsigned
-(`consumeBase`, `consumeBase16` in `elm-kernel-cpp/src/parser/ParserExports.cpp`), so the wrap is
+(`consumeBase`, `consumeBase16` in `elm-kernel/src/parser/ParserExports.cpp`), so the wrap is
 well defined. A literal that fits in 64 bits reads as in Elm. (`ParserIntOverflowTest` in
 `test/elm-parser`)
 
@@ -369,7 +369,7 @@ JS kernel). A `Regex` is a JS `RegExp`, which has none, so any two `Regex` value
 whatever their patterns and flags: `Regex.fromString "a" == Regex.fromString "b"` and
 `Regex.never == Regex.fromString "a"` are both `True` (read from the kernel source, not run on
 node). eco interns compiled regexes by pattern and flags (decision D8 of
-`plans/kernel-lib-bug-fixes.md`; `elm-kernel-cpp/src/regex/RegexExports.cpp`), so two `Regex`
+`plans/kernel-lib-bug-fixes.md`; `elm-kernel/src/regex/RegexExports.cpp`), so two `Regex`
 values are equal exactly when they were built from the same pattern with the same `caseInsensitive`
 and `multiline` options: equal patterns compare `True` as in Elm, different ones `False`. (The
 interning is pinned by `regex-kernel/equal-pattern-and-flags-intern-to-one-id` in `test/kernel/RegexKernelTest.cpp`.)
@@ -393,7 +393,7 @@ differs at the edges. *TODO: build an accept/reject table for both.*
 
 ### 5.3 Regex engine
 
-eco uses SRELL (`elm-kernel-cpp/src/regex/`). Elm uses the host JS engine. Both aim at
+eco uses SRELL (`elm-kernel/src/regex/`). Elm uses the host JS engine. Both aim at
 ECMAScript syntax and both match UTF-16 code units (§4.8 has the one known difference, in
 case-insensitive matching), but they may differ on Unicode property escapes, lookbehind and
 `\w`/`\b` with non-ASCII input. Elm's behaviour itself depends on the browser version.

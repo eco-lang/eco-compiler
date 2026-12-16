@@ -1,10 +1,10 @@
 # eco kernel twins v1: owner name descriptor twin_name twin_descriptor
-eco/kernel/eco/FNV	hash	(Ljava/lang/Object;)J	hash$C_J	(I)J
-eco/kernel/eco/FNV	hash	(Ljava/lang/Object;)J	hash$D_J	(D)J
-eco/kernel/eco/FNV	hash	(Ljava/lang/Object;)J	hash$J_J	(J)J
-eco/kernel/eco/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_C	(Ljava/lang/Object;)I
-eco/kernel/eco/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_D	(Ljava/lang/Object;)D
-eco/kernel/eco/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_J	(Ljava/lang/Object;)J
+eco/kernel/system/FNV	hash	(Ljava/lang/Object;)J	hash$C_J	(I)J
+eco/kernel/system/FNV	hash	(Ljava/lang/Object;)J	hash$D_J	(D)J
+eco/kernel/system/FNV	hash	(Ljava/lang/Object;)J	hash$J_J	(J)J
+eco/kernel/system/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_C	(Ljava/lang/Object;)I
+eco/kernel/system/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_D	(Ljava/lang/Object;)D
+eco/kernel/system/FNV	value	(Ljava/lang/Object;)Ljava/lang/Object;	value$O_J	(Ljava/lang/Object;)J
 eco/kernel/elm/JsArray	foldl	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	foldl$OCO_C	(Ljava/lang/Object;ILjava/lang/Object;)I
 eco/kernel/elm/JsArray	foldl	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	foldl$ODO_D	(Ljava/lang/Object;DLjava/lang/Object;)D
 eco/kernel/elm/JsArray	foldl	(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;	foldl$OJO_J	(Ljava/lang/Object;JLjava/lang/Object;)J

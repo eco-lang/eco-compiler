@@ -29,7 +29,7 @@
 #include "StringOps.hpp"
 #include "TestHelpers.hpp"
 #include "ValueHash.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
+#include "../../elm-kernel/src/KernelExports.h"
 
 extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits, std::uint64_t* slot);
 extern "C" Elm::HPtr Eco_Kernel_FNV_hashed(Elm::HPtr value);

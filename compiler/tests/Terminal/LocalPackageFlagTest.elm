@@ -9,8 +9,8 @@ lines, declaring the one flag `--local-package`.
 
 What the tests establish, for `Terminal.Make.parseLocalPackage`:
 
-  - `eco/kernel=../eco-kernel-cpp` gives the name `( "eco", "kernel" )` and
-    the path `../eco-kernel-cpp`.
+  - `eco/kernel=../eco-kernel` gives the name `( "eco", "kernel" )` and
+    the path `../eco-kernel`.
   - The mapping is split at the first `=` only, so `eco/system=/tmp/a=b/c=d`
     keeps `/tmp/a=b/c=d` as its path.
   - A mapping with no `=`, a name with no `/`, a name containing `=` (split
@@ -52,8 +52,8 @@ suite =
         [ describe "parseLocalPackage"
             [ test "parses a simple mapping" <|
                 \_ ->
-                    Make.parseLocalPackage "eco/kernel=../eco-kernel-cpp"
-                        |> Expect.equal (Just ( ( "eco", "kernel" ), "../eco-kernel-cpp" ))
+                    Make.parseLocalPackage "eco/kernel=../eco-kernel"
+                        |> Expect.equal (Just ( ( "eco", "kernel" ), "../eco-kernel" ))
             , test "splits on the first = only, so the path may contain =" <|
                 \_ ->
                     Make.parseLocalPackage "eco/system=/tmp/a=b/c=d"

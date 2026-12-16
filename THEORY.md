@@ -128,12 +128,12 @@ Code and documents:
 - `Readme.md`, `docs/getting-started.md`, `docs/bootstrap.md`, `docs/options.md`: what Eco is, how it builds itself, and every setting.
 - `compiler/src/Terminal/Make.elm`: output dispatch by file name, the choice between the typed and erased paths, and the hand-off to the native back end.
 - `compiler/src/Compiler/Pipeline/Steps.elm`, `compiler/src/Compiler/Config.elm`: the shared whole-program step list and its switches (`aggPromote`, `sretResults` and the others).
-- `runtime/src/codegen/Ops.td`: the eco dialect and its verifiers.
-- `runtime/src/codegen/EcoNativeDriver.cpp`, `runtime/src/codegen/EcoNativeAPI.h`, `eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp`, `runtime/src/codegen/eco_entry.cpp`: the in-process back end, its C interface, the kernel that calls it, and the program entry point.
+- `runtime/src/codegen/dialect/Ops.td`: the eco dialect and its verifiers.
+- `runtime/src/codegen/EcoNativeDriver.cpp`, `runtime/src/codegen/EcoNativeAPI.h`, `eco-kernel/src/eco-kernel/NativeDriver.cpp`, `runtime/src/codegen/eco_entry.cpp`: the in-process back end, its C interface, the kernel that calls it, and the program entry point.
 - `runtime/src/codegen/EcoBackend.h`: the fixed CPU targets (x86-64-v3, apple-m1).
 - LLVM's RewriteStatepointsForGC pass and its stack maps: how the back end makes collection points precise.
 - `runtime/src/allocator/`, `runtime/src/platform/`: the collector and the scheduler.
-- `elm-kernel-cpp/`, `eco-kernel-cpp/`, `system-kernel-cpp/`: the three kernel libraries.
+- `elm-kernel/`, `eco-kernel/`, `system-kernel/`: the three kernel libraries.
 - `CMakeLists.txt`, `CMakePresets.json`, `.github/workflows/`, `version.txt`: the build graph, platform bundles, CI, the kernel license and TLA+ canary guards, and the version.
 - `test/tla/README.md`: the formal models of the collector's concurrency.
 - `design_docs/compatability.md`: the CPU and C library choices.

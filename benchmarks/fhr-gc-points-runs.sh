@@ -11,7 +11,7 @@ for P in all post-build post-merge post-assign post-mono post-inline post-global
   rm -rf "$BK/eco-stuff"; touch "$REG"
   ( cd "$BK" && env -u ECO_HEAP_CONFIG $ENV ECO_GC_POINTS=$P ECO_REPORT_GC=1 \
       /usr/bin/time -v -o "$OUT/$ARM.time" ./bin/eco-optFHR make --optimize \
-        --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+        --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
         --output="$OUT/$ARM-out.mlir" /work/compiler/src/Terminal/Main.elm \
         > "$OUT/$ARM.stdout" 2> "$OUT/$ARM.stderr" )
   rc=$?

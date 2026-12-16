@@ -1,4 +1,4 @@
-// TLS unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/Tls/).
+// TLS unit tests of eco-system-core-test (system-kernel/src/eco-system/Tls/).
 //
 // TLS-04: with SSL_CERT_FILE naming a file that does not load and SSL_CERT_DIR naming a good hashed
 //   directory, the mode-0 (SystemCertificates) context still trusts the directory's CA.

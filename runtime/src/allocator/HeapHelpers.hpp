@@ -2075,7 +2075,7 @@ static constexpr u16 CTOR_StackFrame = 0xFFFE;
 // The constructor index of an effect router.
 static constexpr u16 CTOR_Router     = 0xFFFC;
 // The reserved constructor tags (Heap.hpp, next to `CONSTANT_TAG`) are pairwise distinct. 0xFFFF is
-// `CTOR_DICT_RBNODE` in elm-kernel-cpp.
+// `CTOR_DICT_RBNODE` in elm-kernel.
 static_assert(CTOR_Router != CONSTANT_TAG && CTOR_StackFrame != CONSTANT_TAG,
               "a runtime constructor tag equals CONSTANT_TAG");
 static_assert(CTOR_Router != CTOR_StackFrame && CTOR_Router != 0xFFFF && CTOR_StackFrame != 0xFFFF,

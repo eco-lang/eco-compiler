@@ -241,7 +241,7 @@ today's tree.
   `=== GC Statistics ===` on stdout and `[gc-stats] normal exit ...` on stderr (`:195-221`). 02
   moves this into `installExitStatistics()` unchanged.
 - A guest that calls `System.exitWithCodeTask` ends the process with `std::exit(code)` from the
-  program thread (`system-kernel-cpp/src/eco-system/System/System.cpp:284-297`), so `atexit`
+  program thread (`system-kernel/src/eco-system/System/System.cpp:284-297`), so `atexit`
   handlers run there. `eco_terminate_process` flushes and calls `std::exit` on POSIX and
   `TerminateProcess` on Windows, which skips `atexit` handlers
   (`runtime/src/allocator/RuntimeExports.cpp:3246-3258`).
@@ -308,7 +308,7 @@ today's tree.
   (`/usr/bin/time -v` output kept in `.../jit-series/03/fix2/time.txt`).
 - There is no `runtime/src/jit/CMakeLists.txt`; `runtime/src/jit/` holds `EcoJIT.{h,cpp}` only.
 - `ElmKernel_Http` runs `curl_global_init` in a static constructor
-  (`elm-kernel-cpp/src/http/HttpExports.cpp:1017-1021`); the table pulls it into every JIT host.
+  (`elm-kernel/src/http/HttpExports.cpp:1017-1021`); the table pulls it into every JIT host.
 
 ### Test tools
 
@@ -516,10 +516,10 @@ same bytes.
 
 | hook | `eco-run` |
 |---|---|
-| `registerKernelGcRoots` | `&Eco_Kernel_register_all_gc_roots` (`eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:82`) |
+| `registerKernelGcRoots` | `&Eco_Kernel_register_all_gc_roots` (`eco-kernel/src/eco-kernel/MVarExports.cpp:82`) |
 | `installStackMap` | returns `linked->stackMapsComplete()` (N4; on the mutator, which also runs 08's serialising instruction); false sets the error `invalid stack map` |
 | `initGlobals` | `linked->initGlobals` (null when the module defines none) |
-| `registerEffectManagers` | `&eco_register_all_effect_managers` (`elm-kernel-cpp/src/KernelExports.h:998`) |
+| `registerEffectManagers` | `&eco_register_all_effect_managers` (`elm-kernel/src/KernelExports.h:998`) |
 | `beforeMain` | snapshot of `lazyTotals()`; the report rows `Runtime start` and `eco-run: process start to guest main`; the `--verbose` line `eco-run: guest main after <ms> ms`; the ready file; last, `linked->engine->markMainStarted()` (08 Design 12; 15 starts speculation there). No `echoSessionErrors` (04 open question 3, option a) |
 | `callMain` | marks "main entered", then `*mainValue = entry()` |
 | `afterMain` | not set |
@@ -897,8 +897,8 @@ int main(int argc, char **argv) { return eco::run::runTool(argc, argv); }
 #include <system_error>
 
 extern "C" {
-void eco_register_all_effect_managers();   // elm-kernel-cpp/src/KernelExports.h:998
-void Eco_Kernel_register_all_gc_roots();   // eco-kernel-cpp/src/eco-kernel/MVarExports.cpp:82
+void eco_register_all_effect_managers();   // elm-kernel/src/KernelExports.h:998
+void Eco_Kernel_register_all_gc_roots();   // eco-kernel/src/eco-kernel/MVarExports.cpp:82
 }
 
 namespace eco::run {
@@ -1696,7 +1696,7 @@ File: `docker/static-build.Dockerfile`.
          '                |> Task.andThen (\_ -> Stream.logLine "two" env.stdout)' \
          '                |> Task.andThen (\_ -> Stream.logLine "three" env.stdout)' \
          '        )' > src/Main.elm \
-    && L="--local-package eco/system=/eco/system-kernel-cpp --local-package eco/experimental=/eco/experimental-kernel-cpp" \
+    && L="--local-package eco/system=/eco/system-kernel --local-package eco/experimental=/eco/experimental-kernel" \
     && for attempt in 1 2 3; do \
            ../bin/eco make src/Main.elm --optimize $L --output=main-aot \
            && ../bin/eco make src/Main.elm --optimize $L --output=main.mlir && break; \
@@ -1935,8 +1935,8 @@ exported and the big Node stack exactly as `test/embed/run-node-addon-tests.sh:4
   && s=$(ulimit -s) && k=500000 \
   && { [ "$s" = unlimited ] || [ $((s / 10 * 9)) -ge $k ] || k=$((s / 10 * 9)); } \
   && "$NODE" --stack-size=$k "$ROOT/compiler/bin/index.js" make src/<P>.elm --optimize --debug \
-       --local-package eco/system="$ROOT/system-kernel-cpp" \
-       --local-package eco/experimental="$ROOT/experimental-kernel-cpp" \
+       --local-package eco/system="$ROOT/system-kernel" \
+       --local-package eco/experimental="$ROOT/experimental-kernel" \
        --output="$WORK/<P>.mlir" ) > "$WORK/<P>.compile.log" 2>&1
 ```
 

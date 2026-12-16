@@ -32,7 +32,7 @@ In-scope:
 Out-of-scope:
 
 - The `mark_bits_` side-table mark/sweep machinery (already authoritative).
-- Anything in `compiler/`, `elm-kernel-cpp/`, or MLIR codegen — `color` is not
+- Anything in `compiler/`, `elm-kernel/`, or MLIR codegen — `color` is not
   referenced from those.
 - Repurposing the 2 bits for a new use (separate plan if needed).
 
@@ -41,8 +41,8 @@ Out-of-scope:
 Before editing, confirm the inventory below is still complete:
 
 ```
-grep -rn '\.color\b\|->color\b' runtime/ elm-kernel-cpp/
-grep -rn 'Color::\|enum class Color' runtime/ elm-kernel-cpp/
+grep -rn '\.color\b\|->color\b' runtime/ elm-kernel/
+grep -rn 'Color::\|enum class Color' runtime/ elm-kernel/
 ```
 
 If any new site has appeared since 2026-04-27 (especially a *read* used in a
@@ -193,7 +193,7 @@ more, and the side-table is the sole liveness oracle).
 
 - **Hidden read site.** A verifier, assert, or debug build path may inspect
   `color` and we missed it because the pre-flight grep was scoped to `runtime/`
-  and `elm-kernel-cpp/`. Mitigation: pre-flight grep over the whole repo
+  and `elm-kernel/`. Mitigation: pre-flight grep over the whole repo
   (`grep -rn '\.color\b\|->color\b' .`) before step 1; if hits land in
   `compiler/` or anywhere unexpected, revisit scope.
 - **Forward overlay aliasing.** `Forward::header.color` shares bits with

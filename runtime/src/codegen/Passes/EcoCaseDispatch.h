@@ -14,8 +14,8 @@
 #ifndef ECO_PASSES_ECOCASEDISPATCH_H
 #define ECO_PASSES_ECOCASEDISPATCH_H
 
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/IR/Region.h"
 

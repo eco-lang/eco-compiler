@@ -84,7 +84,7 @@ unchecked); `ListBacking` `:697` (`header.unboxed`); `ElmArray` `:1206` (`header
 - Closure results: `deliverPrimitiveFromBoxed` (`RuntimeExports.cpp:2353`), called from
   `tryInvokeSaturatedDirect` (`:2435`) and `invokeSaturatedTyped` (`:2983`).
 - Kernel callback results and list heads unboxed with `DirectCall::unbox`
-  (`elm-kernel-cpp/src/DirectCall.hpp:131–139`): `kernelListMapN` head `ListExports.cpp:331`, result
+  (`elm-kernel/src/DirectCall.hpp:131–139`): `kernelListMapN` head `ListExports.cpp:331`, result
   `:337`; `JsArrayExports.cpp:221`; `StringExports.cpp:315` and the String fold accumulators
   `:437/444/471/478`.
 - JsArray `initializeFromList_Int_Int`/`_Int_Float`/`_Int_Char` (`JsArrayExports.cpp:1085–1095`)
@@ -100,7 +100,7 @@ not a tolerance: a non-uniform spine just falls back to cons cells.
 
 **Task** already supports raw payloads: `allocTaskUnboxed` (`HeapHelpers.hpp:2067`) stores one with
 its kind in `header.unboxed`; `Scheduler::taskSucceedKind` (`Scheduler.cpp:205`) builds one (callers:
-eco/system `Core.cpp:60`, `eco-kernel-cpp/src/eco-kernel/KernelHelpers.hpp:178,185`). The stepper
+eco/system `Core.cpp:60`, `eco-kernel/src/eco-kernel/KernelHelpers.hpp:178,185`). The stepper
 delivers a raw `Succeed` or `Fail` payload through one shared branch (`Scheduler.cpp:945–992`) with
 `eco_apply_closure_eval` and the payload's kind. Every other reader handles `header.unboxed`: GC scans
 (`NurserySpace.cpp:1704`, `NurseryParallel.cpp:562`, `NurseryChildWalk.hpp:100`,
@@ -109,7 +109,7 @@ delivers a raw `Succeed` or `Fail` payload through one shared branch (`Scheduler
 it. But `Elm_Kernel_Scheduler_succeed`/`fail` (`SchedulerExports.cpp:16/23`) call the boxed
 `taskSucceed`/`taskFail`, and there is no `taskFailKind`.
 
-**Json decoders** (`elm-kernel-cpp/src/json/JsonExports.cpp`; `runDecoder` `:1137–1629`, ~490 lines)
+**Json decoders** (`elm-kernel/src/json/JsonExports.cpp`; `runDecoder` `:1137–1629`, ~490 lines)
 are interpreted with every value boxed:
 
 | Ctor | Today |
@@ -334,7 +334,7 @@ Worked example to copy: `MVar.put_Int` / `List.map2_Int`.
 
 1. `runtime/src/platform/Scheduler.hpp:77`/`.cpp:205`: add `taskFailKind(Unboxable, u8)` mirroring
    `taskSucceedKind` with `Task_Fail` (the stepper branch already serves both).
-2. `elm-kernel-cpp/src/core/SchedulerExports.cpp` and `elm-kernel-cpp/src/KernelExports.h`:
+2. `elm-kernel/src/core/SchedulerExports.cpp` and `elm-kernel/src/KernelExports.h`:
    `Elm_Kernel_Scheduler_succeed_Int(int64_t)`, `_Float(double)`, `_Char(uint32_t)`, same for `fail`,
    each calling `taskSucceedKind`/`taskFailKind` with kind 1/2/3. Provide all three per kernel: a
    missing one silently declares the root symbol with a primitive parameter
@@ -356,12 +356,12 @@ Worked example to copy: `MVar.put_Int` / `List.map2_Int`.
 
 ### P3c. Kind-aware Json decoder (G3)
 
-All in `elm-kernel-cpp/src/json/JsonExports.cpp` unless noted. Do the steps in order; each keeps the
+All in `elm-kernel/src/json/JsonExports.cpp` unless noted. Do the steps in order; each keeps the
 P0 Json tests green.
 
 1. **Find every consumer** of a decoder result: `grep` callers of `runDecoder`,
-   `Elm_Kernel_Json_run`/`runOnString`, `isOk`, `getOkValue` across `elm-kernel-cpp`, `runtime`,
-   `system-kernel-cpp`, `eco-kernel-cpp`. List them in this plan; each must read the `Ok` payload with
+   `Elm_Kernel_Json_run`/`runOnString`, `isOk`, `getOkValue` across `elm-kernel`, `runtime`,
+   `system-kernel`, `eco-kernel`. List them in this plan; each must read the `Ok` payload with
    its kind (`decodeFlags` and port receive already do).
 2. **Kinded results:** `makeOkKinded(Unboxable, u8 kind)` (sets the `Ok` Custom's slot-0 kind; root
    mask excludes a raw slot); `makeOk(HPointer)` becomes `makeOkKinded(…, 0)`. Replace `getOkValue`
@@ -562,7 +562,7 @@ Errors fixed in this revision:
 - Missing store points added: `ListChainReverseWriter`, `listChunkChain`, `eco_alloc_cons`,
   `eco_store_cons_head*`, `eco_scratch_finish(_fwd)` (which ignores per-entry kinds: a P1 lead).
 - The `PlatformRuntime.cpp` Task-state assert already exists; `taskSucceedKind` also has callers in
-  `eco-kernel-cpp`; `taskFailKind` does not exist.
+  `eco-kernel`; `taskFailKind` does not exist.
 - The Json alias wrapper is produced by `GlobalOptimize.ensureCallableForNode`, not by
   `instanceClosureResult`: option (b) could not fix it, so D3 is decided as (a), and the compile-time
   check moves from `instanceClosureResult` (where it compares the kernel ABI with itself) to the

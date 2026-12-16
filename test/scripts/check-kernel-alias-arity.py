@@ -7,7 +7,7 @@ from the alias definitions (`LssInfer.kernelAliasArities`) and, for the three `D
 from `Compiler.IR.Kernel.Abi.debugArity`. This script fails when
 
   - two aliases of one kernel declare different arities, in the repository's eco packages
-    (eco-kernel-cpp, system-kernel-cpp, experimental-kernel-cpp) or in any package of the eco
+    (eco-kernel, system-kernel, experimental-kernel) or in any package of the eco
     package cache (~/.eco/*/packages), or
   - `debugArity` disagrees with elm/core's `Debug.elm`, when elm/core is in the cache.
 
@@ -41,7 +41,7 @@ def spine(tipe):
 
 
 def sources():
-    for d in ["eco-kernel-cpp/src", "system-kernel-cpp/src", "experimental-kernel-cpp/src"]:
+    for d in ["eco-kernel/src", "system-kernel/src", "experimental-kernel/src"]:
         yield from glob.glob(os.path.join(root, d, "**", "*.elm"), recursive=True)
     yield from glob.glob(os.path.expanduser("~/.eco/*/packages/*/*/*/src/**/*.elm"), recursive=True)
 

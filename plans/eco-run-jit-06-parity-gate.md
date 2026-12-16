@@ -567,7 +567,7 @@ Argv, stdin, stream separation and signals are not CHECK-shaped; argv and exit c
 no file is named `*Test.elm`, so no runner picks them up). Each probe is compiled once **with
 Stage 1**, as 03's script compiles its programs (`03-host-binary.md`, Tests, "Inputs":
 `<node> --stack-size=$k $ROOT/compiler/bin/index.js make src/<P>.elm --optimize --local-package
-eco/system=$ROOT/system-kernel-cpp --local-package eco/experimental=$ROOT/experimental-kernel-cpp
+eco/system=$ROOT/system-kernel --local-package eco/experimental=$ROOT/experimental-kernel
 --output=$W/<P>.mlir` with `GUIDA_JS_PATH`, under the stack rule of `test/NodeBigStack.hpp:13-17`
 applied in the compile's subshell only; the probes use no `Debug`, so no `--debug`), lowered with
 `eco-boot-native` to an ELF, and each scenario runs twice: the ELF, then
@@ -805,8 +805,8 @@ through `ECO_RUNNER_FLAGS` (also with `ECO_JIT_UNIT_MAX_OPS=0`) are 15's own leg
 
 `test/scripts/eco-run-kernel-families.py` (new) has three commands. Shared definitions:
 
-- **Family**: an archive `lib*.a` under `<build>/elm-kernel-cpp`, `eco-kernel-cpp`,
-  `system-kernel-cpp`, `experimental-kernel-cpp`. Its **entry symbols**: the defined global text
+- **Family**: an archive `lib*.a` under `<build>/elm-kernel`, `eco-kernel`,
+  `system-kernel`, `experimental-kernel`. Its **entry symbols**: the defined global text
   symbols (`nm -g --defined-only`, type `T`) whose names start with `Elm_Kernel_` or
   `Eco_Kernel_` (the names compiled Elm code calls).
 - **Referenced by a test**: one of the entry symbols occurs in the bytes of the test's `.mlir`
@@ -1002,7 +1002,7 @@ With `timeoutSeconds > 0`, replace `waitChild` by a loop: `pollChild` every 10 m
 timeout the code path is the current one.
 
 Check: `cmake --build build --target aot-e2e-runner eco-system-core-test` builds (the runtime's
-`ChildProcess` kernel uses `pollChild`/`waitChild`); `build/system-kernel-cpp/eco-system-core-test
+`ChildProcess` kernel uses `pollChild`/`waitChild`); `build/system-kernel/eco-system-core-test
 2>&1 | tee /tmp/eco-run-06-step2.txt` passes (it is in `full`; run once).
 
 ### Step 3. `test/ParityCompare.hpp` (new) and `--self-test`
@@ -1436,7 +1436,7 @@ figures are in "Measurements".
    `build/test/test` run that includes the two new tests) and check in `test/eco-run-quick.txt`.
    Write `test/scripts/eco-run-kernel-families-allow.txt` from the internal families it prints,
    each with a verified reason (for `Basics` and `Bitwise`: grep the front end for the lowering of
-   their operations; for `Bitmap`: its importers in `system-kernel-cpp/src`).
+   their operations; for `Bitmap`: its importers in `system-kernel/src`).
 3. Top-level `CMakeLists.txt`, after the `run-driver-cli-tests` block (`:1777-1789`; 03 adds its
    `run-eco-run-tests` block there too: put this one after it), inline, no `DEFER` (target names
    and generator expressions resolve at generate time; this point is after every subdirectory, so
@@ -1563,8 +1563,8 @@ command.
          if [ "$s" != unlimited ] && [ $((s / 10 * 9)) -lt $K ]; then K=$((s / 10 * 9)); fi
          cd "$PROJ" && GUIDA_JS_PATH="$BUILD/compiler/build-xhr/bin/guida.js" \
            "$NODE" --stack-size=$K "$ROOT/compiler/bin/index.js" make "src/$1.elm" $MODE \
-           --local-package eco/system="$ROOT/system-kernel-cpp" \
-           --local-package eco/experimental="$ROOT/experimental-kernel-cpp" \
+           --local-package eco/system="$ROOT/system-kernel" \
+           --local-package eco/experimental="$ROOT/experimental-kernel" \
            --output="$W/$1.mlir" ) > "$W/$1.build.log" 2>&1
        "$NATIVE" "$W/$1.mlir" -o "$W/$1" $NOPT >> "$W/$1.build.log" 2>&1
    }

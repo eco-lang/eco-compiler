@@ -52,6 +52,12 @@ Configure with the standard preset:
 cmake --preset build
 ```
 
+`cmake --preset jvm` configures a tree with the JVM backend only
+(`build-jvm`, `ECO_NATIVE_BACKEND=OFF`): it builds the front end, `eco-jvmc` and
+the jar, and compiles none of the native runtime, kernels or LLVM code
+generation. `cmake --preset native` (`build-native`) is the opposite, and the
+`release` preset has no JVM backend.
+
 None of the JVM targets is in `ALL`, and the JDK is downloaded only when one
 of them is built. The pinned JDK is Eclipse Temurin `27.0.1.1+4`
 (`deps/versions.env`, `JDK_*`). It is fetched and checked against its SHA-256
@@ -60,11 +66,15 @@ with `-DECO_JDK_HOME=<dir>` (or set `ECO_JDK_HOME`; the dev Docker image does).
 
 | Target | What it does |
 |---|---|
+| `eco-jvm` | Builds what a jar build needs from the JavaScript-hosted front end: `guida`, `eco-jvmc`, `jvm-runtime` |
+| `check-jvm` | The fast JVM gate: the kernel binding table and ABI checks, `jvm-classfile-test`, `jvm-dialect-test`, `jvm-lowering-test`, `jvm-selftest`, `jvm-fixtures` |
+| `full-jvm` | The JVM gate: rebuilds Stage 1, then `check-jvm`, `jvm-e2e-full`, `jvm-e2e-stress`, `run-jar-output-tests` |
+| `bootstrap-jvm` | Alias of `jvm-bootstrap` (see "The compiler on the JVM") |
 | `jvm-jdk` | Fetches the pinned JDK into `build/toolchain/jdk/` |
-| `jvm-runtime` | Compiles `jvm/runtime/src` and `jvm/kernel/src` into `build/jvm/eco-runtime.jar` (stored, uncompressed, so its entries can be copied into program jars), with the kernel twin table inside as `META-INF/eco/kernel-twins.tsv` |
+| `jvm-runtime` | Compiles `runtime/jvm/src` and each kernel folder's `jvm/src` into `build/jvm/eco-runtime.jar` (stored, uncompressed, so its entries can be copied into program jars), with the kernel twin table inside as `META-INF/eco/kernel-twins.tsv` |
 | `jvm-kernel-twins` | The same as `jvm-runtime`; also leaves a copy of the twin table in `build/jvm/kernel-twins.tsv` |
 | `jvm-box-census` | Builds the box census agent, `build/jvm/eco-box-census.jar` (see "Counting boxes") |
-| `jvm-selftest` | Compiles and runs the Java self-tests in `jvm/test/` |
+| `jvm-selftest` | Compiles and runs the Java self-tests in `test/jvm/selftest/` |
 | `eco-jvmc` | Builds the lowering tool, `build/runtime/src/codegen/jvm/eco-jvmc` |
 | `jvm-classfile-test` | Tests the C++ class-file and jar writer against the JDK |
 | `jvm-lowering-test` | Lowers and runs the MLIR fixtures in `test/jvm/lowering/` |
@@ -78,7 +88,7 @@ with `-DECO_JDK_HOME=<dir>` (or set `ECO_JDK_HOME`; the dev Docker image does).
 | `jvm-fixtures` | Runs the `.mlir` fixtures that can run on the JVM (see below) |
 | `run-jar-output-tests` | Tests `eco make --output=x.jar` with the JavaScript-hosted compiler |
 | `run-eco-jar-output-tests`, `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` |
-| `eco-compiler-jvm-mlir`, `eco-compiler-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2`, `jvm-bootstrap` | The compiler's self-build on the JVM (see "The compiler on the JVM") |
+| `eco-compiler-jvm-mlir`, `eco-jar`, `jvm-bootstrap-smoke`, `eco-compiler-jvm-stage2`, `jvm-bootstrap` | The compiler's self-build on the JVM (see "The compiler on the JVM") |
 
 ```bash
 cmake --build build --target jvm-runtime eco-jvmc guida
@@ -86,6 +96,14 @@ cmake --build build --target jvm-runtime eco-jvmc guida
 
 `guida` is the JavaScript build of the compiler (`compiler/bin/index.js`
 runs it), which is what compiles a program for the JVM.
+
+The Java sources sit beside their native counterparts: the runtime and the
+platform in `runtime/jvm/src` (packages `eco.runtime`, `eco.runtime.platform`),
+each library's kernels in its kernel folder's `jvm/src` (`elm-kernel`:
+`eco.kernel.elm`; `eco-kernel`: `eco.kernel.eco`; `system-kernel`:
+`eco.kernel.system`; `experimental-kernel`: `eco.kernel.experimental`), and the
+self-tests, port hosts and box census agent under `test/jvm/`.
+`runtime/jvm/README.md` describes the layout and the classes.
 
 ## `eco make --output=x.jar`
 
@@ -426,11 +444,11 @@ close to the live data (see "Running one program by hand"). The runner starts
 an HTTP, HTTPS and proxy test server in process and exports
 `ECO_TEST_HTTP_URL`, `ECO_TEST_HTTPS_URL`, `ECO_TEST_PROXY_URL` and
 `CURL_CA_BUNDLE` to the programs, gives each program a free `ECO_TEST_PORT`,
-and puts the Java port hosts (`jvm/test/hosts/`) on the class path.
+and puts the Java port hosts (`test/jvm/hosts/`) on the class path.
 
 A test is recompiled when its source, its suite's `elm.json`, helper modules
-or local packages (`eco-kernel-cpp`, `system-kernel-cpp`,
-`experimental-kernel-cpp`), the profile or the compiler changed. The result,
+or local packages (`eco-kernel`, `system-kernel`,
+`experimental-kernel`), the profile or the compiler changed. The result,
 including a compile failure, is cached in `build/test-jvm/corpus/jvm/<suite>/`
 (`<Test>.mlir` and `<Test>.status`). A compile that failed for a reason outside
 those inputs stays failed until one of them changes: delete the test's
@@ -477,7 +495,7 @@ TEST_FILTER=SocketTls cmake --build build --target jvm-e2e-full
 
 Natively no program boxes an Int, Float or Char (invariant REP_BOX_002), and
 tests carrying `-- BOXES: n` check it. On the JVM the box census agent
-(`jvm/tools/boxcensus/README.md`, target `jvm-box-census`) counts every box a
+(`test/jvm/tools/boxcensus/README.md`, target `jvm-box-census`) counts every box a
 program makes, in generated code, the runtime and the kernels, by site and
 cause, without changing its output:
 
@@ -564,14 +582,17 @@ The E2E tiers also run in forced-chunk mode (`--java-opt
 -Deco.lists.forceChunks=true`), where every test must still pass.
 `test/scripts/jvm-check-kernel-abi.sh` checks that the Java kernels have every
 kernel method a census declares, with the descriptor `eco-jvmc` will call
-(build `jvm-runtime` first). These source checks run by hand:
+(build `jvm-runtime` first). `test/scripts/jvm-check-kernel-table.py` checks
+the `Eco_Kernel_` module table (`JvmSymbols.cpp`, a row per package
+`eco.kernel.{eco,system,experimental}`) against the modules each library imports,
+against its two script copies and against the jar. These source checks run by hand:
 
 ```bash
 bash test/scripts/check-jvm-shape-access.sh        # no Java code outside the shape classes builds a shape or reads its fields
 bash test/scripts/check-jvm-array-access.sh        # no Java code outside JsArrays and the JsArray kernel casts an array
 bash test/scripts/check-jvm-cons-tail-writes.sh    # a cell's tail is written only by the runtime's list builders (JVM_REP_010)
 bash test/scripts/check-jvm-chunk-views.sh        # no exact-class test of a list cell; chunk views made only in Shapes (JVM_LIST_003)
-python3 jvm/runtime/tools/gen_shapes.py --check    # the generated shape classes are current
+python3 runtime/jvm/tools/gen_shapes.py --check    # the generated shape classes are current
 bash test/scripts/jvm-check-projection-layouts.sh build/test-jvm/corpus/jvm   # every projection in the corpus carries `layout`
 bash test/scripts/check-jvm-kernel-boxing.sh       # a report: every box site in the runtime jar, with its cause
 ```
@@ -596,10 +617,10 @@ JavaScript-hosted one writes:
 | Target | What it does |
 |---|---|
 | `eco-compiler-jvm-mlir` | J1a: `guida.js` compiles the compiler under the profile: M1, `build/compiler/build-jvm/bin/eco-compiler-jvm.mlir` |
-| `eco-compiler-jar` | J1b: `eco-jvmc` M1 to `eco-compiler.jar` |
+| `eco-jar` | J1b: `eco-jvmc` M1 to `eco-compiler.jar` |
 | `jvm-bootstrap-smoke` | That jar and `guida.js` compile the tests in `test/jvm/bootstrap-smoke.tsv`, under the default configuration and the profile; every output must be byte-identical |
 | `eco-compiler-jvm-stage2` | J2: the jar, on the JVM, compiles the compiler: M2 `eco-compiler-jvm-2.mlir`, which `eco-jvmc` lowers to `eco-compiler-2.jar`; and once more with `--output=eco-compiler-3.jar`, the jar output kind |
-| `jvm-bootstrap` | Requires M1 == M2 and the three jars equal, byte for byte |
+| `jvm-bootstrap` (alias `bootstrap-jvm`) | Requires M1 == M2 and the three jars equal, byte for byte |
 
 ```bash
 cmake --build build --target jvm-bootstrap

@@ -515,8 +515,8 @@ user callback at DIFFERENT sites and must not share an anchor):
 
 | row | verdict | evidence |
 |---|---|---|
-| `JsArray.foldl` / `foldr` / `map` / `initialize` | `PInvokes` on the callback | `elm-kernel-cpp/src/core/JsArrayExports.cpp:463ff` (map applies per element; re-anchor each row at audit) |
-| `List.map2` | `PInvokes` | `elm-kernel-cpp/src/core/ListExports.cpp` (audit anchor) |
+| `JsArray.foldl` / `foldr` / `map` / `initialize` | `PInvokes` on the callback | `elm-kernel/src/core/JsArrayExports.cpp:463ff` (map applies per element; re-anchor each row at audit) |
+| `List.map2` | `PInvokes` | `elm-kernel/src/core/ListExports.cpp` (audit anchor) |
 | `List.sortBy` | `PInvokes` — the user callback runs in the KEY-EXTRACTION loop before the sort (`callUnaryClosure`); the comparator inside `std::stable_sort` compares precomputed keys via `Utils::compare` and never calls user code | `ListExports.cpp:~700-706` |
 | `List.sortWith` | `PInvokes` — the user comparator runs INSIDE `std::stable_sort` | `ListExports.cpp:779`, `callBinaryClosure ~:790` |
 | `String.all` | `PInvokes` | `StringOps` audit anchor |

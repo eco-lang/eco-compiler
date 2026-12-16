@@ -57,7 +57,7 @@ using namespace Elm;
 namespace {
 
 
-/// The constructor tag of `Dict.RBNode_elm_builtin`, as in elm-kernel-cpp's Utils.cpp.
+/// The constructor tag of `Dict.RBNode_elm_builtin`, as in elm-kernel's Utils.cpp.
 constexpr u16 kCtorDictNode = 0xFFFF;
 
 constexpr int kMaxDepth = 16;

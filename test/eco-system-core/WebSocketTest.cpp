@@ -1,4 +1,4 @@
-// WebSocket unit tests of eco-system-core-test (system-kernel-cpp/src/eco-system/WebSocket/): the
+// WebSocket unit tests of eco-system-core-test (system-kernel/src/eco-system/WebSocket/): the
 // role checks of the open / reject kernels, and WsCore and the open path on a fake port.
 //
 // DEAD-35 / WS-20: `WsHandshakeEntry::server` is never read. `wsOpenBody` takes the WebSocket's role from the Elm

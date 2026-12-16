@@ -34,8 +34,8 @@
 #include "EcoToLLVMInternal.h"
 #include "EcoSymbolGraph.h"
 #include "EcoParallel.h"
-#include "../EcoDialect.h"
-#include "../EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 #include "../Passes.h"
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"

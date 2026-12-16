@@ -154,9 +154,9 @@ Code:
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: `generateSaturatedCallFusionGate`, `tryBytesEncodeFusion`, `tryEncoderFusionWithBindings`, `tryInlinedDecodeFusion`, `bfExprCompiler`, and the kernel fallbacks in `generateSaturatedCallNoFusion`.
 - `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`: `defaultWhitelist`, `buildBodyLookup`.
 - `compiler/src/Compiler/Config.elm`: `BytesFusionConfig` (`bytesFusion.enabled`, hash token `bf=`).
-- `runtime/src/codegen/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`: the span operations and `!eco.span.cursor`, with their verifiers in `EcoOps.cpp`; `runtime/src/codegen/Passes/SpanToLLVM.cpp`: `SpanToLLVM`, including the rebuilding of cursors across points that may collect (`SpanGCSafety`).
+- `runtime/src/codegen/dialect/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`: the span operations and `!eco.span.cursor`, with their verifiers in `EcoOps.cpp`; `runtime/src/codegen/Passes/SpanToLLVM.cpp`: `SpanToLLVM`, including the rebuilding of cursors across points that may collect (`SpanGCSafety`).
 - `runtime/src/allocator/ElmBytesRuntime.h`, `runtime/src/allocator/ElmBytesRuntime.cpp`: the helper interface (`elm_alloc_bytebuffer`, `elm_utf8_decode`, the buffer and UTF-8 helpers).
-- `elm-kernel-cpp/src/bytes/BytesExports.cpp`: `elm_encoder_size`, `elm_encoder_write_into`, and the kernel `Elm_Kernel_Bytes_encode` and `Elm_Kernel_Bytes_decode` used as the fallback.
+- `elm-kernel/src/bytes/BytesExports.cpp`: `elm_encoder_size`, `elm_encoder_write_into`, and the kernel `Elm_Kernel_Bytes_encode` and `Elm_Kernel_Bytes_decode` used as the fallback.
 - `test/elm-bytes/src/` (for example `FusionPartialOpaqueTest`, `BytesLoopFusionShapesTest`, `DecodeFailureInCombinatorTest`, `DecodeStringStrictFusedTest`, `BytesLoopFusionGcStressTest`), pinned with `CHECK-MLIR` where fusion must fire; `test/span-codegen/` for the operations.
 
 Invariants (`design_docs/invariants.csv`):

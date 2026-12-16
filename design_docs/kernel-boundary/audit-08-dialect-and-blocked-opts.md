@@ -10,7 +10,7 @@ Audit date: 2026-08-09. Repo root `/work`. All paths absolute.
    `ThinLTO`, `INTERPROCEDURAL_OPTIMIZATION`, `LTO` across every `CMakeLists.txt`,
    `*.cmake` and `CMakePresets.json` in the repo returns **zero** hits. The kernels
    are plain per-module `add_library(... STATIC ...)` archives
-   (`/work/elm-kernel-cpp/CMakeLists.txt:33-80+`, `/work/eco-kernel-cpp/CMakeLists.txt`).
+   (`/work/elm-kernel/CMakeLists.txt:33-80+`, `/work/eco-kernel/CMakeLists.txt`).
    Kernel bodies are therefore **invisible to LLVM at every point of the Eco
    pipeline**, even though they are C++ that LLVM itself compiled. The only
    "ThinLTO" references in the tree
@@ -51,9 +51,9 @@ collect.
 
 | Artifact | File |
 |---|---|
-| Op / type / enum / interface definitions (TableGen) | `/work/runtime/src/codegen/Ops.td` (3,070 lines, **162 `def`s**) |
-| Hand-written verifiers, GCRootCarrier impls (since removed), symbol-use checks | `/work/runtime/src/codegen/EcoOps.cpp` (55 KB) |
-| Generated-header shim | `/work/runtime/src/codegen/EcoOps.h` (33 lines — pure `#include` of `eco/EcoOps.h.inc`) |
+| Op / type / enum / interface definitions (TableGen) | `/work/runtime/src/codegen/dialect/Ops.td` (3,070 lines, **162 `def`s**) |
+| Hand-written verifiers, GCRootCarrier impls (since removed), symbol-use checks | `/work/runtime/src/codegen/dialect/EcoOps.cpp` (55 KB) |
+| Generated-header shim | `/work/runtime/src/codegen/dialect/EcoOps.h` (33 lines — pure `#include` of `eco/EcoOps.h.inc`) |
 | Dialect registration | `/work/runtime/src/codegen/EcoDialect.{h,cpp}` (`EcoDialect::initialize()` at `EcoDialect.cpp:31-42`) |
 | Type shims | `/work/runtime/src/codegen/EcoTypes.{h,cpp}` (since folded into `EcoDialect.h/.cpp`; `EcoTypes.cpp` was intentionally empty — the generated typedefs were moved into `EcoDialect.cpp:24`) |
 | BF (ByteFusion) dialect | `/work/runtime/src/codegen/BF/BFOps.td` (20 KB, 27 ops) + `BF{Dialect,Ops,Types}.{h,cpp}` |
@@ -269,7 +269,7 @@ TableGen infrastructure is fully wired
 
 Minimum viable new op = **4 edits, no new files**:
 
-1. **`/work/runtime/src/codegen/Ops.td`** — one `def Eco_FooOp : Eco_Op<"foo", [Pure]>`
+1. **`/work/runtime/src/codegen/dialect/Ops.td`** — one `def Eco_FooOp : Eco_Op<"foo", [Pure]>`
    block with `arguments`/`results` (~15 lines). Traits are free here: `Pure`,
    `Commutative`, `MemoryEffects<[MemRead]>`, `DeclareOpInterfaceMethods<Eco_GCRootCarrierOpInterface>`.
 2. **A lowering pattern** — one `struct FooOpLowering : OpConversionPattern<FooOp>`
@@ -352,10 +352,10 @@ already-statepointed IR.
 **Verified: no LTO.** Exhaustive grep for `-flto` / `ThinLTO` /
 `INTERPROCEDURAL_OPTIMIZATION` / `LTO` across all `CMakeLists.txt`, `*.cmake`,
 `CMakePresets.json`: **zero hits**. Kernels are per-module static archives:
-`/work/elm-kernel-cpp/CMakeLists.txt` declares `ElmKernel_Basics`,
+`/work/elm-kernel/CMakeLists.txt` declares `ElmKernel_Basics`,
 `ElmKernel_Bitwise`, `ElmKernel_Char`, `ElmKernel_String`, `ElmKernel_List`, … each
 `add_library(... STATIC ...)` with `target_compile_features(... cxx_std_20)` and
-nothing else. Same shape in `/work/eco-kernel-cpp/CMakeLists.txt`.
+nothing else. Same shape in `/work/eco-kernel/CMakeLists.txt`.
 
 **And the MLIR side deliberately strips every attribute.** A kernel is emitted by
 the Elm compiler as a `func.func` stub with `is_kernel = true`
@@ -409,7 +409,7 @@ live `!eco.value` SSA values via MLIR's `Liveness` analysis
 (`/work/runtime/src/codegen/Passes/EcoGCLiveness.h:33-70`, `computeLiveRoots`),
 **unions it with the op's own `!eco.value` operands, and explicitly refuses to
 shrink** (`EcoGCPrepare.cpp:315-351`). Those roots are then *appended as trailing
-operands on the call itself* (`/work/runtime/src/codegen/EcoOps.cpp:989-1005`,
+operands on the call itself* (`/work/runtime/src/codegen/dialect/EcoOps.cpp:989-1005`,
 `CallOp::{get,set}GCRoots`, indexed by the `eco.gc_roots_count` attribute). So the
 kernel boundary artificially **extends the live range of every live heap pointer
 through the call, at the MLIR level, before LLVM ever sees it.**
@@ -700,7 +700,7 @@ Two one-off purity assertions, both hand-written and non-tabular:
    (`invariants.csv:359`, CGEN_068).
 
 **Scale of the gap:** 387 distinct kernel exports across the two kernels
-(`/work/elm-kernel-cpp/src/KernelExports.h`, `/work/eco-kernel-cpp/src/eco-kernel/KernelExports.h`),
+(`/work/elm-kernel/src/KernelExports.h`, `/work/eco-kernel/src/eco-kernel/KernelExports.h`),
 with 33 classified for borrowing and 0 for purity. Largest modules:
 Basics 38, Json 35, String 31, Utils 29, JsArray 29, Bytes 26, VirtualDom 25,
 Eco.File 23, Browser 22, List 17.

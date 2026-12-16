@@ -228,7 +228,7 @@ Code:
 - The package `the-sett/elm-mlir` (a dependency in `compiler/elm.json`): `Mlir.Mlir`, `Mlir.Bytecode.StreamEncode` and `Mlir.Pretty`, the generic model, the streaming writer and the text printer (selected by `--text-mlir`, or `ECO_TEXT_MLIR` in the test suite).
 - `compiler/src/Compiler/GenerateMlir/TypeTable.elm` (`generateTypeTable`) and `Context.getOrCreateTypeIdForMonoType`; `runtime/src/allocator/TypeInfo.hpp` (`EcoTypeKind`, `EcoPrimKind`, `EcoTypeInfo`), `TypeTableOpLowering` in `runtime/src/codegen/Passes/EcoToLLVMGlobals.cpp` and `print_typed_value` in `runtime/src/allocator/RuntimeExports.cpp`: the debug type table and the five places a type kind is defined.
 - `ConstThunkFoldTest` in the compiler tests: the pinned case of a spliced body that rebinds a caller's let name.
-- `runtime/src/codegen/EcoOps.cpp`, `runtime/src/codegen/Ops.td`: the verifiers and operation definitions. `EcoPAPSimplify.cpp`, `CheckEcoClosureCaptures.cpp`, `EcoToLLVMGlobals.cpp`, `EcoControlFlowToSCF` and `TypeInfo.hpp` hold the C++ assumptions listed above.
+- `runtime/src/codegen/dialect/EcoOps.cpp`, `runtime/src/codegen/dialect/Ops.td`: the verifiers and operation definitions. `EcoPAPSimplify.cpp`, `CheckEcoClosureCaptures.cpp`, `EcoToLLVMGlobals.cpp`, `EcoControlFlowToSCF` and `TypeInfo.hpp` hold the C++ assumptions listed above.
 
 Documents:
 

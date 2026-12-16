@@ -1002,7 +1002,7 @@ user's answers of 2026-12-15 (M36): 1, 9, 11, 13, 17, 18, 20, 21.
   check with `llvm-config --assertion-mode`. Until then every timing carries
   `llvm_assertions=ON`.
 - **The NativeDriver `tuple3` mask bug** (05, M35q): `alloc::tuple3`'s mask holds 2-bit slot
-  kinds, and `eco-kernel-cpp/src/eco-kernel/NativeDriver.cpp:112-114` passes masks that give the
+  kinds, and `eco-kernel/src/eco-kernel/NativeDriver.cpp:112-114` passes masks that give the
   wrong kinds. A code bug, not fixed by this series.
 - **The Windows unwind defect** (U2): registering JIT unwind data on Windows is a separate project.
 - **Stale documents:** the comment at `runtime/src/codegen/EcoSplit.h:75-80` and

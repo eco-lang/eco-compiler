@@ -4,7 +4,7 @@ module ProcessRunEmptyArgTest exposing (main)
 arguments.
 
 The literal `""` is the embedded empty-String constant (HEAP_014). `listToStringVector`
-(eco-kernel-cpp/src/eco-kernel/KernelHelpers.hpp), which the run kernel uses for the arguments,
+(eco-kernel/src/eco-kernel/KernelHelpers.hpp), which the run kernel uses for the arguments,
 passes each element to `Allocator::resolve`, which must never see an embedded constant: an
 assertion abort (asserts on) or a wild read. Fixed, the child gets empty arguments (plain POSIX
 behaviour).

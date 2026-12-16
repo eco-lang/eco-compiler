@@ -7,9 +7,11 @@
 //
 //   * Kernel declarations (is_kernel) bind mechanically through one table
 //     (kernelBindingRules, E1): Elm_Kernel_<Module>_<name> ->
-//     eco/kernel/elm/<Module>.<name>, Eco_Kernel_<Module>_<name> ->
-//     eco/kernel/eco/<Module>.<name>, Eco_System_registerManager_<Home> ->
-//     eco/kernel/eco/Managers.registerManager_<Home>; a name that is a Java
+//     eco/kernel/elm/<Module>.<name>; Eco_Kernel_<Module>_<name> ->
+//     eco/kernel/{eco,system,experimental}/<Module>.<name> by a module table
+//     (the package of the library that owns <Module>);
+//     Eco_System_registerManager_<Home> ->
+//     eco/kernel/system/Managers.registerManager_<Home>; a name that is a Java
 //     reserved word gets `_` appended (MVar.new_); descriptor from the
 //     declaration's MLIR function type (KERN_006).
 //   * Defined functions are partitioned in module order into classes
@@ -97,13 +99,17 @@ std::string sanitizeMethodName(llvm::StringRef symbol);
 /**
  * One row of the kernel binding table: an is_kernel symbol starting with `prefix` binds either to
  * class `package` + <Module> and method <name> (the rest of the symbol split at its first `_`), or,
- * when `fixed_class` is set, to class `fixed_class` and method `method_prefix` + the rest.
+ * when `fixed_class` is set, to class `fixed_class` and method `method_prefix` + the rest. A row
+ * with `modules` matches only a <Module> in that list: the eco/* libraries share the prefix
+ * Eco_Kernel_ and each has its own package, so every module is listed in the row of its package,
+ * and a module in no row is an error, as a prefix in no row is.
  */
 struct KernelBindingRule {
     std::string prefix;
     std::string package;
     std::string fixed_class;
     std::string method_prefix;
+    std::vector<std::string> modules;
 };
 
 // The table, in match order (test/scripts/jvm-check-kernel-abi.sh carries a copy).

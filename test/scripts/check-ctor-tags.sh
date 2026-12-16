@@ -4,7 +4,7 @@
 # SD-18: compiler/src/Compiler/IR/Runtime/CtorTag.elm hard-codes two numbers, and takes a third from
 # HeapLimits.elm, that must equal the C++ runtime's (its module doc: "Nothing in the compiler checks
 # that they agree"):
-#   dictRBNode       == CTOR_DICT_RBNODE  (elm-kernel-cpp core/Utils.cpp, http/HttpExports.cpp)
+#   dictRBNode       == CTOR_DICT_RBNODE  (elm-kernel core/Utils.cpp, http/HttpExports.cpp)
 #   seqDict          == CTOR_SEQDICT      (runtime/src/allocator/SeqDictLayout.hpp)
 #   constantTag      == CONSTANT_TAG      (runtime/src/allocator/Heap.hpp)
 #                    == value_enc::ConstantTag (runtime/src/codegen/Passes/EcoToLLVMInternal.h)
@@ -61,9 +61,9 @@ heap="$root/runtime/src/allocator/Heap.hpp"
 venc="$root/runtime/src/codegen/Passes/EcoToLLVMInternal.h"
 
 same "dictRBNode vs core/Utils.cpp CTOR_DICT_RBNODE" "$rbnode" \
-    "$(cpp_const "$root/elm-kernel-cpp/src/core/Utils.cpp" 'CTOR_DICT_RBNODE[ \t]*=')"
+    "$(cpp_const "$root/elm-kernel/src/core/Utils.cpp" 'CTOR_DICT_RBNODE[ \t]*=')"
 same "dictRBNode vs http/HttpExports.cpp CTOR_DICT_RBNODE" "$rbnode" \
-    "$(cpp_const "$root/elm-kernel-cpp/src/http/HttpExports.cpp" 'CTOR_DICT_RBNODE[ \t]*=')"
+    "$(cpp_const "$root/elm-kernel/src/http/HttpExports.cpp" 'CTOR_DICT_RBNODE[ \t]*=')"
 same "seqDict vs SeqDictLayout.hpp CTOR_SEQDICT" "$seqdict" \
     "$(cpp_const "$root/runtime/src/allocator/SeqDictLayout.hpp" 'CTOR_SEQDICT[ \t]*=')"
 same "constantTag vs Heap.hpp CONSTANT_TAG" "$consttag" \

@@ -207,8 +207,8 @@ Code:
 - `runtime/src/codegen/Passes/EcoToLLVMHeap.cpp`: `BoxOpLowering`, `UnboxOpLowering`, the `static_assert`s on the encoding.
 - `runtime/src/codegen/Passes/EcoToLLVMInternal.h`: `value_enc`, the storage-boundary helpers (`heapStoreValueToI64`, `closureLoadI64ToValue`, `caseScrutineeToI64`).
 - `runtime/src/codegen/Passes/EcoToLLVMRuntime.cpp`: `EcoTypeConverter` (`!eco.value` to `ptr addrspace(1)`).
-- `runtime/src/codegen/EcoDialect.h`, `EcoDialect.cpp`: the eco types are declared in `Ops.td` and registered with the dialect here.
-- `elm-kernel-cpp/src/core/CharExports.cpp`: `Char.fromCode` clamping.
+- `runtime/src/codegen/dialect/EcoDialect.h`, `EcoDialect.cpp`: the eco types are declared in `Ops.td` and registered with the dialect here.
+- `elm-kernel/src/core/CharExports.cpp`: `Char.fromCode` clamping.
 - `test/allocator/HPointerLayoutTest.cpp`: the exact-word test. `test/mlir_equivalence_main.cpp`: the MLIR-equivalence runner.
 - `compiler/src/Compiler/GenerateMlir/KernelAbi.elm`: `callInstanceArgTypes`, `callInstanceResultType`, the typed kernel variants. `runtime/src/platform/ClosureCall.hpp`: `callClosureK`. The box census: `eco_box_census_note` (`runtime/src/allocator/RuntimeExports.cpp`), `scripts/box-census.py`, `scripts/box-census-selfbuild.sh`, and the `-- BOXES: n` test directive (`test/CheckPatterns.hpp`).
 - Build settings: `ECO_HEAP_VALIDATE` or a Debug build for the validator asserts; the `ECO_LOWERING_VALIDATION` CMake option (off by default) for `EcoPtrIntVerify`.

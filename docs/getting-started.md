@@ -63,8 +63,8 @@ C++ program that feeds its standard input to an Elm program and writes out what 
 Eco ships `eco/system`, a package for writing command-line and server programs in Elm: files and
 directories, child processes, stdin/stdout/stderr as streams, the terminal, an HTTP server, and
 streaming HTTP bodies on top of `elm/http`. Its documentation is in
-`/usr/local/share/eco/system/system-kernel-cpp/docs.json`, and it is browsable with
-`elm-doc-preview` from a checkout of the Eco repository (`cd system-kernel-cpp && pnpm run docs`).
+`/usr/local/share/eco/system/system-kernel/docs.json`, and it is browsable with
+`elm-doc-preview` from a checkout of the Eco repository (`cd system-kernel && pnpm run docs`).
 
 A program declares `eco/system` as a dependency in its `elm.json`. Its `main` is a
 `Platform.Program` whose flags are `System.Environment`, which Eco builds when the program

@@ -58,7 +58,7 @@ def Eco_CustomConstructOp : Eco_Op<"construct.custom", [Pure]> {
 }
 ```
 
-From `runtime/src/codegen/Ops.td` (`Eco_CustomConstructOp`).
+From `runtime/src/codegen/dialect/Ops.td` (`Eco_CustomConstructOp`).
 
 Notice three things. The operation is marked pure although it allocates; the section on effects explains what keeps that safe. The fields are one variable-length operand list, and the verifier requires its length to equal `size`. The tag is an attribute of the operation, not part of a type.
 
@@ -92,7 +92,7 @@ static uint8_t fieldKind(Type t) {
   }
 ```
 
-From `runtime/src/codegen/EcoOps.cpp` (`fieldKind`, `verifySlotKinds`).
+From `runtime/src/codegen/dialect/EcoOps.cpp` (`fieldKind`, `verifySlotKinds`).
 
 The type decides the kind, and the attribute is only compared with it. That is why the lowering never reads `slot_kinds`: it derives every layout from the operand types, so the attribute is a cross-check on the compiler and never a second source of truth. It is kept because it is the only check in a production build that the compiler's idea of a layout agrees with the values it passes in.
 
@@ -234,9 +234,9 @@ Parent: [backend.md](backend.md). This node has no children. The consumers of th
 
 Code:
 
-- `runtime/src/codegen/Ops.td`: the dialect, its seven types, the type constraints and every operation. Read the descriptions of `eco.case`, `eco.call`, `eco.papExtend`, `eco.list.map`, `eco.value.eq` and the value-aggregate section.
-- `runtime/src/codegen/EcoOps.cpp`: `verifySlotKinds`, `verifyClosureKinds`, `verifyProjectionLayout`, `rejectStaleBitmapAttr`, `CaseOp::verify`, `RecordConstructOp::verify`, `CustomConstructOp::verify`, `PapExtendOp::verifySymbolUses`, `CallOp::getEffects`, `foldConstructedField`, `ListHeadOp::fold`.
-- `runtime/src/codegen/EcoOps.h` (`kCseSafeAttrName`), `runtime/src/codegen/EcoDialect.h` and `runtime/src/codegen/EcoDialect.cpp` (the dialect and its types).
+- `runtime/src/codegen/dialect/Ops.td`: the dialect, its seven types, the type constraints and every operation. Read the descriptions of `eco.case`, `eco.call`, `eco.papExtend`, `eco.list.map`, `eco.value.eq` and the value-aggregate section.
+- `runtime/src/codegen/dialect/EcoOps.cpp`: `verifySlotKinds`, `verifyClosureKinds`, `verifyProjectionLayout`, `rejectStaleBitmapAttr`, `CaseOp::verify`, `RecordConstructOp::verify`, `CustomConstructOp::verify`, `PapExtendOp::verifySymbolUses`, `CallOp::getEffects`, `foldConstructedField`, `ListHeadOp::fold`.
+- `runtime/src/codegen/dialect/EcoOps.h` (`kCseSafeAttrName`), `runtime/src/codegen/dialect/EcoDialect.h` and `runtime/src/codegen/dialect/EcoDialect.cpp` (the dialect and its types).
 - `runtime/src/allocator/Heap.hpp`: `CUSTOM_MAX_FIELDS`, `RECORD_MAX_FIELDS`, `CLOSURE_MAX_ARITY`, `NULL_CONS_MAX`.
 - `runtime/src/codegen/Passes/EcoGCPrepare.cpp`, `runtime/src/codegen/Passes/RCElimination.cpp`, `runtime/src/codegen/Passes/CheckEcoClosureCaptures.cpp`, `runtime/src/codegen/EcoPipeline.cpp`: allocation grouping and the purity marker, the placeholder check, the validation-only capture check, and when verification runs (`ECO_LOWERING_VALIDATION`, off by default).
 - `runtime/src/codegen/Passes/EcoPtrIntVerify.cpp`: the aggregate promotion before statepoint rewriting.

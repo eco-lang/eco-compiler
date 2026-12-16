@@ -33,14 +33,14 @@ trap 'rm -rf "$tmp"' EXIT
         | sed -E 's/\( *"([A-Za-z0-9]*)".*/\1/'
     # C symbol prefixes in the two existing kernel trees.
     grep -r -h -o -E '(Elm|Eco)_Kernel_[A-Z][A-Za-z0-9]*_' \
-        "$root/elm-kernel-cpp/src" "$root/eco-kernel-cpp/src" \
+        "$root/elm-kernel/src" "$root/eco-kernel/src" \
         | sed -E 's/^(Elm|Eco)_Kernel_//; s/_$//'
     # JS kernel files of eco/kernel.
-    for f in "$root"/eco-kernel-cpp/src/Eco/Kernel/*.js; do basename "$f" .js; done
+    for f in "$root"/eco-kernel/src/Eco/Kernel/*.js; do basename "$f" .js; done
 } | grep -E '^[A-Z][A-Za-z0-9]*$' | sort -u > "$tmp/others"
 
 # B: eco/system kernel homes.
-for f in "$root"/system-kernel-cpp/src/Eco/Kernel/*.js; do basename "$f" .js; done | sort -u > "$tmp/system"
+for f in "$root"/system-kernel/src/Eco/Kernel/*.js; do basename "$f" .js; done | sort -u > "$tmp/system"
 
 clash=$(comm -12 "$tmp/others" "$tmp/system")
 if [ -n "$clash" ]; then
@@ -50,13 +50,13 @@ if [ -n "$clash" ]; then
 fi
 
 # C: Elm kernel homes (elm/core and the elm/* packages): the Elm module list and the C symbol
-# prefixes of elm-kernel-cpp.
+# prefixes of elm-kernel.
 SHARED_ELM_ECO=""
 {
     awk '/^set\(ECO_ELM_KERNEL_MODS/{on=1} on{print} on&&/\)/{on=0}' \
         "$root/runtime/src/codegen/CMakeLists.txt" \
         | grep -E -v 'CACHE' | sed 's/set(ECO_[A-Z_]*//' | tr ' ' '\n'
-    grep -r -h -o -E 'Elm_Kernel_[A-Z][A-Za-z0-9]*_' "$root/elm-kernel-cpp/src" \
+    grep -r -h -o -E 'Elm_Kernel_[A-Z][A-Za-z0-9]*_' "$root/elm-kernel/src" \
         | sed -E 's/^Elm_Kernel_//; s/_$//'
 } | grep -E '^[A-Z][A-Za-z0-9]*$' | sort -u > "$tmp/elm"
 
@@ -65,9 +65,9 @@ SHARED_ELM_ECO=""
     awk '/^set\(ECO_KERNEL_MODS/{on=1} on{print} on&&/\)/{on=0}' \
         "$root/runtime/src/codegen/CMakeLists.txt" \
         | grep -E -v 'CACHE' | sed 's/set(ECO_[A-Z_]*//' | tr ' ' '\n'
-    grep -r -h -o -E 'Eco_Kernel_[A-Z][A-Za-z0-9]*_' "$root/eco-kernel-cpp/src" \
+    grep -r -h -o -E 'Eco_Kernel_[A-Z][A-Za-z0-9]*_' "$root/eco-kernel/src" \
         | sed -E 's/^Eco_Kernel_//; s/_$//'
-    for f in "$root"/eco-kernel-cpp/src/Eco/Kernel/*.js; do basename "$f" .js; done
+    for f in "$root"/eco-kernel/src/Eco/Kernel/*.js; do basename "$f" .js; done
 } | grep -E '^[A-Z][A-Za-z0-9]*$' | sort -u > "$tmp/ecokernel"
 
 echo "$SHARED_ELM_ECO" | tr ' ' '\n' | sort -u > "$tmp/shared"

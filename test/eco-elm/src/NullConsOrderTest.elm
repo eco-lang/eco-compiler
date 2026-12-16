@@ -11,7 +11,7 @@ sort `[ 3, 1, 2 ]` with `List.sortWith compare`.
 
 Exercises null-constructor embedding (HEAP_044 in design_docs/invariants.csv;
 plans/null-cons-hpointer-embedding.md) across the kernel boundary. `Order` values are embedded
-constants on both sides: the kernel `compare` (elm-kernel-cpp/src/core/Utils.cpp) returns them and
+constants on both sides: the kernel `compare` (elm-kernel/src/core/Utils.cpp) returns them and
 compiled Elm constructs them, so word equality and case dispatch only work if both use the same
 representation. The sort checks a kernel sort consuming orders from compiled code.
 

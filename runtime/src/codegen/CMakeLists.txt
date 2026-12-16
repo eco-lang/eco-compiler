@@ -1,13 +1,12 @@
-# CMakeLists.txt for Eco MLIR dialect code generation
-#
-# This uses MLIR's TableGen infrastructure to generate C++ code from .td files.
+# CMakeLists.txt for the native code generation (MLIR passes, LLVM lowering, the drivers), the
+# runtime libraries programs link, and, from subdirectories, the eco dialect (dialect/, shared by
+# both backends) and the JVM code generation (jvm/).
 #
 # Prerequisites:
-#   - LLVM/MLIR must be installed (e.g., via apt install llvm-18-dev mlir-18-dev)
-#   - Or built from source with MLIR enabled
+#   - LLVM/MLIR at the llvm-project commit deps/versions.env pins
 #
-# The generated files will be placed in the build directory under:
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/
+# Generated headers: the dialect's TableGen output under dialect/include/eco/ (dialect/CMakeLists.txt),
+# EcoBootConfig.h under ${CMAKE_CURRENT_BINARY_DIR}/include/eco/.
 
 # plans/spawn-not-fork.md: ../platform/Spawn.cpp (the one spawn primitive, in
 # every runtime library below) uses posix_spawn_file_actions_addchdir_np where
@@ -23,7 +22,7 @@ if(NOT WIN32)
     endif()
 endif()
 
-# Note: elm-kernel-cpp is included from the top-level CMakeLists.txt
+# Note: elm-kernel is included from the top-level CMakeLists.txt
 # The ElmKernel target is available for linking.
 
 # GC debug assertions: default ON for Debug builds, OFF for Release.
@@ -73,7 +72,9 @@ include_directories(${MLIR_INCLUDE_DIRS})
 
 # Modular MAX (cmake/EcoMax.cmake): the run-time loader, its module check and
 # the smoke test, built when ECO_MAX turns MAX on. It uses MLIR, set up above.
-add_subdirectory("${CMAKE_SOURCE_DIR}/runtime/src/max" "${CMAKE_BINARY_DIR}/runtime/src/max")
+if(ECO_NATIVE_BACKEND)
+    add_subdirectory("${CMAKE_SOURCE_DIR}/runtime/src/max" "${CMAKE_BINARY_DIR}/runtime/src/max")
+endif()
 
 # createEcoTargetMachine (EcoBackend.cpp) stamps AOT objects with the same
 # minimum macOS version as eco itself; see ECO_MACOS_MIN in the top-level
@@ -137,7 +138,7 @@ endfunction()
 # Include directory for generated headers
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 
-# Include directory for source headers (EcoDialect.h, EcoOps.h)
+# Include directory for source headers (Passes.h, EcoBackend.h, dialect/EcoDialect.h, ...)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
@@ -152,72 +153,19 @@ if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
 separate_arguments(_llvm_defs NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 add_definitions(${_llvm_defs})
 
-# Set the output directory for generated TableGen files. The relative
-# subdirectory is what `mlir_tablegen()` accepts — it always prepends
-# `${CMAKE_CURRENT_BINARY_DIR}` to its argument, so passing an absolute
-# path produces a malformed `<binary_dir>/<absolute_path>` output target
-# in the ninja graph (consumers ask for `<binary_dir>/include/eco/...`,
-# can't find a rule, and `make full` fails after `clean`). The absolute
-# variant below is used elsewhere (OBJECT_DEPENDS, ADDITIONAL_HEADER_DIRS).
-set(MLIR_TABLEGEN_OUTPUT_SUBDIR include/eco)
-set(MLIR_TABLEGEN_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/${MLIR_TABLEGEN_OUTPUT_SUBDIR})
-file(MAKE_DIRECTORY ${MLIR_TABLEGEN_OUTPUT_DIR})
+# The eco dialect (Ops.td and the Eco*Ops.td it includes, EcoDialect, EcoOps): its own directory,
+# shared by the native and the JVM backends. It sets ECO_DIALECT_INC_DIR (the TableGen output root,
+# holding eco/*.inc) and ECO_TABLEGEN_OUTPUTS here; the generated headers go on this directory's
+# include path so every target below finds "eco/EcoOps.h.inc" as before.
+add_subdirectory(dialect)
+include_directories(${ECO_DIALECT_INC_DIR})
 
-# Include the directory containing our .td files
-set(MLIR_TABLEGEN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
-
-#------------------------------------------------------------------------------
-# Generate Op declarations and definitions from Ops.td
-#------------------------------------------------------------------------------
-
-set(LLVM_TARGET_DEFINITIONS Ops.td)
-
-# Generate Op class declarations (header file)
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoOps.h.inc -gen-op-decls)
-
-# Generate Op class definitions (implementation file)
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoOps.cpp.inc -gen-op-defs)
-
-# Generate dialect declarations
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoDialect.h.inc -gen-dialect-decls)
-
-# Generate dialect definitions
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoDialect.cpp.inc -gen-dialect-defs)
-
-# Generate type declarations
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoTypes.h.inc -gen-typedef-decls)
-
-# Generate type definitions
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoTypes.cpp.inc -gen-typedef-defs)
-
-# Generate enum attribute declarations
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoEnums.h.inc -gen-enum-decls)
-
-# Generate enum attribute definitions
-mlir_tablegen(${MLIR_TABLEGEN_OUTPUT_SUBDIR}/EcoEnums.cpp.inc -gen-enum-defs)
-
-# Create a target that depends on all generated files
-add_public_tablegen_target(EcoOpsIncGen)
-
-# Concrete list of generated tablegen outputs that the dialect/passes #include.
-# Used as explicit OBJECT_DEPENDS so ninja rebuilds the .o files whenever the
-# generated headers change, even if a stale depfile from a previous configure
-# cycle would otherwise hide the dep.
-set(ECO_TABLEGEN_OUTPUTS
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoOps.h.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoOps.cpp.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoDialect.h.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoDialect.cpp.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoTypes.h.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoTypes.cpp.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoEnums.h.inc
-    ${MLIR_TABLEGEN_OUTPUT_DIR}/EcoEnums.cpp.inc
-)
-
-set_source_files_properties(
-    EcoDialect.cpp EcoOps.cpp
-    PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}"
-)
+# A JVM-only configure (ECO_NATIVE_BACKEND off, the `jvm` preset) stops here: the eco dialect and
+# the JVM code generation (jvm/), no native pass, driver, runtime library or LLVM code generation.
+if(NOT ECO_NATIVE_BACKEND)
+    add_subdirectory(jvm)
+    return()
+endif()
 
 # threaded-gc-01 (plans/threaded-gc-01-stable-metadata.md P§9a): align loops in
 # the old-gen GC to 64 bytes. The major-GC mark loop (markChildren's field
@@ -231,34 +179,6 @@ if(NOT MSVC)
         PROPERTIES COMPILE_OPTIONS "-falign-loops=64")
 endif()
 
-#------------------------------------------------------------------------------
-# Create a library target for the dialect
-#------------------------------------------------------------------------------
-
-# MLIR component libs for EcoDialect.
-set(ECO_ECODIALECT_MLIR_LIBS
-    MLIRIR MLIRSupport MLIRControlFlowInterfaces MLIRSideEffectInterfaces)
-
-add_mlir_dialect_library(EcoDialect
-    EcoDialect.cpp
-    EcoOps.cpp
-
-    PARTIAL_SOURCES_INTENDED
-
-    ADDITIONAL_HEADER_DIRS
-    ${CMAKE_CURRENT_BINARY_DIR}/include/eco
-
-    DEPENDS
-    EcoOpsIncGen
-
-    LINK_LIBS PUBLIC
-    ${ECO_ECODIALECT_MLIR_LIBS}
-)
-
-# LLVM/MLIR headers require C++17 features
-target_compile_features(obj.EcoDialect PRIVATE cxx_std_17)
-# Suppress C++20 ambiguous operator warning from MLIR headers
-target_compile_options(obj.EcoDialect PRIVATE -Wno-ambiguous-reversed-operator)
 
 # All EcoPasses sources transitively include EcoOps.cpp.inc / EcoOps.h.inc via
 # EcoDialect.h (the span ops among them, from EcoSpanOps.td). Re-declaring
@@ -358,7 +278,7 @@ add_mlir_library(EcoPasses
     PARTIAL_SOURCES_INTENDED
 
     ADDITIONAL_HEADER_DIRS
-    ${CMAKE_CURRENT_BINARY_DIR}/include/eco
+    ${ECO_DIALECT_INC_DIR}/eco
 
     DEPENDS
     EcoOpsIncGen
@@ -461,7 +381,7 @@ target_include_directories(ecoc PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_SOURCE_DIR}/../jit
     ${CMAKE_CURRENT_BINARY_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel-cpp/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel/src
 )
 
 # Full MLIR/LLVM JIT lib set, shared verbatim by ecoc and EcoRunner.
@@ -571,7 +491,7 @@ add_mlir_library(EcoRunner
     PARTIAL_SOURCES_INTENDED
 
     ADDITIONAL_HEADER_DIRS
-    ${CMAKE_CURRENT_BINARY_DIR}/include/eco
+    ${ECO_DIALECT_INC_DIR}/eco
 
     DEPENDS
     EcoOpsIncGen
@@ -584,7 +504,7 @@ add_mlir_library(EcoRunner
 )
 
 target_include_directories(obj.EcoRunner PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel-cpp/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../jit
 )
 
@@ -671,7 +591,7 @@ add_library(EcoRuntimeStatic STATIC
 
 target_include_directories(EcoRuntimeStatic PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel-cpp/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel/src
 )
 
 target_compile_features(EcoRuntimeStatic PRIVATE cxx_std_20)
@@ -872,14 +792,14 @@ set(ECO_KERNEL_MODS MVar Hash NativeDriver GC Crash
     CACHE INTERNAL "Eco kernel module names — drives static lib targets and bundle install"
 )
 
-# Kernel modules of the public eco/system package (system-kernel-cpp/). Each
+# Kernel modules of the public eco/system package (system-kernel/). Each
 # names a static lib EcoSystem_<mod>.
 set(ECO_SYSTEM_MODS Core System Stream FileSystem ChildProcess Terminal HttpServer HttpStream
     Socket Tls WebSocket Dom FNV Bitmap SeqDictTrie
     CACHE INTERNAL "Eco system module names — drives static lib targets and bundle install"
 )
 
-# Kernel modules of the eco/experimental package (experimental-kernel-cpp/,
+# Kernel modules of the eco/experimental package (experimental-kernel/,
 # plans/eco-experimental-package.md). Each names a static lib EcoExperimental_<mod>; every
 # consumer of ECO_SYSTEM_MODS treats this list the same way.
 set(ECO_EXPERIMENTAL_MODS Dynamic JsonAuto
@@ -1152,10 +1072,10 @@ if(APPLE)
     endif()
 
     # libzip is not in the macOS SDK and brew's formula ships only a dylib.
-    # eco-kernel-cpp/CMakeLists.txt vendors libzip via FetchContent under
+    # eco-kernel/CMakeLists.txt vendors libzip via FetchContent under
     # APPLE (mirrors the ECO_STATIC path) and exposes the `zip` CMake
     # target; we read its built archive path via $<TARGET_FILE:zip>.
-    # eco-kernel-cpp is add_subdirectory()'d AFTER runtime/src/codegen at
+    # eco-kernel is add_subdirectory()'d AFTER runtime/src/codegen at
     # the top level (see CMakeLists.txt), so the target doesn't exist yet
     # at configure time of this subdir — the generator expression resolves
     # later, at file(GENERATE) time, by which point all subdirs are done.
@@ -1166,7 +1086,7 @@ if(APPLE)
     # Required for AOT link because (a) the vendored libzip's CMake
     # configure picks up brew openssl as a build dep and compiles
     # zip_crypto_openssl.c (auto-detect fallback even with ENABLE_OPENSSL=OFF),
-    # and (b) eco-kernel-cpp/src/eco-kernel/Http.cpp uses SHA1() directly via
+    # and (b) eco-kernel/src/eco-kernel/Http.cpp uses SHA1() directly via
     # <openssl/sha.h>. plans/build-on-mac.md sketches replacing both with
     # CommonCrypto as a follow-up; for v1 we link the brew static archives.
     find_file(ECO_DARWIN_LIBSSL_A NAMES libssl.a
@@ -1618,7 +1538,7 @@ if(ECO_STATIC_MUSL)
     list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS mimalloc-obj eco-memfuncs-obj)
 endif()
 if(ECO_STATIC OR APPLE OR WIN32)
-    # The vendored libzip.a ($<TARGET_FILE:zip>, eco-kernel-cpp/CMakeLists.txt) is on the AOT link line
+    # The vendored libzip.a ($<TARGET_FILE:zip>, eco-kernel/CMakeLists.txt) is on the AOT link line
     # (libzipStaticA / darwinLibzipA), but no kernel links `zip` since EcoKernel_Http went, so only `all`
     # built it: `--target eco` (the static bundle) then failed to link without it. Defined in a later
     # subdirectory, which add_dependencies allows. Dropping libzip from the link lines removes this.
@@ -1634,62 +1554,3 @@ if(ECO_LOWERING_VALIDATION)
 endif()
 
 endif() # NOT ECO_GLIBC_OUTPUT_RUNTIME — eco-boot-native CLI
-
-#------------------------------------------------------------------------------
-# Usage instructions
-#------------------------------------------------------------------------------
-#
-# After building, the following files will be generated:
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoOps.h.inc
-#     - Op class declarations (include in your EcoOps.h)
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoOps.cpp.inc
-#     - Op class definitions (include in your EcoOps.cpp)
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoDialect.h.inc
-#     - Dialect declarations (include in your EcoDialect.h)
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoDialect.cpp.inc
-#     - Dialect definitions (include in your EcoDialect.cpp)
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoTypes.h.inc
-#     - Type declarations (included by EcoDialect.h)
-#
-#   ${CMAKE_CURRENT_BINARY_DIR}/include/eco/EcoTypes.cpp.inc
-#     - Type definitions (included by EcoDialect.cpp)
-#
-# To use in your C++ code:
-#
-#   // EcoDialect.h
-#   #include "mlir/IR/Dialect.h"
-#   #include "eco/EcoDialect.h.inc"
-#   #define GET_TYPEDEF_CLASSES
-#   #include "eco/EcoTypes.h.inc"
-#
-#   // EcoOps.h
-#   #include "mlir/IR/OpDefinition.h"
-#   #define GET_OP_CLASSES
-#   #include "eco/EcoOps.h.inc"
-#
-#   // EcoDialect.cpp
-#   #include "eco/EcoDialect.cpp.inc"
-#   void EcoDialect::initialize() {
-#     addTypes<
-#     #define GET_TYPEDEF_LIST
-#     #include "eco/EcoTypes.cpp.inc"
-#     >();
-#     addOperations<
-#     #define GET_OP_LIST
-#     #include "eco/EcoOps.cpp.inc"
-#     >();
-#   }
-#
-#   // EcoOps.cpp
-#   #define GET_OP_CLASSES
-#   #include "eco/EcoOps.cpp.inc"
-#
-#   // EcoDialect.cpp (type definitions, before initialize())
-#   #define GET_TYPEDEF_CLASSES
-#   #include "eco/EcoTypes.cpp.inc"
-#

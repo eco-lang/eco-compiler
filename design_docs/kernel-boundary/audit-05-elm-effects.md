@@ -1,8 +1,8 @@
-# Kernel audit 05 — the effect-oriented half of `elm-kernel-cpp/`
+# Kernel audit 05 — the effect-oriented half of `elm-kernel/`
 
 Scope: Scheduler / Platform / Process / Debug / EffectManagerRegistry / time / http /
 file / virtual-dom / browser. Authoritative symbol list = the corresponding sections
-of `elm-kernel-cpp/src/KernelExports.h` (lines 289–397, 439–446, 456–517, 551–571).
+of `elm-kernel/src/KernelExports.h` (lines 289–397, 439–446, 456–517, 551–571).
 
 Background read first: `design_docs/theory/kernel-task-deferral.md`,
 `design_docs/theory/platform_scheduler_theory.md`,
@@ -31,7 +31,7 @@ state, no external IO · **E** genuinely effectful at call time · **X** non-ret
 | `Elm_Kernel_Scheduler_kill` | `ProcessId -> Task x ()` | **TB** | `killBindingBody` `Scheduler.cpp:492` (calls target `Task_Binding.kill`) | **HOF (in body)** | **Hard-Infeasible** (needs Process/kill handle) | `:55`. |
 
 `Scheduler::taskBinding` / `taskReceive` / `rawSpawn` exist in the runtime API but are
-**not** exported from `elm-kernel-cpp` — `taskReceive` has no `Elm_Kernel_*` symbol
+**not** exported from `elm-kernel` — `taskReceive` has no `Elm_Kernel_*` symbol
 despite being named in the exemption list.
 
 ### Platform — `src/core/PlatformExports.cpp` (+ `runtime/src/platform/PlatformRuntime.cpp`)

@@ -3,7 +3,7 @@ module ProcessKillExitedRunTest exposing (main)
 {-| PROC-05 (plans/kernel-lib-bug-fixes.md, group 07): `Process.kill` on a `ChildProcess.run`
 whose child has already exited while a process it started still holds the output pipes. The
 killed task is no longer waited for (LIVE_001), so the run's hold must go at once. Natively
-`cancelRunByToken` (system-kernel-cpp/src/eco-system/ChildProcess/ChildProcess.cpp) calls
+`cancelRunByToken` (system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp) calls
 `killJob`, which did nothing once the exit had been seen, so the job kept collecting until the
 backgrounded `sleep 6` closed the pipes, and the program's event loop was first empty about 6 s
 after the kill. Fixed on both backends: a kill after the exit stops the collector, as an expired

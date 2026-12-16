@@ -463,7 +463,7 @@ inline u64 nullableNullWord(u32 packedNullName) {
 // declared constructor (it caps declaration indices below it, `HeapLimits.maxCtorIndex`), so the runtime
 // can recognise these objects without their type. The values are pairwise distinct (checked in
 // SeqDictLayout.hpp, which sees them all): 0xFFFC `CTOR_Router` and 0xFFFE `CTOR_StackFrame`
-// (HeapHelpers.hpp), 0xFFFD this one, 0xFFFF `CTOR_DICT_RBNODE` (Dict nodes, elm-kernel-cpp and
+// (HeapHelpers.hpp), 0xFFFD this one, 0xFFFF `CTOR_DICT_RBNODE` (Dict nodes, elm-kernel and
 // `Compiler.IR.Runtime.CtorTag`), 0xFFFB `CTOR_SEQDICT` (an eco/system SeqDict, SeqDictLayout.hpp), 0xFFFA
 // `CTOR_DYNAMIC` (an eco/system Dynamic, DynamicHeap.hpp), and 0xFFF0-0xFFF9 the Json kernel's Value forms
 // (plans/json-value-native-representation.md).

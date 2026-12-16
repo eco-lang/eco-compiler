@@ -18,8 +18,8 @@ Phase 1's decisions D1–D11 and its orchestration protocol still hold; this pla
 | 01 | [jvm-phase2-01-lowering-and-compiler.md](jvm-phase2-01-lowering-and-compiler.md) | Lowering additions, `Eco_Kernel_*` binding, bytes-decode switch, `eco.case` fix |
 | 02 | [jvm-phase2-02-platform.md](jvm-phase2-02-platform.md) | Scheduler foundations: holds, completion queue, managers, subscriptions, ports |
 | 03 | [jvm-phase2-03-runner.md](jvm-phase2-03-runner.md) | Runner for all suites: manifest v2, HTTP test server, port hosts, stress tier |
-| 04 | [jvm-phase2-04-elm-kernels.md](jvm-phase2-04-elm-kernels.md) | Java ports of every `elm-kernel-cpp` package |
-| 05 | [jvm-phase2-05-eco-kernels.md](jvm-phase2-05-eco-kernels.md) | Java ports of `eco-kernel-cpp`, `system-kernel-cpp`, `experimental-kernel-cpp` |
+| 04 | [jvm-phase2-04-elm-kernels.md](jvm-phase2-04-elm-kernels.md) | Java ports of every `elm-kernel` package |
+| 05 | [jvm-phase2-05-eco-kernels.md](jvm-phase2-05-eco-kernels.md) | Java ports of `eco-kernel`, `system-kernel`, `experimental-kernel` |
 | 06 | [jvm-phase2-06-e2e-full.md](jvm-phase2-06-e2e-full.md) | Burn-down of the full E2E suite and the stress tier |
 | 07 | [jvm-phase2-07-mlir-fixtures.md](jvm-phase2-07-mlir-fixtures.md) | `.mlir` fixture suites on the JVM |
 | 08 | [jvm-phase2-08-driver.md](jvm-phase2-08-driver.md) | `eco make --output=x.jar` in every host |
@@ -34,8 +34,8 @@ harness features, native-only tests), `design_docs/jvm-backend/lowering.md §6` 
 ## Requirements (from the user, 2026-12-13)
 
 1. Driver integration: `--output=x.jar`.
-2. All `elm/*` kernels, as in `elm-kernel-cpp/`, in Java.
-3. All eco kernels, as in `eco-kernel-cpp/` and `system-kernel-cpp/`, in Java.
+2. All `elm/*` kernels, as in `elm-kernel/`, in Java.
+3. All eco kernels, as in `eco-kernel/` and `system-kernel/`, in Java.
 4. The full suite of E2E tests passing.
 5. Examine the `.mlir` suites and determine whether they can pass on the JVM too.
 6. A compiler self-build bootstrap under the JVM.
@@ -121,8 +121,8 @@ differently is a warning. `test/jvm/eco-jvm-profile.json` stays for the test cor
 equal the embedded profile (checked by a test).
 
 **E12. Shared Java conventions.** Phase 1's D4 holds. New packages: `eco.kernel.elm.*` (elm
-packages), `eco.kernel.eco.*` (eco kernels), `eco.kernel.platform.*` (scheduler, managers,
-ports), `eco.kernel.io.*` (service-thread machinery). Each work package owns named classes and
+packages), `eco.kernel.eco.*` (eco kernels), `eco.runtime.platform.*` (scheduler, managers,
+ports), `eco.kernel.system.io.*` (service-thread machinery). Each work package owns named classes and
 their self-tests; shared helpers are added only by the platform owner (sub-plan 02).
 
 ## Order

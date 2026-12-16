@@ -9,7 +9,7 @@ eco hashes any Elm value with one function, defined here. eco/system's `SeqDict`
 their tries on it. The native definition lives in the generic walker
 (`runtime/src/allocator/ValueHash.cpp`, `Hasher` and `stringHash`); every specialised path must
 give bit-identical results to it on the same value (plans/seq-data-structures-performance.md §4.6).
-The JavaScript backend has its own function (`system-kernel-cpp/src/Eco/Kernel/FNV.js`) with the same
+The JavaScript backend has its own function (`system-kernel/src/Eco/Kernel/FNV.js`) with the same
 guarantee and different numbers.
 
 ## Guarantees

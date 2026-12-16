@@ -181,7 +181,7 @@ accordingly.**
    verbatim for `ECO_RC_STATS`.
 
 10. **HONESTY CHECK — the RC-1 candidate set is empty (verified).**
-    Every entry point in `elm-kernel-cpp/src/core/String.cpp`
+    Every entry point in `elm-kernel/src/core/String.cpp`
     (`length, append, join, cons, uncons, fromList, map, filter, foldl,
     foldr, slice, split, lines, words, reverse, toUpper, toLower, trim,
     trimLeft, trimRight, startsWith, endsWith, contains, indexes, toInt,
@@ -189,7 +189,7 @@ accordingly.**
     `StringOps::*`, which allocate a fresh result** (`fromList`:56-115 is
     two-pass count-then-fresh-alloc-then-fill; `map/filter/reverse/
     toUpper/…` return new strings — Elm strings are immutable
-    rope/leaf/slice). `Bytes.Encode.encode` (`elm-kernel-cpp/src/bytes/Bytes.cpp:301`) →
+    rope/leaf/slice). `Bytes.Encode.encode` (`elm-kernel/src/bytes/Bytes.cpp:301`) →
     `BytesOps::concat`, which sizes and fills a **freshly allocated**
     `Tag_ByteBuffer` (already optimal; no owned buffer to reuse).
     `Bytes.Decode` reads only. **There is no owned-taking, in-place
@@ -363,7 +363,7 @@ gate. No pipeline byte-effect when `borrow.validate=off`.
   with undefined `eco_rc_incref`/`decref`/`free`): the three codegen
   targets in `runtime/src/codegen/CMakeLists.txt` (where
   `RuntimeExports.cpp`+`Allocator.cpp` appear at `:448-449`, `:567-568`,
-  `:647-648`) and `eco-kernel-cpp/CMakeLists.txt:172`. The top-level
+  `:647-648`) and `eco-kernel/CMakeLists.txt:172`. The top-level
   `ecor` GC-debug target (`CMakeLists.txt:385-394`) lists the allocator
   sources but not `RuntimeExports.cpp`; add `RefCount.cpp` there too only
   if `ecor` links lowered rc code. (`test/CMakeLists.txt:79` explicitly
@@ -483,7 +483,7 @@ heap-validate + footprint · U5.6 no-op (v2) · U5.7 verdict published in
 `Reify.elm`/`Check.elm`; add `EcoToLLVMRc.cpp` to
 `runtime/src/codegen/CMakeLists.txt`, and `RefCount.cpp` to every
 allocator source list that reaches lowered code (U5.3: the three codegen
-targets + `eco-kernel-cpp/CMakeLists.txt`, NOT `test/CMakeLists.txt`).
+targets + `eco-kernel/CMakeLists.txt`, NOT `test/CMakeLists.txt`).
 
 ## References
 
@@ -500,5 +500,5 @@ stop-at-oracle question this plan's fact 10 sharpens). Code anchors:
 `RuntimeSymbols.cpp:28-252,995-1001` · `Heap.hpp:124-160`,
 `AllocatorCommon.hpp:224`, `OldGenSpace.hpp:66-106,973`,
 `Allocator.hpp:124-194`, `RuntimeExports.cpp:454-563,812-860` ·
-`String.cpp` / `elm-kernel-cpp/src/bytes/Bytes.cpp:301` /
+`String.cpp` / `elm-kernel/src/bytes/Bytes.cpp:301` /
 `BytesExports.cpp:144` (fact 10).

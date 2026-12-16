@@ -10,7 +10,7 @@ T=/tmp/claude-1000/-work/12c9e1d9-8a98-4a74-a85d-e83aa540543f/scratchpad/tt-dwar
 OUT=/work/local-dev/typetable-hash-loop/$ID
 rm -rf "$T"; mkdir -p "$T" "$OUT"
 cd $BK && rm -rf eco-stuff && touch ~/.eco/0.2.0/packages/registry.dat
-sudo -n perf record -F 250 --call-graph dwarf,16384 -o "$T/perf.data" -- sudo -u dev env ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 bash -c "ulimit -c 0; exec ./bin/eco-opt$ID make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp --output=$T/out.mlir /work/compiler/src/Terminal/Main.elm" > "$T/run.log" 2>&1
+sudo -n perf record -F 250 --call-graph dwarf,16384 -o "$T/perf.data" -- sudo -u dev env ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 bash -c "ulimit -c 0; exec ./bin/eco-opt$ID make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel --output=$T/out.mlir /work/compiler/src/Terminal/Main.elm" > "$T/run.log" 2>&1
 echo "dwarf perf rc=$?"
 sudo -n chown -R dev "$T"
 perf script -i "$T/perf.data" -F ip,sym 2>/dev/null > "$T/script.txt"

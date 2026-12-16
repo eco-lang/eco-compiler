@@ -205,7 +205,7 @@ never announced. There is no removal event: units are never freed (M33f).
   (`nm build/test/aot-e2e/eco-divergence/aot-bin/FloatNaNOrderTest`: `t FloatNaNOrderTest_lambda_2`).
 - The program thread is 64 MiB (`eco_entry.cpp:57`; 02's `kProgramStackSize`).
 - No other crash-signal handler exists: `SignalService` subscribes SIGINT, SIGTERM, SIGWINCH only
-  (`system-kernel-cpp/src/eco-system/System/SystemManager.cpp:161` for the program's SIGINT and
+  (`system-kernel/src/eco-system/System/SystemManager.cpp:161` for the program's SIGINT and
   SIGTERM subscriptions, `Terminal/Terminal.cpp:197-198`, `Terminal/TerminalManager.cpp:146`);
   the root-stack guard page only faults (`RootSet.cpp:48-53`).
 
@@ -2278,8 +2278,8 @@ Check (no build needed except `eco-run`):
 
 ```sh
 cd /work && { grep -oE 'ECO_[A-Z0-9_]*[A-Z0-9]' docs/eco-run.md | sort -u | while read -r v; do
-    grep -rqw "$v" runtime/src compiler/src elm-kernel-cpp eco-kernel-cpp system-kernel-cpp \
-      experimental-kernel-cpp CMakeLists.txt || echo "missing: $v"; done
+    grep -rqw "$v" runtime/src compiler/src elm-kernel eco-kernel system-kernel \
+      experimental-kernel CMakeLists.txt || echo "missing: $v"; done
   build/runtime/src/codegen/eco-run --help | grep -c 'ECO_RUN_'
   export GUIDA_JS_PATH=$PWD/build/compiler/build-xhr/bin/guida.js
   node compiler/bin/index.js run --help 2>&1 | grep -oE -- '--[a-z][a-z-]*' \

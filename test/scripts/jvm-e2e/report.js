@@ -6,7 +6,8 @@
 //                              lowering and compile errors, and the kernel census below
 //   <report>.kernels.tsv       every kernel symbol the selected compiled programs declare, with the
 //                              Java class, method and descriptor it binds to (JvmSymbols: Elm_Kernel_<M>_<n>
-//                              -> eco.kernel.elm.<M>.<n>, Eco_Kernel_ -> eco.kernel.eco) and whether the
+//                              -> eco.kernel.elm.<M>.<n>, Eco_Kernel_ -> eco.kernel.{eco,system,experimental} by the
+//                              module table) and whether the
 //                              classpath (--classpath-prepend dirs + runtime jar) has it (javap)
 // and, with --baseline, the comparison with an earlier report on the console.
 'use strict';
@@ -32,7 +33,16 @@ function sideFile(report, suffix) {
 
 // --- kernel census -----------------------------------------------------------------------------
 
-const KERNEL_PREFIXES = [['Elm_Kernel_', 'eco.kernel.elm.'], ['Eco_Kernel_', 'eco.kernel.eco.']];
+const KERNEL_PREFIXES = [['Elm_Kernel_', 'eco.kernel.elm.'], ['Eco_Kernel_', null]];
+
+// The Eco_Kernel_ module table (JvmSymbols.cpp kernelBindingRules): each module in its library's package;
+// a module in no row is unbound.
+const ECO_MODULE_PACKAGE = new Map([
+    ...['Crash', 'GC', 'Hash', 'MVar', 'NativeDriver'].map((m) => [m, 'eco.kernel.eco.']),
+    ...['Bitmap', 'ChildProcess', 'Dom', 'FileSystem', 'FNV', 'HttpServer', 'HttpStream', 'SeqDictTrie', 'Socket',
+        'Stream', 'System', 'Terminal', 'Tls', 'WebSocket'].map((m) => [m, 'eco.kernel.system.']),
+    ...['Dynamic', 'JsonAuto'].map((m) => [m, 'eco.kernel.experimental.']),
+]);
 
 // JLS 3.9 reserved keywords, `_` and the literals (runtime/src/codegen/jvm/JvmSymbols.cpp:80-99).
 const JAVA_RESERVED = new Set(('abstract assert boolean break byte case catch char class const continue default do ' +
@@ -54,21 +64,23 @@ function binding(sym, args, res) {
     const descOf = () => '(' + args.split(',').filter((a) => a.trim()).map(jvmType).join('') + ')' +
         (r0 === '()' ? 'V' : jvmType(r0.replace(/^\((.*)\)$/, '$1')));
     // Effect-manager registration (JvmSymbols): Eco_System_registerManager_<Home> ->
-    // eco.kernel.eco.Managers.registerManager_<Home>.
+    // eco.kernel.system.Managers.registerManager_<Home>.
     if (sym.startsWith('Eco_System_registerManager_')) {
-        return { cls: 'eco.kernel.eco.Managers', method: sym.slice('Eco_System_'.length), desc: descOf() };
+        return { cls: 'eco.kernel.system.Managers', method: sym.slice('Eco_System_'.length), desc: descOf() };
     }
     for (const [pre, pkg] of KERNEL_PREFIXES) {
         if (sym.startsWith(pre)) {
             const rest = sym.slice(pre.length);
             const u = rest.indexOf('_');
             if (u <= 0) break;
+            const p = pkg !== null ? pkg : ECO_MODULE_PACKAGE.get(rest.slice(0, u));
+            if (p === undefined) break;
             const r = res.trim();
             const desc = '(' + args.split(',').filter((a) => a.trim()).map(jvmType).join('') + ')' +
                 (r === '()' ? 'V' : jvmType(r.replace(/^\((.*)\)$/, '$1')));
             // A Java reserved word gets `_` appended (JvmSymbols.cpp isJavaReservedWord).
             const name = rest.slice(u + 1);
-            return { cls: pkg + rest.slice(0, u), method: JAVA_RESERVED.has(name) ? name + '_' : name, desc };
+            return { cls: p + rest.slice(0, u), method: JAVA_RESERVED.has(name) ? name + '_' : name, desc };
         }
     }
     return { cls: null, method: '', desc: '' };

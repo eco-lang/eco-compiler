@@ -30,8 +30,8 @@
 
 #include "EcoToJvmFunction.h"
 
-#include "EcoDialect.h"
-#include "EcoOps.h"
+#include "../dialect/EcoDialect.h"
+#include "../dialect/EcoOps.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
 

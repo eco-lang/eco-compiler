@@ -8,12 +8,12 @@ remaining: "PortJson.fromJson of Dict, Set, Array and Dynamic payloads (refused 
 
 Parent: [jvm-phase2-00-master.md](jvm-phase2-00-master.md) (E4, E5, E12). Research:
 `design_docs/jvm-backend/kernels-and-platform.md` §2.5, §2.6, §1.5 (WP01); theory `runtime/scheduler-and-services.md`; native
-`runtime/src/platform/*`, `elm-kernel-cpp/src/EffectManagerRegistry.cpp`.
+`runtime/src/platform/*`, `elm-kernel/src/EffectManagerRegistry.cpp`.
 
 ## Goal
 
 The scheduler services every asynchronous kernel needs, so kernel packages can be written in
-parallel against one stable API. Package `eco.kernel.platform` (existing) and `eco.kernel.io`
+parallel against one stable API. Package `eco.runtime.platform` (existing) and `eco.kernel.system.io`
 (new).
 
 ## API to deliver (names fixed here; kernel agents code against them)
@@ -34,7 +34,7 @@ parallel against one stable API. Package `eco.kernel.platform` (existing) and `e
 - **Subscriptions**: `Sub` gathering alongside `Cmd`, `Platform.worker` re-running
   `subscriptions` after each update as native does.
 - **Ports**: `Platform.registerIncomingPort`/`registerOutgoingPort` kernels with the signatures
-  the corpus shows; `eco.kernel.platform.Ports` host API: `PortHost` interface, registration by
+  the corpus shows; `eco.runtime.platform.Ports` host API: `PortHost` interface, registration by
   system property / service file so a test host on the classpath is attached at start-up;
   payload conversion driven by the type table as native port codecs do.
 - **Flags** stay as phase 1.
@@ -59,24 +59,24 @@ only elm/core plus ports pass once the runner's hosts exist (sub-plan 03).
 
 ## Owner and files
 
-One agent: the only editor of `jvm/kernel/src/eco/kernel/platform/**`,
-`jvm/kernel/src/eco/kernel/io/**`, `jvm/kernel/src/eco/kernel/elm/{Platform,Scheduler,Process}.java`,
-`jvm/runtime/src/eco/runtime/EcoMain.java`, their self-tests, `design_docs/jvm-backend/kernels-and-platform.md §2`.
+One agent: the only editor of `runtime/jvm/src/eco/runtime/platform/**`,
+`system-kernel/jvm/src/eco/kernel/system/io/**`, `elm-kernel/jvm/src/eco/kernel/elm/{Platform,Scheduler,Process}.java`,
+`runtime/jvm/src/eco/runtime/EcoMain.java`, their self-tests, `design_docs/jvm-backend/kernels-and-platform.md §2`.
 Requests from kernel agents for additions come through the master.
 
 ## As built (2026-12-13)
 
-- `eco.kernel.platform` (17 classes, about 4,300 lines with Platform/Scheduler/Process): EventLoop (holds of five
+- `eco.runtime.platform` (17 classes, about 4,300 lines with Platform/Scheduler/Process): EventLoop (holds of five
   kinds, `post`, `runOnService`, async sources, quiescence listeners, stop hooks, timers), Tasks, Managers with
   `NativeHashOrder` (libstdc++ `unordered_map` order; the libc++ `release` order is not modelled), KeyedSubs,
-  Router, Ports, PortHost, PortJson, Flags. `eco.kernel.io`: Ref, HandleTable (then Errno, Posix, Signals from the
+  Router, Ports, PortHost, PortJson, Flags. `eco.kernel.system.io`: Ref, HandleTable (then Errno, Posix, Signals from the
   kernel work packages). API and rules: `design_docs/jvm-backend/kernels-and-platform.md §2`.
 - Since the first outcome: elm/json installs `PortJson.JsonBridge` (`eco.kernel.elm.json.PortBridge`, from
   `Json`'s static initialiser); `TypeTable` has public accessors (`kind`, `typeName`, `fieldType`,
   `ctorFirstField`, ...), so PortJson no longer reads `type_meta` reflectively; the eco/system manager hooks bind
-  through `Eco_System_registerManager_<Home>` to `eco.kernel.eco.Managers` (JVM_SCHED_005).
+  through `Eco_System_registerManager_<Home>` to `eco.kernel.system.Managers` (JVM_SCHED_005).
 - Invariants JVM_SCHED_002..006, JVM_PORT_001, JVM_PORT_002. Self-tests PlatformTest, PlatformServicesTest,
-  NativeHashOrderTest (`jvm/test/eco/kernel/platform/`; the class comment in NativeHashOrder.java still names the
-  old path `jvm/test/kernel/`).
+  NativeHashOrderTest (`test/jvm/selftest/eco/runtime/platform/`; the class comment in NativeHashOrder.java still names the
+  old path `test/jvm/selftest/kernel/`).
 - Gap (E8, documented): PortJson refuses to build Dict, Set, Array and Dynamic from JSON; flags of type Array,
   Json.Value, Bytes and Dynamic are refused.

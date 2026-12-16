@@ -106,7 +106,7 @@ arm (the S4 request) landed with it.
 
 ## Tests
 
-- R4's equivalence harness (`R4-method/harness/Equiv.java`) as a `jvm/test` self-test, extended to Char
+- R4's equivalence harness (`R4-method/harness/Equiv.java`) as a `test/jvm/selftest` self-test, extended to Char
   and boxed kinds, foldl/foldr/map/filter/any/all, Json encode, ports and sortWith: chunked and
   cell lists with the same elements must agree on eq, compare, print, hash, length, take, drop,
   reverse, append.
@@ -158,7 +158,7 @@ alone cost list-walk-map/take about 25% (cause below). No producer exists yet: n
 - **Generated consumers (S3).** `EcoToJvmListCursor.cpp` (scf.while walks as `(node, idx)` cursors,
   JVM_CGEN_012) and chunk arms in the inline templates (JVM_LIST_002); fixtures
   `test/jvm/{lowering,dialect}/list-chunks.mlir`.
-- **Tests and guards.** `jvm/test/runtime/ChunkEquivTest.java` (R4's harness extended: J/D/C/boxed and
+- **Tests and guards.** `test/jvm/selftest/runtime/ChunkEquivTest.java` (R4's harness extended: J/D/C/boxed and
   String lists as cells and as random mixes of runs, viewAt and suffix views; every walker above, callback
   order, sharing rules; 124,381 checks). `test/scripts/check-jvm-chunk-views.sh`: no class literal of a
   cell or view class, views constructed only in the shape classes and Shapes, and with
@@ -271,7 +271,7 @@ equality chunk arm (cpp-request.md) and S5.
 Installed: eco-jvmc `6f6af57099192fedd8bf88bcd8189f0b` (lowers the benchmark and compiler modules to jars identical to
 the gated private build `b1aa98a3…`), eco-runtime.jar `483e3e29a7e9d26bbceb3b292d22aa6a` (identical to the gated
 scratch jar). Files: `EcoToJvmEquality.cpp`, `EcoToJvmHeap.cpp`, `EcoToJvmList.cpp` (lowerListRangeBody),
-`EcoToJvmFunction.{h,cpp}`, `ChunkBuilder.java` (`range`, `RANGE_CELLS`), new `jvm/test/runtime/ChunkBuilderRangeTest.java`,
+`EcoToJvmFunction.{h,cpp}`, `ChunkBuilder.java` (`range`, `RANGE_CELLS`), new `test/jvm/selftest/runtime/ChunkBuilderRangeTest.java`,
 fixtures `test/jvm/{lowering,dialect}/list-range.mlir`; invariants JVM_CGEN_013 (new), JVM_EQ_002, JVM_REP_004,
 JVM_LIST_001, JVM_LIST_003; design_docs/jvm-backend/values-and-shapes.md §2; codegen README.
 

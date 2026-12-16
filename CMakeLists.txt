@@ -44,7 +44,32 @@ option(ECO_FRONTEND_ONLY
        "Configure only the Elm front-end bootstrap (stages 1-5); skip the native backend, runtime, kernels and tests"
        OFF)
 
-if(NOT ECO_FRONTEND_ONLY)
+# The two backends (plans/jvm-source-layout-and-build.md, "Build"). Each can be configured and
+# built without the other; both need the eco dialect (MLIR) and, for a front end, Stage 1.
+#   ECO_NATIVE_BACKEND  the native runtime, the kernels' C++ libraries, the native passes and
+#                       drivers, eco, eco-quick, ecoc, the native bootstrap and gates (check, full).
+#   ECO_JVM_BACKEND     the JDK, eco-runtime.jar (the Java runtime and kernels), the C++ JVM lowering,
+#                       eco-jvmc and the JVM gates. With ECO_NATIVE_BACKEND on as well, the native
+#                       `eco` links the JVM driver, so `eco make --output=x.jar` lowers in process.
+# Presets: `build` (both), `native` (JVM off), `jvm` (native off); `release` turns the JVM off.
+option(ECO_NATIVE_BACKEND "Configure the native backend (runtime, C++ kernels, LLVM lowering, eco)" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_eco_jvm_default ON)
+else()
+    set(_eco_jvm_default OFF)
+endif()
+option(ECO_JVM_BACKEND "Configure the JVM backend (JDK, eco-runtime.jar, eco-jvmc, the jvm-* targets)"
+       ${_eco_jvm_default})
+if(ECO_FRONTEND_ONLY)
+    set(ECO_NATIVE_BACKEND OFF)
+    set(ECO_JVM_BACKEND OFF)
+elseif(NOT ECO_NATIVE_BACKEND AND NOT ECO_JVM_BACKEND)
+    message(FATAL_ERROR "Both ECO_NATIVE_BACKEND and ECO_JVM_BACKEND are OFF; "
+        "configure with -DECO_FRONTEND_ONLY=ON for the front end alone")
+endif()
+message(STATUS "Backends: native ${ECO_NATIVE_BACKEND}, JVM ${ECO_JVM_BACKEND}")
+
+if(ECO_NATIVE_BACKEND)
     include(LLVMLibunwind)
 endif()
 
@@ -286,6 +311,10 @@ if(ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_STATIC)
     message(FATAL_ERROR "ECO_GLIBC_OUTPUT_RUNTIME requires ECO_STATIC=ON "
         "(the vendored libcurl/libzip archive targets only exist under it)")
 endif()
+if(NOT ECO_NATIVE_BACKEND AND (ECO_STATIC OR ECO_STATIC_MUSL OR ECO_GLIBC_OUTPUT_RUNTIME))
+    message(FATAL_ERROR "ECO_STATIC, ECO_STATIC_MUSL and ECO_GLIBC_OUTPUT_RUNTIME build the native "
+        "bundle and need ECO_NATIVE_BACKEND=ON")
+endif()
 if(ECO_GLIBC_OUTPUT_RUNTIME)
     # Compile the staged archives against libc++ so they match the libc++.a /
     # libc++abi.a the Stage D recipe links — symmetric with the musl side,
@@ -315,7 +344,7 @@ option(ECO_LINK_WITH_BFD
 
 # Kernel-side stderr tracing for HTTP requests and responses. Defined as
 # ECO_KERNEL_DEBUG in the affected kernel libs (ElmKernel_Http, the HttpService
-# runtime). See the ECO_KLOG macro in elm-kernel-cpp/src/KernelDebug.hpp.
+# runtime). See the ECO_KLOG macro in elm-kernel/src/KernelDebug.hpp.
 # Default OFF — the `dev` preset
 # flips it back ON for diagnostic builds; the `build` and `release` presets
 # inherit OFF so user-visible binaries stay quiet on stderr.
@@ -373,12 +402,16 @@ function(eco_add_jemalloc cflags)
     add_dependencies(eco_jemalloc jemalloc_vendored)
 endfunction()
 
+# The native backend's third-party libraries and allocators: vendored curl/zlib/OpenSSL for the
+# static builds, the musl allocators and memory functions, eco-boot-native's allocator.
+if(ECO_NATIVE_BACKEND)
+
 if(ECO_STATIC OR WIN32)
     # MUST be set BEFORE any add_subdirectory() that calls find_package on
     # these libs — otherwise the first subdir to call find_package(OpenSSL)
     # / find_package(CURL) / find_package(ZLIB) caches the .so path and
-    # later subdirs silently inherit it. elm-kernel-cpp (line 92) is added
-    # before eco-kernel-cpp (line 95) and was triggering exactly that.
+    # later subdirs silently inherit it. elm-kernel (line 92) is added
+    # before eco-kernel (line 95) and was triggering exactly that.
     set(OPENSSL_USE_STATIC_LIBS TRUE)
     set(ZLIB_USE_STATIC_LIBS TRUE)
     # Prefer .a over .so for every find_library call. Scoped to the entire
@@ -394,8 +427,8 @@ if(ECO_STATIC OR WIN32)
     # OpenSSL TLS backend; HTTPS only) sidesteps the problem entirely.
     # Decision Q2 in plans/static-link-eco-binary.md.
     #
-    # Vendored at the TOP level (not inside eco-kernel-cpp) so the
-    # `libcurl_static` target exists before elm-kernel-cpp is added — both
+    # Vendored at the TOP level (not inside eco-kernel) so the
+    # `libcurl_static` target exists before elm-kernel is added — both
     # subdirs link ElmKernel_Http / EcoSystem_HttpStream against it.
     include(FetchContent)
 
@@ -639,19 +672,16 @@ if(NOT ECO_STATIC AND NOT WIN32 AND NOT APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     endif()
 endif()
 
-# JVM backend's Java side (plans/jvm-backend-00-master.md): the pinned JDK
-# (cmake/EcoJdk.cmake) and the jvm-* targets, none in ALL; the JDK is fetched
-# only when one of them is built. Added before test/ and compiler/ so their
-# CMake sees ECO_JAVA, ECO_JAVAC, ECO_JAR and ECO_JVM_RUNTIME_JAR.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(_eco_jvm_default ON)
-else()
-    set(_eco_jvm_default OFF)
-endif()
-option(ECO_JVM_BACKEND "Define the JVM backend's targets (jvm-jdk, jvm-runtime, jvm-selftest)"
-       ${_eco_jvm_default})
+endif() # ECO_NATIVE_BACKEND (third-party libraries and allocators)
+
+# JVM backend's Java side (plans/jvm-source-layout-and-build.md): the pinned JDK and the Java
+# build helpers (cmake/EcoJdk.cmake, cmake/EcoJvm.cmake). Included before test/, compiler/, the
+# kernel folders and runtime/jvm so their CMake sees ECO_JAVA, ECO_JAVAC, ECO_JAR,
+# ECO_JVM_RUNTIME_JAR and eco_jvm_add_sources. The jvm-* targets, none in ALL (the JDK is fetched
+# only when one of them is built), live in runtime/jvm (the jar, added after the kernel folders,
+# below), test/jvm (self-tests, box census) and compiler/cmake/JvmBootstrap.cmake.
 if(ECO_JVM_BACKEND)
-    add_subdirectory(jvm)
+    include(EcoJvm)
 endif()
 
 # Stage D archive-only mode: the test tree (needs rapidcheck) and the
@@ -663,7 +693,9 @@ if(NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
 
 # RapidCheck is consumed by the test/ subdir's test binary; resolve the
 # package here so every platform's test build sees the imported target.
-find_package(rapidcheck REQUIRED)
+if(ECO_NATIVE_BACKEND)
+    find_package(rapidcheck REQUIRED)
+endif()
 
 # EXCLUDE_FROM_ALL: test binaries (test, stress-test, mlir-equivalence,
 # aot-e2e-runner) are dev-time tools, not distribution artifacts. Build them on
@@ -682,21 +714,29 @@ add_subdirectory(test EXCLUDE_FROM_ALL)
 endif() # NOT ECO_GLIBC_OUTPUT_RUNTIME (test)
 
 if(NOT ECO_FRONTEND_ONLY)
-    # MLIR-based code generation
+    # MLIR-based code generation: the eco dialect (both backends), the native code generation and
+    # runtime libraries (ECO_NATIVE_BACKEND) and the JVM code generation (ECO_JVM_BACKEND).
     add_subdirectory(runtime/src/codegen)
 
+    # The kernel packages. Each folder's C++ libraries are configured under ECO_NATIVE_BACKEND.
+
     # Elm kernel C++ implementation
-    add_subdirectory(elm-kernel-cpp)
+    add_subdirectory(elm-kernel)
 
     # Eco kernel C++ implementation (IO operations)
-    add_subdirectory(eco-kernel-cpp)
+    add_subdirectory(eco-kernel)
 
     # Eco system C++ implementation (kernels of the public eco/system package)
-    add_subdirectory(system-kernel-cpp)
+    add_subdirectory(system-kernel)
 
     # Eco experimental C++ implementation (kernels of the eco/experimental package:
     # Dynamic and Json.Auto, plans/eco-experimental-package.md)
-    add_subdirectory(experimental-kernel-cpp)
+    add_subdirectory(experimental-kernel)
+
+    # The JVM runtime jar: runtime/jvm/src and the Java source roots the kernel folders registered.
+    if(ECO_JVM_BACKEND)
+        add_subdirectory(runtime/jvm)
+    endif()
 endif()
 
 # Guida compiler (Elm compiler written in Elm). Gated off in the Stage D
@@ -726,7 +766,7 @@ endif()
 #   <prefix>/lib/eco-runtime/{libcurl,libssl,libcrypto,libzip,libz}.a
 #   <prefix>/lib/eco-runtime/crt/{crt1,crti,crtn,clang_rt.crtbegin-*,clang_rt.crtend-*}.o
 #   <prefix>/lib/eco-runtime/project/lib{ElmKernel_*,EcoKernel_*,EcoSystem_*,Eco*Static}.a
-#   <prefix>/share/eco/{kernel/eco-kernel-cpp,system/system-kernel-cpp,experimental/experimental-kernel-cpp}/
+#   <prefix>/share/eco/{kernel/eco-kernel,system/system-kernel,experimental/experimental-kernel}/
 #   <prefix>/include/eco/{eco_embed.h,eco_embed.hpp}   (embedding headers for library hosts)
 #-------------------------------------------------------------------------------
 option(ECO_BUNDLE_STRIP
@@ -797,7 +837,7 @@ if(ECO_STATIC_MUSL)
 
     # Vendored statics from FetchContent. libcurl_static is created in
     # the top-level FetchContent block at the start of this file; zip
-    # comes from eco-kernel-cpp's libzip vendoring.
+    # comes from eco-kernel's libzip vendoring.
     install(TARGETS libcurl_static zip
             ARCHIVE DESTINATION lib/eco-runtime
             COMPONENT Bundle)
@@ -808,8 +848,8 @@ if(ECO_STATIC_MUSL)
     # patterns is sufficient to drop the in-tree C++ siblings under src/eco-kernel/
     # (lowercase) and any stale elm-stuff/ cache — neither matches *.elm /
     # *.js / *.dat / elm.json / docs.json.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel-cpp/
-            DESTINATION share/eco/kernel/eco-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel/
+            DESTINATION share/eco/kernel/eco-kernel
             COMPONENT Bundle
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -819,12 +859,13 @@ if(ECO_STATIC_MUSL)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/src/eco-kernel(/|$)" EXCLUDE)
 
     # eco/system Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-system/ ships as the EcoSystem_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel-cpp/
-            DESTINATION share/eco/system/system-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel/
+            DESTINATION share/eco/system/system-kernel
             COMPONENT Bundle
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -834,6 +875,7 @@ if(ECO_STATIC_MUSL)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -841,8 +883,8 @@ if(ECO_STATIC_MUSL)
 
     # eco/experimental Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-experimental/ ships as the EcoExperimental_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel-cpp/
-            DESTINATION share/eco/experimental/experimental-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel/
+            DESTINATION share/eco/experimental/experimental-kernel
             COMPONENT Bundle
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -852,6 +894,7 @@ if(ECO_STATIC_MUSL)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -952,9 +995,9 @@ endif()
 #   <prefix>/bin/eco-compiler                (Stage 6 front-end, optional)
 #   <prefix>/lib/eco-runtime/project/lib*.a
 #   <prefix>/lib/eco-runtime/project/{libzip,libssl,libcrypto}.a
-#   <prefix>/share/eco/kernel/eco-kernel-cpp/
-#   <prefix>/share/eco/system/system-kernel-cpp/
-#   <prefix>/share/eco/experimental/experimental-kernel-cpp/
+#   <prefix>/share/eco/kernel/eco-kernel/
+#   <prefix>/share/eco/system/system-kernel/
+#   <prefix>/share/eco/experimental/experimental-kernel/
 #   <prefix>/share/eco/examples/
 #
 # Notes vs Linux Stage C:
@@ -965,7 +1008,7 @@ endif()
 #   - No bundle strip pass yet — bundle size is unverified; CPack TGZ first,
 #     stripping is a follow-up if size matters.
 #-------------------------------------------------------------------------------
-if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
+if(APPLE AND ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     # Project archives — same shape as the Linux Stage C list.
     set(_eco_project_targets
         EcoEntryStatic EcoEmbedStatic EcoRuntimeStatic EcoNativeDriverStatic)
@@ -1012,8 +1055,8 @@ if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
     # (which also installs just bin/eco).
 
     # Kernel Elm sources — same patterns as Linux.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel-cpp/
-            DESTINATION share/eco/kernel/eco-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel/
+            DESTINATION share/eco/kernel/eco-kernel
             COMPONENT BundleDarwin
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1023,12 +1066,13 @@ if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/src/eco-kernel(/|$)" EXCLUDE)
 
     # eco/system Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-system/ ships as the EcoSystem_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel-cpp/
-            DESTINATION share/eco/system/system-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel/
+            DESTINATION share/eco/system/system-kernel
             COMPONENT BundleDarwin
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1038,6 +1082,7 @@ if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -1045,8 +1090,8 @@ if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
 
     # eco/experimental Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-experimental/ ships as the EcoExperimental_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel-cpp/
-            DESTINATION share/eco/experimental/experimental-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel/
+            DESTINATION share/eco/experimental/experimental-kernel
             COMPONENT BundleDarwin
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1056,6 +1101,7 @@ if(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -1095,7 +1141,7 @@ endif()
 # Stages 7-9 chain fits inside the GH Actions job ceiling the binary install
 # below swaps to bin/eco.exe (Stage 9), matching the Darwin shape exactly.
 #-------------------------------------------------------------------------------
-if(WIN32 AND NOT ECO_FRONTEND_ONLY)
+if(WIN32 AND ECO_NATIVE_BACKEND)
     # Project archives — same list as BundleDarwin. .lib instead of .a, but
     # the CMake target names + DESTINATION layout match Darwin exactly so the
     # AOT eco-boot-native picks them up at bundle-relative paths in either
@@ -1135,8 +1181,8 @@ if(WIN32 AND NOT ECO_FRONTEND_ONLY)
     # this top-level block for symmetry with the Darwin layout.
 
     # Kernel Elm sources — same shape and filter as BundleDarwin.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel-cpp/
-            DESTINATION share/eco/kernel/eco-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/eco-kernel/
+            DESTINATION share/eco/kernel/eco-kernel
             COMPONENT BundleWindows
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1146,12 +1192,13 @@ if(WIN32 AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/src/eco-kernel(/|$)" EXCLUDE)
 
     # eco/system Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-system/ ships as the EcoSystem_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel-cpp/
-            DESTINATION share/eco/system/system-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/system-kernel/
+            DESTINATION share/eco/system/system-kernel
             COMPONENT BundleWindows
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1161,6 +1208,7 @@ if(WIN32 AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -1168,8 +1216,8 @@ if(WIN32 AND NOT ECO_FRONTEND_ONLY)
 
     # eco/experimental Elm package — same filter as eco/kernel above; the C++ under
     # src/eco-experimental/ ships as the EcoExperimental_* archives instead.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel-cpp/
-            DESTINATION share/eco/experimental/experimental-kernel-cpp
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/experimental-kernel/
+            DESTINATION share/eco/experimental/experimental-kernel
             COMPONENT BundleWindows
             FILES_MATCHING
                 PATTERN "elm.json"
@@ -1179,6 +1227,7 @@ if(WIN32 AND NOT ECO_FRONTEND_ONLY)
                 PATTERN "typed-artifacts.dat"
                 PATTERN "docs.json"
                 REGEX "/elm-stuff(/|$)" EXCLUDE
+                REGEX "/jvm(/|$)" EXCLUDE
                 REGEX "/node_modules(/|$)" EXCLUDE
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
@@ -1418,7 +1467,7 @@ if(ECO_STATIC_MUSL)
         "${CMAKE_SOURCE_DIR}/cmake/CPackProjectConfig.cmake")
 
     include(CPack)
-elseif(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
+elseif(APPLE AND ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     # M4 Darwin CPack: TGZ only for v1. Notarized .pkg / Homebrew formula
     # are tracked as follow-ups (out of scope per plans/build-on-mac.md).
     # File-name carries the host arch so a future Intel bundle from
@@ -1454,7 +1503,7 @@ elseif(APPLE AND NOT ECO_GLIBC_OUTPUT_RUNTIME AND NOT ECO_FRONTEND_ONLY)
     set(CPACK_ARCHIVE_BUNDLEDARWIN_FILE_NAME "${CPACK_PACKAGE_FILE_NAME}")
 
     include(CPack)
-elseif(WIN32 AND NOT ECO_FRONTEND_ONLY)
+elseif(WIN32 AND ECO_NATIVE_BACKEND)
     # W4 Windows CPack: ZIP only for v1. MSI / Chocolatey / winget formula
     # are tracked as follow-ups (out of scope per plans/build-on-windows.md).
     # File-name carries the host arch — Win64 is the only target shape today
@@ -1653,6 +1702,19 @@ if(ECO_TLA)
     add_subdirectory(test/tla)
 endif()
 
+# Usage: cmake --build build --target rebuild
+add_custom_target(rebuild
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+    COMMENT "Clean, rebuild all targets"
+    USES_TERMINAL
+)
+
+# The native backend's gates and convenience targets (register-guards, check, run-tests, stress,
+# full); the JVM backend's (eco-jvm, check-jvm, full-jvm) follow them, and bootstrap-jvm is in
+# compiler/cmake/JvmBootstrap.cmake.
+if(ECO_NATIVE_BACKEND)
+
 # Register guards (plans/threaded-gc-register-repros-impl.md Step 27): the unit xfail
 # guards (`test --filter "xfail CR-"`) and the fork-harness arms
 # (test/gc-heap-tsan/fork_arms.txt, run_fork_arms.py: separate g++ sub-builds in
@@ -1683,16 +1745,6 @@ add_custom_target(register-guards-stress
             --build-dir=${CMAKE_BINARY_DIR}/fork-det
     COMMENT "Register guards, stress tier (fork-harness storms; report only)"
     USES_TERMINAL VERBATIM)
-
-# Convenience targets for common workflows.
-
-# Usage: cmake --build build --target rebuild
-add_custom_target(rebuild
-    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
-    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
-    COMMENT "Clean, rebuild all targets"
-    USES_TERMINAL
-)
 
 # Usage: cmake --build build --target check
 # Usage with filter: TEST_FILTER=elm cmake --build build --target check
@@ -1813,13 +1865,13 @@ if(NOT WIN32)
     set(_full_casemap_check COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-casemap-tables.sh
         ${CMAKE_SOURCE_DIR} ${NODE_EXECUTABLE})
 endif()
-# elm-kernel-cpp's time-code unit tests (test/elm-kernel-time/TimeKernelTest.cpp), next to
+# elm-kernel's time-code unit tests (test/elm-kernel-time/TimeKernelTest.cpp), next to
 # eco-system-core-test.
 set(_full_time_test_target)
 set(_full_time_test)
 if(TARGET elm-kernel-time-test)
     set(_full_time_test_target elm-kernel-time-test)
-    set(_full_time_test COMMAND ${CMAKE_BINARY_DIR}/elm-kernel-cpp/elm-kernel-time-test)
+    set(_full_time_test COMMAND ${CMAKE_BINARY_DIR}/elm-kernel/elm-kernel-time-test)
 endif()
 # The JVM backend's gates (plans/jvm-phase2-08-driver.md item 7): the full E2E tier on the JVM
 # (jvm-e2e-full, test/CMakeLists.txt) and `eco make --output=x.jar` (run-jar-output-tests,
@@ -1879,7 +1931,7 @@ add_custom_target(full
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-overrides.sh ${CMAKE_SOURCE_DIR} ${NODE_EXECUTABLE}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target test eco-system-core-test eco-system-examples
         ${_full_time_test_target}
-    COMMAND ${CMAKE_BINARY_DIR}/system-kernel-cpp/eco-system-core-test
+    COMMAND ${CMAKE_BINARY_DIR}/system-kernel/eco-system-core-test
     ${_full_time_test}
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
     # The eco-system and elm-conformance suites on the JS target (plans/eco-system-library.md
@@ -1892,3 +1944,57 @@ add_custom_target(full
     COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the JS eco-system E2E, the Node addon tests, the driver CLI checks and (with MAX) the MAX smoke test"
     USES_TERMINAL
 )
+
+endif() # ECO_NATIVE_BACKEND (gates)
+
+# The JVM backend's umbrella and gates (plans/jvm-source-layout-and-build.md, "Targets"), none in ALL,
+# configured whenever ECO_JVM_BACKEND is ON, with or without the native backend:
+#   eco-jvm        what a jar build needs from the JS-hosted front end: guida, eco-jvmc, jvm-runtime
+#   check-jvm      the fast JVM tests: the kernel binding table against the libraries and the jar
+#                  (jvm-check-kernel-table.py), the kernel ABI census (jvm-check-kernel-abi.sh),
+#                  jvm-classfile-test, jvm-dialect-test, jvm-lowering-test, jvm-selftest, jvm-fixtures
+#   full-jvm       rebuild the front end (Stage 1), check-jvm, jvm-e2e-full, jvm-e2e-stress,
+#                  run-jar-output-tests
+#   bootstrap-jvm  the compiler's self-build on the JVM (compiler/cmake/JvmBootstrap.cmake)
+# The steps run one after another, as `full`'s do. A test target this platform does not configure
+# (the E2E targets need a POSIX host) is left out.
+if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
+    add_custom_target(eco-jvm)
+    add_dependencies(eco-jvm guida eco-jvmc jvm-runtime)
+
+    get_filename_component(_jdk_bin "${ECO_JAVAC}" DIRECTORY)
+    set(_check_jvm
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target jvm-runtime
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/jvm-check-kernel-table.py ${ECO_JVM_RUNTIME_JAR}
+        COMMAND ${CMAKE_COMMAND} -E env JAVAP=${_jdk_bin}/javap
+            bash ${CMAKE_SOURCE_DIR}/test/scripts/jvm-check-kernel-abi.sh
+                ${CMAKE_SOURCE_DIR}/test/jvm/census/G1-kernels.tsv ${ECO_JVM_RUNTIME_JAR})
+    foreach(_t jvm-classfile-test jvm-dialect-test jvm-lowering-test jvm-selftest jvm-fixtures)
+        if(TARGET ${_t})
+            list(APPEND _check_jvm COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${_t})
+        endif()
+    endforeach()
+    add_custom_target(check-jvm
+        ${_check_jvm}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "JVM gate (fast): kernel table and ABI checks, class files, jvm dialect, lowering, self-tests, fixtures"
+        USES_TERMINAL
+        VERBATIM)
+
+    set(_full_jvm_steps)
+    foreach(_t jvm-e2e-full jvm-e2e-stress run-jar-output-tests)
+        if(TARGET ${_t})
+            list(APPEND _full_jvm_steps COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${_t})
+        endif()
+    endforeach()
+    add_custom_target(full-jvm
+        # Rebuild the front end: Stage 1 (guida.js) from scratch, the JVM tools where stale.
+        COMMAND ${CMAKE_COMMAND} -E rm -f ${CMAKE_BINARY_DIR}/compiler/build-xhr/bin/guida.js
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target eco-jvm
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target check-jvm
+        ${_full_jvm_steps}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "JVM gate: rebuild Stage 1, check-jvm, the JVM E2E and stress tiers, the .jar output tests"
+        USES_TERMINAL
+        VERBATIM)
+endif()

@@ -1816,7 +1816,7 @@ Registration:
     $build/runtime/src/codegen/eco-boot-native $CM -emit=exe -O=2 -o /tmp/s14-a2/eco-native 2>&1 | tee build-native.txt
     /tmp/s14-a2/eco-native --version | head -1; $build/compiler/build-kernel/bin/eco --version | head -1
     cd /work/examples/benchmarks
-    A='make src/Bench.elm --optimize --local-package eco/system=/work/system-kernel-cpp --local-package eco/experimental=/work/experimental-kernel-cpp'
+    A='make src/Bench.elm --optimize --local-package eco/system=/work/system-kernel --local-package eco/experimental=/work/experimental-kernel'
     /tmp/s14-a2/eco-native $A --output=/tmp/s14-a2/bench-aot.mlir > /tmp/s14-a2/native.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/native.txt
     $E -O2 --verbose --program-name=eco $CM -- $A --output=/tmp/s14-a2/bench-lazy.mlir > /tmp/s14-a2/lazy.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/lazy.txt
     $E -O2 --eager --verbose --program-name=eco $CM -- $A --output=/tmp/s14-a2/bench-eager.mlir > /tmp/s14-a2/eager.txt 2>&1; echo "rc $?" >> /tmp/s14-a2/eager.txt
@@ -1899,7 +1899,7 @@ Registration:
 
   ```
   cd build/compiler/build-kernel && ECO_GC_WALK_CHECK=1 ./bin/eco make --optimize \
-    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel-cpp \
+    --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel \
     --output=/tmp/s14-self.mlir /work/compiler/src/Terminal/Main.elm 2>&1 | tee /tmp/s14-a9.txt
   ```
 

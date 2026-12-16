@@ -15,13 +15,13 @@
 #  error "HeapConfigJson.cpp throws std exceptions: build it without _HAS_EXCEPTIONS=0"
 #endif
 
-#include "../../../elm-kernel-cpp/src/json/JsonTape.hpp"
+#include "../../../elm-kernel/src/json/JsonTape.hpp"
 
 namespace Elm {
 
 namespace {
 
-// One value of a parsed file: a node of the tape (elm-kernel-cpp's json/JsonTape.hpp, the lexer
+// One value of a parsed file: a node of the tape (elm-kernel's json/JsonTape.hpp, the lexer
 // `Json.Decode.decodeString` uses), with the few queries the parsers below make.
 class json {
 public:

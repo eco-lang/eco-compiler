@@ -90,8 +90,8 @@ do_mlir() {
   mkdir -p "$OUT/$id"
   cd "$BENCH" || exit 1
   node $ROOT/compiler/bin/index.js make src/Bench.elm --optimize --text-mlir --output="$OUT/$id/bench.mlir" \
-    --local-package=eco/system=$ROOT/system-kernel-cpp \
-    --local-package=eco/experimental=$ROOT/experimental-kernel-cpp > "$OUT/$id/mlir-text.log" 2>&1 \
+    --local-package=eco/system=$ROOT/system-kernel \
+    --local-package=eco/experimental=$ROOT/experimental-kernel > "$OUT/$id/mlir-text.log" 2>&1 \
     || { tail -5 "$OUT/$id/mlir-text.log"; die "text MLIR failed"; }
   # Optimized-mode check (plan P0.4): template ops carry their callee.
   if grep -q '"eco.string.map"' "$OUT/$id/bench.mlir" && ! grep -q '"eco.string.map".*callee' "$OUT/$id/bench.mlir"; then

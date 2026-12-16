@@ -8,7 +8,9 @@
 # project under build/test-jvm/<suite>/ (a copy of the suite's elm.json, made once with `cp -p` so
 # its mtime matches the source's, and a symlink to its src/), with a private ECO_HOME seeded once
 # from ~/.eco/0.2.0. Uses only already-built tools: the Stage-1 JS compiler (guida.js through
-# compiler/bin/index.js), ecoc (verification and pretty text) and mlir-opt (generic text).
+# compiler/bin/index.js), ecoc (verification and pretty text) and mlir-opt (generic text). In a tree
+# without the native backend (ECO_NATIVE_BACKEND=OFF, preset `jvm`) there is no ecoc, and
+# eco-jvmc --emit=eco-mlir does the verification and prints the same pretty text.
 #
 # Usage: test/scripts/jvm-compile-corpus.sh [step...]
 #   setup     create the shadow projects of EVERY test suite (refreshing a shadow elm.json that
@@ -45,10 +47,14 @@ PROFILE="$REPO/test/jvm/eco-jvm-profile.json"
 PY="$REPO/test/jvm/jvm_corpus.py"
 GUIDA_JS_PATH="${GUIDA_JS_PATH:-$BUILD/compiler/build-xhr/bin/guida.js}"
 ECOC="${ECOC:-$BUILD/runtime/src/codegen/ecoc}"
+ECO_JVMC="${ECO_JVMC:-$BUILD/runtime/src/codegen/jvm/eco-jvmc}"
 MLIR_OPT="${MLIR_OPT:-/opt/llvm-mlir/bin/mlir-opt}"
-export REPO BUILD OUT FORCE GUIDA_JS_PATH ECOC MLIR_OPT
+# The verifier: ecoc, or in a JVM-only tree eco-jvmc (both parse and verify against the eco dialect).
+VERIFIER="$ECOC"
+if [ ! -e "$ECOC" ] && [ -e "$ECO_JVMC" ]; then VERIFIER="$ECO_JVMC"; fi
+export REPO BUILD OUT FORCE GUIDA_JS_PATH ECOC ECO_JVMC VERIFIER MLIR_OPT
 
-for tool in "$GUIDA_JS_PATH" "$ECOC" "$MLIR_OPT"; do
+for tool in "$GUIDA_JS_PATH" "$VERIFIER" "$MLIR_OPT"; do
     [ -e "$tool" ] || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
@@ -56,13 +62,25 @@ done
 # passes them: test/<suite>/<Name>Test.hpp).
 suite_flags() {
     case "$1" in
-        eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel-cpp --local-package eco/system=$REPO/system-kernel-cpp" ;;
-        eco-system) echo "--local-package eco/system=$REPO/system-kernel-cpp --local-package eco/experimental=$REPO/experimental-kernel-cpp" ;;
-        elm-http) echo "--local-package eco/system=$REPO/system-kernel-cpp" ;;
+        eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel --local-package eco/system=$REPO/system-kernel" ;;
+        eco-system) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel" ;;
+        elm-http) echo "--local-package eco/system=$REPO/system-kernel" ;;
         *) echo "" ;;
     esac
 }
 export -f suite_flags
+
+# verify_mlir <in.mlir> <out>: verifies <in.mlir> against the eco dialect and writes its pretty text,
+# or the verifier's errors, to <out>. ecoc prints both on stderr; eco-jvmc --emit=eco-mlir prints the
+# text on stdout and errors on stderr.
+verify_mlir() {
+    if [ "$VERIFIER" = "$ECO_JVMC" ]; then
+        "$ECO_JVMC" --emit=eco-mlir "$1" > "$2" 2>&1
+    else
+        "$ECOC" --emit=mlir "$1" > /dev/null 2> "$2"
+    fi
+}
+export -f verify_mlir
 
 # compile_one <cfg> <suite> <test>: compiles one test under configs/<cfg>.json to bytecode, then
 # writes generic text (mlir-opt) and pretty text (ecoc --emit=mlir, which also verifies against
@@ -91,7 +109,7 @@ compile_one() {
         status=compile-fail
     else
         "$MLIR_OPT" --allow-unregistered-dialect --mlir-print-op-generic "$d/$tmp.mlir" > "$d/$tmp.gen.mlir" 2> "$d/$tmp.gen.err" || true
-        if "$ECOC" --emit=mlir "$d/$tmp.mlir" > /dev/null 2> "$d/$tmp.ecoc.mlir"; then status=ok; else status=verify-fail; fi
+        if verify_mlir "$d/$tmp.mlir" "$d/$tmp.ecoc.mlir"; then status=ok; else status=verify-fail; fi
         mv -f "$d/$tmp.gen.mlir" "$d/$t.gen.mlir"
         mv -f "$d/$tmp.gen.err" "$d/$t.gen.err"
         mv -f "$d/$tmp.ecoc.mlir" "$d/$t.ecoc.mlir"

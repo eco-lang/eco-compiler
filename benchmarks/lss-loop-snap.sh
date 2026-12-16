@@ -21,15 +21,15 @@
 
 ROOT=/work
 SNAPS=$ROOT/snapshots/lss-loop
-DIRS="compiler/src runtime/src elm-kernel-cpp/src eco-kernel-cpp/src system-kernel-cpp/src system-kernel-cpp/tests compiler/tests test/eco-kernel/src test/allocator test/gc-helper-tsan test/gc-heap-tsan experimental-kernel-cpp/src test/codegen test/eco-mlir/src test/elm/src examples/benchmarks/src design_docs/theory test/eco-elm-bytes/src test/span-codegen"
-# native-perf-loop (2026-12-14): experimental-kernel-cpp/src, test/codegen, examples/benchmarks/src and design_docs/theory joined the list. test/eco-elm-bytes/src joined at P5.1, test/span-codegen at P6.3.
-# typetable-hash-loop (2026-11-28): system-kernel-cpp/src and its tests joined the list (Kv, Hash, Interned).
+DIRS="compiler/src runtime/src elm-kernel/src eco-kernel/src system-kernel/src system-kernel/tests compiler/tests test/eco-kernel/src test/allocator test/gc-helper-tsan test/gc-heap-tsan experimental-kernel/src test/codegen test/eco-mlir/src test/elm/src examples/benchmarks/src design_docs/theory test/eco-elm-bytes/src test/span-codegen"
+# native-perf-loop (2026-12-14): experimental-kernel/src, test/codegen, examples/benchmarks/src and design_docs/theory joined the list. test/eco-elm-bytes/src joined at P5.1, test/span-codegen at P6.3.
+# typetable-hash-loop (2026-11-28): system-kernel/src and its tests joined the list (Kv, Hash, Interned).
 # threaded-gc-06: the allocator unit tests and the TSan harnesses joined the list (a snapshot
 # taken before that simply lacks them and they are skipped, as for FILES below).
 # Individual files a step may change. Build files matter because a step that ADDS a source file
 # also adds it to a link list, and reverting only the sources would leave the build referring to a
 # file that is gone. Added 2026-09-19 for step 3 (the CellStore kernel), which touches all four.
-FILES="system-kernel-cpp/elm.json compiler/CMakeLists.txt test/CMakeLists.txt eco-kernel-cpp/CMakeLists.txt eco-kernel-cpp/elm.json runtime/src/codegen/CMakeLists.txt design_docs/invariants.csv CMakeLists.txt test/main.cpp test/ElmE2ETestBase.hpp THEORY.md"
+FILES="system-kernel/elm.json compiler/CMakeLists.txt test/CMakeLists.txt eco-kernel/CMakeLists.txt eco-kernel/elm.json runtime/src/codegen/CMakeLists.txt design_docs/invariants.csv CMakeLists.txt test/main.cpp test/ElmE2ETestBase.hpp THEORY.md"
 
 # A snapshot taken before a path joined the lists simply does not contain it. Such a path is
 # SKIPPED on restore/verify/diff rather than treated as "the snapshot says this should not exist" —

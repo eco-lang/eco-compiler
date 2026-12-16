@@ -7,6 +7,10 @@ This reference was verified against the project's `CMakeLists.txt` files.
 
 ## Convenience targets
 
+`check`, `run-tests`, `stress`, `full` and the bootstrap are the native backend's
+(`ECO_NATIVE_BACKEND`, default ON); the JVM backend's counterparts are under "JVM
+backend targets".
+
 | Target | Purpose |
 |---|---|
 | `rebuild` | `ninja clean` + full rebuild |
@@ -20,8 +24,8 @@ This reference was verified against the project's `CMakeLists.txt` files.
 | `elm-tests` | Run the Elm-side compiler tests (front, middle and MLIR-generation stages) via `elm-test-rs` |
 | `run-js-e2e` | Run the eco-system E2E suite on the JS target (Stage 1 `guida.js` + node; not on Windows) |
 | `run-compiler-io-tests` | Run the compiler's IO wrapper tests (`test/scripts/compiler-io.test.js`, Stage 1 + node; not on Windows; `full` runs it) |
-| `eco-system-elm-tests` | Run the pure-Elm `eco/system` tests (`system-kernel-cpp/tests`) via `elm-test-rs` |
-| `eco-system-docs` | Build `system-kernel-cpp/docs.json` with stock elm (in ALL) |
+| `eco-system-elm-tests` | Run the pure-Elm `eco/system` tests (`system-kernel/tests`) via `elm-test-rs` |
+| `eco-system-docs` | Build `system-kernel/docs.json` with stock elm (in ALL) |
 | `eco-system-examples` | Compile (not run) the example programs and benchmarks against `eco/system` |
 | `eco-glibc-runtime-tree` | Stage the glibc output-runtime archive tree for the bundle (only with `ECO_GLIBC_OUTPUT_RUNTIME`) |
 
@@ -39,15 +43,21 @@ This reference was verified against the project's `CMakeLists.txt` files.
 ## JVM backend targets
 
 Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
-[jvm-backend.md](jvm-backend.md).
+[jvm-backend.md](jvm-backend.md). A tree configured with `--preset jvm` (build
+directory `build-jvm`, `ECO_NATIVE_BACKEND=OFF`) has only these and the front
+end; `--preset native` (`build-native`) has none of them.
 
 | Target | Purpose |
 |---|---|
+| `eco-jvm` | Everything a jar build needs from the JavaScript-hosted front end: `guida`, `eco-jvmc`, `jvm-runtime` |
+| `check-jvm` | The fast JVM tests: the kernel binding table and ABI checks, `jvm-classfile-test`, `jvm-dialect-test`, `jvm-lowering-test`, `jvm-selftest`, `jvm-fixtures` |
+| `full-jvm` | Rebuild Stage 1, then `check-jvm`, `jvm-e2e-full`, `jvm-e2e-stress`, `run-jar-output-tests` |
+| `bootstrap-jvm` | Alias of `jvm-bootstrap`: the compiler's self-build on the JVM |
 | `jvm-jdk` | Fetch the pinned JDK 27 (`deps/versions.env` `JDK_*`) into `build/toolchain/jdk/`, or use `ECO_JDK_HOME` |
 | `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and every kernel; stored, uncompressed; the kernel twin table inside as `META-INF/eco/kernel-twins.tsv`) |
 | `jvm-kernel-twins` | Alias of `jvm-runtime` that also leaves the twin table in `build/jvm/kernel-twins.tsv` |
-| `jvm-box-census` | The JVM box census agent, `build/jvm/eco-box-census.jar` (`jvm/tools/boxcensus/README.md`) |
-| `jvm-selftest` | Compile and run the Java self-tests in `jvm/test/` |
+| `jvm-box-census` | The JVM box census agent, `build/jvm/eco-box-census.jar` (`test/jvm/tools/boxcensus/README.md`) |
+| `jvm-selftest` | Compile and run the Java self-tests in `test/jvm/selftest/` |
 | `eco-jvmc` | The eco-dialect to JVM lowering tool (eco → `jvm` dialect → class files; `--emit=jar\|classes\|jvm-mlir\|jvm-stack-mlir`, `--kernel-twins`) |
 | `jvm-classfile-test` | C++ class-file and jar writer tests, run against the JDK |
 | `jvm-lowering-test` | Lower and run the fixtures in `test/jvm/lowering/` |
@@ -62,10 +72,10 @@ Defined when `ECO_JVM_BACKEND` is on (the default on Linux); none is in ALL. See
 | `run-jar-output-tests` | `eco make --output=x.jar` tests with the JavaScript-hosted compiler (`test/scripts/jar-output.test.js`) |
 | `run-eco-jar-output-tests` / `run-eco-quick-jar-output-tests` | The same with the native `eco` / `eco-quick` (`test/scripts/check-eco-jar-output.sh`) |
 | `eco-compiler-jvm-mlir` | JVM bootstrap J1a: the JS-hosted compiler compiles the compiler under the JVM profile (M1) |
-| `eco-compiler-jar` | JVM bootstrap J1b: `eco-jvmc` lowers M1 to the compiler's jar |
+| `eco-jar` | JVM bootstrap J1b: `eco-jvmc` lowers M1 to the compiler's jar, `build/compiler/build-jvm/bin/eco-compiler.jar` |
 | `jvm-bootstrap-smoke` | The jar and the JS-hosted compiler compile `test/jvm/bootstrap-smoke.tsv`; outputs must be byte-identical |
 | `eco-compiler-jvm-stage2` | JVM bootstrap J2: the jar compiles the compiler (M2) and it is lowered again |
-| `jvm-bootstrap` | M1 == M2 and the jars are identical |
+| `jvm-bootstrap` | M1 == M2 and the jars are identical (`bootstrap-jvm` is its alias) |
 
 `full` runs `run-jar-output-tests` and `jvm-e2e-full` only when configured
 with `-DECO_FULL_JVM=ON` (default OFF).
@@ -107,7 +117,7 @@ under C++/kernel edits, so once a prior `--target bootstrap` has populated it,
 `--target eco-quick` rebuilds only the changed kernel/runtime libraries and
 relinks the unified binary — no Stage 6–8 self-compile cycles. Use `--target
 eco` for the production binary that enforces the full bootstrap; use `--target
-eco-quick` while iterating on code under `runtime/` or `*-kernel-cpp/`.
+eco-quick` while iterating on code under `runtime/` or `*-kernel/`.
 
 | Target | Purpose | Output |
 |---|---|---|
@@ -187,7 +197,7 @@ did it were removed (plans/compiler-io-on-eco-system.md).
 
 ## Eco system libraries
 
-The kernels of the public `eco/system` package (`system-kernel-cpp/`), one
+The kernels of the public `eco/system` package (`system-kernel/`), one
 static library per module, named `EcoSystem_<Module>`. The module list is
 `ECO_SYSTEM_MODS` in `runtime/src/codegen/CMakeLists.txt`.
 

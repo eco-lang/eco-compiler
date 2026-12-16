@@ -8,7 +8,7 @@
 # can never be misread as an Object[] (or an internal Object[] as a JsArray) and the representation can
 # change in one place.
 #
-# How: compiles jvm/runtime/src + jvm/kernel/src, disassembles every class (javap -c -p) and fails on any
+# How: compiles runtime/jvm/src + <lib>-kernel/jvm/src, disassembles every class (javap -c -p) and fails on any
 # `checkcast` or `instanceof` whose operand class is [J, [D, [I or [Ljava/lang/Object; outside the
 # allowed classes, unless the method is on the allow-list below. The allow-list names methods whose
 # casts are of genuinely internal arrays, never of an Elm value: work stacks and queues held in generic
@@ -38,27 +38,27 @@ OWNERS='^eco\.runtime\.JsArrays(\$.*)?$|^eco\.kernel\.elm\.JsArray$'
 
 # <class>.<method> whose array casts are of internal arrays only, with the reason.
 ALLOW=(
-    "eco.kernel.eco.dynamic.Walker.arrayElements"     # ArrayDeque<Object[]>/<int[]> work stacks of tree-node arrays read through JsArrays.objects
-    "eco.kernel.platform.PortJson.collectArrayTree"   # the same stacks for the port encoder
+    "eco.kernel.experimental.dynamic.Walker.arrayElements"     # ArrayDeque<Object[]>/<int[]> work stacks of tree-node arrays read through JsArrays.objects
+    "eco.runtime.platform.PortJson.collectArrayTree"   # the same stacks for the port encoder
     "eco.kernel.elm.json.JsonValue.equal"             # ArrayDeque<Object[]> of (x, y) pairs
     "eco.kernel.elm.json.PortBridge.encode"           # stack frames {keys, values} of Json forms (JsonValue.elements)
     "eco.kernel.elm.json.JsonBuild.objectOf"          # int[] member orderings
-    "eco.kernel.platform.Effects.enqueueEffects"      # ArrayDeque<Object[]> effect queue entries {cmds, subs}
-    "eco.kernel.io.http.H2Session.sendRegular"        # long[]/int[] flow-control counters in maps
-    "eco.kernel.io.net.Conn.serviceReads"             # int[] read state
-    "eco.kernel.io.stream.FdChannel.finish"           # long[] byte counters
-    "eco.kernel.io.stream.FdChannel.readerMain"       # long[] byte counters
-    "eco.kernel.io.stream.Streams.stdioIds"           # long[] stream ids
-    "eco.kernel.io.ws.WsCore.closeFrameWritten"       # long[] frame state
-    "eco.kernel.io.ws.WsCore.ended"                   # long[] frame state
-    "eco.kernel.io.ws.WsCore.nextMask"                # int[] masking key
+    "eco.runtime.platform.Effects.enqueueEffects"      # ArrayDeque<Object[]> effect queue entries {cmds, subs}
+    "eco.kernel.system.io.http.H2Session.sendRegular"        # long[]/int[] flow-control counters in maps
+    "eco.kernel.system.io.net.Conn.serviceReads"             # int[] read state
+    "eco.kernel.system.io.stream.FdChannel.finish"           # long[] byte counters
+    "eco.kernel.system.io.stream.FdChannel.readerMain"       # long[] byte counters
+    "eco.kernel.system.io.stream.Streams.stdioIds"           # long[] stream ids
+    "eco.kernel.system.io.ws.WsCore.closeFrameWritten"       # long[] frame state
+    "eco.kernel.system.io.ws.WsCore.ended"                   # long[] frame state
+    "eco.kernel.system.io.ws.WsCore.nextMask"                # int[] masking key
 )
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/jvm-array-access.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/classes"
 
-find "$ROOT/jvm/runtime/src" "$ROOT/jvm/kernel/src" -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
+find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
 if ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/classes" "@$tmp/src.txt" > "$tmp/javac.txt" 2>&1; then
     cat "$tmp/javac.txt" >&2
     echo "check-jvm-array-access: the JVM sources do not compile (see above)" >&2

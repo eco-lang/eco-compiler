@@ -9,9 +9,9 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
 python3 - "$root" <<'PY'
 import glob, os, re, sys
 root = sys.argv[1]
-files = [os.path.join(root, 'elm-kernel-cpp/src/KernelExports.h'),
-         os.path.join(root, 'eco-kernel-cpp/src/eco-kernel/KernelExports.h')]
-for sub in ('elm-kernel-cpp/src', 'eco-kernel-cpp/src', 'system-kernel-cpp/src'):
+files = [os.path.join(root, 'elm-kernel/src/KernelExports.h'),
+         os.path.join(root, 'eco-kernel/src/eco-kernel/KernelExports.h')]
+for sub in ('elm-kernel/src', 'eco-kernel/src', 'system-kernel/src'):
     files += glob.glob(os.path.join(root, sub, '**', '*Exports.cpp'), recursive=True)
 files = [f for f in files if os.path.isfile(f)]
 if not files:

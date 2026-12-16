@@ -1,6 +1,6 @@
 // SD-17 / SD-26 kernel ABI tests (plans/review-bug-list-fixes.md).
 //
-// SD-17: `Utils::append` (elm-kernel-cpp/src/core/Utils.cpp) falls back to
+// SD-17: `Utils::append` (elm-kernel/src/core/Utils.cpp) falls back to
 // "return the first argument" for a pair it does not recognise. These tests
 // drive Elm_Kernel_Utils_append (the polymorphic `++`) and the typed
 // eco_string_append / eco_list_append exports with every String form
@@ -24,8 +24,8 @@
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/allocator/StringOps.hpp"
-#include "../../elm-kernel-cpp/src/KernelExports.h"
-#include "../../elm-kernel-cpp/src/ExportHelpers.hpp"
+#include "../../elm-kernel/src/KernelExports.h"
+#include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "../allocator/TestHelpers.hpp"
 #include "../TestSuite.hpp"
 #include <cstring>

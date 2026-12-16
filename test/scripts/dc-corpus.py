@@ -33,11 +33,11 @@ FORMAT_ROOTS = [("test/elm/src", None), ("test/elm-core/src", None), ("test/elm-
                 ("test/elm-parser/src", None), ("test/elm-json/src", None),
                 ("test/elm-compile-errors", None),
                 ("test/eco-mlir/src", None), ("test/eco-elm/src", None), ("test/eco-elm-bytes/src", None), ("test/eco-elm-core/src", None), ("test/eco-elm-json/src", None), ("test/eco-elm-regex/src", None), ("test/eco-elm-conformance/src", None), ("compiler/src", 6000), ("compiler/mlir/src", 6000),
-                ("eco-kernel-cpp/src", 6000), ("system-kernel-cpp/src", 6000)]
+                ("eco-kernel/src", 6000), ("system-kernel/src", 6000)]
 FORMAT_TIMEOUT = 30
 # The module text travels in argv, and Linux caps one argument at 128 KiB.
 MAX_FORMAT_BYTES = 120 * 1024
-JS_PROJECTS = [("eco-system", ["eco/system=" + f"{REPO}/system-kernel-cpp"]),
+JS_PROJECTS = [("eco-system", ["eco/system=" + f"{REPO}/system-kernel"]),
                ("elm-conformance", [])]
 
 
@@ -106,8 +106,8 @@ def cmd_js(out):
         for f in futs:
             f.result()
     # Package docs (Compiler.Docs, Docs.Type, Json.*): eco/system's docs.json, as eco-system-docs makes it.
-    pkg = f"{work}/system-kernel-cpp"
-    shutil.copytree(f"{REPO}/system-kernel-cpp", pkg, ignore=shutil.ignore_patterns("elm-stuff", "eco-stuff", "build*"))
+    pkg = f"{work}/system-kernel"
+    shutil.copytree(f"{REPO}/system-kernel", pkg, ignore=shutil.ignore_patterns("elm-stuff", "eco-stuff", "build*"))
     code, text = run(["node", f"{BIN}/index.js", "make", "--docs=docs.json"], pkg, env)
     if code == 0:
         shutil.copyfile(f"{pkg}/docs.json", f"{out}/docs.json")

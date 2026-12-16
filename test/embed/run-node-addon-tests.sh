@@ -83,8 +83,8 @@ cp "$ROOT/test/embed/NativeValuesService.elm" "$OUT/native/src/NativeValuesServi
   && s=$(ulimit -s) && k=500000 \
   && { [ "$s" = unlimited ] || [ $((s / 10 * 9)) -ge $k ] || k=$((s / 10 * 9)); } \
   && "$NODE" --stack-size=$k "$ROOT/compiler/bin/index.js" make src/NativeValuesService.elm $NATIVE_MODE \
-       --local-package eco/system="$ROOT/system-kernel-cpp" \
-       --local-package eco/experimental="$ROOT/experimental-kernel-cpp" --output="$OUT/NativeValuesService.mlir" ) > "$OUT/NativeValuesService.log" 2>&1 \
+       --local-package eco/system="$ROOT/system-kernel" \
+       --local-package eco/experimental="$ROOT/experimental-kernel" --output="$OUT/NativeValuesService.mlir" ) > "$OUT/NativeValuesService.log" 2>&1 \
     || { cat "$OUT/NativeValuesService.log"; echo "node-addon: FAILED to compile NativeValuesService"; exit 1; }
 "$BOOT" "$OUT/NativeValuesService.mlir" -o "$OUT/NativeValuesService.node" > "$OUT/NativeValuesService-lower.log" 2>&1 \
     || { tail -20 "$OUT/NativeValuesService-lower.log"; echo "node-addon: FAILED to lower NativeValuesService"; exit 1; }

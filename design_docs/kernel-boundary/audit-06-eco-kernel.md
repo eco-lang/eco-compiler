@@ -1,9 +1,9 @@
-# 06 — `eco-kernel-cpp/src/eco-kernel/` kernel surface audit
+# 06 — `eco-kernel/src/eco-kernel/` kernel surface audit
 
-Scope: every symbol declared in `eco-kernel-cpp/src/eco-kernel/KernelExports.h` (53
+Scope: every symbol declared in `eco-kernel/src/eco-kernel/KernelExports.h` (53
 declarations; a 54th, `Eco_Kernel_Order_register_gc_roots`, is declared only in
 `RuntimeExports.cpp:41-43`), cross-read against the Elm wrappers in
-`eco-kernel-cpp/src/Eco/*.elm` and against `KERNEL_TASK_IO_001/002`
+`eco-kernel/src/Eco/*.elm` and against `KERNEL_TASK_IO_001/002`
 (`design_docs/invariants.csv:590-591`).
 
 ## Answer to the core question
@@ -175,7 +175,7 @@ after `Allocator::initThread()`:
   (`Runtime.cpp:84-92`): evacuates the single `s_savedState` REPL slot.
 - `Eco_Kernel_register_all_gc_roots` (`RuntimeExports.cpp:46-51`): aggregator;
   also calls the *weak* `Eco_Kernel_Order_register_gc_roots` (defined in
-  `elm-kernel-cpp/Utils`, `/alternatename` stub on Windows) if linked.
+  `elm-kernel/Utils`, `/alternatename` stub on Windows) if linked.
 
 All three are **Hard-Infeasible** to move: they install C++ lambdas into the
 runtime `RootSet`, which has no Elm/MLIR-level representation, and they must

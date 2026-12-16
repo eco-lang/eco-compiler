@@ -161,9 +161,9 @@ ECO_MONO_ENGINE=solver ECO_MONO_LSS=1 ECO_BORROW=1 \
 cp -p "$BK/bin/eco-compiler" "$BK/bin/eco-kopt<NN>-on"
 ```
 
-**Shape B — backend / runtime / kernel C++ changed** (`runtime/src/**`, `elm-kernel-cpp/**`).
+**Shape B — backend / runtime / kernel C++ changed** (`runtime/src/**`, `elm-kernel/**`).
 `--target eco-compiler` will **NOT** pick this up: Stage 6 depends on the Stage-5 `.mlir` and
-on `eco-boot-native`, and `KERNEL_SOURCES` globs only `eco-kernel-cpp/src/Eco/*.elm|*.js`, so
+on `eco-boot-native`, and `KERNEL_SOURCES` globs only `eco-kernel/src/Eco/*.elm|*.js`, so
 a C++ edit leaves the Stage-6 command "up to date" and the ELF keeps the **old** kernel
 archive (kernel-opt-02 §P0.4, verified). Correct recipe — and it is also the *better* A/B,
 because both arms are lowered from one Stage-5 `.mlir`:
