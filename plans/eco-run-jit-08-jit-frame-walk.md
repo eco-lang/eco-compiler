@@ -3,7 +3,7 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 14: a GC stack walk over JIT frames without the linear FDE scan
+# `eco run` JIT 08: a GC stack walk over JIT frames without the linear FDE scan
 
 Part of the series indexed in `plans/eco-run-jit.md`. Rulings applied:
 
@@ -13,41 +13,41 @@ Part of the series indexed in `plans/eco-run-jit.md`. Rulings applied:
 - **M27:** this plan's scope: a backend check; the frame-record walk only in processes with JIT code,
   decided by address; a differential mode everywhere; fatal corruption and early-end checks; Linux
   x86-64 verified, macOS after a "needs a Mac" step. (M27's second item, "wrappers that cannot
-  absorb a statepoint", is void: 08 deletes the `_mlir_` wrappers before this plan lands, contract
+  absorb a statepoint", is void: 05 deletes the `_mlir_` wrappers before this plan lands, contract
   3.6.)
 - **M29:** a plan places requirements only on plans that land after it; a change to code an earlier
   plan created is a step of the later plan. Every registration of JIT code with this plan's
-  `JitCode` registry is therefore a step here, not a requirement on 08.
+  `JitCode` registry is therefore a step here, not a requirement on 05.
 - **M31 U2:** `eco run` is enabled on Windows; the Windows walk defect stays a stated defect here.
-- **Lazy-round contract** (`CONTRACT-LAZY.md`): M33b as replaced by M34 (order **01, 02, 04, 07,
-  08, 15, 03, 14, 05, ...**: this plan lands after 15 and 03, because its bound A2 is measured on a
+- **Lazy-round contract** (`CONTRACT-LAZY.md`): M33b as replaced by M34 (order **01, 02, 03, 04,
+  05, 06, 07, 08, 09, ...**: this plan lands after 06 and 07, because its bound A2 is measured on a
   compiler-sized `eco-run` run; until then the GC walk over JIT frames uses today's unwinder path,
   correct and slower), M33c (platforms), M33e (no collection while the mutator is in the
-  resolver), M33f (per-unit publish order, unwind data included), contract section 4 row 14.
-- **M35 (reconciliation round):** M35n (06's `ECO_JIT_UNIT_MAX_OPS=0` leg runs with
-  `ECO_GC_WALK_CHECK=1`), M35o (index row 14 depends on 02, 07, 08, 03), M35d (cap 0 is the
+  resolver), M33f (per-unit publish order, unwind data included), contract section 4 row 08.
+- **M35 (reconciliation round):** M35n (10's `ECO_JIT_UNIT_MAX_OPS=0` leg runs with
+  `ECO_GC_WALK_CHECK=1`), M35o (index row 08 depends on 02, 04, 05, 07), M35d (cap 0 is the
   canonical "one function per unit").
 
-**Reconciliation round (2026-12-15).** Every name this plan once marked "(08)" or "(03)" is now
-mapped to the final text of `plans/eco-run-jit-08-lazy-engine.md` and
-`plans/eco-run-jit-03-host-binary.md` ("Depends on"): the slab is `EcoJIT::codeSlabRange()`, the
+**Reconciliation round (2026-12-15).** Every name this plan once marked "(05)" or "(07)" is now
+mapped to the final text of `plans/eco-run-jit-05-lazy-engine.md` and
+`plans/eco-run-jit-07-host-binary.md` ("Depends on"): the slab is `EcoJIT::codeSlabRange()`, the
 stub block's text is the code range of the `<eco stub object>` the engine announces, the resolver
 is host assembly `__eco_jit_resolver` in `runtime/src/jit/EcoJitResolver.cpp` (outside the slab),
 the ranges are registered in `LazyEngine::start()` and removed in `~LazyEngine()`, units are
 emitted by `emitObjectFile` itself (one site), the private unwinder reaches every host through
-08's `EcoProgramLoader` library, and the eager leg is `ECO_RUNNER_FLAGS=--eager`. Plan 15
-(speculative lowering) changes nothing here ("Plan 15" under "Depends on"). The check walk in
-`eco_jit_resolve` runs after 08's compile-thread guard and only on a thread with a heap.
+05's `EcoProgramLoader` library, and the eager leg is `ECO_RUNNER_FLAGS=--eager`. Plan 06
+(speculative lowering) changes nothing here ("Plan 06" under "Depends on"). The check walk in
+`eco_jit_resolve` runs after 05's compile-thread guard and only on a thread with a heap.
 
-**Changes in the lazy rewrite.** The eager draft landed before 08 and registered each loaded
+**Changes in the lazy rewrite.** The eager draft landed before 05 and registered each loaded
 object's text with `JitCode` from `EcoJIT`'s load listener, made the `_mlir_` wrappers call
 `noinline`, checked the JIT IR path (`JITInvokePacked`) and left the slab registration and the
-bound A2 to 08. Now 08's lazy engine exists when this plan starts: there are no wrappers and no IR
+bound A2 to 05. Now 05's lazy engine exists when this plan starts: there are no wrappers and no IR
 path, code lives in one code slab, every call goes through a stub, and first calls park the mutator
 in a resolver. So this plan registers the slab, the stub block's code and the resolver itself (three kinds
 of range), makes a GC walk that meets a stub or the resolver fatal (stubs have no frame; the
 resolver never runs a collection, M33e), adds a check-mode walk at every resolver entry that steps
-through the resolver's frame, puts the backend check on 08's in-memory emission, and measures A2 on
+through the resolver's frame, puts the backend check on 05's in-memory emission, and measures A2 on
 a lazy and an `--eager` compiler-sized run. FDEs now grow with the functions lowered; the Fast walk
 does not depend on their number (A1), the public unwinder does (Runs, "FDE growth").
 
@@ -58,7 +58,7 @@ When this plan is done:
 1. **Build-time guarantee.** Every object eco emits, AOT or JIT, has `"frame-pointer"="all"` on
    every function that contains a `gc.statepoint`. A violation is an error before any machine code
    is made: `checkStatepointFramePointers` runs first in every function that calls
-   `addPassesToEmitFile` (today `emitObjectFile` only; after 08 also the lazy engine's in-memory
+   `addPassesToEmitFile` (today `emitObjectFile` only; after 05 also the lazy engine's in-memory
    emission of a unit). AOT objects stay byte-identical: the check emits nothing.
 2. **The JIT walk.** In a process that has JIT code registered (`Elm::StackUnwind::JitCode`, an
    address registry), the GC's stack walk (Linux x86-64) works as follows:
@@ -84,15 +84,15 @@ When this plan is done:
    resolver's frame is stepped by both unwinders on every first call.
 6. **A new statistic** (`ECO_GC_STATS` builds, no phase timers needed) reports walk time, frames,
    frame-record steps, re-seeds, public-unwinder lookups and resolver checks. A2 and the A2 rows of
-   09 and 11 read it.
+   11 and 13 read it.
 
 Non-goals:
 
 - Windows (M31 U2; the confirmed gap is under "Not covered").
 - macOS arm64 in production: it keeps today's walk until step 11 ("needs a Mac") passes.
 - Linux arm64: no frame-record layout guarantee (see Platforms).
-- Faster FDE registration or deregistration (09).
-- Crash backtraces and the crash reporter's own unwinding (13; this plan gives it `JitCode::kindAt`
+- Faster FDE registration or deregistration (11).
+- Crash backtraces and the crash reporter's own unwinding (15; this plan gives it `JitCode::kindAt`
   and a resolver whose unwind data both unwinders have stepped).
 - Changing which functions get frame pointers (CGEN_073's stamp is unchanged; it gains an
   enforcement check).
@@ -101,9 +101,9 @@ Non-goals:
 
 ### Used from earlier sub-plans
 
-Index Part 4 (M35o): 14 depends on 02, 07, 08 and 03 (and through them on 04). 15 lands between
-08 and 03 and changes nothing this plan uses ("Plan 15" below). The names below are the final
-texts of 08 and 03 (2026-12-15); step 5.0 confirms them against the landed code before any edit.
+Index Part 4 (M35o): 08 depends on 02, 04, 05 and 07 (and through them on 03). 06 lands between
+05 and 07 and changes nothing this plan uses ("Plan 06" below). The names below are the final
+texts of 05 and 07 (2026-12-15); step 5.0 confirms them against the landed code before any edit.
 
 - **02** (`plans/eco-run-jit-02-program-start.md`):
   - `eco::runProgram(const ProgramHooks&)` in `runtime/src/platform/ProgramStart.cpp`. Its
@@ -112,112 +112,112 @@ texts of 08 and 03 (2026-12-15); step 5.0 confirms them against the landed code 
     that ran `alloc.initThread()`. Every host runs programs through it: native executables,
     `eco-run`, `EcoRunner`, `ecoc -emit=jit`, `eco_embed.cpp` (02 D6). This plan wraps that one
     call to set the walk floor (step 6).
-- **07** (`plans/eco-run-jit-07-multi-section-stackmap.md`):
+- **04** (`plans/eco-run-jit-04-multi-section-stackmap.md`):
   - `StackMap::lookup()` once per walk, `StackMapLookup::find(ra)` per frame, unchanged.
-  - 07's host contract: item 1 (a unit's section is added after the link and before any of its
+  - 04's host contract: item 1 (a unit's section is added after the link and before any of its
     code can be reached), item 3 (removed only when no frame of it is on any stack), one
-    `removeSections` at engine teardown (08's `~EcoJIT`).
-  - 07's sections are **not** used to decide "JIT code". A section's span is "the lowest and one past
-    the highest return address its records give" (07, 'Terms'); it misses JIT code without records
+    `removeSections` at engine teardown (05's `~EcoJIT`).
+  - 04's sections are **not** used to decide "JIT code". A section's span is "the lowest and one past
+    the highest return address its records give" (04, 'Terms'); it misses JIT code without records
     (stubs, lazy entries), and it cannot tell JIT from native code (native executables
     `parseInPlace` their section). So this plan keeps its own address registry (`JitCode`).
-- **08** (`plans/eco-run-jit-08-lazy-engine.md`; M19, M33d-M33f):
-  - **The code slab** (M19, 08 Design 9): `eco::jit::CodeSlab` (`runtime/src/jit/CodeSlab.{h,cpp}`),
+- **05** (`plans/eco-run-jit-05-lazy-engine.md`; M19, M33d-M33f):
+  - **The code slab** (M19, 05 Design 9): `eco::jit::CodeSlab` (`runtime/src/jit/CodeSlab.{h,cpp}`),
     one reserved range of at most 2 GiB (`kMaxCodeSlabBytes`, `ECO_RUN_CODE_SLAB_MB`) holding
     every byte the JIT loads: units, the data unit, the stub block, RuntimeDyld's stubs and GOT
     entries. It is owned by `EcoJIT` and reserved in `EcoJIT::create`; its range is
     `EcoJIT::codeSlabRange()` (`std::pair<uint64_t, uint64_t>`, `[begin, end)`; also
     `CodeSlab::range()`), and the engine reaches its `EcoJIT` as `LazyEngine::jit()`.
-  - **The stub block** (08 Design 7): `eco::jit::StubBlock` (`runtime/src/jit/EcoStubBlock.{h,cpp}`),
-    written as bytes into the slab by `StubBlock::create(...)` inside `LazyEngine::start()` (08
+  - **The stub block** (05 Design 7): `eco::jit::StubBlock` (`runtime/src/jit/EcoStubBlock.{h,cpp}`),
+    written as bytes into the slab by `StubBlock::create(...)` inside `LazyEngine::start()` (05
     Design 2 step 6), before any unit is linked. Its code part (one `r-x` range: per function a
     stub, one indirect jump through its slot, then the lazy entries, each loading the function
     index and jumping through the resolver cell; no frame, no call, no stack-map record) is the
     one `code` range of the `eco::jit::JitObject` named `<eco stub object>` that the engine gives
-    to `EcoJIT::announceObject`. One CIE and one FDE (08 Design 7, "Unwind data, in full") cover
+    to `EcoJIT::announceObject`. One CIE and one FDE (05 Design 7, "Unwind data, in full") cover
     the code part with the rule "the frame is the caller's call frame", registered with
     `__register_frame`. Its slots and the resolver cell are in a separate `rw-` part.
-  - **The resolver** (08 Design 8): host assembly `__eco_jit_resolver` (x86-64 ELF, `.hidden`,
+  - **The resolver** (05 Design 8): host assembly `__eco_jit_resolver` (x86-64 ELF, `.hidden`,
     file-scope `__asm__` in `runtime/src/jit/EcoJitResolver.cpp`; the arm64 Apple variant is
-    written for 08's Mac step), **outside the slab**; its CFI is in the host executable's own
+    written for 05's Mac step), **outside the slab**; its CFI is in the host executable's own
     `.eh_frame` (`.cfi_startproc` ... `.cfi_endproc`), and its first instructions build a standard
-    frame record (08's frame rule, HEAP_102). It saves the argument registers and calls
+    frame record (05's frame rule, HEAP_102). It saves the argument registers and calls
     `extern "C" void *eco_jit_resolve(uint32_t i)` (same file), which fails at once on a compile
     thread (`onCompileThread()`, an initialiser reaching a stub) or with no engine
     (`fatalNoEngine`), and otherwise waits in `LazyEngine::resolve(i)` on the mutator. The
     resolver has a `.size` directive but no end label (this plan adds one, step 5).
-  - **Per-unit publication** (08 Design 9, M33f as 08 does it): the object linked and relocated in
+  - **Per-unit publication** (05 Design 9, M33f as 05 does it): the object linked and relocated in
     the slab with its FDEs registered (`EcoSectionMemoryManager::registerEHFrames`,
     `__register_frame` per FDE, today `runtime/src/jit/EcoJIT.cpp:160-177`) and the instruction
-    cache made coherent, all inside one lookup; then 07's `addSection`; the listeners; the
+    cache made coherent, all inside one lookup; then 04's `addSection`; the listeners; the
     initialisers; one release store per slot; the mutator released. Units are never freed.
     `eco-run`'s engine is never destroyed; `EcoRunner`'s and `ecoc`'s are destroyed after their
     program ran (the `LinkedProgram` goes out of scope).
-  - **The engine and its teardown** (08 Design 12): `eco::jit::LazyEngine`
+  - **The engine and its teardown** (05 Design 12): `eco::jit::LazyEngine`
     (`runtime/src/jit/EcoLazyEngine.{h,cpp}`), created by `eco::jit::loadProgram` and started by
-    `LazyEngine::start()` (08 Design 2 steps 6-8) on the loading thread, before `loadProgram`
+    `LazyEngine::start()` (05 Design 2 steps 6-8) on the loading thread, before `loadProgram`
     returns, so before any guest code runs. It owns its `EcoJIT` (`std::unique_ptr<EcoJIT>`, an
     argument of `LazyEngine::create`). `~LazyEngine()` calls `finishForExit`, clears the resolve
     target (`setResolveTarget(nullptr)`) and joins the compile threads; then the owned `EcoJIT` is
-    destroyed, and `~EcoJIT()` removes the stack map sections (07's `removeSections`) and frees
+    destroyed, and `~EcoJIT()` removes the stack map sections (04's `removeSections`) and frees
     the slab.
-  - **Unit emission to memory** (08 Design 5 item 5, step 2): there is no separate emitter.
+  - **Unit emission to memory** (05 Design 5 item 5, step 2): there is no separate emitter.
     `emitObjectFile` (`runtime/src/codegen/EcoBackend.cpp`, today `:415-434`) writes into
     `*EcoBackendJob::objectBuffer` when it is set, and the gate that calls it becomes
     `!job.objectFilePath.empty() || job.objectBuffer`. So every JIT object (each lazy unit, the
     data unit, every unit under `--eager`, pinned units) goes through `emitObjectFile`, the one
     function that calls `addPassesToEmitFile`.
-  - **The library** (08 step 3): the engine, `EcoJIT` and the loader are in the static library
+  - **The library** (05 step 3): the engine, `EcoJIT` and the loader are in the static library
     `EcoProgramLoader` (`runtime/src/codegen/CMakeLists.txt`), which `ecoc` links, `EcoRunner`
-    links `PUBLIC`, and 03's `EcoRunDriver` links `PUBLIC` (so `eco-run` gets it).
-  - **The eager switch** (08 Design 16): `EcoRunner::Options::eager`; for the test binaries and
+    links `PUBLIC`, and 07's `EcoRunDriver` links `PUBLIC` (so `eco-run` gets it).
+  - **The eager switch** (05 Design 16): `EcoRunner::Options::eager`; for the test binaries and
     `ecoc`, `ECO_RUNNER_FLAGS=--eager` (read by `applyLoadFlags`); `ECO_JIT_EAGER=1` sets the same
-    `LoadOptions::eager` (08 Design 12).
-  - **What 08 deletes** (contract 3.6): `BackendKind::JITInvokePacked`, the `_mlir_` wrappers
+    `LoadOptions::eager` (05 Design 12).
+  - **What 05 deletes** (contract 3.6): `BackendKind::JITInvokePacked`, the `_mlir_` wrappers
     (`packFunctionArguments`), the IR path of `EcoJIT`. So no record-less wrapper frame exists, and
     `eco_main` is called through its stub directly by `callMain` (02's hook table).
-- **03** (`plans/eco-run-jit-03-host-binary.md`): the `eco-run` executable, CMake target `eco-run`
+- **07** (`plans/eco-run-jit-07-host-binary.md`): the `eco-run` executable, CMake target `eco-run`
   (in ALL), `build/runtime/src/codegen/eco-run` in the `build` tree, defined in
   `runtime/src/jit/EcoRun.cmake` with its driver library `EcoRunDriver`; its command line
   (contract 3.8: `-O0`..`-O3`, `--jit-threads`, `--eager`, `--program-name`, `--verbose`, ...;
-  15 adds `--speculate`); `eco-run [options] <program.mlir> [-- guest args]`; its tests, CMake
+  06 adds `--speculate`); `eco-run [options] <program.mlir> [-- guest args]`; its tests, CMake
   target `run-eco-run-tests` (`test/eco-run/`), with the cases `deep-recursion` and
   `gc-small-nursery` (lazy and `--eager`).
-- **Plan 15** (`plans/eco-run-jit-15-speculative-lowering.md`, lands after 08 and before 03): idle
+- **Plan 06** (`plans/eco-run-jit-06-speculative-lowering.md`, lands after 05 and before 07): idle
   compile threads lower units ahead of their first call, but a unit is still linked and published
-  only on its first call while the mutator is parked (15 Design 2). Nothing this plan uses
+  only on its first call while the mutator is parked (06 Design 2). Nothing this plan uses
   changes: `JitCode` ranges are added and removed only at engine start and destruction; units
   are linked (so FDEs registered, stack map sections added) only before `main` or while the
   mutator is parked; the resolver is still entered on every first call, also of a unit lowered
   ahead, so step 7's check walk still runs at every first call; compile threads never walk a
-  stack and never touch `JitCode`. 15's own requirement on this plan is "none beyond 08's"
-  (15, "Requirements on later plans"); its reason, "register code with `JitCode` only inside
+  stack and never touch `JitCode`. 06's own requirement on this plan is "none beyond 05's"
+  (06, "Requirements on later plans"); its reason, "register code with `JitCode` only inside
   links", should read "add and remove `JitCode` ranges only in `LazyEngine::start()` and
   `~LazyEngine()`" (a link registers FDEs and a stack map section, never a `JitCode` range). The
-  one effect: A2's lazy run uses 15's default policy, which A2 records (Acceptance).
+  one effect: A2's lazy run uses 06's default policy, which A2 records (Acceptance).
 
 ### Changes to code that earlier plans created (steps of this plan, M29)
 
 | file (creator) | change | step |
 |---|---|---|
 | `runtime/src/codegen/EcoBackend.{h,cpp}` (today) | `checkStatepointFramePointers`, called at the top of `emitObjectFile` | 1 |
-| (08's unit emission) | none of its own: 08 emits units through `emitObjectFile` (with `EcoBackendJob::objectBuffer`), so the call above covers them | 1 |
-| `runtime/src/jit/EcoLazyEngine.{h,cpp}` (08) | member `std::vector<uint64_t> jitCodeIds_`; `JitCode::add` of the slab (`Code`), the stub block's code part (`Stubs`) and the resolver (`Resolver`) in `LazyEngine::start()`; `JitCode::remove` of each in `~LazyEngine()` | 5 |
-| `runtime/src/jit/EcoJitResolver.cpp` (08) | a hidden end label `__eco_jit_resolver_end` after the resolver's last instruction | 5 |
-| `runtime/src/jit/EcoJitResolver.cpp` (08), `eco_jit_resolve` | the check-mode walk (`checkStackWalkHere`) after the no-engine and compile-thread guards, on a thread with a heap | 7 |
-| `runtime/src/jit/EcoRun.cmake` (03) | `target_link_libraries(eco-run PRIVATE eco::private_unwind)` | 4 |
-| `runtime/src/codegen/CMakeLists.txt` (today; 08 moved the engine into `EcoProgramLoader`) | `ecoc` (PRIVATE) and `EcoRunner` (INTERFACE) link `eco::private_unwind` | 4 |
+| (05's unit emission) | none of its own: 05 emits units through `emitObjectFile` (with `EcoBackendJob::objectBuffer`), so the call above covers them | 1 |
+| `runtime/src/jit/EcoLazyEngine.{h,cpp}` (05) | member `std::vector<uint64_t> jitCodeIds_`; `JitCode::add` of the slab (`Code`), the stub block's code part (`Stubs`) and the resolver (`Resolver`) in `LazyEngine::start()`; `JitCode::remove` of each in `~LazyEngine()` | 5 |
+| `runtime/src/jit/EcoJitResolver.cpp` (05) | a hidden end label `__eco_jit_resolver_end` after the resolver's last instruction | 5 |
+| `runtime/src/jit/EcoJitResolver.cpp` (05), `eco_jit_resolve` | the check-mode walk (`checkStackWalkHere`) after the no-engine and compile-thread guards, on a thread with a heap | 7 |
+| `runtime/src/jit/EcoRun.cmake` (07) | `target_link_libraries(eco-run PRIVATE eco::private_unwind)` | 4 |
+| `runtime/src/codegen/CMakeLists.txt` (today; 05 moved the engine into `EcoProgramLoader`) | `ecoc` (PRIVATE) and `EcoRunner` (INTERFACE) link `eco::private_unwind` | 4 |
 | `runtime/src/platform/ProgramStart.cpp` (02) | `callMainWithWalkFloor` around `runOnThisThread`'s `callMain` call | 6 |
 
-**The JIT hosts when this plan lands.** All of them run 08's lazy engine (M33b: 08 is the first
+**The JIT hosts when this plan lands.** All of them run 05's lazy engine (M33b: 05 is the first
 engine `eco-run` has and is proven inside `EcoRunner`, `stress-test` and `ecoc -emit=jit`), so the
 one registration in the engine (step 5) covers every host.
 
 | host | engine compiled into | `JitCode` source | private unwinder linked by |
 |---|---|---|---|
-| `eco-run` (03) | `EcoProgramLoader`, through 03's `EcoRunDriver` (`PUBLIC`) | step 5, `LazyEngine::start()` | step 4, `EcoRun.cmake` |
-| `ecoc -emit=jit` | `EcoProgramLoader` (08 step 3; `ecoc.cpp`'s `runJIT` calls `loadProgram`) | step 5 | step 4, `ecoc` |
-| `EcoRunner` | `EcoProgramLoader`, linked `PUBLIC` by `EcoRunner` (08 step 3) | step 5 | step 4, `EcoRunner` INTERFACE |
+| `eco-run` (07) | `EcoProgramLoader`, through 07's `EcoRunDriver` (`PUBLIC`) | step 5, `LazyEngine::start()` | step 4, `EcoRun.cmake` |
+| `ecoc -emit=jit` | `EcoProgramLoader` (05 step 3; `ecoc.cpp`'s `runJIT` calls `loadProgram`) | step 5 | step 4, `ecoc` |
+| `EcoRunner` | `EcoProgramLoader`, linked `PUBLIC` by `EcoRunner` (05 step 3) | step 5 | step 4, `EcoRunner` INTERFACE |
 | `build/test/test`, `build/test/stress-test` | through `EcoRunner` (whole-archived, `test/CMakeLists.txt:313-322`, `:389-407`) and its `EcoProgramLoader` | step 5 | `EcoRunner`'s INTERFACE item |
 
 `eco::private_unwind` is not linked as an item of `EcoProgramLoader`: its object is an
@@ -229,37 +229,37 @@ and would then define the four `ecopu_*` symbols twice (step 4, "Why INTERFACE")
 
 | what | where | used by |
 |---|---|---|
-| `Error eco::checkStatepointFramePointers(const llvm::Module&)` | `runtime/src/codegen/EcoBackend.{h,cpp}` | every object emission path; 09, 10 if they add one |
-| `Elm::StackUnwind::JitCode::{Kind, add, remove, contains, kindAt, any}` | `runtime/src/allocator/StackUnwind.{hpp,cpp}` | the engine (this plan's step 5), 09 (same slab), 13 (crash-report labels) |
-| `eco::private_unwind` (INTERFACE target carrying the private libunwind object) | new `cmake/EcoPrivateUnwind.cmake` | `ecoc`, `EcoRunner` (INTERFACE), `eco-run`; 09's and 08's tools need it only if they collect |
+| `Error eco::checkStatepointFramePointers(const llvm::Module&)` | `runtime/src/codegen/EcoBackend.{h,cpp}` | every object emission path; 11, 12 if they add one |
+| `Elm::StackUnwind::JitCode::{Kind, add, remove, contains, kindAt, any}` | `runtime/src/allocator/StackUnwind.{hpp,cpp}` | the engine (this plan's step 5), 11 (same slab), 15 (crash-report labels) |
+| `eco::private_unwind` (INTERFACE target carrying the private libunwind object) | new `cmake/EcoPrivateUnwind.cmake` | `ecoc`, `EcoRunner` (INTERFACE), `eco-run`; 11's and 05's tools need it only if they collect |
 | `ThreadLocalHeap::setStackWalkFloor(uintptr_t)` | `runtime/src/allocator/ThreadLocalHeap.hpp` | `runProgram` (02's file, edited here) |
-| `ThreadLocalHeap::checkStackWalkHere(const char *where)`, `Elm::checkStackWalkHereIfMutator(const char *where)` | the same | `eco_jit_resolve` (08's `EcoJitResolver.cpp`, edited here, through the free function) |
-| env var `ECO_GC_WALK_CHECK=1` (runtime diagnostic, M27) | `ThreadLocalHeap.cpp` | acceptance runs of 09, 11; 06's `ECO_JIT_UNIT_MAX_OPS=0` leg (M35n) |
+| `ThreadLocalHeap::checkStackWalkHere(const char *where)`, `Elm::checkStackWalkHereIfMutator(const char *where)` | the same | `eco_jit_resolve` (05's `EcoJitResolver.cpp`, edited here, through the free function) |
+| env var `ECO_GC_WALK_CHECK=1` (runtime diagnostic, M27) | `ThreadLocalHeap.cpp` | acceptance runs of 11, 13; 10's `ECO_JIT_UNIT_MAX_OPS=0` leg (M35n) |
 | GC statistics block `Stack walk (HEAP_101):` | `GCStats.{hpp,cpp}`, printed by `GCStats::print()` in every `ECO_GC_STATS` build | the bound A2 |
 
-### Requirements on later sub-plans (05, 06, 09-13 only, M29)
+### Requirements on later sub-plans (09, 10 and 11-15 only, M29)
 
-- **06:** the smallest-unit leg (`ECO_JIT_UNIT_MAX_OPS=0`, M35d: nearly every call through a stub
+- **10:** the smallest-unit leg (`ECO_JIT_UNIT_MAX_OPS=0`, M35d: nearly every call through a stub
   and a first call into the resolver) runs with `ECO_GC_WALK_CHECK=1`, so the resolver
   check-walk of step 7 runs at nearly every function's first call in the parity corpus (ruled by
   the master, M35n).
-- **09:**
+- **11:**
   - keep eh-frame registration with the public libunwind (`EHFrameRegistrationPlugin` is fine);
   - keep the three `JitCode` registrations of step 5 where they are, in `LazyEngine::start()` and
-    `~LazyEngine()`, independent of the linker (the slab is 08's object; under JITLink the same slab
+    `~LazyEngine()`, independent of the linker (the slab is 05's object; under JITLink the same slab
     is allocated from, M19); `~EcoJIT` does not touch `JitCode`; JITLink has no RuntimeDyld
     listener, which this plan does not use;
   - keep `checkStatepointFramePointers` first in any new emission function;
-  - show A2 under JITLink (the A2 commands of this plan, with `ECO_JIT_LINKER` set as 09 defines).
-- **10:** its per-unit object transform runs after code generation and changes no frame layout;
+  - show A2 under JITLink (the A2 commands of this plan, with `ECO_JIT_LINKER` set as 11 defines).
+- **12:** its per-unit object transform runs after code generation and changes no frame layout;
   nothing more is needed. If it adds an IR pass, the check runs after it (it is first in emission).
-- **11:** cached units load through the same engine into the same slab and register their FDEs as a
+- **13:** cached units load through the same engine into the same slab and register their FDEs as a
   fresh unit does (M33f); show A2 on a warm-cache run.
-- **12** (measurement and design only): its design for re-lowering hot functions keeps `JitCode`'s
+- **14** (measurement and design only): its design for re-lowering hot functions keeps `JitCode`'s
   contract: new code lies inside the slab registered before the guest starts; never `JitCode::add`
-  or `remove` while the guest runs; replaced bodies are never freed while a frame can exist (07
+  or `remove` while the guest runs; replaced bodies are never freed while a frame can exist (04
   item 3).
-- **13:**
+- **15:**
   - the crash reporter may label a pc with `JitCode::kindAt` (stub, resolver, JIT code); the
     resolver's unwind data is the one both unwinders step in step 7's check walk;
   - the release builds need `ld.lld` and `llvm-objcopy` at configure time (step 4 names them);
@@ -268,10 +268,10 @@ and would then define the four `ecopu_*` symbols twice (step 4, "Why INTERFACE")
 
 ## Current state (verified 2026-12-15)
 
-Line numbers are of today's tree. 02, 04, 07, 08 and 03 land before this plan and edit some of the
-files cited (02: `ProgramStart.cpp`, the hosts' hook bodies; 07: `StackMap.{hpp,cpp}` and one comment
-in `ThreadLocalHeap.cpp`; 08: `EcoJIT.{h,cpp}`, `EcoBackend.cpp`, the hosts; 03: `eco-run`). The
-walk, the cursor and the statistics files below are edited by no earlier plan except 07's one
+Line numbers are of today's tree. 02, 03, 04, 05 and 07 land before this plan and edit some of the
+files cited (02: `ProgramStart.cpp`, the hosts' hook bodies; 04: `StackMap.{hpp,cpp}` and one comment
+in `ThreadLocalHeap.cpp`; 05: `EcoJIT.{h,cpp}`, `EcoBackend.cpp`, the hosts; 07: `eco-run`). The
+walk, the cursor and the statistics files below are edited by no earlier plan except 04's one
 comment.
 
 ### The walk today
@@ -308,7 +308,7 @@ comment.
 - **The stamp** (CGEN_073): `runRS4GCAndMaybeFramePointers` (`EcoBackend.cpp:1063`) stamps
   `frame-pointer=all` right after RS4GC on every definition containing a statepoint or a call to
   `eco_gc_push_stack_range` (`EcoBackend.cpp:1128-1182`).
-- **The optimiser runs after the stamp** on the partition path, which 08's unit lowering reuses
+- **The optimiser runs after the stamp** on the partition path, which 05's unit lowering reuses
   (contract 3.6): partition RS4GC (`:5619-5622`), then partition opt (`optimizePartitionModule`,
   `:5624-5631`), then `emitObjectFile` (`:5636`); the same order in the fallback split
   (`:752-771`). So the inliner can move a statepoint into a function after the stamp.
@@ -317,7 +317,7 @@ comment.
   emulated, `opt -O0/-O2/-O3`): every violation was an `_mlir_` wrapper; with the wrappers' calls
   `noinline`, 0 violations among 48,913-48,961 statepoint functions at every level. AOT: the
   compiler binary `stats-lowering-mem/base.elf` has 231,701 / 231,701 records with CFI
-  `CFA=RBP+16`. The wrappers are gone after 08 (contract 3.6), so neither census needs a rerun;
+  `CFA=RBP+16`. The wrappers are gone after 05 (contract 3.6), so neither census needs a rerun;
   step 1 runs the check over the real pipelines instead (its checks).
 - **Other ways a statepoint could reach an unstamped function:**
   - *Outlining:* the x86-64 codegen pipeline has no Machine Outliner (`llc -O3
@@ -326,7 +326,7 @@ comment.
   - *Merged functions:* `MergeFunctions` is not in eco's pipelines nor in the default `-O2/-O3`
     pipelines. If one were added, the check covers it.
   - *Thunks:* `$cap` copies and fast-call clones are made in MLIR, before RS4GC, and are stamped
-    like any other function; so are 08's per-unit import copies (contract 3.3).
+    like any other function; so are 05's per-unit import copies (contract 3.3).
   - *`__eco_init_globals`* has no `gc` attribute (`census2/a.ll`), registers global roots and the
     type graph (`runtime/src/codegen/Passes/EcoToLLVMGlobals.cpp:15-30`), and runs before
     `callMain`, without a walk floor.
@@ -338,8 +338,8 @@ comment.
   variants, single-object inline pipeline. Callers: `:5636` (serial, deferred RS4GC, EcoSplit
   partitions), `:771` and `:822` (fallback `SplitModule`).
 - **`addPassesToEmitFile` appears only in `emitObjectFile`** (`EcoBackend.cpp:426`) today, and
-  `TMOwningSimpleCompiler` only in `EcoJIT.cpp:420` (grep over `runtime`, `test`, 2026-12-15). 08
-  emits units in memory through `emitObjectFile` itself (`EcoBackendJob::objectBuffer`, 08 step 2)
+  `TMOwningSimpleCompiler` only in `EcoJIT.cpp:420` (grep over `runtime`, `test`, 2026-12-15). 05
+  emits units in memory through `emitObjectFile` itself (`EcoBackendJob::objectBuffer`, 05 step 2)
   and deletes the IR path (`JITInvokePacked`, `EcoBackend.cpp:5644-5660` today, and ORC's
   `TMOwningSimpleCompiler`), so `emitObjectFile` stays the one emitter. Step 1 still places the
   check by grep, so a later emitter cannot be missed.
@@ -358,9 +358,9 @@ comment.
   sources; behaviour matched in both spikes).
 - **In the lazy engine the count grows with the functions lowered** (M33f registers unwind data per
   unit): one FDE per function of each published unit, import copies included, plus the stub
-  block's one FDE (08 Design 7). The resolver adds none: it is host code, described by the host
+  block's one FDE (05 Design 7). The resolver adds none: it is host code, described by the host
   executable's static `.eh_frame`. A compiler run lowers up to the program's 67,646 functions
-  (07, 'Current state'); `--eager` registers all of them before `main`.
+  (04, 'Current state'); `--eager` registers all of them before `main`.
 - **Measured (Runs, "FDE growth", this round):** `__register_frame` costs 41-63 ns per FDE at any
   count up to 256,000 (amortised append). A public lookup of the newest FDE (the end of the array)
   costs 0.86 µs at 1,000 FDEs, 10 µs at 16,000, 81 µs at 64,000 and 369 µs at 256,000; of the
@@ -450,8 +450,8 @@ if (auto err = checkStatepointFramePointers(m))
 
 - `emitObjectFile` (`EcoBackend.cpp:415`): serial, deferred-RS4GC, EcoSplit partition workers
   (`:5636`), the fallback split (`:771`, `:822`) and single-object emission.
-- 08's in-memory emission of every lazy unit, the data unit, the pinned units and every unit under
-  `--eager`: the same `emitObjectFile`, writing into `EcoBackendJob::objectBuffer` (08 step 2), so
+- 05's in-memory emission of every lazy unit, the data unit, the pinned units and every unit under
+  `--eager`: the same `emitObjectFile`, writing into `EcoBackendJob::objectBuffer` (05 step 2), so
   there is one site.
 - What it prints: AOT drivers print the error and exit non-zero; in a partition worker it becomes
   `emitObjectFile failed for partition <i>: [gc-fp] …` (`:771-775`); in the lazy engine a unit's
@@ -499,7 +499,7 @@ bool any();                      // some Code range exists
   outside the slab, so such a bound would span from the host's text to the slab.)
 - **Ranges may nest.** The stub block's code part (Stubs) lies inside the slab (Code); `kindAt`
   gives the most specific kind, and `contains` stays true for it (it is JIT memory). The resolver
-  (Resolver) is host assembly outside the slab (08 Design 8), so `contains` is false for it and a
+  (Resolver) is host assembly outside the slab (05 Design 8), so `contains` is false for it and a
   non-GC walk steps its frame with the host unwinder (the private copy), through the host
   executable's own unwind tables. Nesting is still handled, so a later engine that puts code of
   another kind inside the slab needs no change here.
@@ -620,11 +620,11 @@ WalkEnd walkFrames(Cursor &cur, const WalkOptions &o, Frame &&frame) {
   collection runs only on the mutator, HEAP_007). A GC walk that meets either has found a broken
   invariant (a stale slot, a resolver that collected), which is fatal, as a corrupt frame is. The
   check costs two compares per frame outside the special ranges' bounds.
-- **The resolver is host code.** 08 writes `__eco_jit_resolver` as host assembly
+- **The resolver is host code.** 05 writes `__eco_jit_resolver` as host assembly
   (`EcoJitResolver.cpp`), so its Resolver range lies outside the slab: a non-GC walk (the check
   walk of Design 4) steps its frame with the host unwinder through the host executable's own
   unwind tables, built from its `.cfi_*` directives, which describe the standard frame record it
-  builds first (08's frame rule). In the Fast walk the resolver's caller is a unit body with a
+  builds first (05's frame rule). In the Fast walk the resolver's caller is a unit body with a
   record, stepped by its frame record as usual.
 
 **`Cursor` in Fast mode** (POSIX, `StackUnwind.cpp`). `Impl` holds:
@@ -756,7 +756,7 @@ units are lowered) and an `--eager` run (all FDEs before `main`).
 - **The production Unwinder walk** (native processes) keeps today's behaviour: no floor stop, no
   new fatal (`JitCode` is empty there, so `Forbidden` cannot occur).
 - **The stack bounds.** They come from `currentThreadStackBounds` on the first walk of each
-  `ThreadLocalHeap` that needs them (the walk always runs on the heap's own thread, 07, 'Current
+  `ThreadLocalHeap` that needs them (the walk always runs on the heap's own thread, 04, 'Current
   state', "Users").
   - They are cached in `stack_bounds_`. Only `hi` is used (see `frameRecordPlausible`); `hi` of a
     thread never changes. On glibc the main thread's query reads `/proc/self/maps` once (it
@@ -805,10 +805,10 @@ Unwinder mode keeps today's silent skip.
   **reading no slot**: the trace holds record frames and the end only. It aborts with
   `[gc] FATAL: stack walk check at <where> (HEAP_101): …` on a difference or on an end
   `classifyWalkEnd(..., checking = true)` does not accept, and counts one `resolver_checks`.
-  - 08's `eco_jit_resolve` (`runtime/src/jit/EcoJitResolver.cpp`) calls it with
+  - 05's `eco_jit_resolve` (`runtime/src/jit/EcoJitResolver.cpp`) calls it with
     `"eco_jit_resolve"` (step 7) through `Elm::checkStackWalkHereIfMutator`, after its two guards
     (no engine: `fatalNoEngine`; a compile thread: `failFromInitialiser`) and only when the calling
-    thread has a heap (`Allocator::getCurrentThreadHeap()` is not null: 08's `JitStubTest` calls
+    thread has a heap (`Allocator::getCurrentThreadHeap()` is not null: 05's `JitStubTest` calls
     through a stub with a test `ResolveTarget`, from a thread that may never have run
     `initThread`). The stack then is:
     `checkStackWalkHere`, `eco_jit_resolve`, the resolver's frame, the caller's frame, and the rest
@@ -817,11 +817,11 @@ Unwinder mode keeps today's silent skip.
     record there and both step it with the public unwinder, a counted step, check mode only) or
     host code (`callMain`, `initGlobals`, a kernel calling a closure). So every first call of a
     function steps the resolver's frame with the private copy and with the public unwinder, and
-    compares them: the resolver's unwind data is checked on every first call, as 13's crash
-    reporter needs it to be. Under 15 a unit lowered ahead is still linked on its first call
+    compares them: the resolver's unwind data is checked on every first call, as 15's crash
+    reporter needs it to be. Under 06 a unit lowered ahead is still linked on its first call
     through the resolver, so this holds with speculation on.
   - **M33e holds.** The walk allocates only with `malloc` (its trace vectors), never on the Elm heap,
-    and reaches no safepoint; it pins the stack map (07) without waiting for anything. Its stack use
+    and reaches no safepoint; it pins the stack map (04) without waiting for anything. Its stack use
     is a few KB on the mutator stack (two cursors and the trace), far from M33d's concern (LLVM
     code generation), and only in check mode.
   - **Cost.** Two walks per first call, the Unwinder walk paying the public FDE scan per JIT frame
@@ -878,7 +878,7 @@ Unwinder mode keeps today's silent skip.
 | Linux x86-64 glibc (`build`, `dev`, static glibc) | Fast when `JitCode::any()`, else today's | both walks; the resolver check walk | linked into `ecoc`, `EcoRunner` consumers, `eco-run` |
 | Linux x86-64 static musl (release) | same | same | same, from the musl build's `libunwind.a` |
 | Stage D glibc archives (`ECO_GLIBC_OUTPUT_RUNTIME`) | today's (no JIT in `.so`/`.node`) | both walks (Fast through the public libunwind) | not built |
-| macOS arm64 | today's until step 11 passes; `eco-run` is eager there until 08's Mac step (M33c), so no resolver frame exists before it | today's walk only (`ECO_FP_WALK` 0) | never (the system unwinder is used) |
+| macOS arm64 | today's until step 11 passes; `eco-run` is eager there until 05's Mac step (M33c), so no resolver frame exists before it | today's walk only (`ECO_FP_WALK` 0) | never (the system unwinder is used) |
 | Windows | unchanged (M31 U2); `eco-run` is eager (M33c) | unchanged | never |
 | Linux arm64 | today's | today's | never: LLVM's AArch64 Linux frame record is not at CFA−16 |
 
@@ -891,7 +891,7 @@ Unwinder mode keeps today's silent skip.
   - So a GC under the Windows JIT reads roots of the innermost JIT frame and of no deeper one. Any
     minor GC under a nested JIT call chain then leaves stale pointers.
   - The comment in `cmake/LLVMLibunwind.cmake:34-39`, `:43` ("RtlAddFunctionTable") is false;
-    13 fixes it.
+    15 fixes it.
   - `eco run` is enabled on Windows (M31 U2), so a program run with `eco run` on Windows can
     corrupt its heap under collection until this is fixed; the fix is not in the series unless the
     user adds it. This plan changes nothing on Windows. The JIT E2E suite passing on Windows is not
@@ -909,14 +909,14 @@ Unwinder mode keeps today's silent skip.
 | (c) patch libunwind | Rebuild of `/opt/llvm-mlir` and the images, plus a patch to carry |
 | (d) make JIT code visible to `dl_iterate_phdr` | No `dlopen` in static musl; interposing libc is fragile |
 | (e) eco-owned CFI interpreter | Not needed for compiled frames; a reimplementation for host frames |
-| (f) stop registering JIT FDEs | Breaks exceptions through compiled frames, check mode, and 13's crash report |
+| (f) stop registering JIT FDEs | Breaks exceptions through compiled frames, check mode, and 15's crash report |
 | (g) one walker for native and JIT in production | Saves about 0.07 ms of a 0.10 ms native walk (0.2 % of GC time) and exposes every shipped executable to the new path. Check mode tests it on the native corpus instead |
-| (h) "JIT code" from 07's section spans | Spans are record return-address spans (07, 'Terms') and miss record-less JIT code (stubs, lazy entries); native code adds sections too |
+| (h) "JIT code" from 04's section spans | Spans are record return-address spans (04, 'Terms') and miss record-less JIT code (stubs, lazy entries); native code adds sections too |
 | (i) a per-target `ECO_PRIVATE_UNWIND` compile of `StackUnwind.cpp` | `EcoRuntimeStatic` is shared by `eco-run` and native outputs; one compile with weak references serves both |
 | (j) link the private object together with a **static** public `libunwind.a` everywhere | It works (eager-round reviewer: 0.20 µs vs 7.1 µs) but changes how the dev tree links the public unwinder. Kept as a build check (step 4), not as the design |
 | (k) "early end" by distance to the stack top | The main thread's top holds argv/env/auxv (unbounded). The floor is exact |
 | (l) register each published unit's text with `JitCode` | Thousands of ranges, written from compile threads (contract 3.5), which `JitCode`'s contract (3) forbids without locks; the slab registered once covers every unit (M19) |
-| (m) leave stubs and the resolver unregistered | A stub or resolver pc in a GC walk would be taken for JIT code without a record (public step) or for host code, hiding a broken M33e or a stale slot; registering them makes it fatal, and gives 13 its labels |
+| (m) leave stubs and the resolver unregistered | A stub or resolver pc in a GC walk would be taken for JIT code without a record (public step) or for host code, hiding a broken M33e or a stale slot; registering them makes it fatal, and gives 15 its labels |
 
 ## Implementation steps
 
@@ -926,12 +926,12 @@ Rules for every step:
 - **Tests:** a test binary runs once, with output to `/tmp/s14-<step>.txt`, read with
   `grep`/`tail`. Never two test binaries of this tree at once.
 - **The lazy and eager legs.** `EcoRunner` runs the JIT E2E suite lazily by default;
-  `EcoRunner::Options::eager` runs it eagerly. The command-line switch is 08's
-  `ECO_RUNNER_FLAGS=--eager` (08 Design 16, read by `applyLoadFlags` in `EcoRunner`'s constructor
-  and in `ecoc -emit=jit`); `ECO_JIT_EAGER=1` sets the same `LoadOptions::eager` (08 Design 12; 06
+  `EcoRunner::Options::eager` runs it eagerly. The command-line switch is 05's
+  `ECO_RUNNER_FLAGS=--eager` (05 Design 16, read by `applyLoadFlags` in `EcoRunner`'s constructor
+  and in `ecoc -emit=jit`); `ECO_JIT_EAGER=1` sets the same `LoadOptions::eager` (05 Design 12; 10
   uses it, M35n). "Both legs" below means one run of each, one after the other:
-  `build/test/test ...` and `ECO_RUNNER_FLAGS=--eager build/test/test ...`. With 15 landed, the
-  lazy leg runs 15's default speculation policy; nothing in this plan depends on it.
+  `build/test/test ...` and `ECO_RUNNER_FLAGS=--eager build/test/test ...`. With 06 landed, the
+  lazy leg runs 06's default speculation policy; nothing in this plan depends on it.
 - **Canary:** `test/scripts/check-tla-manifest.sh .` after every runtime step, with expected
   exit 0. If it fails: "TLA canary procedure" below.
 - **The tree is green after each step:**
@@ -966,7 +966,7 @@ Check: the totals are recorded in Runs.
 
 ### Step 1: the backend check
 
-Files: `runtime/src/codegen/EcoBackend.{h,cpp}` (where `emitObjectFile` also serves 08's
+Files: `runtime/src/codegen/EcoBackend.{h,cpp}` (where `emitObjectFile` also serves 05's
 in-memory unit emission), `test/codegen/StatepointFramePointerTest.cpp` (new),
 `test/CMakeLists.txt`, `test/main.cpp`.
 
@@ -978,9 +978,9 @@ in-memory unit emission), `test/codegen/StatepointFramePointerTest.cpp` (new),
    ```
 
    For each function listed (expected: only `emitObjectFile`, `EcoBackend.cpp:426` today, which
-   after 08 step 2 also writes 08's in-memory unit objects), add the two-line call of Design §1 as
+   after 05 step 2 also writes 05's in-memory unit objects), add the two-line call of Design §1 as
    its first statement on the module (before the call census, before any pass manager). Record
-   the list in Runs; any other function listed is an emitter 08 or 15 added and gets the same
+   the list in Runs; any other function listed is an emitter 05 or 06 added and gets the same
    call.
 3. Add `test/codegen/StatepointFramePointerTest.cpp` with
    `void registerStatepointFramePointerTests(Testing::TestSuite&)`. It parses IR with
@@ -1215,8 +1215,8 @@ grep -rn 'EcoJIT.cpp\|EcoProgramLoader\|target_link_libraries(EcoRunner\|target_
     runtime/src/codegen/CMakeLists.txt runtime/src/jit/*.cmake
 ```
 
-and record the list in Runs. After 08 and 03 the engine is in `EcoProgramLoader`, linked by `ecoc`,
-by `EcoRunner` (`PUBLIC`) and by 03's `EcoRunDriver` (`PUBLIC`); the three executables that run it
+and record the list in Runs. After 05 and 07 the engine is in `EcoProgramLoader`, linked by `ecoc`,
+by `EcoRunner` (`PUBLIC`) and by 07's `EcoRunDriver` (`PUBLIC`); the three executables that run it
 are linked as follows (the line numbers are today's):
 
 - `runtime/src/codegen/CMakeLists.txt`, after `target_link_libraries(ecoc PRIVATE
@@ -1227,7 +1227,7 @@ are linked as follows (the line numbers are today's):
     `EcoRunner` (`test/CMakeLists.txt:313-322`), so an archive member plus the consumer's direct
     object would define the symbols twice. INTERFACE puts the object into every executable that
     links `EcoRunner` (`test`, `stress-test`, …), once.
-- `runtime/src/jit/EcoRun.cmake` (03's file): after the last `target_link_libraries(eco-run ...)`
+- `runtime/src/jit/EcoRun.cmake` (07's file): after the last `target_link_libraries(eco-run ...)`
   line add
 
   ```cmake
@@ -1237,10 +1237,10 @@ are linked as follows (the line numbers are today's):
 
 **Not on `EcoProgramLoader`.** The item is an `INTERFACE` source, and usage requirements pass
 through `PUBLIC` links: as an item of `EcoProgramLoader` it would become a source, so an archive
-member, of `EcoRunner` and `EcoRunDriver`, which link `EcoProgramLoader` `PUBLIC` (08 step 3, 03),
+member, of `EcoRunner` and `EcoRunDriver`, which link `EcoProgramLoader` `PUBLIC` (05 step 3, 07),
 and `test`'s whole-archive of `EcoRunner` would then define the four `ecopu_*` symbols twice. The
 `nm` commands below check that each executable has them once. Other users of `EcoProgramLoader`
-(`eco-native-lower-check`, 09's `eco-jit-link-bench`) run no program and need no copy: without it
+(`eco-native-lower-check`, 11's `eco-jit-link-bench`) run no program and need no copy: without it
 `StackUnwind.cpp`'s weak references are null and a Fast walk would step host frames with the public
 libunwind (correct, slower).
 
@@ -1296,15 +1296,15 @@ Checks:
 - Add test F2 (Tests), then `cmake --build build --target test stress-test ecoc eco-run` and
   `build/test/test --filter StackUnwind 2>&1 | tee /tmp/s14-s4-unit.txt`: F1-F10 pass, now through
   the private copy; F2 asserts that.
-- `nm <path> | grep -c ' [tT] ecopu_step$'` prints `1` for `ecoc`, `eco-run` (its path from 03,
+- `nm <path> | grep -c ' [tT] ecopu_step$'` prints `1` for `ecoc`, `eco-run` (its path from 07,
   `$<TARGET_FILE:eco-run>`) and `build/test/stress-test`.
 - If the configure host has Docker: in the Stage D image (`docker/static-build.Dockerfile`,
-  `glibc-runtime` stage) the configure succeeds unchanged. UNVERIFIED here; it is part of 13's
+  `glibc-runtime` stage) the configure succeeds unchanged. UNVERIFIED here; it is part of 15's
   release build.
 
 ### Step 5: register JIT code (turns the Fast walk on in JIT processes)
 
-**5.0 Confirm 08's sites** (the names are 08's final text, "Depends on"; confirm them in the landed
+**5.0 Confirm 05's sites** (the names are 05's final text, "Depends on"; confirm them in the landed
 code and write the `path:line` of each into Runs before any edit):
 
 ```
@@ -1315,12 +1315,12 @@ nm -C build/runtime/src/codegen/eco-run | grep -i '__eco_jit_resolver\|eco_jit_r
 ```
 
 Record: (a) `LazyEngine::start()` and, in it, the line after the stub block is created and
-announced (08 Design 2 step 6) and before the data unit is lowered (step 7); (b) the expression for
+announced (05 Design 2 step 6) and before the data unit is lowered (step 7); (b) the expression for
 the stub block's code range (the `code` ranges of the `JitObject` given to `announceObject`; one
-range in 08); (c) `__eco_jit_resolver` (`t` in `nm`: hidden, local to the executable) and its
+range in 05); (c) `__eco_jit_resolver` (`t` in `nm`: hidden, local to the executable) and its
 `.size` line; (d) `~LazyEngine()`, and the line after it joined the compile threads and cleared
-the resolve target; (e) `eco_jit_resolve` and its two guards. If 08 landed with other names or
-another place, use 08's and record the mapping; the meaning below does not change.
+the resolve target; (e) `eco_jit_resolve` and its two guards. If 05 landed with other names or
+another place, use 05's and record the mapping; the meaning below does not change.
 
 1. **Engine member.** In `LazyEngine` (`EcoLazyEngine.h`, private), a new
    `std::vector<uint64_t> jitCodeIds_;` with the comment
@@ -1330,7 +1330,7 @@ another place, use 08's and record the mapping; the meaning below does not chang
    `start()` returns, and `start()` runs on the loading thread, so `JitCode`'s contract (3) holds.
 
    ```cpp
-   // EcoLazyEngine.cpp (HEAP_101, plans/eco-run-jit-14-jit-frame-walk.md step 5)
+   // EcoLazyEngine.cpp (HEAP_101, plans/eco-run-jit-08-jit-frame-walk.md step 5)
    extern "C" const char __eco_jit_resolver[], __eco_jit_resolver_end[];   // EcoJitResolver.cpp
    ...
    using Elm::StackUnwind::JitCode;
@@ -1344,7 +1344,7 @@ another place, use 08's and record the mapping; the meaning below does not chang
    ```
 
    `jit_` and `stubObject` stand for the engine's `EcoJIT` member and the `JitObject` it
-   announced; use 08's member names (5.0). Both symbols are hidden in the same executable as the
+   announced; use 05's member names (5.0). Both symbols are hidden in the same executable as the
    engine (`EcoProgramLoader` is linked into each host), so the reference binds at static link
    time. The resolver range is registered on x86-64 ELF only (the only resolver written for
    lazy use, M33c); elsewhere the `#if` of `EcoJitResolver.cpp` gives no symbol and the line is
@@ -1358,12 +1358,12 @@ another place, use 08's and record the mapping; the meaning below does not chang
    __eco_jit_resolver_end:
    ```
 
-   On arm64 Apple, step 11 adds the same label to 08's arm64 resolver; Mach-O prefixes C names
+   On arm64 Apple, step 11 adds the same label to 05's arm64 resolver; Mach-O prefixes C names
    with `_`, so the assembly spells the C names `__eco_jit_resolver` and `__eco_jit_resolver_end`
    as `___eco_jit_resolver` and `___eco_jit_resolver_end`.
 4. **Removal, in `~LazyEngine()`** at (d): after the compile threads are joined and the resolve
-   target is cleared (no program can run, no stub can be called: 08 Design 12), and before the
-   `EcoJIT` member is destroyed, whose destructor removes 07's sections with one `removeSections`
+   target is cleared (no program can run, no stub can be called: 05 Design 12), and before the
+   `EcoJIT` member is destroyed, whose destructor removes 04's sections with one `removeSections`
    and frees the slab:
 
    ```cpp
@@ -1378,13 +1378,13 @@ another place, use 08's and record the mapping; the meaning below does not chang
    (`JitCode` contract (2)).
 5. **Contract (3) holds:** the engine is started and destroyed on the host's thread while no
    program runs; units published later on compile threads lie inside the slab and add no range;
-   15's speculative jobs touch no range.
+   06's speculative jobs touch no range.
 6. **The resolver's unwind data.** Check that both unwinders can step the resolver's frame:
    `llvm-dwarfdump --eh-frame` of `EcoJitResolver.cpp.o` (in `EcoProgramLoader`'s object
    directory) shows an FDE covering `[__eco_jit_resolver, __eco_jit_resolver_end)` whose rules
-   match 08's CFI (`push %rbp`: CFA = rsp + 16, rbp at CFA - 16; after `mov %rsp, %rbp`: CFA = rbp
+   match 05's CFI (`push %rbp`: CFA = rsp + 16, rbp at CFA - 16; after `mov %rsp, %rbp`: CFA = rbp
    + 16; after the final `pop %rbp`: CFA = rsp + 8). Read them against the code and record them
-   in Runs. 08's `JitStub` test already unwinds through it (`_Unwind_Backtrace`); step 7's check
+   in Runs. 05's `JitStub` test already unwinds through it (`_Unwind_Backtrace`); step 7's check
    walk is the runtime test under both unwinders.
 
 Checks:
@@ -1395,9 +1395,9 @@ Checks:
 - `build/test/stress-test 2>&1 | tee /tmp/s14-s5-stress.txt`: baseline totals.
 - `ecoc`: `build/runtime/src/codegen/ecoc test/codegen/allocate_generic.mlir -emit=jit 2>&1 | tee
   /tmp/s14-s5-ecoc.txt`: the same output as before the step (its `// CHECK:` lines), exit 0.
-- `eco-run`: 03's contract tests (`cmake --build build --target run-eco-run-tests 2>&1 | tee
+- `eco-run`: 07's contract tests (`cmake --build build --target run-eco-run-tests 2>&1 | tee
   /tmp/s14-s5-ecorun.txt`), among them `gc-small-nursery` and `deep-recursion` (lazy and
-  `--eager`), which collect under the Fast walk now: every case passes, as in 03's recorded run.
+  `--eager`), which collect under the Fast walk now: every case passes, as in 07's recorded run.
 - `test/scripts/check-tla-manifest.sh .`: exit 0.
 
 ### Step 6: the walk floor in `runProgram`
@@ -1459,11 +1459,11 @@ Checks:
 - Both legs of `build/test/test` into `/tmp/s14-s6-test.txt` and `-eager.txt`: baseline totals and
   `grep -c "HEAP_101"` prints `0` (no early-end fatal in any JIT E2E program).
 - `build/test/stress-test 2>&1 | tee /tmp/s14-s6-stress.txt`: baseline totals.
-- 03's contract tests as in step 5: every case passes.
+- 07's contract tests as in step 5: every case passes.
 
 ### Step 7: differential mode and the resolver check walk
 
-Files: `runtime/src/allocator/StackWalkCheck.hpp` (new), `ThreadLocalHeap.{hpp,cpp}`, 08's
+Files: `runtime/src/allocator/StackWalkCheck.hpp` (new), `ThreadLocalHeap.{hpp,cpp}`, 05's
 `runtime/src/jit/EcoJitResolver.cpp` (holds `eco_jit_resolve`).
 
 1. Implement Design §4, including `classifyWalkEnd`, and replace step 3's inline end rules in
@@ -1491,7 +1491,7 @@ Files: `runtime/src/allocator/StackWalkCheck.hpp` (new), `ThreadLocalHeap.{hpp,c
    }
    ```
 
-   It exists so that `EcoJitResolver.cpp` refers to no `Elm::Allocator` symbol: 08's test
+   It exists so that `EcoJitResolver.cpp` refers to no `Elm::Allocator` symbol: 05's test
    `JitLazy/NoGcInResolve` checks with `nm` that `EcoJitResolver.cpp.o` lists no `eco_alloc*`,
    `__eco_safepoint_poll` or `Elm::Allocator` symbol, and must stay green.
 5. In `eco_jit_resolve` (Runs, step 5.0 (e)), after the no-engine guard and the compile-thread
@@ -1505,7 +1505,7 @@ Files: `runtime/src/allocator/StackWalkCheck.hpp` (new), `ThreadLocalHeap.{hpp,c
 
    with `#include "../allocator/ThreadLocalHeap.hpp"` (or the include form the file's other
    runtime includes use). Not before the guards: on a compile thread the walk would have no heap
-   and the guard must fail the unit at once (08 Design 5).
+   and the guard must fail the unit at once (05 Design 5).
 
 Checks:
 
@@ -1513,7 +1513,7 @@ Checks:
 - `ECO_GC_WALK_CHECK=1` on both legs of `build/test/test` (`/tmp/s14-s7-test.txt`,
   `-eager.txt`): baseline totals, and `grep -c "HEAP_101"` prints `0` in both.
 - `build/test/test --filter JitLazy 2>&1 | tee /tmp/s14-s7-jitlazy.txt` and `--filter JitStub`:
-  08's cases pass, `NoGcInResolve` included.
+  05's cases pass, `NoGcInResolve` included.
 - R1 (Tests): the resolver check walk ran.
 
 ### Step 8: statistics
@@ -1537,7 +1537,7 @@ that small programs collect):
 - JIT: `ECO_HEAP_CONFIG=/tmp/s14-tiny-nursery.json build/runtime/src/codegen/ecoc
   build/test/eco-system/eco-stuff/mlir/HashTypedTest.mlir -emit=jit 2>&1 | tee
   /tmp/s14-s8-jit.txt`. Expected: the block with `frame-record` equal to `walks` and
-  `public unwinder lookups: 0 (failed 0)` (no wrapper frames exist after 08).
+  `public unwinder lookups: 0 (failed 0)` (no wrapper frames exist after 05).
 - If `HashTypedTest` does not collect even with the tiny nursery (`walks: 0` or no block), use
   `build/test/eco-divergence/eco-stuff/mlir/WideCtor1100Test.mlir` and record which.
 - `build/test/test 2>&1 | tee /tmp/s14-s8-test.txt`: baseline totals.
@@ -1572,7 +1572,7 @@ Check: `/tmp/jit-frame-walk-bench 70000 100 10 20` meets A1.
 
 ### Step 10: invariants and documents
 
-Apply "Invariants and documentation": add the HEAP_101 row after 07's HEAP_100 row, replace the
+Apply "Invariants and documentation": add the HEAP_101 row after 04's HEAP_100 row, replace the
 CGEN_073 line, edit `runtime.md:55` and add the registration comment.
 
 Checks:
@@ -1581,18 +1581,18 @@ Checks:
   `CGEN_073 6` and `HEAP_101 6`.
 - `grep -c ';JitFrameWalk;' design_docs/invariants.csv` prints `1`.
 - `grep -c 'guessing slot offsets is not used' design_docs/theory/runtime/runtime.md` prints `0`;
-  `cmake/LLVMLibunwind.cmake` is unchanged (13 fixes its comment).
+  `cmake/LLVMLibunwind.cmake` is unchanged (15 fixes its comment).
 
 ### Step 11: macOS arm64 (needs a Mac)
 
 Until this step passes, `ECO_FP_WALK` stays 0 on Apple. Run it on the `aot` job's machine of
 `.github/workflows/mac-aot.yml` (`runs-on: macos-15`) or any arm64 Mac with the `mac-build`
-preset. `eco-run` is eager on macOS until 08's Mac step passes (M33c); the resolver check walk is
+preset. `eco-run` is eager on macOS until 05's Mac step passes (M33c); the resolver check walk is
 exercised on the Mac only after both.
 
 1. **Frame-record layout.**
    - For five E2E programs, lower units with the lazy engine's emission at `-O0` and `-O2` for
-     `arm64-apple-macosx` (08's debug dump of unit objects, or `eco-boot-native -emit=obj` of the
+     `arm64-apple-macosx` (05's debug dump of unit objects, or `eco-boot-native -emit=obj` of the
      same MLIR, which runs the same partition worker), then `ld -r`.
    - For every record, at ra−4: `llvm-dwarfdump --eh-frame` (and `llvm-objdump --unwind-info`
      for compact unwind) must give `CFA = x29 + 16`, x29 saved at CFA−16 and lr at CFA−8.
@@ -1633,7 +1633,7 @@ A2 on macOS is not required (arrivals use the system unwinder, which holds every
 3. Update this plan's front matter: `status: done` (or `partial` with `remaining:` naming step 11
    if no Mac ran, A2 if no bootstrap MLIR existed, and A8-A10 if the user has not given the go),
    `updated: <date>`.
-4. Update row 14 of the index's sub-plan table (index Part 4): append to the end of its scope cell
+4. Update row 08 of the index's sub-plan table (index Part 4): append to the end of its scope cell
    the sentence `Landed <date>: <status>.` with this plan's front-matter status (`done`, or
    `partial (<remaining>)`).
 5. Update the `updated:` field of the index's own front matter to the same date.
@@ -1653,10 +1653,10 @@ Support files:
   `eco_fpwrap`).
   - Compile options: as in the CMake block under "Registration" below.
   - `long ecoFpRec(long depth, long cbEvery, long x)`: calls `ecoHostKernel` every `cbEvery`
-    levels and `ecoHostGc` at depth 0, and clobbers rbx, r12 and r13.
+    levels and `ecoHostGc` at depth 0, and clobbers rbx, r14 and r13.
   - `long ecoFpWrapper(long, long, long)`: calls `ecoFpRec`; it has no "record".
 - **`test/allocator/StackUnwindHostFrames.c`** (options: the CMake block below):
-  - `ecoHostKernel` sets rbp, rbx and r12 to garbage, then calls `ecoFpRec`, or `ecoTestThrow()`
+  - `ecoHostKernel` sets rbp, rbx and r14 to garbage, then calls `ecoFpRec`, or `ecoTestThrow()`
     when `x == -1`;
   - `ecoHostGc` sets rbp and r14 to garbage, then calls the test's `walkHere()`;
   - `ecoHostRec(depth)`.
@@ -1664,7 +1664,7 @@ Support files:
   - `registerFpFrames(size_t dummyFdes)`: one eh_frame blob, one `__register_frame` per FDE.
     - The CIE is `1,'z','R',0, 1, 0x78, 16, 1, DW_EH_PE_absptr, DW_CFA_def_cfa rsp+8,
       DW_CFA_offset rip`.
-    - The FDE of each section uses `41 0e 10 86 02 43 0d 06`.
+    - The FDE of each section uses `41 0e 10 86 02 43 0d 10`.
     - It also registers `dummyFdes` empty FDEs.
     - It asserts that each section starts with `55 48 89 e5`.
     - It calls `JitCode::add(..., Kind::Code)` for both sections.
@@ -1742,8 +1742,8 @@ Cases:
 
   Expected: exit 0, no `HEAP_101` line, and the statistics block's `resolver walk checks:` line
   with a count above 0 (the first call of every function outside the units of
-  `__eco_init_globals`, `eco_main` and the pinned units goes through the resolver; under 15 also
-  the first call of a unit lowered ahead). The same command with `ECO_RUNNER_FLAGS=--eager` (08
+  `__eco_init_globals`, `eco_main` and the pinned units goes through the resolver; under 06 also
+  the first call of a unit lowered ahead). The same command with `ECO_RUNNER_FLAGS=--eager` (05
   Design 16) prints no `resolver walk checks` line (every slot holds its body before `main`, so
   the resolver is never entered).
 
@@ -1761,7 +1761,7 @@ Registration:
 
   ```cmake
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-      # HEAP_101 (plans/eco-run-jit-14-jit-frame-walk.md): stand-ins for JIT frames (frame
+      # HEAP_101 (plans/eco-run-jit-08-jit-frame-walk.md): stand-ins for JIT frames (frame
       # records, no unwind tables of their own) and for host frames (no frame pointer).
       target_sources(test PRIVATE allocator/StackUnwindFpFrames.c allocator/StackUnwindHostFrames.c
                                   allocator/StackUnwindFpSupport.cpp)
@@ -1783,7 +1783,7 @@ Registration:
 - `build/test/test` on both legs, which includes the JIT E2E suite and is what `check` runs
   (Gate A, `CMakeLists.txt:1690-1731`). `check` does **not** run the AOT corpus.
 - `build/test/stress-test`.
-- 03's `eco-run` contract tests.
+- 07's `eco-run` contract tests.
 - `run-aot-e2e` (A8).
 - `elm-tests` (untouched).
 - `gc-heap-tsan` builds with the stub.
@@ -1801,11 +1801,11 @@ Registration:
 
   The third row is the FDE-count bound: in a lazy run N grows from a few hundred to every function
   lowered, and the Fast walk must not notice.
-- [ ] **A2 (the bound for this plan, 09 and 11; M20).**
+- [ ] **A2 (the bound for this plan, 11 and 13; M20).**
   - **Setup.** The `build` tree (`ECO_GC_STATS` ON; no other tree needed), Linux x86-64, the
     compiler's MLIR from a bootstrap (`CM=build/compiler/build-kernel/bin/eco-compiler-boot.mlir`;
     if it does not exist, A2 is `not evaluated` and the plan stays `partial`; the bootstrap is the
-    user's run). `E` is 03's `eco-run`. The guest is the compiler compiling the benchmark program,
+    user's run). `E` is 07's `eco-run`. The guest is the compiler compiling the benchmark program,
     so the walks are the compiler's real stacks:
 
     ```sh
@@ -1826,7 +1826,7 @@ Registration:
     ```
 
     The two `--version` lines must be equal. The `speculate:` lines record the policy of each run
-    (with 15 landed, the lazy run uses 15's default, `kDefaultSpeculatePolicy`; the eager run says
+    (with 06 landed, the lazy run uses 06's default, `kDefaultSpeculatePolicy`; the eager run says
     `off (eager)`); write both into Runs. If `eco-native` cannot run `make` (for example a
     missing kernel), use `$build/compiler/build-kernel/bin/eco` as the native side and record it.
     The three `make` runs run one after the other (they share a build directory).
@@ -1839,13 +1839,13 @@ Registration:
   - **Why the bound still holds for a lazy run** (estimate, to be confirmed by the run): per frame
     with a record, the native walk pays a public unwinder step through the executable's own
     `eh_frame_hdr` (about 0.15 µs, M20) plus one probe of one stack map section (about 0.085 µs,
-    07); `eco-run` pays an fp-step (about 0.03 µs, A1) plus a probe over many sections (about
-    0.19 µs cold at 20,000 sections, 07's scale spike). Host frames cost the same on both (the
+    04); `eco-run` pays an fp-step (about 0.03 µs, A1) plus a probe over many sections (about
+    0.19 µs cold at 20,000 sections, 04's scale spike). Host frames cost the same on both (the
     private copy is the same code as the public one, without the FDE cache). So eco-run's walk is
     expected at or below the native one; the margin is smaller than with one section, which is why
-    07's per-frame cost at many sections is part of this bound. The lazy run differs from the eager
+    04's per-frame cost at many sections is part of this bound. The lazy run differs from the eager
     one only in how many FDEs are registered when each walk runs, which no Fast-walk step reads.
-  - **Linux x86-64 only.** 09 repeats A2 under JITLink; 11 on a warm cache.
+  - **Linux x86-64 only.** 11 repeats A2 under JITLink; 13 on a warm cache.
 - [ ] **A3.** `build/test/test` (both legs) and `build/test/stress-test`: baseline totals (Step 0).
 - [ ] **A4.** `ECO_GC_WALK_CHECK=1` on both legs of `build/test/test` (`/tmp/s14-a4-test.txt`,
   `-eager.txt`) and `ECO_GC_WALK_CHECK=1 build/test/stress-test 2>&1 | tee /tmp/s14-a4-stress.txt`:
@@ -1924,15 +1924,15 @@ Registration:
 - HEAP_020 (`invariants.csv:587`): the check walks write to their own trace, never to `sm_roots`.
 - HEAP_096 (`:819`): both walks start from the transition frame inside host callbacks; so does the
   resolver check walk.
-- HEAP_098 (`:821`) and 07's HEAP_100: one `lookup()` per walk; the check walks reuse it.
-- HEAP_102 (`JitLazyResolve`, 08; contract section 5): no collection while the mutator is in the
+- HEAP_098 (`:821`) and 04's HEAP_100: one `lookup()` per walk; the check walks reuse it.
+- HEAP_102 (`JitLazyResolve`, 05; contract section 5): no collection while the mutator is in the
   resolver (M33e); this plan's `Forbidden` end enforces it for the walk.
 - CGEN_073 (`:685`): the stamp; now also enforced at emission.
 
-### Row to add (after 07's HEAP_100; six fields, no `;` inside a field)
+### Row to add (after 04's HEAP_100; six fields, no `;` inside a field)
 
 ```
-HEAP_101;Runtime_Heap;JitFrameWalk;tested;GC STACK WALK BY FRAME RECORD OVER JIT CODE (added via plans/eco-run-jit-14-jit-frame-walk.md). Every function eco emits that contains a gc.statepoint has "frame-pointer"="all": EcoBackend checkStatepointFramePointers runs first in every function that calls addPassesToEmitFile (emitObjectFile, which writes every AOT object and, into a memory buffer, every lazy JIT unit) and fails the emission otherwise. StackUnwind JitCode records address ranges of JIT-made code with a kind: Code (the lazy engine's code slab, which holds every unit), Stubs (the code part of the stub block: stubs and lazy entries, which have no frame and never call) and Resolver (the host-assembly lazy resolver __eco_jit_resolver, whose frame exists only while the mutator is parked and no collection runs, HEAP_102). LazyEngine start adds the three before any program runs and the LazyEngine destructor removes them before the slab is freed, and nothing adds or removes a range while a program runs. In a process with a Code range, on Linux x86-64, the walk in ThreadLocalHeap collectStackRootsFromStackMap leaves every frame whose return address is in a Code range and has a stack-map record by its frame record (ip = [fp+8], sp = fp+16, fp = [fp]), and such a frame may hold only Indirect locations based on sp or fp. A return address of 0, a frame pointer below the frame's sp or not 16-aligned, a frame record that ends above the top of the thread's stack, a walk that ends at a frame no unwinder can step while the walk floor is set (by eco runProgram around callMain), and a GC walk that meets a return address in a Stubs or Resolver range are fatal with a HEAP_101 message. Other frames are stepped by a private symbol-localised copy of LLVM libunwind (cmake/EcoPrivateUnwind.cmake, four ecopu_ entry points, linked only into JIT hosts) that never sees registered FDEs, so the walk's cost does not depend on how many units have been lowered, re-seeded after frame-record steps with a fresh cursor (IP = ra-1, then SP, then FP). A JIT frame without a record takes one step of the public libunwind, and every such lookup is counted in the GC statistics block Stack walk (HEAP_101). JIT FDEs are registered per unit with the public libunwind for C++ exceptions, check mode and crash reports. Native executables, shared objects and embeddings use the all-unwinder walk in production. With ECO_GC_WALK_CHECK=1 and in ECO_HEAP_VALIDATE builds both walks run on every collection in every process, native or JIT, and any difference in record frames, root slots or end kind aborts, and in a JIT process both walks also run, reading no slot, at every entry to eco_jit_resolve, stepping the resolver's frame. macOS arm64 uses the frame-record walk only after the plan's Mac step, Windows never;runtime/src/allocator/StackUnwind.cpp, runtime/src/allocator/StackUnwind.hpp, runtime/src/allocator/ThreadLocalHeap.cpp, runtime/src/allocator/StackWalkCheck.hpp, runtime/src/allocator/GCStats.cpp, runtime/src/codegen/EcoBackend.cpp, runtime/src/platform/ProgramStart.cpp, runtime/src/jit/EcoLazyEngine.cpp, runtime/src/jit/EcoJitResolver.cpp, cmake/EcoPrivateUnwind.cmake, test/allocator/StackUnwindFpTest.cpp, test/allocator/StackWalkCheckTest.cpp, test/codegen/StatepointFramePointerTest.cpp, HEAP_100, HEAP_102
+HEAP_101;Runtime_Heap;JitFrameWalk;tested;GC STACK WALK BY FRAME RECORD OVER JIT CODE (added via plans/eco-run-jit-08-jit-frame-walk.md). Every function eco emits that contains a gc.statepoint has "frame-pointer"="all": EcoBackend checkStatepointFramePointers runs first in every function that calls addPassesToEmitFile (emitObjectFile, which writes every AOT object and, into a memory buffer, every lazy JIT unit) and fails the emission otherwise. StackUnwind JitCode records address ranges of JIT-made code with a kind: Code (the lazy engine's code slab, which holds every unit), Stubs (the code part of the stub block: stubs and lazy entries, which have no frame and never call) and Resolver (the host-assembly lazy resolver __eco_jit_resolver, whose frame exists only while the mutator is parked and no collection runs, HEAP_102). LazyEngine start adds the three before any program runs and the LazyEngine destructor removes them before the slab is freed, and nothing adds or removes a range while a program runs. In a process with a Code range, on Linux x86-64, the walk in ThreadLocalHeap collectStackRootsFromStackMap leaves every frame whose return address is in a Code range and has a stack-map record by its frame record (ip = [fp+8], sp = fp+16, fp = [fp]), and such a frame may hold only Indirect locations based on sp or fp. A return address of 0, a frame pointer below the frame's sp or not 16-aligned, a frame record that ends above the top of the thread's stack, a walk that ends at a frame no unwinder can step while the walk floor is set (by eco runProgram around callMain), and a GC walk that meets a return address in a Stubs or Resolver range are fatal with a HEAP_101 message. Other frames are stepped by a private symbol-localised copy of LLVM libunwind (cmake/EcoPrivateUnwind.cmake, four ecopu_ entry points, linked only into JIT hosts) that never sees registered FDEs, so the walk's cost does not depend on how many units have been lowered, re-seeded after frame-record steps with a fresh cursor (IP = ra-1, then SP, then FP). A JIT frame without a record takes one step of the public libunwind, and every such lookup is counted in the GC statistics block Stack walk (HEAP_101). JIT FDEs are registered per unit with the public libunwind for C++ exceptions, check mode and crash reports. Native executables, shared objects and embeddings use the all-unwinder walk in production. With ECO_GC_WALK_CHECK=1 and in ECO_HEAP_VALIDATE builds both walks run on every collection in every process, native or JIT, and any difference in record frames, root slots or end kind aborts, and in a JIT process both walks also run, reading no slot, at every entry to eco_jit_resolve, stepping the resolver's frame. macOS arm64 uses the frame-record walk only after the plan's Mac step, Windows never;runtime/src/allocator/StackUnwind.cpp, runtime/src/allocator/StackUnwind.hpp, runtime/src/allocator/ThreadLocalHeap.cpp, runtime/src/allocator/StackWalkCheck.hpp, runtime/src/allocator/GCStats.cpp, runtime/src/codegen/EcoBackend.cpp, runtime/src/platform/ProgramStart.cpp, runtime/src/jit/EcoLazyEngine.cpp, runtime/src/jit/EcoJitResolver.cpp, cmake/EcoPrivateUnwind.cmake, test/allocator/StackUnwindFpTest.cpp, test/allocator/StackWalkCheckTest.cpp, test/codegen/StatepointFramePointerTest.cpp, HEAP_100, HEAP_102
 ```
 
 If step 5.0 found the engine or resolver in other files, step 10 replaces the two `runtime/src/jit/` paths with them.
@@ -1973,11 +1973,11 @@ Check: `awk -F';' '/^CGEN_073;/ {print NF}' design_docs/invariants.csv` prints `
 - `StackUnwind.hpp` class comments, and the comment above the walk in `ThreadLocalHeap.cpp`
   (both written with the code in steps 2-3; they name HEAP_101).
 - At the FDE registration loop of the engine's memory manager (`__register_frame(P)`, today
-  `EcoJIT.cpp:174`; its place after 08 recorded in step 5.0): the comment `// The public libunwind
+  `EcoJIT.cpp:174`; its place after 05 recorded in step 5.0): the comment `// The public libunwind
   keeps every JIT FDE, registered per unit, for C++ exceptions, check mode and crash reports; the GC
   walk's private copy never sees them (HEAP_101).`
 - `cmake/LLVMLibunwind.cmake:34-39`, `:43` (the false "RtlAddFunctionTable" comment): **not
-  edited here**; 13 owns that fix.
+  edited here**; 15 owns that fix.
 
 ### TLA canary procedure
 
@@ -1993,7 +1993,7 @@ own exit status, not the build's). Pins that can see these files:
 | `ThreadLocalHeap.cpp` | code outside regions (the walk, `:1468-1537`, and `checkStackWalkHere` after it, after the last region's end at `:1423`; `walkCheckEnabled` beside `gcPhaseProfileEnabled`, `:38-45`) | census M6 hashes only concurrency lines: unchanged; region pins (`TLH.minorGC` M1, M4, M5, M6, M8, `test/tla/manifest.txt:122`) unchanged |
 | `ThreadLocalHeap.hpp` | new members | census M6: no concurrency line |
 | `GCStats.{hpp,cpp}` | new struct, `combine` line and print | census M7: no concurrency line |
-| `StackMap.cpp` | nothing | census M1 unchanged (07's pin) |
+| `StackMap.cpp` | nothing | census M1 unchanged (04's pin) |
 
 New names avoid every footprint grep over `runtime/src/allocator/*` (`cursor_[`, `copy_ptr_`,
 `live_bytes`, `[.]primary`, `index_base_ =`, …; `footprint-greps.txt`).
@@ -2021,15 +2021,15 @@ follow `test/tla/README.md:309-323` in full:
 | risk | how it shows | what to do |
 |---|---|---|
 | A new IR pass after the stamp moves a statepoint into an unstamped function | `[gc-fp]` error (the check) in step 1's runs or later | stamp in that pass's output, or run the stamp after it; never disable the check |
-| 08 (or 15) lands a unit emitter other than `emitObjectFile` (08 step 2 plans one site) | a unit lowered without the check | step 1's grep also lists `TMOwningSimpleCompiler`, `SimpleCompiler` and `IRCompileLayer` uses; any such path gets the same call before it compiles |
+| 05 (or 06) lands a unit emitter other than `emitObjectFile` (05 step 2 plans one site) | a unit lowered without the check | step 1's grep also lists `TMOwningSimpleCompiler`, `SimpleCompiler` and `IRCompileLayer` uses; any such path gets the same call before it compiles |
 | Stale `JitCode` range (code freed, range still registered) | an fp-step of a host frame: `Corrupt` fatal, or a check-mode mismatch | `~LazyEngine()`'s order (step 5 item 4: ranges removed before the slab is freed) |
-| A stub or resolver pc in a GC walk | `stack walk met a return address in stub/resolver code` (fatal) | a real bug: a slot pointing into the wrong place (08), or a collection inside the resolver (M33e broken, 08); never relax the rule |
-| The resolver has no or wrong unwind data | step 5 item 6 finds no FDE; R1 or A4 fail with a check-walk difference at `eco_jit_resolve` | add or fix its CFI in `EcoJitResolver.cpp` (step 5 item 6); 13's crash report depends on the same data |
-| musl archive or tools missing in the release image | step 4's configure error naming them | install them in `static-build.Dockerfile` (13) |
+| A stub or resolver pc in a GC walk | `stack walk met a return address in stub/resolver code` (fatal) | a real bug: a slot pointing into the wrong place (05), or a collection inside the resolver (M33e broken, 05); never relax the rule |
+| The resolver has no or wrong unwind data | step 5 item 6 finds no FDE; R1 or A4 fail with a check-walk difference at `eco_jit_resolve` | add or fix its CFI in `EcoJitResolver.cpp` (step 5 item 6); 15's crash report depends on the same data |
+| musl archive or tools missing in the release image | step 4's configure error naming them | install them in `static-build.Dockerfile` (15) |
 | Different `unw_context_t` layouts (public and private copies of different builds) | F1 fails at once | the archive is the public copy's own build by construction (step 4 table) |
 | macOS layout differs | step 11 fails | `ECO_FP_WALK` stays 0 on Apple (today's walk) |
 | A JIT frame without a record in steady state | `public unwinder lookups` > 0 in A2 | find its source (a thunk, a frame-making stub); A2 requires 0 |
-| The stack map's per-frame cost at many sections eats A2's margin | A2's lazy mean above 1.25 × native while `public unwinder lookups` is 0 and the fp-step count is as expected | 07's fallback for the binary search (a page table over the slab, 07 Risks); measure with 07's benchmark at the run's section count |
+| The stack map's per-frame cost at many sections eats A2's margin | A2's lazy mean above 1.25 × native while `public unwinder lookups` is 0 and the fp-step count is as expected | 04's fallback for the binary search (a page table over the slab, 04 Risks); measure with 04's benchmark at the run's section count |
 | The floor helper inlined or tail-called | the walk visits `runProgram` and beyond, or stops too early | `noinline`, and `callMain` is not a tail call (the guard's destructor runs after it); C5 covers the end classification; A4 covers real runs |
 | A GC beneath a host frame without unwind information, below compiled frames | `stack walk ended early … below the walk floor` (fatal, HEAP_101); today such a walk stops there silently and misses the roots of the compiled frames below | a real bug made visible: give that path unwind information or root its values explicitly; never weaken the rule |
 | Check mode is slow on large lazy runs | the Unwinder walks and the resolver check walks pay the public FDE scan, which grows with the units lowered (Runs, "FDE growth") | intended for a diagnostic; A9 (the compiler under check mode) is an AOT run; JIT check runs use the E2E corpus |
@@ -2040,20 +2040,20 @@ follow `test/tla/README.md:309-323` in full:
    contains, any}` becomes `JitCode::{Kind, add(lo, hi, kind), remove, contains, kindAt, any}`, with
    `Kind` `Code`, `Stubs`, `Resolver`. Reason: the contract says stubs have no frame and the
    resolver never appears in a GC walk; registering them makes a violation fatal instead of silent,
-   and gives 13 labels for its crash report.
+   and gives 15 labels for its crash report.
 2. **New names `ThreadLocalHeap::checkStackWalkHere(const char *where)` and
    `Elm::checkStackWalkHereIfMutator(const char *where)`** (index 3.5), the latter called by
-   `eco_jit_resolve` after its compile-thread guard; the edit to 08's `EcoJitResolver.cpp` is this
+   `eco_jit_resolve` after its compile-thread guard; the edit to 05's `EcoJitResolver.cpp` is this
    plan's step 7 (M29), and the end label `__eco_jit_resolver_end` is its step 5 (M29).
-3. **M27's "wrappers that cannot absorb a statepoint" is void** (08 deletes the wrappers, contract
-   3.6), and the check has no second site: 08 emits units through `emitObjectFile` itself.
-4. **A2 is this plan's own acceptance** (it lands after 03), measured on a lazy and an `--eager`
-   `eco-run` run; it is no longer a row of 08's measurements. 09 and 11 repeat it.
-5. Index Part 4 row 14 "depends on 02, 07, 08, 03": ruled (M35o); no change left.
+3. **M27's "wrappers that cannot absorb a statepoint" is void** (05 deletes the wrappers, contract
+   3.6), and the check has no second site: 05 emits units through `emitObjectFile` itself.
+4. **A2 is this plan's own acceptance** (it lands after 07), measured on a lazy and an `--eager`
+   `eco-run` run; it is no longer a row of 05's measurements. 11 and 13 repeat it.
+5. Index Part 4 row 08 "depends on 02, 04, 05, 07": ruled (M35o); no change left.
 
 ## Open questions for the master
 
-None. (Closed: the resolver check walk in 06's parity runs, ruled M35n: 06's
+None. (Closed: the resolver check walk in 10's parity runs, ruled M35n: 10's
 `ECO_JIT_UNIT_MAX_OPS=0` leg runs with `ECO_GC_WALK_CHECK=1`.)
 
 ## Runs

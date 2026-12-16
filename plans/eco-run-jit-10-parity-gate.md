@@ -3,7 +3,7 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 06: the parity gate
+# `eco run` JIT 10: the parity gate
 
 Part of the series indexed in `plans/eco-run-jit.md`. Index Part 3 (shared contracts, the names
 of 3.5) and Part 4 (order, dependencies) are authoritative (M30). Master rulings applied here: M1
@@ -11,14 +11,14 @@ of 3.5) and Part 4 (order, dependencies) are authoritative (M30). Master rulings
 `EcoRunner::Options::programThread`), M8 (where the gate runs), M9 (cache switches), M12 (lowering
 report), M15 (02/03 interface), M16 (no whole-archive kernels), M23 and M30 (variable names), M24
 (crash report), M25 (Windows; reversed by M31 U2), M29 (order), M33 (the lazy engine; M33c
-platforms, M33g failures after the guest started), M34 (order; speculation, plan 15), M35 (the
+platforms, M33g failures after the guest started), M34 (order; speculation, plan 06), M35 (the
 reconciliation rulings: c ready file, d one function per unit, n the legs).
 
-Implementation order (M29, M34): 01, 02, 04, 07, 08, 15, 03, 14, 05, **06**, 09, 10, 11, 12, 13.
-This plan therefore builds on the fixed texts of 01, 02, 04, 07, 08, 15, 03, 14 and 05, and places
-requirements only on 09-13.
+Implementation order (M29, M34): 01, 02, 03, 04, 05, 06, 07, 08, 09, **10**, 11, 12, 13, 14, 15.
+This plan therefore builds on the fixed texts of 01, 02, 03, 04, 05, 06, 07, 08 and 09, and places
+requirements only on 11-15.
 
-Changes in the lazy rewrite. `eco-run` and EcoRunner run on 08's lazy engine (contract M33), which
+Changes in the lazy rewrite. `eco-run` and EcoRunner run on 05's lazy engine (contract M33), which
 lands before this plan. The expected outputs are the same: lazy lowering changes when code is
 compiled, never what a program prints or returns. New: the `--eager` control leg, the GC leg
 under lazy (same target, lazy by default), a smallest-unit leg (`ECO_JIT_UNIT_MAX_OPS=0`) that
@@ -26,22 +26,22 @@ sends nearly every call through a stub, the JIT E2E suite in both modes (`ECO_JI
 fourth negative control: a fixture whose late unit fails in the backend after the guest started
 (M33g), told apart from a guest's 125 by the ready file, which then says `failed\n`.
 `--split` / `--parallel-opt` are gone (contract 3.8), and so is the text about the stretch before
-08, old 08's `ECO_RUNNER_FLAGS` and `ECO_RUN_CODE_SLAB_MB`. Design 9a describes the mode legs;
+05, old 05's `ECO_RUNNER_FLAGS` and `ECO_RUN_CODE_SLAB_MB`. Design 9a describes the mode legs;
 Design 11 says how they fit the quick leg's two minutes.
 
-**Reconciliation (2026-12-15).** The legs are M35n's: lazy (the quick leg and B2, with 15's
+**Reconciliation (2026-12-15).** The legs are M35n's: lazy (the quick leg and B2, with 06's
 default speculation policy, `plan`), `--eager`, `ECO_JIT_UNIT_MAX_OPS=0` with `ECO_GC_WALK_CHECK=1`
-(14's check walk at nearly every first call), `spec-off` (`--speculate=off`), `spec-plan`
-(`--speculate=plan` forced: every CPU, with `ECO_JIT_UNIT_MAX_OPS=0`, 15 Design 11), and
-`ECO_JIT_EAGER=1 build/test/test`; there is no `refs` leg (15 keeps `refs` only if its step 11
+(08's check walk at nearly every first call), `spec-off` (`--speculate=off`), `spec-plan`
+(`--speculate=plan` forced: every CPU, with `ECO_JIT_UNIT_MAX_OPS=0`, 06 Design 11), and
+`ECO_JIT_EAGER=1 build/test/test`; there is no `refs` leg (06 keeps `refs` only if its step 11
 says so); all but the quick leg run in the series
-gate, not in `full`. The late-failure control uses 08's `test/codegen/jit_lazy_late_failure.mlir`
+gate, not in `full`. The late-failure control uses 05's `test/codegen/jit_lazy_late_failure.mlir`
 (M35b; this plan's own `late_unit_failure.mlir` is dropped), lazy and `--eager`. The ready file
 after a late failure is rewritten to `failed\n` and deleted only if the rewrite fails (M35c).
-15's negative controls under speculation reuse 15's own fixtures
+06's negative controls under speculation reuse 06's own fixtures
 `test/codegen/jit_spec_failure_called.mlir` and `test/codegen/jit_spec_failure_uncalled.mlir`
 through `eco-run`, as the B2 controls `spec-called` and `spec-uncalled` (Design 8). A speculative
-failure is never reported: the unit is lowered again on its first call (15 Design 8, M35s).
+failure is never reported: the unit is lowered again on its first call (06 Design 8, M35s).
 
 ## Goal
 
@@ -70,12 +70,12 @@ When this plan is done:
 - Four more legs of `run-jit-run-e2e`, by forwarding (Design 9a): the `--eager` control, the
   smallest-unit leg (`ECO_JIT_UNIT_MAX_OPS=0`: every function its own unit, with
   `ECO_GC_WALK_CHECK=1`), and the speculation legs `spec-off` (`--speculate=off`) and `spec-plan`
-  (`--speculate=plan` on every CPU with `ECO_JIT_UNIT_MAX_OPS=0`, 15's forced aggressive setting).
+  (`--speculate=plan` on every CPU with `ECO_JIT_UNIT_MAX_OPS=0`, 06's forced aggressive setting).
 - The JIT E2E suite runs its programs on the 64 MiB program thread (02's
   `EcoRunner::Options::programThread`, set in the harness child), so the new deep-recursion test
-  passes there too. It runs on the lazy engine since 08; the series gate runs it once more with
+  passes there too. It runs on the lazy engine since 05; the series gate runs it once more with
   `ECO_JIT_EAGER=1` (step 7).
-- Every later engine change (sub-plans 09-11; 12 uses the same forwarding for its measurements) can be run over the corpus by forwarding flags and
+- Every later engine change (sub-plans 11-13; 14 uses the same forwarding for its measurements) can be run over the corpus by forwarding flags and
   environment to `eco-run` (`ECO_RUN_EXTRA_FLAGS`, `ECO_RUN`, inherited `ECO_*`; Design 2a gives
   the complete rule).
 
@@ -83,19 +83,19 @@ Non-goals:
 
 - No port host, no flags mode and no test-only hook or environment variable in `eco-run` (M8).
   The 33 port-host corpus programs and the stress programs keep running under the JIT through
-  EcoRunner (`test`, `stress-test`), which since sub-plan 08 run on the same lazy engine as
+  EcoRunner (`test`, `stress-test`), which since sub-plan 05 run on the same lazy engine as
   `eco-run`.
-- No test of `eco run` through the native `eco`, and none of `--delete-input`: sub-plans 05 and
-  03 own those (05 always passes `--delete-input`, 05 Design "The hand-off file"; 03 tests it, cases
-  `delete-input` and `delete-input-after-read` in 03's Tests).
+- No test of `eco run` through the native `eco`, and none of `--delete-input`: sub-plans 09 and
+  07 own those (09 always passes `--delete-input`, 09 Design "The hand-off file"; 07 tests it, cases
+  `delete-input` and `delete-input-after-read` in 07's Tests).
 - Nothing on Windows: `eco run` is enabled there and `eco-run.exe` ships in the Windows bundle
   (M31 U2, unverified, with the known GC-walk defect of M31 U2), but the runner's new engines, the
   scripts and the targets exist only where `aot-e2e-runner` does (`NOT WIN32`), so the gate does
   not run there.
 - No timing or performance comparison; that is sub-plan 01's.
 - The `eco-run` binary's own contract tests (arguments, exit 125 classes, ready file, argv, exit
-  codes, deep recursion, small-nursery churn): 03's `run-eco-run-tests` (`03-host-binary.md`,
-  Tests). 06 does not repeat them.
+  codes, deep recursion, small-nursery churn): 07's `run-eco-run-tests` (`07-host-binary.md`,
+  Tests). 10 does not repeat them.
 
 ## Depends on / provides
 
@@ -103,28 +103,28 @@ Non-goals:
 
 | from | interface | used for |
 |---|---|---|
-| 03 | `eco-run` CMake target, in ALL, built at `build/runtime/src/codegen/eco-run`; `$<TARGET_FILE:eco-run>` (03, "Provides to later sub-plans") | the engine |
-| 03 | `eco-run -O<0\|2> --program-name=<s> --ready-file=<p> <program.mlir>`; values only as `--name=value`; a repeated option: the last one wins (03, Design "Command line", rules 3-4; 03 quotes this argv there) | every run; `ECO_RUN_EXTRA_FLAGS` overriding `-O` |
-| 03 | exit 125 plus an `eco-run: ` line for every failure `eco-run` detects before the guest's `main`, and for a lowering or link failure after it (M33g); an LLVM assertion or a crash ends by its signal (03, Design "Exit status"; index 3.3) | start-up and late failure detection |
-| 03 | the ready file holds exactly `ready\n`, written by `beforeMain` as its last action (03, "Provides" and step 3's `beforeMain`); after an M33g failure 03's `lateFailure` rewrites it to `failed\n` and deletes it only if the rewrite fails (M35c) | telling 125-from-`eco-run` from 125-from-guest |
-| 03 | `eco-run` writes nothing of its own unless `--verbose`, `--report-lowering` or `ECO_RUN_REPORT_LOWERING=1` (03, Design "Command line", last paragraph; M12; index 3.2, 3.5) | output parity |
-| 03 | `--cache-dir` / `--no-cache` accepted and ignored until 11 (M9; 03, Design "Command line") | 11's forwarding runs |
-| 03 | `installExitStatistics()` just before `runProgram`, so the GC-statistics block and the signal re-raise exist in `eco-run` exactly when the build has `ENABLE_GC_STATS` (03, Design "Process settings") | Design 5 rule 1, Design 7 |
+| 07 | `eco-run` CMake target, in ALL, built at `build/runtime/src/codegen/eco-run`; `$<TARGET_FILE:eco-run>` (07, "Provides to later sub-plans") | the engine |
+| 07 | `eco-run -O<0\|2> --program-name=<s> --ready-file=<p> <program.mlir>`; values only as `--name=value`; a repeated option: the last one wins (07, Design "Command line", rules 3-4; 07 quotes this argv there) | every run; `ECO_RUN_EXTRA_FLAGS` overriding `-O` |
+| 07 | exit 125 plus an `eco-run: ` line for every failure `eco-run` detects before the guest's `main`, and for a lowering or link failure after it (M33g); an LLVM assertion or a crash ends by its signal (07, Design "Exit status"; index 3.3) | start-up and late failure detection |
+| 07 | the ready file holds exactly `ready\n`, written by `beforeMain` as its last action (07, "Provides" and step 3's `beforeMain`); after an M33g failure 07's `lateFailure` rewrites it to `failed\n` and deletes it only if the rewrite fails (M35c) | telling 125-from-`eco-run` from 125-from-guest |
+| 07 | `eco-run` writes nothing of its own unless `--verbose`, `--report-lowering` or `ECO_RUN_REPORT_LOWERING=1` (07, Design "Command line", last paragraph; M12; index 3.2, 3.5) | output parity |
+| 07 | `--cache-dir` / `--no-cache` accepted and ignored until 13 (M9; 07, Design "Command line") | 13's forwarding runs |
+| 07 | `installExitStatistics()` just before `runProgram`, so the GC-statistics block and the signal re-raise exist in `eco-run` exactly when the build has `ENABLE_GC_STATS` (07, Design "Process settings") | Design 5 rule 1, Design 7 |
 | 02 | the guest's `System` argv is `[program-name, guest-arg ...]` (`eco_set_guest_argv`, 02 "Final API"); `applicationPath` is not overridden (02 non-goals; M6) | argv parity; the `applicationPath` exception |
 | 02 | `eco::initProgramProcess()` (unbuffered stdio, SIGPIPE ignored, main thread recorded) first in `eco-run`'s `main`, `eco::installExitStatistics()` just before `eco::runProgram`, the 64 MiB program thread inside `runProgram` (02 "Final API" and its host table; M7, M15) | output and signal parity |
 | 02 | `EcoRunner::Options::programThread` (default false): `runProgram` with `newThread = true`; the caller's print destination (`eco_get_output_stream()`, `RuntimeExports.h:79`) is set on the program thread in `beforeMain` and reset in `afterMain`; capture happens there (02 "Final API", Design D7, step 3) | the JIT harness child (step 7) |
-| 04 | every runtime and kernel archive member a guest can call is reachable through the generated table `EcoJitSymbols`; no archive is linked whole, nothing is exported, no process search (04 Goal and Design "EcoJIT: no process search"; M16); a missing kernel is reported before `main` under lazy too (04's up-front pre-check) | every kernel a native executable can link resolves under `eco-run`; a missing symbol is never a late failure |
-| 08 | the lazy engine, default on Linux x86-64; `--eager` and `ECO_JIT_EAGER=1` lower every unit before `main`; eager is forced on macOS and Windows (M33c; contract 3.8) | the lazy legs, the `--eager` control |
-| 08 | `ECO_JIT_UNIT_MAX_OPS=<n>` caps a unit; `0` gives one function per unit (08 Design 3 and 13; `1` gives the same plan; M35d makes `0` the canonical value); `ecoc <mlir> -emit=unit-plan --exe-reachability` prints the plan (08 Design 16) | the smallest-unit leg; its check (step 12a) |
-| 08 | `EcoRunner::Options::{optLevel, jitThreads, eager}` (08 Design 16); the loader reads `ECO_JIT_EAGER=1` (08 Design 12) | the JIT suite in both modes (step 7) |
-| 08 | M33g: a lowering or link failure after the guest started ends with one line `eco-run: cannot lower or link <function>: <error>` and status 125 (08 Design 14) | the late-failure control (Design 8) |
-| 08 | the fixture `test/codegen/jit_lazy_late_failure.mlir` (M35b): `main` calls, from a block that is not certain to run, a function whose unit fails in code generation (invalid `llvm.inline_asm`); 08's codegen test expects 125, one stderr line naming the function and the output `main` printed before the call | the late-failure control (Design 8) |
-| 15 | `--speculate=off\|plan` (in `eco-run`, 03; `refs` only if 15's step 11 keeps it) and `ECO_RUN_SPECULATE`; the default policy (`kDefaultSpeculatePolicy`, `plan` provisionally, M35s) and the automatic thread count (`min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, the cap 8 until 15's SP-2 sets it); speculation off with `--eager` or one compile thread; S <= available CPUs - 1; a speculative failure (an error, or an LLVM fatal error absorbed by parking the thread) is never reported, and the unit is lowered again on its first call, where a failure is M33g's (15 Design 8, 11) | the speculation legs (Design 9a); Design 11's thread count |
-| 15 | the fixtures `test/codegen/jit_spec_failure_uncalled.mlir` (`main` calls `@bad`, whose invalid `llvm.inline_asm` fails in the backend, only if a volatile global flag is non-zero, which it is not, after a loop that gives speculation time: status 0, no stderr line, under every policy) and `test/codegen/jit_spec_failure_called.mlir` (the same with the flag set after the loop, so `@bad` is called: 125, exactly one line `eco-run: cannot lower or link bad: ...`, as under `--speculate=off`) (15, Tests) | the B2 controls `spec-called` and `spec-uncalled` (Design 8) |
-| 14 | `ECO_GC_WALK_CHECK=1`: both stack walks at every collection, and at every entry to `eco_jit_resolve` (14 Design 4, "Differential mode"); a difference aborts with a HEAP_101 message | the smallest-unit leg (14's requirement on 06) |
+| 03 | every runtime and kernel archive member a guest can call is reachable through the generated table `EcoJitSymbols`; no archive is linked whole, nothing is exported, no process search (03 Goal and Design "EcoJIT: no process search"; M16); a missing kernel is reported before `main` under lazy too (03's up-front pre-check) | every kernel a native executable can link resolves under `eco-run`; a missing symbol is never a late failure |
+| 05 | the lazy engine, default on Linux x86-64; `--eager` and `ECO_JIT_EAGER=1` lower every unit before `main`; eager is forced on macOS and Windows (M33c; contract 3.8) | the lazy legs, the `--eager` control |
+| 05 | `ECO_JIT_UNIT_MAX_OPS=<n>` caps a unit; `0` gives one function per unit (05 Design 3 and 13; `1` gives the same plan; M35d makes `0` the canonical value); `ecoc <mlir> -emit=unit-plan --exe-reachability` prints the plan (05 Design 16) | the smallest-unit leg; its check (step 12a) |
+| 05 | `EcoRunner::Options::{optLevel, jitThreads, eager}` (05 Design 16); the loader reads `ECO_JIT_EAGER=1` (05 Design 12) | the JIT suite in both modes (step 7) |
+| 05 | M33g: a lowering or link failure after the guest started ends with one line `eco-run: cannot lower or link <function>: <error>` and status 125 (05 Design 14) | the late-failure control (Design 8) |
+| 05 | the fixture `test/codegen/jit_lazy_late_failure.mlir` (M35b): `main` calls, from a block that is not certain to run, a function whose unit fails in code generation (invalid `llvm.inline_asm`); 05's codegen test expects 125, one stderr line naming the function and the output `main` printed before the call | the late-failure control (Design 8) |
+| 06 | `--speculate=off\|plan` (in `eco-run`, 07; `refs` only if 06's step 11 keeps it) and `ECO_RUN_SPECULATE`; the default policy (`kDefaultSpeculatePolicy`, `plan` provisionally, M35s) and the automatic thread count (`min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, the cap 8 until 06's SP-2 sets it); speculation off with `--eager` or one compile thread; S <= available CPUs - 1; a speculative failure (an error, or an LLVM fatal error absorbed by parking the thread) is never reported, and the unit is lowered again on its first call, where a failure is M33g's (06 Design 8, 11) | the speculation legs (Design 9a); Design 11's thread count |
+| 06 | the fixtures `test/codegen/jit_spec_failure_uncalled.mlir` (`main` calls `@bad`, whose invalid `llvm.inline_asm` fails in the backend, only if a volatile global flag is non-zero, which it is not, after a loop that gives speculation time: status 0, no stderr line, under every policy) and `test/codegen/jit_spec_failure_called.mlir` (the same with the flag set after the loop, so `@bad` is called: 125, exactly one line `eco-run: cannot lower or link bad: ...`, as under `--speculate=off`) (06, Tests) | the B2 controls `spec-called` and `spec-uncalled` (Design 8) |
+| 08 | `ECO_GC_WALK_CHECK=1`: both stack walks at every collection, and at every entry to `eco_jit_resolve` (08 Design 4, "Differential mode"); a difference aborts with a HEAP_101 message | the smallest-unit leg (08's requirement on 10) |
 
 Both items of the 02/03 interface this plan relies on are delivered by those earlier plans as
-written; 06 needs no change to 02's or 03's code. Nothing in 06 depends on which function does
+written; 10 needs no change to 02's or 07's code. Nothing in 10 depends on which function does
 the process setup, only that `eco-run` does all of it before the guest's `main` (M7).
 
 ### Provides
@@ -134,7 +134,7 @@ the process setup, only that `eco-run` does all of it before the guest's `main` 
 | runner engine flag | `aot-e2e-runner --engine=aot\|eco-run\|parity` | default `aot` |
 | MLIR source flag | `--mlir-from=compile\|jit` | default `compile`; `jit` only with `--engine=eco-run` or `parity` |
 | other runner flags | `--eco-run=<path>`, `--eco-run-flag=<flag>` (repeatable), `--list-file=<path>`, `--parity-self`, `--keep-binaries`, `--checks=all\|parity-only`, `--tag=<name>`, `--self-test` | all new |
-| engine binary override | `ECO_RUN=<path>` (same variable as index 3.4 and 05) | replaces `--eco-run` |
+| engine binary override | `ECO_RUN=<path>` (same variable as index 3.4 and 09) | replaces `--eco-run` |
 | flag forwarding | `ECO_RUN_EXTRA_FLAGS="<flags>"`, split on blanks, appended after the runner's own options (Design 2a) | a flag value cannot contain a blank; read by the runner and the process script only, never by `eco-run` (M30) |
 | engine choice for the B2 target | `ECO_RUN_E2E_ENGINE=eco-run\|parity` (default `parity`) | read by the CMake target only |
 | results tag | `ECO_RUN_E2E_TAG=<name>` (same as `--tag`) | names the results file |
@@ -150,9 +150,9 @@ the process setup, only that `eco-run` does all of it before the guest's `main` 
 | heap file | `test/support/heap-tiny-nursery.json` (Design 9) | for the GC leg and M8's tiny-nursery `stress-test` runs |
 | invariant | `JIT_PARITY_001` (M1), row name `JitParity` | `design_docs/invariants.csv` |
 
-How later sub-plans use it (M8; requirement on 09-11, see "Contract changes"):
+How later sub-plans use it (M8; requirement on 11-13, see "Contract changes"):
 
-- Every engine sub-plan from 09 on lists in its acceptance: `run-jit-run-e2e-quick` (inside
+- Every engine sub-plan from 11 on lists in its acceptance: `run-jit-run-e2e-quick` (inside
   `full`), `build/test/test` (JIT E2E; EcoRunner runs on the same lazy engine as `eco-run`),
   `build/test/stress-test`, one `stress-test` run under
   `ECO_HEAP_CONFIG=test/support/heap-tiny-nursery.json`, and `run-jit-run-e2e`. Never two test
@@ -163,9 +163,9 @@ How later sub-plans use it (M8; requirement on 09-11, see "Contract changes"):
 - 11 runs `run-jit-run-e2e` twice with `ECO_RUN_EXTRA_FLAGS=--cache-dir=<build>/test/eco-run-e2e/cache`,
   tags `cold` then `warm`; `ECO_RUN_CACHE=0` (M9) needs nothing (the environment is inherited).
 - 13 runs the bundle with `ECO_RUN=<bundle>/bin/eco-run` (Design 5 explains the GC-statistics rule
-  that makes a Release `eco-run` comparable with a dev-tree executable). 13 also turns its crash
+  that makes a Release `eco-run` comparable with a dev-tree executable). 15 also turns its crash
   reporter off in every harness run: its step 9 adds `ECO_RUN_CRASH_REPORT=0` to this plan's
-  runner (step 4 item 10) and process script (M24, M29); 13's own crash cases run with it on.
+  runner (step 4 item 10) and process script (M24, M29); 15's own crash cases run with it on.
 - EcoRunner's mode (the JIT suite) is `EcoRunner::Options::eager` (contract 3.8), which the JIT
   suite's harness sets from `ECO_JIT_EAGER` (step 7). The runner neither reads nor sets it; the
   quick leg's MLIR comes from the JIT suite's front end, which the mode does not touch.
@@ -241,11 +241,11 @@ How later sub-plans use it (M8; requirement on 09-11, see "Contract changes"):
   through `AOT_E2E_BOOTSTRAP_DEPS` (`:556-560`), a normal variable of `test/`'s `NOT WIN32` block.
   `guides/bootstrap.md:76-84` calls it Gate B, after `eco-boot-verify` (Stages 3+4, `:65-74`).
 - `test/` is added before `runtime/src/codegen` (`CMakeLists.txt:665`, `:671`), and only when
-  neither `ECO_GLIBC_OUTPUT_RUNTIME` nor `ECO_FRONTEND_ONLY` is set (`:647`). `eco-run` (03) is
+  neither `ECO_GLIBC_OUTPUT_RUNTIME` nor `ECO_FRONTEND_ONLY` is set (`:647`). `eco-run` (07) is
   defined by `runtime/src/jit/EcoRun.cmake`, included in `runtime/src/codegen/CMakeLists.txt`
   before the `endif()` of its `NOT ECO_GLIBC_OUTPUT_RUNTIME` block (`:1631`). The top-level file
   defines gate targets after every subdirectory (`run-driver-cli-tests`, `CMakeLists.txt:1777-1789`;
-  03's `run-eco-run-tests` beside it), where `if(TARGET eco-run AND TARGET aot-e2e-runner)` covers
+  07's `run-eco-run-tests` beside it), where `if(TARGET eco-run AND TARGET aot-e2e-runner)` covers
   every configuration that lacks either.
 
 ### The native executable's process behaviour (`runtime/src/codegen/eco_entry.cpp`)
@@ -293,7 +293,7 @@ No existing test recurses deeper than an 8 MiB stack holds.
 The 115 stress programs (`StressFlags`, numLoops 100, random sizes) and the 33 port tests need a
 host that drives ports or flags (`aot-port-host`, or the JIT harness's in-process echo). They run
 today under the JIT in `stress-test` and `test` through EcoRunner, and natively in `run-aot-e2e`.
-Since sub-plan 08, which lands before this plan, EcoRunner runs on the same lazy engine as
+Since sub-plan 05, which lands before this plan, EcoRunner runs on the same lazy engine as
 `eco-run` (contract M33b, section 3). What they lose under `eco-run` is therefore only `eco-run`'s
 own process start, which they do not need. The tiny-nursery
 leg (Design 9) exercises frequent minor GCs, stack-map lookups and unwinding at many statepoints in
@@ -361,21 +361,21 @@ Alternatives considered:
   is listed in the invariant row and in Design 5.
 - `--ready-file=<R>`, `R` = `<run-out>/<stem>.eco-run.ready`, deleted before the run.
 - Forwarded flags: every `--eco-run-flag=` in order, then the blank-split `ECO_RUN_EXTRA_FLAGS`
-  (Design 2a). They follow the runner's own options; the last occurrence wins (03, Design
+  (Design 2a). They follow the runner's own options; the last occurrence wins (07, Design
   "Command line", rule 4).
 - No `--`, no guest arguments (E2E programs take none). No `--jit-threads`, no `--eager` and no
-  `--speculate`: `eco-run`'s defaults (automatic thread count, lazy, 15's default speculation
-  policy; contract 3.8), which are also what `eco run` gives it (05 passes only `-O<n>`).
+  `--speculate`: `eco-run`'s defaults (automatic thread count, lazy, 06's default speculation
+  policy; contract 3.8), which are also what `eco run` gives it (09 passes only `-O<n>`).
   `--split` and `--parallel-opt` no longer exist (contract 3.8). The mode legs forward their
   flags (Design 2a, 9a).
-  No `--delete-input` (the gate keeps its MLIR; M5's delete-after-read is 03's and 05's to test).
+  No `--delete-input` (the gate keeps its MLIR; M5's delete-after-read is 07's and 09's to test).
   No `--cache-dir` unless forwarded.
 - Environment: as for the ELF (the runner's environment, a free `ECO_TEST_PORT`, the `-- ENV:`
   lines, the HTTP test server URLs); `-- UNSETENV:` / `-- RLIMIT-FSIZE:` / `-- STDIN-DELAY-MS:` go
   through `--exec-wrapped`, which ends in `execv(eco-run ...)`. In the `eco-run` and `parity`
   engines the runner `unsetenv`s `ECO_RUN_REPORT_LOWERING` at start (printing a note when it was
   set), so `eco-run` prints no report.
-- No crash-report setting yet. Sub-plan 13 (later) adds the crash reporter and, in its own step 9,
+- No crash-report setting yet. Sub-plan 15 (later) adds the crash reporter and, in its own step 9,
   makes the runner (step 4 item 10 below) and the process script set `ECO_RUN_CRASH_REPORT=0`
   (M24): the report is a declared difference (index 3.7) and would otherwise enter the one
   comparison of a crashing run's output, a test whose crash is expected (`-- XFAIL-NATIVE:`), whose
@@ -386,7 +386,7 @@ The binary: `ECO_RUN` when set, else `--eco-run=<path>` (the CMake targets pass
 true when the binary used is the `--eco-run` one (same canonical path), else false. The summary's
 first line prints the engine, the MLIR source, the binary and the full option list.
 
-### 2a. Forwarding for modes and later sub-plans (how this plan's mode legs and 09-11 run, and 12 measures, the corpus under each mode)
+### 2a. Forwarding for modes and later sub-plans (how this plan's mode legs and 11-13 run, and 14 measures, the corpus under each mode)
 
 The complete mechanism; no other channel exists and `eco-run` gains nothing for it (M8):
 
@@ -401,11 +401,11 @@ The complete mechanism; no other channel exists and `eco-run` gains nothing for 
    `eco-run start-up failure (exit 125)` and the option named in the captured line, which is the
    intended loud failure.
 2. **Environment.** Each `eco-run` child inherits the runner's environment (`runCaptured`'s merge
-   mode, `SpawnedChildren.hpp:469-473`), so `ECO_JIT_EAGER` and `ECO_JIT_UNIT_MAX_OPS` (08), the
-   `ECO_JIT_*` variables of 09 and 10, `ECO_RUN_CACHE` and every heap or GC variable reach it with
-   no runner change; so do `ECO_RUN_SPECULATE` (15) and `ECO_GC_WALK_CHECK` (14). The runner
+   mode, `SpawnedChildren.hpp:469-473`), so `ECO_JIT_EAGER` and `ECO_JIT_UNIT_MAX_OPS` (05), the
+   `ECO_JIT_*` variables of 11 and 12, `ECO_RUN_CACHE` and every heap or GC variable reach it with
+   no runner change; so do `ECO_RUN_SPECULATE` (06) and `ECO_GC_WALK_CHECK` (08). The runner
    overrides only `ECO_TEST_PORT`, the `-- ENV:` names and `ECO_RUN_REPORT_LOWERING` (removed;
-   from 13 on also `ECO_RUN_CRASH_REPORT=0`). The native child of `parity` inherits the same
+   from 15 on also `ECO_RUN_CRASH_REPORT=0`). The native child of `parity` inherits the same
    environment.
 3. **Binary.** `ECO_RUN=<path>` replaces `--eco-run=<path>` (index 3.4's variable; must name an
    executable file, else exit 2 before any test).
@@ -420,9 +420,9 @@ The complete mechanism; no other channel exists and `eco-run` gains nothing for 
    (`results-parity-<tag>.tsv`).
 6. **EcoRunner.** Not covered here: the JIT suite takes `EcoRunner::Options::eager`, which its
    harness sets from `ECO_JIT_EAGER` (step 7). `ECO_JIT_UNIT_MAX_OPS` reaches EcoRunner through
-   the environment: 08's loader reads it (08 Design 3, `unitMaxOpsFromEnvironment`).
+   the environment: 05's loader reads it (05 Design 3, `unitMaxOpsFromEnvironment`).
 
-Examples (this plan's legs, 09 and 11): `ECO_RUN_EXTRA_FLAGS=--eager ECO_RUN_E2E_TAG=eager cmake
+Examples (this plan's legs, 11 and 13): `ECO_RUN_EXTRA_FLAGS=--eager ECO_RUN_E2E_TAG=eager cmake
 --build build --target run-jit-run-e2e`; `ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1
 ECO_RUN_E2E_TAG=units0 cmake --build build --target run-jit-run-e2e`; `ECO_RUN_EXTRA_FLAGS="--speculate=plan
 --jit-threads=$(nproc)" ECO_JIT_UNIT_MAX_OPS=0 ECO_RUN_E2E_TAG=spec-plan cmake --build build --target run-jit-run-e2e`;
@@ -444,14 +444,14 @@ cmake --build build --target run-jit-run-e2e`, then the same with `ECO_RUN_E2E_T
 
 A ready file with any other content is a FAIL `ready file is neither "ready\n" nor "failed\n"`. A
 guest that exits with 125 is a guest status (`ExitCode125Test`, Design 6) only while the file says
-`ready\n`. A late failure in a corpus test is a defect of the lazy engine: it goes to 08 as a
+`ready\n`. A late failure in a corpus test is a defect of the lazy engine: it goes to 05 as a
 failing test, never to a directive. The `failed\n` rows are M35c's rule: after an M33g failure
-`eco-run` (03's `lateFailure`) rewrites the ready file to `failed\n`, and deletes it only if the
+`eco-run` (07's `lateFailure`) rewrites the ready file to `failed\n`, and deletes it only if the
 rewrite fails. In that rare case the late failure falls into the "exit 125, absent" row, which
 still fails the test (as a start-up failure), so the gate never passes a late failure.
 
-The order this rests on is 03's (reconciled 2026-12-15): writing `ready\n` is `beforeMain`'s last
-observable action, 08's `markMainStarted` is called after it, and only then does the guest's
+The order this rests on is 07's (reconciled 2026-12-15): writing `ready\n` is `beforeMain`'s last
+observable action, 05's `markMainStarted` is called after it, and only then does the guest's
 `main` run, so no unit can fail after `main` started while the file is still absent. A late
 failure rewrites the file to `failed\n`, flushes stdio, then `_Exit(125)`; the captured output
 therefore holds what the guest printed before the failing call (the `late-direct-lazy` control
@@ -498,7 +498,7 @@ calls. A swap of stdout and stderr is checked by the process script (Design 7).
    Comparison of the block (outside the normalised text):
    - both have it: the reasons must be equal (`normal exit`, `SIGINT`, ...);
    - exactly one has it: a difference (`gc-stats in one run only`) when `statsConfigEqual`
-     (Design 2), else accepted. A Release `eco-run` (the bundle, 13) against a dev-tree
+     (Design 2), else accepted. A Release `eco-run` (the bundle, 15) against a dev-tree
      executable therefore compares the program's output and status, not the statistics;
    - neither: nothing to compare.
 2. The run's own `ECO_TEST_PORT` number, where it stands as a whole number (no digit on either
@@ -534,7 +534,7 @@ test keeps it.
 
 - `test/eco-system/src/ExitCode125Test.elm`: prints `exiting with 125`, exits with 125
   (`-- EXIT: 125`). Proves the ready-file rule at corpus level and that every harness (AOT,
-  eco-run, parity, JIT suite, JS runner) treats 125 as the program's status. (03's
+  eco-run, parity, JIT suite, JS runner) treats 125 as the program's status. (07's
   `exit-125-is-guest` tests the `eco-run` binary on a hand-written fixture; this tests the harness.)
 - `test/eco-divergence/src/DeepRecursion64MiBStackTest.elm`: a non-tail recursion 120,000 calls
   deep in which every level holds a freshly allocated cons cell across the recursive call, and an
@@ -550,13 +550,13 @@ test keeps it.
   64 MiB thread: a 2x margin). 300,000 levels, the draft's figure, overflow the 64 MiB thread at
   -O0 (81.6 MiB; measured: SIGSEGV). The burst (8,000,000 `String.fromInt` calls, garbage at once,
   about 250 MB allocated) gives 2 minor GCs with the default heap, measured at both levels; without
-  it the same program gives 0. `eco-run`'s frames come from 08's per-unit lowering (the eco
+  it the same program gives 0. `eco-run`'s frames come from 05's per-unit lowering (the eco
   backend's partition worker and pinned target, contract 3.6); stubs add no frame (contract 3.4),
   but a unit inlines only within itself, so a frame may differ from the executable's; step 7
   checks a 200,000-deep copy under `eco-run` and in the
   JIT suite to keep at least a 1.6x margin.
 
-Argv, stdin, stream separation and signals are not CHECK-shaped; argv and exit codes are 03's
+Argv, stdin, stream separation and signals are not CHECK-shaped; argv and exit codes are 07's
 (`args`, `exit-*`), the rest is the process script's (Design 7).
 
 ### 7. The process script
@@ -565,7 +565,7 @@ Argv, stdin, stream separation and signals are not CHECK-shaped; argv and exit c
 `test/scripts/check-driver-cli.sh`. It builds three probes from `test/eco-run-probes/` (an
 `elm.json` copied from `test/eco-system/elm.json`, and `src/`; in no harness's package list, and
 no file is named `*Test.elm`, so no runner picks them up). Each probe is compiled once **with
-Stage 1**, as 03's script compiles its programs (`03-host-binary.md`, Tests, "Inputs":
+Stage 1**, as 07's script compiles its programs (`07-host-binary.md`, Tests, "Inputs":
 `<node> --stack-size=$k $ROOT/compiler/bin/index.js make src/<P>.elm --optimize --local-package
 eco/system=$ROOT/system-kernel --local-package eco/experimental=$ROOT/experimental-kernel
 --output=$W/<P>.mlir` with `GUIDA_JS_PATH`, under the stack rule of `test/NodeBigStack.hpp:13-17`
@@ -642,7 +642,7 @@ errors, `:483-491`) for i = 1 to 1,000,000; on the first error it logs
 `Cancelled` / `Locked`) to stderr and sets exit code 3; if every write succeeds it ends with 0,
 which the scenario reports as a failure.
 
-Not in the script (03 tests them, `03-host-binary.md` Cases): argv and `argv[0]` (`args`,
+Not in the script (07 tests them, `07-host-binary.md` Cases): argv and `argv[0]` (`args`,
 `args-parity`), exit codes (`exit-*`), exit 125 with the ready file (`exit-125-is-guest`,
 `exit-now-125`), start-up failures (`missing-file`, `invalid-mlir`, `link-failure`).
 
@@ -657,7 +657,7 @@ replace the binary through `ECO_RUN` with a wrapper script, which runs the real 
 | `eco-run-garble.sh` | runs `$ECO_RUN_E2E_REAL "$@"` with output to a temporary file, prints it with every digit replaced by `#` (`tr '0-9' '#'`), exits with the real status | `eco-divergence/DeepRecursion64MiBStackTest` | exit 1, `FAIL`, reason has `CHECK` (and, in `parity`, `eco-run:`) |
 | `eco-run-status0.sh` | runs the real binary, exits 0 whatever it returned | `eco-system/HarnessExitNonZeroTest` (`-- EXIT: 7`) | exit 1, `FAIL`, reason has `exit` |
 | `eco-run-noready.sh` | prints `eco-run: wrapper start-up failure` to stderr and exits 125 without running anything | `eco-divergence/DeepRecursion64MiBStackTest` | exit 1, `FAIL`, reason has `start-up failure` |
-| `eco-run-late-failure.sh` | runs the real binary with the runner's options but 08's `test/codegen/jit_lazy_late_failure.mlir` in place of the test's MLIR (the last argument) | `eco-system/ExitCode125Test` | exit 1, `FAIL`, reason has `after the guest started` |
+| `eco-run-late-failure.sh` | runs the real binary with the runner's options but 05's `test/codegen/jit_lazy_late_failure.mlir` in place of the test's MLIR (the last argument) | `eco-system/ExitCode125Test` | exit 1, `FAIL`, reason has `after the guest started` |
 | (none: `ECO_RUN` unset) | the real binary | the tests above | exit 0, all PASS: the control of the controls |
 
 The late-failure row is the M33g control. `ExitCode125Test` expects status 125, so only the ready
@@ -667,59 +667,59 @@ just the verdict. The script runs this case, and the direct cases below, with
 that a mode leg (Design 9a) does not turn the late failure into a start-up failure or change the
 policy a case names.
 
-**The fixture** is 08's `test/codegen/jit_lazy_late_failure.mlir` (M35b; 08 Design 14 and its
+**The fixture** is 05's `test/codegen/jit_lazy_late_failure.mlir` (M35b; 05 Design 14 and its
 Tests row), used in place: its `main` calls, from a block that is not certain to run (so the
 callee is not in a start-up unit), a function holding an `llvm.inline_asm` whose text is not a
-valid instruction; code generation of that unit fails after `main` started. 08's own codegen test
+valid instruction; code generation of that unit fails after `main` started. 05's own codegen test
 proves the late failure under `ecoc -emit=jit` (125, one line, the pre-call output on stdout), so
 this plan adds no fixture of its own (the draft's `test/eco-run-probes/mlir/late_unit_failure.mlir`
 is dropped). The controls script holds two constants read from the fixture when the script is
 written (step 10): `LATE_FN`, the name of the function with the invalid inline assembly, and
-`LATE_OUT`, the text the fixture's `main` prints before the call (what 08's test checks).
+`LATE_OUT`, the text the fixture's `main` prints before the call (what 05's test checks).
 
 Direct cases of the same script (no runner; `-O2` given explicitly):
 
 | case | command | expected |
 |---|---|---|
-| `late-direct-lazy` | `eco-run -O2 --ready-file=R <08 fixture>` | status 125; `R` holds `failed\n`; stdout contains `LATE_OUT` (the guest's output before the call survives the `_Exit`, 08 Design 14); stderr exactly one line, starting `eco-run: cannot lower or link LATE_FN: ` |
-| `late-direct-eager` | `eco-run -O2 --eager --ready-file=R <08 fixture>` | status 125; no `R` (the unit fails inside `loadProgram`, before `main`); stderr's `eco-run: ` line contains `LATE_FN` |
-| `spec-called` (B2 only) | `eco-run -O2 --speculate=plan --jit-threads=4 --ready-file=R <15's jit_spec_failure_called.mlir>` | status 125; `R` holds `failed\n`; stderr exactly one line, starting `eco-run: cannot lower or link SPEC_FN: ` (the speculative job's failure is not reported; the unit is lowered again on its first call and that failure is, 15 Design 8), the same line as under `--speculate=off` |
-| `spec-uncalled` (B2 only) | the same command on 15's `jit_spec_failure_uncalled.mlir`, once with `--speculate=off` and once with `--speculate=plan --jit-threads=4` | both runs: status 0, `R` holds `ready\n`, no stderr line starting `eco-run: `; the two stdouts equal (a broken unit that is never called changes nothing under any policy) |
+| `late-direct-lazy` | `eco-run -O2 --ready-file=R <05 fixture>` | status 125; `R` holds `failed\n`; stdout contains `LATE_OUT` (the guest's output before the call survives the `_Exit`, 05 Design 14); stderr exactly one line, starting `eco-run: cannot lower or link LATE_FN: ` |
+| `late-direct-eager` | `eco-run -O2 --eager --ready-file=R <05 fixture>` | status 125; no `R` (the unit fails inside `loadProgram`, before `main`); stderr's `eco-run: ` line contains `LATE_FN` |
+| `spec-called` (B2 only) | `eco-run -O2 --speculate=plan --jit-threads=4 --ready-file=R <06's jit_spec_failure_called.mlir>` | status 125; `R` holds `failed\n`; stderr exactly one line, starting `eco-run: cannot lower or link SPEC_FN: ` (the speculative job's failure is not reported; the unit is lowered again on its first call and that failure is, 06 Design 8), the same line as under `--speculate=off` |
+| `spec-uncalled` (B2 only) | the same command on 06's `jit_spec_failure_uncalled.mlir`, once with `--speculate=off` and once with `--speculate=plan --jit-threads=4` | both runs: status 0, `R` holds `ready\n`, no stderr line starting `eco-run: `; the two stdouts equal (a broken unit that is never called changes nothing under any policy) |
 
-**15's negative control, decided with 15's text.** 15 asks for "a corpus program with a unit that
+**06's negative control, decided with 06's text.** 06 asks for "a corpus program with a unit that
 fails in the backend and is never called" (exits as its expected output says under every
 policy) "and one that calls it" (125, one line). A corpus program is Elm source and cannot carry a
 backend failure (an invalid inline assembly or a refused capacity plan exists only in hand-written
-MLIR), so the cases run 15's own MLIR fixtures through `eco-run` instead. 08's late fixture does
+MLIR), so the cases run 06's own MLIR fixtures through `eco-run` instead. 05's late fixture does
 not serve for the speculative case: its call follows `main`'s entry at once, so the demand
-lowering usually wins and the path of 15 Design 8 (a speculation-failed unit lowered again on
-demand) is not exercised; 15's `jit_spec_failure_called.mlir` calls the unit after a loop that
+lowering usually wins and the path of 06 Design 8 (a speculation-failed unit lowered again on
+demand) is not exercised; 06's `jit_spec_failure_called.mlir` calls the unit after a loop that
 lets speculation reach it first.
-For the uncalled case no 08 fixture exists. So `late-*` use 08's fixture, `spec-*` use 15's.
-`SPEC_FN` is the failing function of 15's fixtures (`bad`), a constant read from them like `LATE_FN`.
+For the uncalled case no 05 fixture exists. So `late-*` use 05's fixture, `spec-*` use 06's.
+`SPEC_FN` is the failing function of 06's fixtures (`bad`), a constant read from them like `LATE_FN`.
 
 `spec-called` and `spec-uncalled` run only when the script is given `--spec-cases`, which the B2
 target `run-jit-run-e2e` and `run-eco-run-controls` pass and the quick leg does not (Design 11:
-`full`'s budget). `full` still covers both paths through `ecoc`: 15's two fixtures are in
+`full`'s budget). `full` still covers both paths through `ecoc`: 06's two fixtures are in
 `build/test/test --filter codegen`, which `full` runs.
 
 Where M33c forces eager mode (macOS arm64), `late-direct-lazy`, the late-failure row,
 `spec-called` and `spec-uncalled` print `SKIP eco-run-control/<name>: eager forced on this
 platform` instead (under eager the uncalled broken unit is lowered before `main` and fails at
-start-up, which is eager's documented behaviour, 08 Design 13).
+start-up, which is eager's documented behaviour, 05 Design 13).
 
 `test/scripts/check-eco-run-controls.sh <runner> <eco-run> <repo> [--spec-cases] -- <runner mode
 args>` runs the five runner cases with the mode arguments of the target it belongs to
 (`--engine=eco-run --mlir-from=jit` in the quick target, `--engine=parity` in B2), then the direct
 cases, checks each expectation, prints `PASS eco-run-control/<name>` or `FAIL ...`, and exits 1 on
-any failure. Cost: 6 runner starts of one test each and two runs of 08's small fixture, about 6-18
-s; `--spec-cases` adds three runs of 15's small fixtures, a few seconds.
+any failure. Cost: 6 runner starts of one test each and two runs of 05's small fixture, about 6-18
+s; `--spec-cases` adds three runs of 06's small fixtures, a few seconds.
 
 Alternatives considered: `ECO_TEST_HIDE_JIT_SYMBOL` read by `eco-run`. Rejected: a test hook in
-the shipped binary (M8), and 03's `link-failure` case already proves a missing symbol gives 125
-(`03-host-binary.md` Cases). A missing symbol cannot serve as the late failure either: 04's
+the shipped binary (M8), and 07's `link-failure` case already proves a missing symbol gives 125
+(`07-host-binary.md` Cases). A missing symbol cannot serve as the late failure either: 03's
 up-front pre-check reports every external declaration before `main`. A fixture of this plan's own
-(the draft's capacity-plan failure): dropped by M35b, one fixture for 03, 06 and 08.
+(the draft's capacity-plan failure): dropped by M35b, one fixture for 07, 10 and 05.
 
 ### 9. GC-pressure leg
 
@@ -756,14 +756,14 @@ lazy-engine defect from a heap defect.
 ### 9a. Mode legs: lazy, `--eager`, smallest units, speculation, and the JIT suite
 
 All mode legs keep the expected outputs: the CHECK lines and parity rules do not change with the
-mode. A test that fails in one mode only is a lazy-engine defect (08, or 15 for a speculation
+mode. A test that fails in one mode only is a lazy-engine defect (05, or 06 for a speculation
 leg), recorded as a failing test there.
 
 The legs are M35n's:
 
 | leg | how | runs |
 |---|---|---|
-| lazy (default; 15's default speculation policy) | no mode flag | quick leg (`full`), B2, GC leg, process script, controls |
+| lazy (default; 06's default speculation policy) | no mode flag | quick leg (`full`), B2, GC leg, process script, controls |
 | `--eager` control | `ECO_RUN_EXTRA_FLAGS=--eager ECO_RUN_E2E_TAG=eager cmake --build build --target run-jit-run-e2e` | series gate |
 | smallest units, check walk | `ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 ECO_RUN_E2E_TAG=units0 cmake --build build --target run-jit-run-e2e` | series gate |
 | speculation off | `ECO_RUN_EXTRA_FLAGS=--speculate=off ECO_RUN_E2E_TAG=spec-off cmake --build build --target run-jit-run-e2e` | series gate |
@@ -771,35 +771,35 @@ The legs are M35n's:
 | JIT suite, lazy | `build/test/test` | `full` |
 | JIT suite, eager | `ECO_JIT_EAGER=1 build/test/test` | series gate (step 7 item 7) |
 
-Smallest units. With `ECO_JIT_UNIT_MAX_OPS=0` every function is its own unit (08 Design 3 and 13;
+Smallest units. With `ECO_JIT_UNIT_MAX_OPS=0` every function is its own unit (05 Design 3 and 13;
 M35d makes `0` the canonical value, `1` gives the same plan). Every call between two functions then
 goes through the callee's stub, and every function's first call through the resolver; only a
 function's calls to itself stay direct (calls inside a unit go to the body, contract 3.2). The leg
 exercises the resolver's argument save and restore for every signature in the corpus, one stack
-map section per function (07), unwinding through stubs (`DecodeFailureInCombinatorTest` throws
+map section per function (04), unwinding through stubs (`DecodeFailureInCombinatorTest` throws
 across compiled frames) and the publish order (M33f) at its highest rate. `ECO_GC_WALK_CHECK=1`
-(14's requirement on this plan) makes 14's check walk run at nearly every function's first call,
+(08's requirement on this plan) makes 08's check walk run at nearly every function's first call,
 inside `eco_jit_resolve`, and both walks at every collection, so a frame the resolver leaves
 unwalkable aborts with a HEAP_101 message. The native child of the parity engine inherits both
 variables: it ignores the cap (M33j) and runs the check walk too, which only slows it. Step 12a
 checks once that the cap really gives one function per unit.
 
-Speculation. The default leg runs 15's default policy (`plan`, provisional, M35s) at the
+Speculation. The default leg runs 06's default policy (`plan`, provisional, M35s) at the
 automatic thread count. `spec-off` is the pure lazy engine (every unit lowered on demand);
-`spec-plan` is 15's forced aggressive setting (15 Design 11): `--speculate=plan` with
-`--jit-threads=$(nproc)` (15 then uses at most `Elm::gc::availableCpus() - 1` speculative threads)
+`spec-plan` is 06's forced aggressive setting (06 Design 11): `--speculate=plan` with
+`--jit-threads=$(nproc)` (06 then uses at most `Elm::gc::availableCpus() - 1` speculative threads)
 and `ECO_JIT_UNIT_MAX_OPS=0`, so every function is its own unit and is speculated in plan order
-from `main` on. 15's requirement asks for both; since the default leg already runs `plan` at the
+from `main` on. 06's requirement asks for both; since the default leg already runs `plan` at the
 default unit cap, one forced leg carries the smallest units too, and no sixth whole-corpus run
 (14-18 minutes) is needed. All are ordinary product settings (M8). Speculation lowers ahead but
-links and publishes only at the first call, on the demand thread (15 Design 2), so outputs and
-statuses must not change; a difference is a defect of 15.
+links and publishes only at the first call, on the demand thread (06 Design 2), so outputs and
+statuses must not change; a difference is a defect of 06.
 
-The JIT suite. `build/test/test` runs lazy since 08. The eager run uses `EcoRunner::Options::eager`,
-which 08's loader sets from `ECO_JIT_EAGER` (and step 7 sets as well, harmlessly). Both runs keep
+The JIT suite. `build/test/test` runs lazy since 05. The eager run uses `EcoRunner::Options::eager`,
+which 05's loader sets from `ECO_JIT_EAGER` (and step 7 sets as well, harmlessly). Both runs keep
 the suite's own expectations. The JIT suite with `ECO_RUN_SPECULATE=off` and with the `plan` flags
-through `ECO_RUNNER_FLAGS` (also with `ECO_JIT_UNIT_MAX_OPS=0`) are 15's own legs (`leg-off-elm`,
-`leg-plan4-elm`, `leg-plan4-unit0-elm`, 15 Tests) and are not repeated in the series gate.
+through `ECO_RUNNER_FLAGS` (also with `ECO_JIT_UNIT_MAX_OPS=0`) are 06's own legs (`leg-off-elm`,
+`leg-plan4-elm`, `leg-plan4-unit0-elm`, 06 Tests) and are not repeated in the series gate.
 
 ### 10. Kernel families: the quick list and the census
 
@@ -865,7 +865,7 @@ The prototype of `quick-write` (scratch, run 2026-12-14 on `/work/build`'s JIT-s
 | `run-jit-run-e2e`, tag `eager` (`ECO_RUN_EXTRA_FLAGS=--eager`) | series gate | `compile` | `parity`, eager | as B2 | as B2 plus the up-front lowering of every unit |
 | `run-jit-run-e2e`, tag `units0` (`ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1`) | series gate | `compile` | `parity`, one function per unit, check walk | as B2 | as B2 plus one resolver pause and one check walk per function called, and both walks per collection in both runs |
 | `run-jit-run-e2e`, tag `spec-off` (`--speculate=off`) | series gate | `compile` | `parity`, no speculation | as B2 | about B2 |
-| `run-jit-run-e2e`, tag `spec-plan` (`--speculate=plan --jit-threads=$(nproc)`, `ECO_JIT_UNIT_MAX_OPS=0`) | series gate | `compile` | `parity`, speculation forced | as B2 | B2 plus CPU contention from speculative threads (niced, 15) |
+| `run-jit-run-e2e`, tag `spec-plan` (`--speculate=plan --jit-threads=$(nproc)`, `ECO_JIT_UNIT_MAX_OPS=0`) | series gate | `compile` | `parity`, speculation forced | as B2 | B2 plus CPU contention from speculative threads (niced, 06) |
 | `ECO_JIT_EAGER=1 build/test/test` | series gate | JIT suite | EcoRunner, eager | ALL | the JIT suite's time plus eager lowering |
 | `run-eco-run-process-tests`, `run-eco-run-controls`, `run-eco-run-census` | by hand | | | | their parts above |
 
@@ -877,10 +877,10 @@ The prototype of `quick-write` (scratch, run 2026-12-14 on `/work/build`'s JIT-s
   drop the rule-6 fill of the list first.
 - How the legs fit the two minutes (M8, M35n): none of the mode legs is in `full`. `full` gains
   only the late-failure control (one more runner start of one test and the two direct runs of
-  08's small fixture, a few seconds; the speculation cases `spec-called` and `spec-uncalled` run
+  05's small fixture, a few seconds; the speculation cases `spec-called` and `spec-uncalled` run
   only with `--spec-cases`, which the quick leg does not pass), and the quick leg lowers only the
-  units its programs call, which is no more than eager lowering did. The quick leg runs 15's
-  default speculation policy, whose spare-thread work is niced (15 Design 6); step 8 measures the
+  units its programs call, which is no more than eager lowering did. The quick leg runs 06's
+  default speculation policy, whose spare-thread work is niced (06 Design 6); step 8 measures the
   leg with it. The estimate stays list ~60 s, process script ~40 s, controls ~15 s, about 115 s.
   If the measured leg exceeds 2 minutes: drop the rule-6 fill of the list first (Design 10), then
   measure once more; the gate keeps testing the default policy and thread count (no
@@ -894,11 +894,11 @@ The prototype of `quick-write` (scratch, run 2026-12-14 on `/work/build`'s JIT-s
 - Parallelism: the `eco-run` and `parity` engines default to `min(cores, 8)` jobs (as the JIT
   suite's 8 children, `SpawnedChildren.hpp:65`); `--jobs` / `AOT_E2E_JOBS` override. Each
   `eco-run` has its own compile threads (automatic: `Elm::gc::availableCpus()` capped by
-  `kDefaultJitThreadsCap`, 8 until 15's SP-2 sets it; M35f) and keeps the LLVM-dialect module
+  `kDefaultJitThreadsCap`, 8 until 06's SP-2 sets it; M35f) and keeps the LLVM-dialect module
   for the whole run (contract 3.7), so 8 jobs may start up to 64 compile threads at the cap of 8.
-  With 15's default policy, after `main` thread 0 serves first calls and threads 1..S speculate
-  at nice 10 (S at most available CPUs - 1), each job admitted only above 15's free-memory floor
-  (15 Design 6, 7); start-up and `--eager` lower several units at once; `--speculate=off` leaves all
+  With 06's default policy, after `main` thread 0 serves first calls and threads 1..S speculate
+  at nice 10 (S at most available CPUs - 1), each job admitted only above 06's free-memory floor
+  (06 Design 6, 7); start-up and `--eager` lower several units at once; `--speculate=off` leaves all
   but one waiting. The runner passes no `--jit-threads`, so the gate tests the default;
   `ECO_RUN_EXTRA_FLAGS=--jit-threads=2` (which also turns speculation down to one thread) or
   `--jobs` is the lever if a leg oversubscribes the host, and the `spec-plan` leg may need
@@ -915,12 +915,12 @@ The prototype of `quick-write` (scratch, run 2026-12-14 on `/work/build`'s JIT-s
 
 - Linux glibc dev builds: as described.
 - Linux static musl release: `ECO_RUN=<bundle>/bin/eco-run cmake --build build --target
-  run-jit-run-e2e` on a dev tree; sub-plan 13 owns that run. The GC-statistics rule of Design 5
+  run-jit-run-e2e` on a dev tree; sub-plan 15 owns that run. The GC-statistics rule of Design 5
   makes a Release `eco-run` comparable.
 - macOS arm64: the runner and the scripts are POSIX; `ru_maxrss` is in bytes there (divided by
   1024). The 7 `LINUX-ONLY` tests are skipped there and are not in the quick list. `eco-run` runs
   eager there until the arm64 resolver is verified (M33c), so the lazy legs run eager, the
-  speculation legs do not speculate (15: off in eager mode), and the lazy late-failure controls
+  speculation legs do not speculate (06: off in eager mode), and the lazy late-failure controls
   and the `spec-*` controls are SKIP (Design 8).
 - Windows: nothing. `eco run` is enabled there and `eco-run.exe` is shipped (M31 U2, index 3.7;
   unverified; known defect: the Windows JIT registers no unwind data, so a GC stack walk can miss
@@ -935,7 +935,7 @@ The prototype of `quick-write` (scratch, run 2026-12-14 on `/work/build`'s JIT-s
 | checks | need | cost on the 15 GB machine |
 |---|---|---|
 | steps 1-4 | `cmake --build build --target aot-e2e-runner` | a few C++ files; seconds |
-| steps 5, 6, 8-10 (quick leg, `--mlir-from=jit`) | ALL (Stage 1 `guida`, `eco-boot-native`), `eco-run` (03 landed), and one `build/test/test` run so the JIT-suite MLIR exists | Stage 1 is part of every `full`; `build/test/test` is the JIT suite (about 3,440 tests); never beside another test binary of the tree |
+| steps 5, 6, 8-10 (quick leg, `--mlir-from=jit`) | ALL (Stage 1 `guida`, `eco-boot-native`), `eco-run` (07 landed), and one `build/test/test` run so the JIT-suite MLIR exists | Stage 1 is part of every `full`; `build/test/test` is the JIT suite (about 3,440 tests); never beside another test binary of the tree |
 | step 7 | 02's `programThread` landed; `test` | as above |
 | steps 5-6 with `--mlir-from=compile`, 11-14 (Gate B2) | additionally Stage 3: `cmake --build build --target eco-boot-verify` once (Stages 2, 3, 4) | Stages 2-4 are JS self-compiles with Node heaps of up to 16 GB (`compiler/CMakeLists.txt:455`, `:480`, `:511` pass `--max-old-space-size=16384`; `guides/bootstrap.md:173`): run them alone on this machine, nothing heavy beside them. Several minutes each; the exact time is **UNVERIFIED** (Stage 3 is not built in `/work/build` today) and is recorded in "Measurements" the first time |
 
@@ -948,7 +948,7 @@ Add after `checkModeOptimizedDirective` (`CheckPatterns.hpp:891-903`), and docum
 directives in the directive comment block (`:660-760`):
 
 ```cpp
-/// The `-- PARITY:` and `-- PARITY-MASK:` directives (plans/eco-run-jit-06-parity-gate.md,
+/// The `-- PARITY:` and `-- PARITY-MASK:` directives (plans/eco-run-jit-10-parity-gate.md,
 /// Design 5): how the parity engine of the AOT runner compares the native and eco-run runs.
 struct ParitySpec {
     enum class Mode { Full, Unordered, ExitOnly, Skip };
@@ -1222,12 +1222,12 @@ source is read, so every engine has them; a malformed `-- EXIT:` stays a FAIL th
 The summary (`:907-924`) adds: the `eco-run` command template, skip reasons including
 `PORT-HOST`, the start-up failure count, the largest `maxRssKiB` and its test.
 
-Check (needs 03, ALL and one `build/test/test` run):
+Check (needs 07, ALL and one `build/test/test` run):
 `build/test/aot-e2e-runner --engine=eco-run --mlir-from=jit --eco-run=build/runtime/src/codegen/eco-run
 --filter elm-regex/ 2>&1 | tee /tmp/eco-run-06-step5.txt`: 7 PASS (Linux), exit 0. Then the
 whole corpus once the same way without `--filter`: record pass, fail, wall time and peak RSS in
 "Measurements". Expected: 1,620 run, 44 skipped (33 port host, 11 as today). Every failure is
-triaged: a defect of `eco-run` (02-04) goes to its sub-plan as a failing test; nothing is skipped
+triaged: a defect of `eco-run` (02, 03 and 07) goes to its sub-plan as a failing test; nothing is skipped
 to make the gate green. `SystemEnvironmentWorkerTest` must pass (M6: it reads the `eco-run`
 binary).
 
@@ -1253,8 +1253,8 @@ definition names `aot-port-host` by generator expression, which adds no build de
 
 ### Step 7. The program thread and eager mode in the JIT suite, and the two new corpus tests
 
-Uses 02's `EcoRunner::Options::programThread` (02 "Final API", step 3) and 08's
-`EcoRunner::Options::eager` (08 Design 16); both landed before this plan.
+Uses 02's `EcoRunner::Options::programThread` (02 "Final API", step 3) and 05's
+`EcoRunner::Options::eager` (05 Design 16); both landed before this plan.
 
 1. `test/ElmE2ETestBase.hpp`: in `runElmTestFromMlir` after `runner.reset()` (`:1092`) and in
    `runElmProgramForProcessCheck` where it sets `captureOutput = false` (`:1216-1218`):
@@ -1262,13 +1262,13 @@ Uses 02's `EcoRunner::Options::programThread` (02 "Final API", step 3) and 08's
    ```cpp
    eco::EcoRunner::Options opts = runner.getOptions();
    opts.programThread = true;   // the program's 64 MiB thread, as a native executable has
-                                // (plans/eco-run-jit-06-parity-gate.md step 7, M7)
+                                // (plans/eco-run-jit-10-parity-gate.md step 7, M7)
    if (const char* e = std::getenv("ECO_JIT_EAGER"); e && std::string(e) == "1")
        opts.eager = true;       // the JIT suite's eager control (Design 9a, contract 3.8)
    runner.setOptions(opts);
    ```
 
-   08's loader already sets `eager` from `ECO_JIT_EAGER=1` (08 Design 12); the two `eager` lines
+   05's loader already sets `eager` from `ECO_JIT_EAGER=1` (05 Design 12); the two `eager` lines
    set the same value and stay, so the harness states the mode it runs in.
 
    In process mode the harness's `eco_set_output_stream(st.stream)` before `runFile`
@@ -1282,7 +1282,7 @@ Uses 02's `EcoRunner::Options::programThread` (02 "Final API", step 3) and 08's
 
    {-| A program may end with exit status 125, the status `eco-run` gives its own start-up
    failures (plans/eco-run-jit.md 3.3). Every harness must report it as the program's status:
-   the eco-run engines tell the two apart by the ready file (plans/eco-run-jit-06-parity-gate.md).
+   the eco-run engines tell the two apart by the ready file (plans/eco-run-jit-10-parity-gate.md).
    -}
 
    -- CHECK: exiting with 125
@@ -1403,7 +1403,7 @@ Uses 02's `EcoRunner::Options::programThread` (02 "Final API", step 3) and 08's
    is a finding for 02).
 7. The whole JIT suite once in eager mode (`ECO_JIT_EAGER=1 build/test/test 2>&1 | tee
    /tmp/eco-run-06-step7-jit-eager.txt`; part of the series gate, Design 11): the same failures as
-   item 6, none more. A difference is a lazy-engine defect (08).
+   item 6, none more. A difference is a lazy-engine defect (05).
 
 Check: both new tests pass in every harness that runs them; items 6 and 7 agree; the step-7.4
 figures are in "Measurements".
@@ -1415,7 +1415,7 @@ figures are in "Measurements".
 
    ```python
    #!/usr/bin/env python3
-   """Kernel families of the eco-run gate (plans/eco-run-jit-06-parity-gate.md, Design 10).
+   """Kernel families of the eco-run gate (plans/eco-run-jit-10-parity-gate.md, Design 10).
    usage: eco-run-kernel-families.py quick-write|quick-check <repo> <build>
           eco-run-kernel-families.py census <repo> <build> <results.tsv>"""
    PACKAGES = [...]          # aot_e2e_main.cpp:172-176, same order
@@ -1437,7 +1437,7 @@ figures are in "Measurements".
    Write `test/scripts/eco-run-kernel-families-allow.txt` from the internal families it prints,
    each with a verified reason (for `Basics` and `Bitwise`: grep the front end for the lowering of
    their operations; for `Bitmap`: its importers in `system-kernel/src`).
-3. Top-level `CMakeLists.txt`, after the `run-driver-cli-tests` block (`:1777-1789`; 03 adds its
+3. Top-level `CMakeLists.txt`, after the `run-driver-cli-tests` block (`:1777-1789`; 07 adds its
    `run-eco-run-tests` block there too: put this one after it), inline, no `DEFER` (target names
    and generator expressions resolve at generate time; this point is after every subdirectory, so
    `if(TARGET ...)` works; `DEPENDS <target>` in `add_custom_target` is the file's existing usage,
@@ -1446,7 +1446,7 @@ figures are in "Measurements".
    stay green after every step); steps 9 and 10 add them.
 
    ```cmake
-   # The eco-run gate (plans/eco-run-jit-06-parity-gate.md): the quick leg in `full` (Stage 1 MLIR
+   # The eco-run gate (plans/eco-run-jit-10-parity-gate.md): the quick leg in `full` (Stage 1 MLIR
    # of the JIT suite, a checked-in list), and Gate B2 (the whole corpus, parity, Stage 3).
    set(_full_eco_run_quick)
    if(NOT WIN32 AND TARGET eco-run AND TARGET aot-e2e-runner AND TARGET eco-boot-native)
@@ -1540,8 +1540,8 @@ command.
    ```sh
    #!/bin/sh
    # The process behaviour of eco-run against the native executable built from the same MLIR
-   # (plans/eco-run-jit-06-parity-gate.md, Design 7). Argv, exit codes and start-up failures are
-   # test/eco-run/run-eco-run-tests.sh's (plans/eco-run-jit-03-host-binary.md).
+   # (plans/eco-run-jit-10-parity-gate.md, Design 7). Argv, exit codes and start-up failures are
+   # test/eco-run/run-eco-run-tests.sh's (plans/eco-run-jit-07-host-binary.md).
    #   usage: check-eco-run-process.sh <repo-root> <build-dir> <eco-run> <node>
    set -eu
    ROOT=$1; BUILD=$2; ECORUN=$3; NODE=$4
@@ -1607,7 +1607,7 @@ Check: 5 PASS lines (`stdin`, `streams-apart`, `sigint`, `sigterm`, `closed-pipe
 
    ```sh
    #!/bin/sh
-   # Negative control of the eco-run gate (plans/eco-run-jit-06-parity-gate.md, Design 8): runs
+   # Negative control of the eco-run gate (plans/eco-run-jit-10-parity-gate.md, Design 8): runs
    # the real eco-run, then exits 0 whatever it returned. The gate must fail a -- EXIT: 7 test.
    set -u
    "$ECO_RUN_E2E_REAL" "$@"
@@ -1619,8 +1619,8 @@ Check: 5 PASS lines (`stdin`, `streams-apart`, `sigint`, `sigterm`, `closed-pipe
 
    ```sh
    #!/bin/sh
-   # Negative control of the eco-run gate (plans/eco-run-jit-06-parity-gate.md, Design 8): runs
-   # the real eco-run on 08's fixture, whose late unit fails to lower after main started (M33g).
+   # Negative control of the eco-run gate (plans/eco-run-jit-10-parity-gate.md, Design 8): runs
+   # the real eco-run on 05's fixture, whose late unit fails to lower after main started (M33g).
    # The gate must fail ExitCode125Test although the test expects status 125.
    set -u
    fixture="$(cd "$(dirname "$0")/../codegen" && pwd)/jit_lazy_late_failure.mlir"
@@ -1634,7 +1634,7 @@ Check: 5 PASS lines (`stdin`, `streams-apart`, `sigint`, `sigterm`, `closed-pipe
    ```
 
    (The argument loop was checked with `dash` and `bash` on 2026-12-15: it keeps every argument but
-   the last, blanks included.) The fixture is 08's `test/codegen/jit_lazy_late_failure.mlir`
+   the last, blanks included.) The fixture is 05's `test/codegen/jit_lazy_late_failure.mlir`
    (M35b); this plan adds no MLIR fixture.
 
 2. `test/scripts/check-eco-run-controls.sh <runner> <eco-run> <repo> [--spec-cases] -- <mode
@@ -1645,12 +1645,12 @@ Check: 5 PASS lines (`stdin`, `streams-apart`, `sigint`, `sigterm`, `closed-pipe
    ECO_RUN_SPECULATE`. The last runner case runs without `ECO_RUN`. Then the direct cases of
    Design 8 under the same `env -u`, each with a fresh ready-file path under `${TMPDIR:-/tmp}`:
    `late-direct-lazy` and `late-direct-eager` always, `spec-called` and `spec-uncalled` only with
-   `--spec-cases`. The fixture paths are `<repo>/test/codegen/jit_lazy_late_failure.mlir` (08),
-   `<repo>/test/codegen/jit_spec_failure_called.mlir` and `jit_spec_failure_uncalled.mlir` (15).
+   `--spec-cases`. The fixture paths are `<repo>/test/codegen/jit_lazy_late_failure.mlir` (05),
+   `<repo>/test/codegen/jit_spec_failure_called.mlir` and `jit_spec_failure_uncalled.mlir` (06).
    At the top of the script, three constants, each read from its fixture when the script is
-   written and commented with the fixture's path: `LATE_FN` (the function of 08's fixture that
-   holds the invalid inline assembly), `LATE_OUT` (the line 08's fixture's `main` prints before
-   the call, as 08's codegen test checks it) and `SPEC_FN` (the failing function of 15's
+   written and commented with the fixture's path: `LATE_FN` (the function of 05's fixture that
+   holds the invalid inline assembly), `LATE_OUT` (the line 05's fixture's `main` prints before
+   the call, as 05's codegen test checks it) and `SPEC_FN` (the failing function of 06's
    fixtures). A one-line stderr check is `[ "$(wc -l < err)" -eq 1 ] && grep -q "^eco-run: cannot
    lower or link $LATE_FN: " err`. On a host where M33c forces eager (`uname -s` is not `Linux` or
    `uname -m` is not `x86_64`), `late-failure`, `late-direct-lazy`, `spec-called` and
@@ -1664,8 +1664,8 @@ Check: 5 PASS lines (`stdin`, `streams-apart`, `sigint`, `sigterm`, `closed-pipe
 
 Check: 9 PASS lines (`garble`, `status0`, `noready`, `late-failure`, `real`, `late-direct-lazy`,
 `late-direct-eager`, `spec-called`, `spec-uncalled`), exit 0; the quick leg's run of the script
-(step 8's target, no `--spec-cases`) prints the first 7. If a `late-*` case fails because 08's
-fixture fails before `main` or not at all under `eco-run`, it is a defect of 08 or 03 (08's own
+(step 8's target, no `--spec-cases`) prints the first 7. If a `late-*` case fails because 05's
+fixture fails before `main` or not at all under `eco-run`, it is a defect of 05 or 07 (05's own
 codegen test of the fixture shows which), reported as a failing test there; nothing here is
 weakened.
 
@@ -1711,7 +1711,7 @@ two new tests) and 11 skipped; the census prints every family; wall time and pea
 
 1. Once, by hand (no Stage 3; after a `build/test/test` run): `ECO_JIT_UNIT_MAX_OPS=0
    build/runtime/src/codegen/ecoc build/test/eco-elm/eco-stuff/mlir/InlineAllocConsTest.mlir
-   -emit=unit-plan --exe-reachability 2>&1 | tee /tmp/eco-run-06-units0-plan.txt` (08 Design 16
+   -emit=unit-plan --exe-reachability 2>&1 | tee /tmp/eco-run-06-units0-plan.txt` (05 Design 16
    prints `unit <k> ops <n>: <member> ...` per unit, then `units: <total>`): every `unit` line has
    exactly one member, so `units: <total>` equals the number of `unit` lines and of defined
    functions. Check with `grep -c '^unit ' /tmp/eco-run-06-units0-plan.txt` and `awk '/^unit /
@@ -1720,7 +1720,7 @@ two new tests) and 11 skipped; the census prints every family; wall time and pea
    2>&1 | tee /tmp/eco-run-06-eager.txt` once.
 3. `ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 ECO_RUN_E2E_TAG=units0 cmake --build build --target
    run-jit-run-e2e 2>&1 | tee /tmp/eco-run-06-units0.txt` once. `grep -c 'stack walk check'
-   /tmp/eco-run-06-units0.txt` is 0 (14's abort line never appears).
+   /tmp/eco-run-06-units0.txt` is 0 (08's abort line never appears).
 4. `ECO_RUN_EXTRA_FLAGS=--speculate=off ECO_RUN_E2E_TAG=spec-off cmake --build build --target
    run-jit-run-e2e 2>&1 | tee /tmp/eco-run-06-spec-off.txt` once.
 5. `ECO_RUN_EXTRA_FLAGS="--speculate=plan --jit-threads=$(nproc)" ECO_JIT_UNIT_MAX_OPS=0
@@ -1729,7 +1729,7 @@ two new tests) and 11 skipped; the census prints every family; wall time and pea
 
 Each run also runs the process script, the census and the controls (the late-failure and `spec-*`
 cases remove the mode settings, Design 8). Triage as in step 12; a test that fails in one mode
-only goes to 08 (or to 15 for a speculation leg) as a failing test. No two of these runs, and no
+only goes to 05 (or to 06 for a speculation leg) as a failing test. No two of these runs, and no
 other test binary of the tree, run at once.
 
 Check: 0 FAIL in every run; `results-parity-eager.tsv`, `results-parity-units0.tsv`,
@@ -1787,7 +1787,7 @@ Check: 0 FAIL; wall time recorded.
    `status: partial` with `remaining:` naming what is open (for example "step 13 (GC leg) runs at
    the end of the series with the ECO_HEAP_VALIDATE run", or a Gate B2 step still waiting for the
    user's go). "Measurements" filled in.
-7. The index `plans/eco-run-jit.md`: in Part 4's table, the 06 row's scope cell gains one sentence
+7. The index `plans/eco-run-jit.md`: in Part 4's table, the 10 row's scope cell gains one sentence
    with the outcome ("Done <date>: quick leg <n> tests in <t> s; Gate B2 <t> min at <j> jobs;
    <k> PARITY directives."); in "Known unverified", the row "quick leg and Gate B2 durations" is
    replaced by the measured figures or removed.
@@ -1839,11 +1839,11 @@ through wait4. JIT_PARITY_001 (JitParity) records the rule.
 | exit 125 | `test/eco-system/src/ExitCode125Test.elm` | exit 125 is the guest's | AOT, eco-run, parity, quick, JIT suite, JS runner |
 | deep recursion | `test/eco-divergence/src/DeepRecursion64MiBStackTest.elm` | 11-31 MiB of stack works; minor GCs at depth relocate every frame's root | AOT, eco-run, parity, quick, JIT suite (`programThread`) |
 | process behaviour | `test/scripts/check-eco-run-process.sh` + `test/eco-run-probes/src/*.elm` | the 5 scenarios of Design 7 | `run-eco-run-process-tests`, both gate targets |
-| negative controls | `test/scripts/check-eco-run-controls.sh` + 4 wrappers; fixtures 08's `test/codegen/jit_lazy_late_failure.mlir` and, with `--spec-cases`, 15's `test/codegen/jit_spec_failure_called.mlir` and `jit_spec_failure_uncalled.mlir` | a broken `eco-run` fails the gate 3 ways; a lowering failure after the guest started is told from a guest's 125 by the ready file (through the runner and directly, lazy and `--eager`); with `--spec-cases`, a failure held by speculation is reported at the first call (125, `failed\n`) and a broken unit never called changes nothing under `off` or `plan`; the real one passes | `run-eco-run-controls` and B2 (9 cases), the quick leg (7 cases) |
+| negative controls | `test/scripts/check-eco-run-controls.sh` + 4 wrappers; fixtures 05's `test/codegen/jit_lazy_late_failure.mlir` and, with `--spec-cases`, 06's `test/codegen/jit_spec_failure_called.mlir` and `jit_spec_failure_uncalled.mlir` | a broken `eco-run` fails the gate 3 ways; a lowering failure after the guest started is told from a guest's 125 by the ready file (through the runner and directly, lazy and `--eager`); with `--spec-cases`, a failure held by speculation is reported at the first call (125, `failed\n`) and a broken unit never called changes nothing under `off` or `plan`; the real one passes | `run-eco-run-controls` and B2 (9 cases), the quick leg (7 cases) |
 | kernel census | `eco-run-kernel-families.py census` | every emittable family used by a passing `eco-run` test; internal ones allowlisted | `run-jit-run-e2e` |
 | GC leg | `run-jit-run-e2e-gc` | parity under a 256 KiB nursery, lazy | series end |
 | eager control | `run-jit-run-e2e`, tag `eager` | parity with every unit lowered before `main` | series gate |
-| smallest units | `run-jit-run-e2e`, tag `units0` (`ECO_JIT_UNIT_MAX_OPS=0`, `ECO_GC_WALK_CHECK=1`) | parity with one function per unit (nearly every call through a stub), 14's check walk at each first call and collection | series gate |
+| smallest units | `run-jit-run-e2e`, tag `units0` (`ECO_JIT_UNIT_MAX_OPS=0`, `ECO_GC_WALK_CHECK=1`) | parity with one function per unit (nearly every call through a stub), 08's check walk at each first call and collection | series gate |
 | speculation off | `run-jit-run-e2e`, tag `spec-off` | parity with every unit lowered on demand | series gate |
 | speculation forced | `run-jit-run-e2e`, tag `spec-plan` | parity with every function its own unit, speculated in plan order on every CPU | series gate |
 | JIT suite, eager | `ECO_JIT_EAGER=1 build/test/test` | the suite's own expectations, eager | series gate |
@@ -1866,7 +1866,7 @@ TEST_FILTER=eco-system/ cmake --build build --target run-jit-run-e2e 2>&1 | tee 
 
 Suites that must stay green: `full` (now with the quick leg and the two new tests in the JIT
 suite), `run-aot-e2e` (its engine is unchanged), `run-js-e2e` (`ExitCode125Test`), the stock-Elm
-runner (`eco-divergence` is not in it), `eco-system-core-test` (step 2's `wait4`), 03's
+runner (`eco-divergence` is not in it), `eco-system-core-test` (step 2's `wait4`), 07's
 `run-eco-run-tests` (in `full`; unchanged by this plan).
 
 ## Acceptance criteria
@@ -1878,7 +1878,7 @@ runner (`eco-divergence` is not in it), `eco-system-core-test` (step 2's `wait4`
       (M8, M30), else the rule-6 fill is dropped from the list and the leg measured once more.
 - [ ] The JIT suite runs every program with `programThread`; no new failure, lazy or with
       `ECO_JIT_EAGER=1`, and the two runs agree.
-- [ ] The late-failure controls pass on 08's fixture: through the runner the reason says `after
+- [ ] The late-failure controls pass on 05's fixture: through the runner the reason says `after
       the guest started`; directly, lazy gives 125 with the ready file `failed\n` and the
       fixture's pre-call output on stdout, `--eager` gives 125 without the file; each `eco-run: `
       line names `LATE_FN`.
@@ -1913,16 +1913,16 @@ Constraining rows (read before step 13 and before any change that follows a fail
   exercise in JIT code.
 - HEAP_034: inline nursery allocation; the GC leg drives its slow path (`InlineAllocConsTest`).
 - HEAP_099 (02, `ProgramStartOrder`): the program thread `programThread` selects in the JIT suite.
-- CGEN_106 (`JitLazyUnits`) and HEAP_102 (`JitLazyResolve`), both 08's: the unit plan, stubs and
+- CGEN_106 (`JitLazyUnits`) and HEAP_102 (`JitLazyResolve`), both 05's: the unit plan, stubs and
   the resolver, which the smallest-unit leg and the late-failure control exercise; HEAP_100
-  (`StackMapSections`, 07): one stack map section per unit.
+  (`StackMapSections`, 04): one stack map section per unit.
 - CGEN_081: closed-world reachability; parity checks that `eco-run`'s closed world behaves as the
   executable's.
 
 New row (id per M1; six columns; no `;` or `|` inside a field):
 
 ```
-JIT_PARITY_001;Runtime;JitParity;tested;EVERY STANDALONE AOT E2E PROGRAM BEHAVES THE SAME UNDER eco-run AS ITS NATIVE EXECUTABLE (plans/eco-run-jit-06-parity-gate.md). For each program of the AOT E2E corpus that needs no port host the parity engine of test/aot_e2e_main.cpp builds the executable from the .mlir and runs eco-run on the same .mlir with the executable's path as argv[0]. The merged stdout and stderr (with the GC statistics block removed and its exit reason compared when both runs print it, the run's ECO_TEST_PORT replaced, and the test's -- PARITY-MASK: regexes applied), the exit status and the terminating signal must be equal, unless the test says -- PARITY: unordered, exit-only or skip with a reason. The one documented difference is System applicationPath, which names eco-run (M6). The same holds whether eco-run lowers lazily (its default, with its default speculation policy), eagerly (--eager), with one function per unit (ECO_JIT_UNIT_MAX_OPS=0, run with ECO_GC_WALK_CHECK=1), without speculation (--speculate=off) or with speculation forced (--speculate=plan on every hardware thread). A start-up failure of eco-run (exit 125 without the ready file) and a lowering failure after the guest started (exit 125 with the ready file saying failed) are never expected failures. Gate A runs a checked-in subset (test/eco-run-quick.txt) that covers every kernel family a corpus program can call, and test/scripts/check-eco-run-process.sh holds the same rule for stdin, separate streams, SIGINT, SIGTERM and a closed stdout pipe. From sub-plan 13 on every harness run of eco-run sets ECO_RUN_CRASH_REPORT=0, so the crash report (a declared difference, M24) never enters a comparison;test/aot_e2e_main.cpp, test/ParityCompare.hpp, test/CheckPatterns.hpp, test/eco-run-quick.txt, test/scripts/check-eco-run-process.sh, test/scripts/check-eco-run-controls.sh, test/codegen/jit_lazy_late_failure.mlir
+JIT_PARITY_001;Runtime;JitParity;tested;EVERY STANDALONE AOT E2E PROGRAM BEHAVES THE SAME UNDER eco-run AS ITS NATIVE EXECUTABLE (plans/eco-run-jit-10-parity-gate.md). For each program of the AOT E2E corpus that needs no port host the parity engine of test/aot_e2e_main.cpp builds the executable from the .mlir and runs eco-run on the same .mlir with the executable's path as argv[0]. The merged stdout and stderr (with the GC statistics block removed and its exit reason compared when both runs print it, the run's ECO_TEST_PORT replaced, and the test's -- PARITY-MASK: regexes applied), the exit status and the terminating signal must be equal, unless the test says -- PARITY: unordered, exit-only or skip with a reason. The one documented difference is System applicationPath, which names eco-run (M6). The same holds whether eco-run lowers lazily (its default, with its default speculation policy), eagerly (--eager), with one function per unit (ECO_JIT_UNIT_MAX_OPS=0, run with ECO_GC_WALK_CHECK=1), without speculation (--speculate=off) or with speculation forced (--speculate=plan on every hardware thread). A start-up failure of eco-run (exit 125 without the ready file) and a lowering failure after the guest started (exit 125 with the ready file saying failed) are never expected failures. Gate A runs a checked-in subset (test/eco-run-quick.txt) that covers every kernel family a corpus program can call, and test/scripts/check-eco-run-process.sh holds the same rule for stdin, separate streams, SIGINT, SIGTERM and a closed stdout pipe. From sub-plan 15 on every harness run of eco-run sets ECO_RUN_CRASH_REPORT=0, so the crash report (a declared difference, M24) never enters a comparison;test/aot_e2e_main.cpp, test/ParityCompare.hpp, test/CheckPatterns.hpp, test/eco-run-quick.txt, test/scripts/check-eco-run-process.sh, test/scripts/check-eco-run-controls.sh, test/codegen/jit_lazy_late_failure.mlir
 ```
 
 The source column separates entries with `, ` (M1; as HEAP_098 does).
@@ -1937,15 +1937,15 @@ Documents: listed in step 15.
 | stdout/stderr interleaving differs between runs | `--parity-self` failures | change the test or add `PARITY: unordered`; if more than about 2 % need it, switch to two separate captures per engine and keep the merged run for CHECKs |
 | `programThread` changes a JIT-suite test's behaviour | step 7.6 failures | the test depends on running on the child's main thread: a finding for 02; meanwhile the option can be turned off for that one test with a new directive only if 02 agrees |
 | JIT frames of `deep` (per-unit lowering) much larger than native | step 7.4.3 fails | lower DEPTH (1.6x margin) and record the JIT frame |
-| `eco-run` slow or large on the widest tests (the module stays in memory, contract 3.7) | timeouts, peak RSS near the limit | `--jobs`, `ECO_RUN_E2E_TIMEOUT_SECONDS`, `--jit-threads` by forwarding; never skip the test; a peak above the AOT lowering's goes to 08 |
-| a test fails in one mode only (lazy, `--eager`, `units0`, `spec-off` or `spec-plan`) | a FAIL in one leg's results file only | a lazy-engine defect (15's for a speculation leg): a failing test in 08's or 15's tests, never a PARITY directive |
+| `eco-run` slow or large on the widest tests (the module stays in memory, contract 3.7) | timeouts, peak RSS near the limit | `--jobs`, `ECO_RUN_E2E_TIMEOUT_SECONDS`, `--jit-threads` by forwarding; never skip the test; a peak above the AOT lowering's goes to 05 |
+| a test fails in one mode only (lazy, `--eager`, `units0`, `spec-off` or `spec-plan`) | a FAIL in one leg's results file only | a lazy-engine defect (06's for a speculation leg): a failing test in 05's or 06's tests, never a PARITY directive |
 | the smallest-unit leg is slow (one resolver pause and one check walk per function, both walks per collection) | timeouts in `units0` | `ECO_RUN_E2E_TIMEOUT_SECONDS`; the leg stays outside `full` |
 | `spec-plan` oversubscribes the host (8 jobs x every CPU) | timeouts or a slow leg | `--jobs` lower, or `ECO_RUN_E2E_TIMEOUT_SECONDS`; never drop the leg |
-| 08's fixture fails before `main` or not at all under `eco-run` (unit placement, a planner change) | `late-direct-lazy` fails | a defect of 08 or 03 (08's own codegen test of the fixture tells which); no fallback here |
+| 05's fixture fails before `main` or not at all under `eco-run` (unit placement, a planner change) | `late-direct-lazy` fails | a defect of 05 or 07 (05's own codegen test of the fixture tells which); no fallback here |
 | the ready-file rewrite fails at a late failure (M35c deletes it) | a late failure reported as a start-up failure | still a FAIL (Design 3); the control's reason then differs and the control fails, which is wanted |
 | the quick leg grows past 2 min (lazy plus default speculation) | `full` slower | drop the rule-6 fill from the list (Design 11) |
-| `eco-run` prints diagnostics of its own | parity failures with lines only in the `eco-run` output | a defect against 03's quiet rule (index 3.2 rule 5); the runner already removes `ECO_RUN_REPORT_LOWERING` (and from 13 on sets `ECO_RUN_CRASH_REPORT=0`) |
-| `-- RLIMIT-FSIZE:` limits `eco-run`'s own writes | the 1 wrapped test fails only under `eco-run` | `eco-run` writes only the ready file (`ready\n` or `failed\n`, at most 7 bytes); 11 must keep working, or turn the cache off, when a cache write fails |
+| `eco-run` prints diagnostics of its own | parity failures with lines only in the `eco-run` output | a defect against 07's quiet rule (index 3.2 rule 5); the runner already removes `ECO_RUN_REPORT_LOWERING` (and from 15 on sets `ECO_RUN_CRASH_REPORT=0`) |
+| `-- RLIMIT-FSIZE:` limits `eco-run`'s own writes | the 1 wrapped test fails only under `eco-run` | `eco-run` writes only the ready file (`ready\n` or `failed\n`, at most 7 bytes); 13 must keep working, or turn the cache off, when a cache write fails |
 | port numbers or server URLs printed in other forms | parity failures in HTTP tests | `PARITY-MASK` on the test |
 | the tiny-nursery keys do not shrink the region nursery | step 13.2 fails | add `nursery_region_bytes`; keep `nursery_regions` at its default (HEAP_082) |
 | disk use of parity runs | ELFs kept on failures only | `rm -rf build/test/eco-run-e2e/*/aot-bin` |
@@ -1955,8 +1955,8 @@ Documents: listed in step 15.
 
 For the index (master): 3.5 gains the names of the "Provides" table that are new in this round
 (`eco-run-late-failure.sh`, the controls script's `--spec-cases`, the tags `eager`, `units0`,
-`spec-off` and `spec-plan`); Part 4's 06 row gains the mode legs of M35n. The ready file's
-`failed\n` is M35c's (3.3), the late-failure fixture 08's (M35b).
+`spec-off` and `spec-plan`); Part 4's 10 row gains the mode legs of M35n. The ready file's
+`failed\n` is M35c's (3.3), the late-failure fixture 05's (M35b).
 
 What this plan relies on from EARLIER plans is delivered by their texts as fixed (no requirement
 remains on them, M29):
@@ -1964,7 +1964,7 @@ remains on them, M29):
 - 02: `EcoRunner::Options::programThread` with the print destination carried in `beforeMain` and
   reset in `afterMain` (02 "Final API", D7, step 3); `initProgramProcess` / `installExitStatistics`
   split (M7); `eco_set_guest_argv`; `applicationPath` not overridden (M6).
-- 08: the lazy engine as default on Linux x86-64, `--eager`, `ECO_JIT_EAGER` (read by the loader,
+- 05: the lazy engine as default on Linux x86-64, `--eager`, `ECO_JIT_EAGER` (read by the loader,
   Design 12), `ECO_JIT_UNIT_MAX_OPS` with `0` giving one function per unit (Design 3, 13),
   `-emit=unit-plan` (Design 16), `EcoRunner::Options::eager`, M33g's one line
   `eco-run: cannot lower or link <function>: <error>` and 125 (Design 14), the fixture
@@ -1974,27 +1974,27 @@ remains on them, M29):
   absorbed), the fixtures `test/codegen/jit_spec_failure_called.mlir` and
   `test/codegen/jit_spec_failure_uncalled.mlir`.
 - 14: `ECO_GC_WALK_CHECK=1` with the check walk at every `eco_jit_resolve` entry.
-- 03: the command line, last-one-wins, the ready file `ready\n` as `beforeMain`'s last observable
+- 07: the command line, last-one-wins, the ready file `ready\n` as `beforeMain`'s last observable
   action with `markMainStarted` after it, `failed\n` after a late failure (M35c), exit 125 with
   `eco-run: `, the quiet rule, `ECO_RUN_REPORT_LOWERING`, `installExitStatistics()` just before
   `runProgram`.
-- 04: every kernel reachable through `EcoJitSymbols`, no process search (M16), the up-front
+- 03: every kernel reachable through `EcoJitSymbols`, no process search (M16), the up-front
   pre-check that reports a missing kernel before `main`.
-- 05: `--delete-input` and the `.elm` `argv[0]` are tested there; `ECO_RUN` (index 3.4).
+- 09: `--delete-input` and the `.elm` `argv[0]` are tested there; `ECO_RUN` (index 3.4).
 
-The draft's four requests on 03 and 08 (ready file `failed\n`, the cap's minimum, who reads
-`ECO_JIT_EAGER`, an 08 fixture) are settled by M35c, M35d, 08 Design 12 and M35b.
+The draft's four requests on 07 and 05 (ready file `failed\n`, the cap's minimum, who reads
+`ECO_JIT_EAGER`, an 05 fixture) are settled by M35c, M35d, 05 Design 12 and M35b.
 
-15's requirements on this plan are met with two differences, stated in Design 8 and 9a: the
-"never called" and "called" negative controls run 15's MLIR fixtures through `eco-run` (a corpus
+06's requirements on this plan are met with two differences, stated in Design 8 and 9a: the
+"never called" and "called" negative controls run 06's MLIR fixtures through `eco-run` (a corpus
 Elm program cannot fail in the backend), in B2 only; the `--speculate=plan` leg with the smallest
 units is met by folding `ECO_JIT_UNIT_MAX_OPS=0` into the `spec-plan` leg (Design 9a), and the JIT
-suite under `off`/`plan` stays 15's own legs, not series-gate corpus legs (M35n lists the legs). 08's Design 13 sentence "06 and 04 use 1, this plan uses 0" is stale: this
+suite under `off`/`plan` stays 06's own legs, not series-gate corpus legs (M35n lists the legs). 05's Design 13 sentence "10 and 03 use 1, this plan uses 0" is stale: this
 plan uses `0`.
 
 Requirements on LATER plans (M29; each is already in the named plan's text except where noted):
 
-1. **09, 10, 11 (M8; 12 only measures, M26):** each engine sub-plan's acceptance lists `full` (with `run-jit-run-e2e-quick`),
+1. **11, 12, 13 (M8; 14 only measures, M26):** each engine sub-plan's acceptance lists `full` (with `run-jit-run-e2e-quick`),
    `build/test/test`, `build/test/stress-test`, one `stress-test` run under
    `ECO_HEAP_CONFIG=test/support/heap-tiny-nursery.json`, and `run-jit-run-e2e`, plus the same with
    its new switch in `ECO_RUN_EXTRA_FLAGS` (or its `ECO_JIT_*` variable) when the switch is not the
@@ -2002,14 +2002,14 @@ Requirements on LATER plans (M29; each is already in the named plan's text excep
    runs the `eager` and `units0` legs, and the `spec-off` and `spec-plan` legs when it changes
    what a compile thread does (Design 9a). Never two test binaries of one tree at once.
    (New in this round for the mode legs: not yet in those plans' texts.)
-2. **11:** the cold/warm runs of "How later sub-plans use it"; a failed cache write must not change
+2. **13:** the cold/warm runs of "How later sub-plans use it"; a failed cache write must not change
    the program's output or status (the `-- RLIMIT-FSIZE:` test).
-3. **13:** the bundle run with `ECO_RUN=<bundle>/bin/eco-run` (Design 5 makes a Release `eco-run`
-   comparable). 13's crash reporter reads `ECO_RUN_CRASH_REPORT` (index 3.5 name) with `0` meaning
-   off, and 13's step 9 sets it in this plan's runner (step 4 item 10, after the `unsetenv` of
-   `ECO_RUN_REPORT_LOWERING`) and process script (after `set -eu`). Already in 13's text.
+3. **15:** the bundle run with `ECO_RUN=<bundle>/bin/eco-run` (Design 5 makes a Release `eco-run`
+   comparable). 15's crash reporter reads `ECO_RUN_CRASH_REPORT` (index 3.5 name) with `0` meaning
+   off, and 15's step 9 sets it in this plan's runner (step 4 item 10, after the `unsetenv` of
+   `ECO_RUN_REPORT_LOWERING`) and process script (after `set -eu`). Already in 15's text.
 
-No requirement on 04 or 05 (the `ECO_TEST_HIDE_JIT_SYMBOL` hook of the draft is dropped).
+No requirement on 03 or 09 (the `ECO_TEST_HIDE_JIT_SYMBOL` hook of the draft is dropped).
 
 ## Open questions for the master
 
@@ -2034,13 +2034,13 @@ Recorded 2026-12-14 (scratch spike, `jit-series/06/deep/`, under the series buil
 | depth 120,000, no burst | pass, 0 minors | pass, 0 minors |
 
 `ecoc -emit=jit` could not run the program ("Symbols not found: eco_list_scratch_state, ...":
-the gap 04 closes), so the JIT frame is measured in step 7.4.
+the gap 03 closes), so the JIT frame is measured in step 7.4.
 
 Quick list prototype on `/work/build`'s JIT-suite MLIR: 1,613 eligible, 137 chosen (+2 new),
 18.4 s of native run time in total; per package 3-49 tests (`eco-system` 49).
 
 The draft's own late-failure fixture was spiked on 2026-12-15 (scratch `jit-series/lazy/06/`) and
-is dropped by M35b; the controls use 08's `jit_lazy_late_failure.mlir`, whose behaviour 08's
+is dropped by M35b; the controls use 05's `jit_lazy_late_failure.mlir`, whose behaviour 05's
 codegen test fixes and step 10 records under `eco-run`.
 
 To fill in: counts per engine and mode (lazy, `eager`, `units0`, `spec-off`, `spec-plan`; the JIT

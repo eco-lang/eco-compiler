@@ -3,31 +3,31 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 11: object cache for the lazy engine
+# `eco run` JIT 13: object cache for the lazy engine
 
 Part of the series indexed in `plans/eco-run-jit.md`. The lazy-lowering contract of 2026-12-15
 (M33, the round's `CONTRACT-LAZY.md`, sections 1-3), the rulings M34 and M35 and the rulings
 M1-M32 where those do not change them bind this plan; it cites them by number.
 
-**Changes in the reconciliation round (2026-12-15).** Every name of 08 is now 08's final name
-(`plans/eco-run-jit-08-lazy-engine.md`): the stages `LazyEngine::buildUnitModule`,
+**Changes in the reconciliation round (2026-12-15).** Every name of 05 is now 05's final name
+(`plans/eco-run-jit-05-lazy-engine.md`): the stages `LazyEngine::buildUnitModule`,
 `eco::lowerUnitModule` (returning `eco::LoweredUnit`) and `LazyEngine::linkAndPublish`; the
 options `eco::ObjectLoweringOptions`, `eco::UnitRequest`, `LoadOptions::unitCache` and
 `LazyEngineOptions::unitCache`; the module name `eco-unit-<head>`; a `ResourceTracker` per link.
-The stub-object entry kind is gone: 08 writes the stub block as bytes each run (about 35 ms at
+The stub-object entry kind is gone: 05 writes the stub block as bytes each run (about 35 ms at
 60,000 functions, M35j), so the cached kinds are code unit and data unit. An entry now also holds
-the unit's *facts* (body names, GC-leaf report, external names), because a hit must hand 08's
-`linkAndPublish` a whole `LoweredUnit`. Speculative lowering (15, M34 U9) looks the cache up
+the unit's *facts* (body names, GC-leaf report, external names), because a hit must hand 05's
+`linkAndPublish` a whole `LoweredUnit`. Speculative lowering (06, M34 U9) looks the cache up
 in `LazyEngine::produceHeld`, before lowering; the `HeldUnit` carries the cache key and the hit
 flag; a speculatively lowered unit is stored only in `LazyEngine::publishHeld`, after its first
-call linked it on the demand thread (thread 0, the only thread that links after `main`, 15
+call linked it on the demand thread (thread 0, the only thread that links after `main`, 06
 Design 2).
 `--speculate` and `ECO_RUN_SPECULATE` are run-only. The optional preload of the draft became an
-estimate between two options, seeding 15's speculation from the last run or preloading (Design
+estimate between two options, seeding 06's speculation from the last run or preloading (Design
 10.3).
 
 **Changes in the lazy rewrite.** The draft of 2026-12-14 cached one *pack* per program: the
-objects of a whole-program lowering, keyed by the MLIR bytes. Under the lazy engine (08, M33a)
+objects of a whole-program lowering, keyed by the MLIR bytes. Under the lazy engine (05, M33a)
 nothing is lowered as a whole any more: units are lowered on their first call. So an entry is now
 one unit's object, keyed by that unit's content (M33h makes units static and deterministic), plus
 one entry for the data unit. Reuse after an edit, a non-goal before,
@@ -45,15 +45,15 @@ When this plan is done:
   is lowered, the engine computes the unit's key and looks it up. A hit hands the stored object and
   facts, as a `LoweredUnit`, to the same `linkAndPublish` a fresh object takes (M33f); a miss
   lowers the unit and, after it linked, queues it for storing. Lookups happen up front for the data
-  unit, the start-up units (those of `__eco_init_globals` and `eco_main`) and the pinned units (08
-  Design 2), on a unit's first call for the rest (contract 3.2), and in every speculative job of 15
+  unit, the start-up units (those of `__eco_init_globals` and `eco_main`) and the pinned units (05
+  Design 2), on a unit's first call for the rest (contract 3.2), and in every speculative job of 06
   before it lowers; under `--eager` all lookups happen up front.
 - The key of an entry covers the unit's content (a BLAKE3 digest of the unit module as it is handed
   to translation, Design 2; it includes the hidden visibility of the unit's declarations) and every
   input that changes its object: every field of `ObjectLoweringOptions` and `UnitRequest` (level,
   object flavour CGEN_103, the unit cap `ECO_JIT_UNIT_MAX_OPS`, module name, owned functions;
-  guarded by field counts), the code generation options, the linker and inline-TLS flavour (09 and
-  10, if GO) with the TLS offsets, the target triple, CPU and features, every `ECO_*` variable not
+  guarded by field counts), the code generation options, the linker and inline-TLS flavour (11 and
+  12, if GO) with the TLS offsets, the target triple, CPU and features, every `ECO_*` variable not
   classified run-only, the files such variables name, the build ID of `eco-run` and of its shared
   libraries, and the LLVM version. Run-only settings (`--eager`, `--jit-threads`, `--speculate`,
   `ECO_RUN_SPECULATE`, `ECO_RUN_UNIT_LOG`) are not keyed: they never change an object.
@@ -69,9 +69,9 @@ When this plan is done:
   a full disk, `RLIMIT_FSIZE`, a race, a network file system or a crash of another `eco-run`. Each
   is a miss, or turns the cache off. A verified entry whose object fails the pre-link check or the
   link is deleted and its unit lowered afresh (M33g); only if the fresh object also fails does the
-  run end with 125 (M33g's general rule, owned by 08).
-- The cache is linker-neutral (M21): it hands a `LoweredUnit` (object bytes and facts) to 08's
-  `linkAndPublish`, which works on RuntimeDyld (08) and JITLink (09, if GO).
+  run end with 125 (M33g's general rule, owned by 05).
+- The cache is linker-neutral (M21): it hands a `LoweredUnit` (object bytes and facts) to 05's
+  `linkAndPublish`, which works on RuntimeDyld (05) and JITLink (11, if GO).
 
 **Non-goals.**
 
@@ -82,8 +82,8 @@ When this plan is done:
   literals in discovery order (Current state 3); an edit that adds or removes one renames later
   ones, and the units that name them miss. Fixing the numbering is a front-end plan (open
   question 2).
-- Speculative lowering itself: 15 owns it (M34 U9). This plan only makes a speculative job look
-  the cache up first and commit after the link (Design 1). The optional *seeding* of 15's queue
+- Speculative lowering itself: 06 owns it (M34 U9). This plan only makes a speculative job look
+  the cache up first and commit after the link (Design 1). The optional *seeding* of 06's queue
   from the last run, or *preload* of cached units before `main` (Design 10.3), is built only if
   step 9's estimate says it pays, and at most one of the two.
 - A shared, per-user or default cache directory (M9). Sharing objects with `eco make`.
@@ -96,43 +96,43 @@ When this plan is done:
 
 | from | interface | used for |
 |---|---|---|
-| contract 3 (08) | the lazy engine: the LLVM-dialect module alive and read-only for the run (3.1.1); the unit plan and program index (3.1.2, 3.3, M33h); the stub block and data unit made up front (3.1.3, M33i); the start-up units lowered before `runProgram` (3.1.4); the resolver, compile threads and publish order (3.2, 3.5, M33d-f); `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `--eager`, `--jit-threads` (3.8); CGEN_106 `JitLazyUnits`, HEAP_102 `JitLazyResolve`, CGEN_103 `ObjectFlavour` | where lookups and stores happen; what a unit's object depends on |
-| 08 (final names, table below) | the engine, its options, the three stages of making a unit's code, the unit log | the hook points of Design 1 |
-| 15 | speculative jobs (`LowerReason::Speculative`, `currentLoweringReason()`), `UnitState::Held` and the engine's `HeldUnit` (a `LoweredUnit` plus buffered diagnostics, kept until the first call links it), `LazyEngine::produceHeld` (stages 1-2 of a speculative job: the lookup's place) and `LazyEngine::publishHeld` (stage 3 of a held unit on the demand thread: the store's place), `LazyEngine::seedSpeculation(units)` (for seeding, Design 10.3), the `cancel` parameter of `lowerUnitModule` and `eco::LoweringCancelled`, the unit log's `spec` column and `spec` rows; `--speculate`, `ECO_RUN_SPECULATE`, `EcoRunner::Options::speculate` (run-only) | the speculative lookup (Design 1); seeding; the E2E cases with speculation |
-| 03 | `eco-run`'s driver and command line: `--cache-dir=<dir>`, `--no-cache` (the later wins), `--verbose`, `--report-lowering` (index 3.2, contract 3.8); the exit-time lowering report (contract 4, row 03); the input read once into private memory and `--delete-input` (M5); the test script `test/eco-run/run-eco-run-tests.sh` (target `run-eco-run-tests`) and its inputs `HelloRun.mlir`, `ArgsRun.mlir` (Stage 1) and `test/eco-run/mlir/exit_code.mlir` (exit status 37) | configuration, inputs of the tests |
-| 05 | `eco run` passes `--cache-dir=<stuff>/jit-cache`, or `--no-cache` under `eco run --no-cache` (M9); `test/scripts/check-eco-run-cli.sh` (target `run-eco-run-cli-tests`) | step 8 |
-| 06 | harness children get no `--cache-dir` unless forwarded with `ECO_RUN_EXTRA_FLAGS` (M30); the `-- RLIMIT-FSIZE:` test directive must keep working | acceptance, the SIGXFSZ rule |
+| contract 3 (05) | the lazy engine: the LLVM-dialect module alive and read-only for the run (3.1.1); the unit plan and program index (3.1.2, 3.3, M33h); the stub block and data unit made up front (3.1.3, M33i); the start-up units lowered before `runProgram` (3.1.4); the resolver, compile threads and publish order (3.2, 3.5, M33d-f); `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `--eager`, `--jit-threads` (3.8); CGEN_106 `JitLazyUnits`, HEAP_102 `JitLazyResolve`, CGEN_103 `ObjectFlavour` | where lookups and stores happen; what a unit's object depends on |
+| 05 (final names, table below) | the engine, its options, the three stages of making a unit's code, the unit log | the hook points of Design 1 |
+| 06 | speculative jobs (`LowerReason::Speculative`, `currentLoweringReason()`), `UnitState::Held` and the engine's `HeldUnit` (a `LoweredUnit` plus buffered diagnostics, kept until the first call links it), `LazyEngine::produceHeld` (stages 1-2 of a speculative job: the lookup's place) and `LazyEngine::publishHeld` (stage 3 of a held unit on the demand thread: the store's place), `LazyEngine::seedSpeculation(units)` (for seeding, Design 10.3), the `cancel` parameter of `lowerUnitModule` and `eco::LoweringCancelled`, the unit log's `spec` column and `spec` rows; `--speculate`, `ECO_RUN_SPECULATE`, `EcoRunner::Options::speculate` (run-only) | the speculative lookup (Design 1); seeding; the E2E cases with speculation |
+| 07 | `eco-run`'s driver and command line: `--cache-dir=<dir>`, `--no-cache` (the later wins), `--verbose`, `--report-lowering` (index 3.2, contract 3.8); the exit-time lowering report (contract 4, row 07); the input read once into private memory and `--delete-input` (M5); the test script `test/eco-run/run-eco-run-tests.sh` (target `run-eco-run-tests`) and its inputs `HelloRun.mlir`, `ArgsRun.mlir` (Stage 1) and `test/eco-run/mlir/exit_code.mlir` (exit status 37) | configuration, inputs of the tests |
+| 09 | `eco run` passes `--cache-dir=<stuff>/jit-cache`, or `--no-cache` under `eco run --no-cache` (M9); `test/scripts/check-eco-run-cli.sh` (target `run-eco-run-cli-tests`) | step 8 |
+| 10 | harness children get no `--cache-dir` unless forwarded with `ECO_RUN_EXTRA_FLAGS` (M30); the `-- RLIMIT-FSIZE:` test directive must keep working | acceptance, the SIGXFSZ rule |
 | 01 | the start-up harness (pre-round names: `local-dev/bench-run-history/bin/startup.py --engines=eco-run --eco-run-flags=...`, `peak.sh --cache`, `compare.py startup`), its refusal of `ECO_RUN_*` in the session, and the lazy metrics of the rewrite (time to `main`, time to exit, units lowered, lazy pause count and total) | step 9 |
-| 04 | the missing-symbol pre-check over the up-front module's external declarations (contract 4, row 04) | a missing kernel is still reported before `main` on a warm start |
-| 09 (if GO) | `eco::jit::selectJITLinker(std::optional<JITLinkerKind>)` in `runtime/src/jit/EcoJITLink.h`, `ECO_JIT_LINKER` | the `jit-linker` key line |
-| 10 (if GO) | `eco::jit::decideHostTls(const EcoJITOptions &, std::string *)` returning `std::optional<HostTlsOffsets>`, `HostTlsOffsets { bumpState, rootSp }` in `runtime/src/jit/EcoJitTls.h`; the lowering field `jitInlineTls`; `ECO_JIT_TLS` | the `inline-tls` and `inline-tls-offsets` key lines |
-| 14 | bound A2 on a compiler-sized run | step 9 |
+| 03 | the missing-symbol pre-check over the up-front module's external declarations (contract 4, row 03) | a missing kernel is still reported before `main` on a warm start |
+| 11 (if GO) | `eco::jit::selectJITLinker(std::optional<JITLinkerKind>)` in `runtime/src/jit/EcoJITLink.h`, `ECO_JIT_LINKER` | the `jit-linker` key line |
+| 12 (if GO) | `eco::jit::decideHostTls(const EcoJITOptions &, std::string *)` returning `std::optional<HostTlsOffsets>`, `HostTlsOffsets { bumpState, rootSp }` in `runtime/src/jit/EcoJitTls.h`; the lowering field `jitInlineTls`; `ECO_JIT_TLS` | the `inline-tls` and `inline-tls-offsets` key lines |
+| 08 | bound A2 on a compiler-sized run | step 9 |
 
-**Names from 08 and 15 (final).** 08's plan fixes these names (its Design 3, 4, 5, 9, 12 and 18;
+**Names from 05 and 06 (final).** 05's plan fixes these names (its Design 3, 4, 5, 9, 12 and 18;
 "Contract changes" items 11 and 12). Step 6.0 checks them against the landed code; if a landed
 name differs, it maps the role and records the mapping in "Notes"; nothing else in the plan
 depends on the spelling.
 
-| role | name (owner) | what 11 needs of it |
+| role | name (owner) | what 13 needs of it |
 |---|---|---|
-| the engine | `eco::jit::LazyEngine` (08, `runtime/src/jit/EcoLazyEngine.{h,cpp}`) | the calls of Design 1 |
-| its options | `eco::jit::LazyEngineOptions::unitCache` (`UnitObjectCache *`, null: no cache), filled from `eco::jit::LoadOptions::unitCache` (08, `EcoProgramLoader.h`) | the seam (exists in 08; step 6.1 checks it) |
-| the lowering options of a run | `eco::ObjectLoweringOptions { unsigned optLevel; ObjectFlavour flavour; unsigned unitMaxOps; bool verbose; }` (08, `runtime/src/codegen/EcoObjectLowering.h`; 10 adds `jitInlineTls`) | field-counted into the key (Design 4.2) |
-| a unit and its members | unit id `uint32_t u`; `eco::UnitPlan::units[u].members` (function indices, `members[0]` the head); `UnitPlan::index.functions[i].name`; `UnitPlan::index.byName` (08, `runtime/src/codegen/EcoUnitPlan.h`) | members for the pre-link check; the head's public name for reports and the last-run record |
+| the engine | `eco::jit::LazyEngine` (05, `runtime/src/jit/EcoLazyEngine.{h,cpp}`) | the calls of Design 1 |
+| its options | `eco::jit::LazyEngineOptions::unitCache` (`UnitObjectCache *`, null: no cache), filled from `eco::jit::LoadOptions::unitCache` (05, `EcoProgramLoader.h`) | the seam (exists in 05; step 6.1 checks it) |
+| the lowering options of a run | `eco::ObjectLoweringOptions { unsigned optLevel; ObjectFlavour flavour; unsigned unitMaxOps; bool verbose; }` (05, `runtime/src/codegen/EcoObjectLowering.h`; 12 adds `jitInlineTls`) | field-counted into the key (Design 4.2) |
+| a unit and its members | unit id `uint32_t u`; `eco::UnitPlan::units[u].members` (function indices, `members[0]` the head); `UnitPlan::index.functions[i].name`; `UnitPlan::index.byName` (05, `runtime/src/codegen/EcoUnitPlan.h`) | members for the pre-link check; the head's public name for reports and the last-run record |
 | stage 1 | `LazyEngine::buildUnitModule(uint32_t u) -> llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>` (calls `eco::cloneUnitModule` with `UnitModuleSpec::hiddenProgramDecls = true`); `LazyEngine::buildDataUnitModule()` | the module digested (Design 2) |
-| stage 2 | `eco::lowerUnitModule(mlir::ModuleOp, const eco::UnitRequest &, const std::atomic<bool> *cancel = nullptr) -> llvm::Expected<eco::LoweredUnit>` (08, `runtime/src/codegen/EcoUnitLowering.{h,cpp}`; 15 adds `cancel`, outside `UnitRequest`, so the key is unchanged) | the lowering a hit skips |
+| stage 2 | `eco::lowerUnitModule(mlir::ModuleOp, const eco::UnitRequest &, const std::atomic<bool> *cancel = nullptr) -> llvm::Expected<eco::LoweredUnit>` (05, `runtime/src/codegen/EcoUnitLowering.{h,cpp}`; 06 adds `cancel`, outside `UnitRequest`, so the key is unchanged) | the lowering a hit skips |
 | the request | `eco::UnitRequest { std::string moduleName; std::vector<std::string> owned; ObjectLoweringOptions lowering; }`, `moduleName` = `eco-unit-<head public name>` (data unit `eco-data`) | field-counted into the key (Design 4.3) |
 | stage 2's result | `eco::LoweredUnit { std::unique_ptr<llvm::MemoryBuffer> object; std::vector<std::string> bodies; GcLeafPartitionReport gcReport; std::vector<std::string> externalNames; }` | an entry stores the object and the other three fields as *facts* (Design 2) |
-| stage 3 | `LazyEngine::linkAndPublish(uint32_t u, LoweredUnit) -> llvm::Error` (Design 9 of 08: per-unit check, `EcoJIT::linkObject` with one `ResourceTracker` removed on failure, stack map section, listeners, ledger, slot stores); the data unit's link in 08 Design 2 step 7 (`linkObject`, listeners, no slots) | the hook after it; relinking after a failed load (Design 8) |
-| run options keyed nowhere | `LoadOptions::{jitThreads, eager}`, `ECO_JIT_EAGER`, `--speculate`, `ECO_RUN_SPECULATE`, `ECO_RUN_UNIT_LOG` (08, 15) | excluded from the key (Design 4.5) |
-| speculation (15) | `LowerReason { Start, Eager, Demand, Speculative }`, `eco::jit::currentLoweringReason()`; `UnitState::Held`; `struct HeldUnit { LoweredUnit lowered; std::string diagnostics; uint64_t bytes; }` (this plan adds `UnitCacheKey key` and `bool hit`); `llvm::Expected<HeldUnit> LazyEngine::produceHeld(uint32_t unit, const std::atomic<bool> *cancel)`; `llvm::Error LazyEngine::publishHeld(uint32_t unit, HeldUnit held)`; `void LazyEngine::seedSpeculation(std::span<const uint32_t> units)` (forwards to `UnitScheduler::seedSpeculation`); `eco::lowerUnitModule(module, request, const std::atomic<bool> *cancel = nullptr)` (`EcoUnitLowering.h`) | Design 1, 10.3, 11 |
+| stage 3 | `LazyEngine::linkAndPublish(uint32_t u, LoweredUnit) -> llvm::Error` (Design 9 of 05: per-unit check, `EcoJIT::linkObject` with one `ResourceTracker` removed on failure, stack map section, listeners, ledger, slot stores); the data unit's link in 05 Design 2 step 7 (`linkObject`, listeners, no slots) | the hook after it; relinking after a failed load (Design 8) |
+| run options keyed nowhere | `LoadOptions::{jitThreads, eager}`, `ECO_JIT_EAGER`, `--speculate`, `ECO_RUN_SPECULATE`, `ECO_RUN_UNIT_LOG` (05, 06) | excluded from the key (Design 4.5) |
+| speculation (06) | `LowerReason { Start, Eager, Demand, Speculative }`, `eco::jit::currentLoweringReason()`; `UnitState::Held`; `struct HeldUnit { LoweredUnit lowered; std::string diagnostics; uint64_t bytes; }` (this plan adds `UnitCacheKey key` and `bool hit`); `llvm::Expected<HeldUnit> LazyEngine::produceHeld(uint32_t unit, const std::atomic<bool> *cancel)`; `llvm::Error LazyEngine::publishHeld(uint32_t unit, HeldUnit held)`; `void LazyEngine::seedSpeculation(std::span<const uint32_t> units)` (forwards to `UnitScheduler::seedSpeculation`); `eco::lowerUnitModule(module, request, const std::atomic<bool> *cancel = nullptr)` (`EcoUnitLowering.h`) | Design 1, 10.3, 11 |
 
-**Order (M34).** 11 lands after 01, 02, 04, 07, 08, 15, 03, 14, 05, 06, 09 (possibly stopped at
-its step 0) and 10 (possibly never built). Under M29 it places no requirement on them: every change
-it needs in their code is a step here, with the edit (08's engine and lowering, steps 3 and 6;
-15's speculative job, step 6; 03's driver, help text and test script, steps 6 and 7; 05's
-`Make.elm` and script, step 8). Code that must compile whether 09 and 10 landed uses
-`__has_include` and `requires` tests (Design 4.4). 08's revised plan already meets the three
+**Order (M34).** 13 lands after 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11 (possibly stopped at
+its step 0) and 12 (possibly never built). Under M29 it places no requirement on them: every change
+it needs in their code is a step here, with the edit (05's engine and lowering, steps 3 and 6;
+06's speculative job, step 6; 07's driver, help text and test script, steps 6 and 7; 09's
+`Make.elm` and script, step 8). Code that must compile whether 11 and 12 landed uses
+`__has_include` and `requires` tests (Design 4.4). 05's revised plan already meets the three
 requests of the draft (Contract changes).
 
 ### Provides
@@ -142,16 +142,16 @@ requests of the draft (Contract changes).
 | the engine's view of the cache | new `runtime/src/jit/EcoUnitCache.h`: `eco::jit::UnitObjectCache` (abstract), `eco::jit::CachedKind { CodeUnit, DataUnit }`, `eco::jit::UnitCacheKey`, `eco::jit::CachedUnit`, `eco::jit::Digest` |
 | content digest and facts | new `runtime/src/jit/EcoUnitDigest.{h,cpp}`: `eco::jit::unitContentDigest(mlir::ModuleOp)`, `eco::jit::encodeUnitFacts(const eco::LoweredUnit &)`, `eco::jit::decodeUnitFacts(llvm::StringRef, eco::LoweredUnit &)` |
 | key lines of lowering requests | new `runtime/src/jit/EcoUnitLoweringKey.cpp`: `eco::jit::appendObjectLoweringKey`, `eco::jit::appendUnitRequestKey`, `eco::jit::appendCodegenKey` (declared in new `runtime/src/jit/EcoUnitLoweringKey.h`) |
-| one source for the run's lowering options | `eco::jit::objectLoweringOptionsFor(const LoadOptions &) -> llvm::Expected<eco::ObjectLoweringOptions>` (08's loader, step 3; `loadProgram` calls it too); `eco::unitCodegenOptions()` (08's `EcoUnitLowering.h`, step 3; `lowerUnitModule` calls it too) |
-| engine facts | `eco::jit::EngineKeyFacts`, `eco::jit::engineKeyFacts(const LoadOptions &)` (beside 08's loader) |
+| one source for the run's lowering options | `eco::jit::objectLoweringOptionsFor(const LoadOptions &) -> llvm::Expected<eco::ObjectLoweringOptions>` (05's loader, step 3; `loadProgram` calls it too); `eco::unitCodegenOptions()` (05's `EcoUnitLowering.h`, step 3; `lowerUnitModule` calls it too) |
+| engine facts | `eco::jit::EngineKeyFacts`, `eco::jit::engineKeyFacts(const LoadOptions &)` (beside 05's loader) |
 | a relinkable failure | `eco::jit::LinkLeftNoTrace` (an `llvm::ErrorInfo`, `EcoLazyEngine.h`, step 6.3): what `linkAndPublish` returns when it failed before anything of the unit stayed linked |
 | target identity | `eco::EcoTargetIdentity`, `eco::ecoTargetIdentity(const EcoObjectCodegenOptions & = {})` in `EcoBackend.{h,cpp}` |
 | cache library (LLVM Support only: no MLIR, no runtime) | new `runtime/src/jit/EcoRunCache.{h,cpp}`, namespace `eco::run::cache`, static library `EcoRunCache`; the class `eco::run::cache::Cache` implements `UnitObjectCache` |
 | environment classes | new `runtime/src/jit/EcoRunCacheEnv.def` |
 | build identity | new `runtime/src/jit/EcoRunBuildId.{h,cpp}`: `eco::run::buildId()`, `eco::run::sharedLibraryIds()` |
-| CLI meaning | `--cache-dir=<dir>`, `--no-cache` (03's parser, unchanged) |
+| CLI meaning | `--cache-dir=<dir>`, `--no-cache` (07's parser, unchanged) |
 | environment (all `ECO_RUN_*`, run-only, M23) | `ECO_RUN_CACHE=0` (off), `ECO_RUN_CACHE_MAX_SIZE=<n>[K\|M\|G]` (cap, default 1 GiB), `ECO_RUN_CACHE_REPORT=<file>` (decision log); `ECO_RUN_CACHE_SEED=0\|1` only if step 10 builds seeding, `ECO_RUN_CACHE_PRELOAD=0\|1` only if it builds preload |
-| unit log | the `cache` column of 08's `events.csv` (`none`, `hit`, `miss`), on every row kind that lowers, 15's `spec` rows included |
+| unit log | the `cache` column of 05's `events.csv` (`none`, `hit`, `miss`), on every row kind that lowers, 06's `spec` rows included |
 | test tool (not shipped, `EXCLUDE_FROM_ALL`) | new `test/jit/eco-run-cache-tool.cpp`, target `eco-run-cache-tool` (subcommands `info`, `verify`, `reseal`) |
 | tests | `test/jit/EcoRunCacheTest.cpp` (`eco-run-cache-test`, `run-eco-run-cache-test`), `test/jit/EcoUnitDigestTest.cpp` (`eco-unit-digest-test`, `run-eco-unit-digest-test`), `test/eco-run/run_cache_test.py` and `test/eco-run/src/CacheEdit.elm` (run by `run-eco-run-tests`), `test/scripts/check-run-cache-env.py` and `test/scripts/check-run-cache-env-test.sh` |
 | front end | `jit-cache` reserved as a `--builddir` name (`Make.jitCacheFolder`) |
@@ -184,7 +184,7 @@ requests of the draft (Contract changes).
 
    Each partition also reports a `GcLeafPartitionReport`, three name lists `stampedDefs`,
    `allDefs`, `leafDecls` (`EcoBackend.h:192-194`), which `checkCrossPartitionGcLeaf` joins over
-   all partitions (`EcoBackend.cpp:650-651`, CGEN_072). 08 keeps that report per unit in
+   all partitions (`EcoBackend.cpp:650-651`, CGEN_072). 05 keeps that report per unit in
    `LoweredUnit::gcReport` and joins it incrementally (`GcLeafLedger`), so a cached unit must bring
    its report along. `EcoBackendJob` has 14 fields today (`EcoBackend.h:228-296`).
 
@@ -288,10 +288,10 @@ requests of the draft (Contract changes).
 
 ### 1. Where the cache sits
 
-08 makes each unit's code in three stages: `LazyEngine::buildUnitModule` (stage 1),
+05 makes each unit's code in three stages: `LazyEngine::buildUnitModule` (stage 1),
 `eco::lowerUnitModule` (stage 2: translation, the eco backend, code generation) and
 `LazyEngine::linkAndPublish` (stage 3, M33f). The cache sits between stages 1 and 2 and after
-stage 3 (08's requirement on 11). One function, `produce`, holds the sequence; it runs on a compile
+stage 3 (05's requirement on 13). One function, `produce`, holds the sequence; it runs on a compile
 thread for every unit, up front, on a first call and in a speculative job:
 
 ```
@@ -308,21 +308,21 @@ produce(kind, u, why)                  on a compile thread (M33d); why = current
         cache.loadFailed(key, why); hit = none        (Design 8; fall through and lower)
   if not hit:
     lowered = lowerUnitModule(*m, request, cancel)    (stage 2; cancel non-null only in a
-                                                       speculative job; errors: 08's and 15's paths;
+                                                       speculative job; errors: 05's and 06's paths;
                                                        LoweringCancelled: nothing held, nothing stored)
   if why == Speculative:                       (all of the above is LazyEngine::produceHeld)
-    return HeldUnit{lowered, ..., key, hit}    15 holds it; a later first call resumes at "link"
-link:                                          (before main: any compile thread (08); after main:
-                                                always the demand thread, thread 0 (15 Design 2);
+    return HeldUnit{lowered, ..., key, hit}    06 holds it; a later first call resumes at "link"
+link:                                          (before main: any compile thread (05); after main:
+                                                always the demand thread, thread 0 (06 Design 2);
                                                 for a held unit this is LazyEngine::publishHeld,
                                                 with the key and hit flag from the HeldUnit)
   copy     = cache and not hit ? {bytes of lowered.object, encodeUnitFacts(lowered)} : none
-  err      = linkAndPublish(u, lowered)        (data unit: 08's data-unit link)
+  err      = linkAndPublish(u, lowered)        (data unit: 05's data-unit link)
   if err is LinkLeftNoTrace and hit:           (Design 8)
     cache.loadFailed(key, err); lowered = lowerUnitModule(buildUnitModule(u), request)
     copy = {...}; err = linkAndPublish(u, lowered)
   else if err and hit: cache.loadFailed(key, err)   (a failure after the link: not retried)
-  if err: 08's failure path (M33g: before main, loadProgram's error; after, 125)
+  if err: 05's failure path (M33g: before main, loadProgram's error; after, 125)
   if cache: cache.linked(key, why, copy)     copy empty after a hit; queued for the writer (Design 7)
 ```
 
@@ -332,34 +332,34 @@ link:                                          (before main: any compile thread 
   a failed load the module is built again by `buildUnitModule`, which is deterministic (M33h).
 - **When lookups happen.** Up front (before `runProgram`), on the compile threads in parallel: the
   data unit, then the start-up units (`__eco_init_globals`, `eco_main`) and the pinned units
-  (08 Design 2 step 7). On the first call to any member of another unit, on the compile thread that
-  takes the demand (contract 3.2). In every speculative job of 15, before it would lower. Under
+  (05 Design 2 step 7). On the first call to any member of another unit, on the compile thread that
+  takes the demand (contract 3.2). In every speculative job of 06, before it would lower. Under
   `--eager` (or `ECO_JIT_EAGER=1`, or a platform of M33c) every unit is produced up front, each
-  with its lookup. The stub block has no entry: 08 writes it as bytes each run (M35j).
-- **Speculation (15).** A speculative job calls `LazyEngine::produceHeld(u, cancel)`, which runs
+  with its lookup. The stub block has no entry: 05 writes it as bytes each run (M35j).
+- **Speculation (06).** A speculative job calls `LazyEngine::produceHeld(u, cancel)`, which runs
   `produce` up to the `HeldUnit` line: `buildUnitModule`, then the lookup (`why = Speculative`),
   then `lowerUnitModule` only on a miss. A hit (after its facts and the pre-link check passed)
   becomes a `HeldUnit` without lowering; a miss is lowered and held. The `HeldUnit` carries the
-  `UnitCacheKey` computed at lookup time and the hit flag (fields this plan adds to 15's struct).
-  15 links a held unit only on its first call, while the mutator is parked: the demand thread
+  `UnitCacheKey` computed at lookup time and the hit flag (fields this plan adds to 06's struct).
+  06 links a held unit only on its first call, while the mutator is parked: the demand thread
   (thread 0) runs a `Publish` item, and `LazyEngine::publishHeld(u, held)` resumes the sequence at
   `link` with that key. A demand that joined a running speculative job waits for it and the link
-  still happens on thread 0; no speculative thread ever links (15 Design 2, 3). The `cache` column
+  still happens on thread 0; no speculative thread ever links (06 Design 2, 3). The `cache` column
   of the speculative job's `spec` row says `hit` or `miss`. A speculative job whose lowering fails
-  (an error, or an LLVM fatal error absorbed by 15) holds nothing and stores nothing; the unit is
-  produced again on its first call (15 Design 8), with its own lookup.
+  (an error, or an LLVM fatal error absorbed by 06) holds nothing and stores nothing; the unit is
+  produced again on its first call (06 Design 8), with its own lookup.
 - **Committed only after the unit linked.** `cache.linked` is called only after `linkAndPublish`
   returned success: the object is relocated, its stack map section added, its unwind data
   registered, its tooling events delivered and its slots written (M33f). The writer stores the
   entry later; the guest never waits for it. **A unit that speculation lowered and that is never
-  called is never stored.** Reasons, from 15's text (Design 2 and 14) and this plan's: (1) the link
-  is the only full check of an object (relocations, 04's per-unit check, the GC-leaf ledger), and
+  called is never stored.** Reasons, from 06's text (Design 2 and 14) and this plan's: (1) the link
+  is the only full check of an object (relocations, 03's per-unit check, the GC-leaf ledger), and
   storing only linked objects keeps the cache free of entries that would fail later as load
-  failures; (2) the cache holds what runs call, so speculation's waste (15's "speculative units
+  failures; (2) the cache holds what runs call, so speculation's waste (06's "speculative units
   unused", which under `--speculate=plan` can be most of the program) does not take disk space,
   writer time or eviction slots from the units runs need; (3) the copy of a held object for the
   writer would otherwise be made on a speculative thread for every speculated unit and kept with
-  it, doubling the held memory that 15 bounds at 256 MiB. The price: the next run lowers those
+  it, doubling the held memory that 06 bounds at 256 MiB. The price: the next run lowers those
   units again if speculation picks them again, on idle threads, off the critical path. Seeding
   (Design 10.3) does not change this: it looks up stored entries only.
 - **The copy for the writer** is taken just before `linkAndPublish` consumes the object, on the
@@ -370,10 +370,10 @@ link:                                          (before main: any compile thread 
 - **Nothing on the Elm heap** (M33e). Every cache call allocates with `malloc` and does file I/O;
   none touches the Elm heap or reaches a safepoint. The mutator stays parked in the resolver
   during a lookup exactly as during a lowering. No cache call made on a compile thread waits for
-  the writer (Design 7), so 15's exit wait (stop speculation before `exit`) grows by at most one
+  the writer (Design 7), so 06's exit wait (stop speculation before `exit`) grows by at most one
   lookup (a few hundred microseconds on a cold page cache).
 - **Hosts without a cache.** `EcoRunner` (the JIT E2E suite), `stress-test` and `ecoc -emit=jit`
-  share 08's engine and pass no cache (`LoadOptions::unitCache == nullptr`), so they are
+  share 05's engine and pass no cache (`LoadOptions::unitCache == nullptr`), so they are
   unchanged.
 
 ### 2. What an entry holds, and what "the unit's content" is
@@ -385,13 +385,13 @@ Two kinds of entry, one file each (Design 5):
 | code unit | the object `lowerUnitModule` makes from a unit module (one per unit, M33h; the start-up and pinned units included) | `unitContentDigest(unit module)` |
 | data unit | the object of the data unit module (M33i) | `unitContentDigest(data unit module)` |
 
-The stub block is not cached (M35j): 08 writes it as bytes, with no MC, object or relocation, in
-about 35 ms for 60,000 functions (08 Design 7), less than a lookup of a few thousand entries would
+The stub block is not cached (M35j): 05 writes it as bytes, with no MC, object or relocation, in
+about 35 ms for 60,000 functions (05 Design 7), less than a lookup of a few thousand entries would
 save.
 
 **What an entry holds besides the object: the unit's facts.** `linkAndPublish` takes a whole
 `LoweredUnit`, not only its object: the body names (to write the slots), the GC-leaf report (for
-08's `GcLeafLedger`, the incremental form of CGEN_072's join) and the external names (for 04's
+05's `GcLeafLedger`, the incremental form of CGEN_072's join) and the external names (for 03's
 per-unit check). The report and the external names are computed on the final LLVM module inside
 `lowerUnitModule` and cannot be read back from the object (the object lists libcalls the IR does
 not have, and no gc-leaf stamp). So an entry stores them: `encodeUnitFacts` writes the three
@@ -412,7 +412,7 @@ external-names=<n>
 <n lines>
 ```
 
-A hit therefore feeds the ledger and 04's check exactly as a fresh lowering would, and a unit
+A hit therefore feeds the ledger and 03's check exactly as a fresh lowering would, and a unit
 whose facts fail to decode is a rejected entry (Design 8).
 
 **Choice of the content.** Three candidates were weighed:
@@ -453,11 +453,11 @@ emits locations and translation turns them into debug information, the digest mu
    of two cold runs, and of `--jit-threads=1` against `--jit-threads=8`, with `--speculate=off` so
    that the set of units looked up is the program's own);
 3. the unit plan is the same (M33h: computed from the module alone, in a fixed order);
-4. extraction keeps the source order (Current state 2; 08 reuses EcoSplit's building);
+4. extraction keeps the source order (Current state 2; 05 reuses EcoSplit's building);
 5. the generic printer is deterministic: SSA names are positional, attribute aliases and
    `distinct[N]` ids are numbered in print order, and nothing depends on addresses;
 6. the module name is `eco-unit-<head public name>` (`eco-data` for the data unit), a function of
-   the plan (08 Design 5), so the objects of one unit are the same bytes in every run.
+   the plan (05 Design 5), so the objects of one unit are the same bytes in every run.
 
 Speculation does not change any of this: it changes when a unit is produced, not what (CGEN_106:
 units and their objects do not depend on whether a unit is lowered on demand or ahead of it).
@@ -483,7 +483,7 @@ mechanism of their own: their keys are unchanged. Specified by the E2E case `edi
 hits; run with `--speculate=off`), and measured on the compiler in step 9.4 for three edit kinds.
 
 **The hidden-declaration flavour is in the content.** Lazy units and the data unit declare program
-symbols with hidden visibility (08 Design 5; AOT keeps Default, M34). `buildUnitModule` sets it in
+symbols with hidden visibility (05 Design 5; AOT keeps Default, M34). `buildUnitModule` sets it in
 stage 1 (`UnitModuleSpec::hiddenProgramDecls = true`, applied by `cloneUnitModule`), so it is part
 of the module the digest prints; the generic printer writes an `llvm.func` declaration's
 visibility (digest test `HiddenDeclChanges`). `UnitModuleSpec` is not an argument of
@@ -500,7 +500,7 @@ glibc dev builds).
 - `eco::run::buildId()`: the main program's build ID.
   - Linux (glibc and static musl): `eco-run` is linked with `LINKER:--build-id=sha1`; the ID is the
     `NT_GNU_BUILD_ID` descriptor of the first object `dl_iterate_phdr` reports.
-  - macOS: `LC_UUID` of `_dyld_get_image_header(0)`. UNVERIFIED (no Mac; 13's macOS smoke test).
+  - macOS: `LC_UUID` of `_dyld_get_image_header(0)`. UNVERIFIED (no Mac; 15's macOS smoke test).
   - Windows: empty.
 - `eco::run::sharedLibraryIds()`: one line per other loaded object except the vDSO, sorted,
   `<path>:<build ID>` or `<path>:none:<st_size>:<st_mtime ns>`. Empty for a static `eco-run`.
@@ -568,21 +568,21 @@ appends one line per field, in declaration order, by these rules:
   `EcoBackend.h:245-249`): when it is set, the function returns `false` and the cache is off for
   the run (`side output requested`).
 
-08's `ObjectLoweringOptions` today: `optLevel` (keyed), `flavour` (keyed: `Linker` or `Jit`,
+05's `ObjectLoweringOptions` today: `optLevel` (keyed), `flavour` (keyed: `Linker` or `Jit`,
 CGEN_103), `unitMaxOps` (keyed: the effective cap after `eco::unitMaxOpsFromEnvironment()`, the
-default included), `verbose` (not keyed: it only prints); 10 adds `jitInlineTls` (keyed).
+default included), `verbose` (not keyed: it only prints); 12 adds `jitInlineTls` (keyed).
 
 **The unit cap.** `ECO_JIT_UNIT_MAX_OPS` changes which unit modules exist, so it reaches every
 entry through the content digest already; and given one unit module, the object does not depend on
 the cap (CGEN_106: "a unit's object depends only on its unit module and the lowering options").
-It is keyed anyway, three times over, as 08 asks: the `unitMaxOps` line, the `env:` line of the
+It is keyed anyway, three times over, as 05 asks: the `unitMaxOps` line, the `env:` line of the
 variable when it is set (4.5), and the content. The canonical one-function-per-unit value is 0
 (M35d); 1 gives the same plan and therefore the same content digests, but another `unitMaxOps`
 line, so the two settings do not share entries (a miss, never a wrong hit).
 
 `eco::jit::appendCodegenKey(const eco::EcoObjectCodegenOptions &, std::string &out)` appends
 `codegen.dwarfUnwindAlways=<0|1>` by the same rules. The value is `eco::unitCodegenOptions()`
-(step 3: 08's inline `{dwarfUnwindAlways = Apple}` in `lowerUnitModule` becomes this function, so
+(step 3: 05's inline `{dwarfUnwindAlways = Apple}` in `lowerUnitModule` becomes this function, so
 the key and the lowering read one source).
 
 A new field must not slip past the key. `EcoUnitLoweringKey.cpp` asserts each struct's field count
@@ -598,19 +598,19 @@ template <class T, class... A> consteval std::size_t fieldCount() {
     else
         return sizeof...(A);
 }
-template <class O> consteval bool hasJitInlineTls() {          // sub-plan 10's field, if it landed
+template <class O> consteval bool hasJitInlineTls() {          // sub-plan 12's field, if it landed
     return requires(const O &o) { o.jitInlineTls; };
 }
-template <class J> consteval bool hasCancel() {                // sub-plan 15's field
+template <class J> consteval bool hasCancel() {                // sub-plan 06's field
     return requires(const J &j) { j.cancel; };
 }
 } // namespace
 // A new field: key it (or name it as not keyed, with the reason), then raise the count. The
-// counts are those of 08's structs as step 3 finds them in the tree.
+// counts are those of 05's structs as step 3 finds them in the tree.
 constexpr std::size_t kObjectLoweringOptionsFields = 4;   // optLevel, flavour, unitMaxOps, verbose
 constexpr std::size_t kUnitRequestFields = 3;             // moduleName, owned, lowering
 constexpr std::size_t kCodegenOptionsFields = 1;          // dwarfUnwindAlways
-constexpr std::size_t kBackendJobFields = 17;             // 14 today + 08's inlineTls, objectBuffer, lazyUnit
+constexpr std::size_t kBackendJobFields = 17;             // 14 today + 05's inlineTls, objectBuffer, lazyUnit
 static_assert(fieldCount<eco::ObjectLoweringOptions>() ==
                   kObjectLoweringOptionsFields + (hasJitInlineTls<eco::ObjectLoweringOptions>() ? 1 : 0),
               "ObjectLoweringOptions: classify the new field for the eco-run cache key");
@@ -623,16 +623,16 @@ static_assert(fieldCount<eco::EcoBackendJob>() ==
               "EcoBackendJob: classify the new field for the eco-run cache key");
 ```
 
-`EcoBackendJob` is counted too because `lowerUnitModule` fills every field itself (08 Design 5's
+`EcoBackendJob` is counted too because `lowerUnitModule` fills every field itself (05 Design 5's
 table), so a new field is a new way for the object to change. Its fields, classified: `kind`,
 `needsFramePointerAttr`, `splitCodegen`, `splitEligible`, `capClosedWorld`, `parallelOpt`,
 `rs4gcAfterOpt` are constants of `lowerUnitModule` (covered by the build ID); `optLevel` comes
-from the keyed `optLevel`; `inlineTls` from the keyed `jitInlineTls` (false until 10);
+from the keyed `optLevel`; `inlineTls` from the keyed `jitInlineTls` (false until 12);
 `preRS4GCDumpPath`, `postRS4GCDumpPath` are side outputs (empty in units); `tm` is keyed through
 the `triple`/`cpu`/`features` lines and `appendCodegenKey`; `objectFilePath` and `objectBuffer`
 are outputs; `stats` observes; `partition` is derived from `UnitRequest::owned` (exports = all
 owned, `exportsLate` empty) and its outputs are not keyed; `lazyUnit` is derived from
-`UnitRequest::owned` and its `bodies` are outputs; 15's `cancel` only stops a job, and a cancelled
+`UnitRequest::owned` and its `bodies` are outputs; 06's `cancel` only stops a job, and a cancelled
 job produces no object, so nothing is stored.
 
 #### 4.3 The per-unit request
@@ -644,14 +644,14 @@ rules of 4.2, every argument of `lowerUnitModule` other than the module:
 and the nested `lowering.<field>=...` lines of `appendObjectLoweringKey`. The lowering lines are
 the same in every entry of a run (the engine passes one `ObjectLoweringOptions`) and also in the
 engine key; repeating them per entry costs a few dozen bytes of hashing and keeps the entry key a
-function of every argument. The module name is deterministic (08 Design 5, R3 of the draft), so it
+function of every argument. The module name is deterministic (05 Design 5, R3 of the draft), so it
 costs no reuse.
 
 #### 4.4 Engine facts and the TLS offsets
 
 `eco::jit::engineKeyFacts(const LoadOptions &) -> llvm::Expected<EngineKeyFacts>` returns what
-the engine that `loadProgram` makes from these options does to linking (08's `LoadOptions::engine`
-is the `EcoJITOptions` the engine is created with; 09 adds its `linker` field there):
+the engine that `loadProgram` makes from these options does to linking (05's `LoadOptions::engine`
+is the `EcoJITOptions` the engine is created with; 11 adds its `linker` field there):
 
 ```cpp
 struct EngineKeyFacts {
@@ -661,21 +661,21 @@ struct EngineKeyFacts {
 };
 ```
 
-- Linker: if `EcoJITLink.h` exists (09 GO), `selectJITLinker(options.engine.linker)`, the call
+- Linker: if `EcoJITLink.h` exists (11 GO), `selectJITLinker(options.engine.linker)`, the call
   the engine makes; otherwise `"rtdyld"`. An error (a bad `ECO_JIT_LINKER`) turns the cache off with its text;
   the engine then reports the same error itself, so the cache changes nothing.
-- Inline TLS: if `EcoJitTls.h` exists (10 GO), `decideHostTls(options.engine, nullptr)`; a value
-  sets `inlineTls` and the two offsets. 10 resolves the offsets at link time through absolute
+- Inline TLS: if `EcoJitTls.h` exists (12 GO), `decideHostTls(options.engine, nullptr)`; a value
+  sets `inlineTls` and the two offsets. 12 resolves the offsets at link time through absolute
   symbols, so its objects do not contain them; the offsets are keyed anyway (Julia's lesson,
   Design 12): should a later change bake them into code, the key already covers them. They are
   link-time constants of `eco-run`, so in practice they change only with the build ID.
-- `#if __has_include(...)` guards both, so the file compiles whichever of 09 and 10 landed. The
-  lowering field `jitInlineTls` is also keyed through 4.2 when 10 added it.
+- `#if __has_include(...)` guards both, so the file compiles whichever of 11 and 12 landed. The
+  lowering field `jitInlineTls` is also keyed through 4.2 when 12 added it.
 
 #### 4.5 Environment classes (kept from the draft; one change)
 
 The command-line options of `eco-run` that never change an object are not key inputs at all:
-`--eager`, `--jit-threads`, `--speculate` (15), `--program-name`, `--ready-file`, `--verbose`,
+`--eager`, `--jit-threads`, `--speculate` (06), `--program-name`, `--ready-file`, `--verbose`,
 `--report-lowering`, `--delete-input`, `--cache-dir`, `--no-cache`. Each changes when or whether a
 unit is produced, never its object (CGEN_106). Only `-O<n>` changes objects, through
 `ObjectLoweringOptions::optLevel`.
@@ -685,7 +685,7 @@ Every variable whose name starts with `ECO_` falls in exactly one class; the tab
 
 | class | rule | members |
 |---|---|---|
-| run-only | ignored | prefix `ECO_RUN_` (M23); exact `ECO_RUN` (index 3.4); prefixes `ECO_GC_`, `ECO_HEAP_`, `ECO_NURSERY_`, `ECO_TENURE_` (heap configuration, HEAP_082); prefixes `ECO_E2E_`, `ECO_AOT_` (harnesses); exact `ECO_HOME`, `ECO_BOX_CENSUS_OUT`, `ECO_CTOR_CENSUS_OUT`, `ECO_ALLOC_CENSUS`, `ECO_PERSITE_ZERO` (runtime outputs), `ECO_RUNNER_FLAGS` (08: `EcoRunner`'s and `ecoc`'s, M30), **`ECO_JIT_EAGER`** (new: contract 3.8 rules it run-only; units are the same in both modes). The `ECO_RUN_` prefix covers 15's `ECO_RUN_SPECULATE` and 08's `ECO_RUN_UNIT_LOG` and `ECO_RUN_CODE_SLAB_MB` |
+| run-only | ignored | prefix `ECO_RUN_` (M23); exact `ECO_RUN` (index 3.4); prefixes `ECO_GC_`, `ECO_HEAP_`, `ECO_NURSERY_`, `ECO_TENURE_` (heap configuration, HEAP_082); prefixes `ECO_E2E_`, `ECO_AOT_` (harnesses); exact `ECO_HOME`, `ECO_BOX_CENSUS_OUT`, `ECO_CTOR_CENSUS_OUT`, `ECO_ALLOC_CENSUS`, `ECO_PERSITE_ZERO` (runtime outputs), `ECO_RUNNER_FLAGS` (05: `EcoRunner`'s and `ecoc`'s, M30), **`ECO_JIT_EAGER`** (new: contract 3.8 rules it run-only; units are the same in both modes). The `ECO_RUN_` prefix covers 06's `ECO_RUN_SPECULATE` and 05's `ECO_RUN_UNIT_LOG` and `ECO_RUN_CODE_SLAB_MB` |
 | run-only, audited | ignored although lowering code names it | `ECO_LOWERING_STATS_CSV`, `ECO_LOWERING_TIMELINE` (M12: report output only) |
 | bypass | **present** in the environment (any value, empty included): the cache is off for the run | the 30 lowering diagnostics: `ECO_DUMP_LOWERED_MLIR`, `ECO_CALL_CENSUS`, `ECO_PAP_HISTO`, `ECO_FCA_SCAN`, `ECO_VERIFY_AFTER_PAPSIMPLIFY`, `ECO_MLIR_SPLIT_OWNERS`, `ECO_GCLEAF_MARK_REPORT`, `ECO_CAP_GCLEAF_REPORT`, `ECO_SPAN_TEMPLATE_REPORT`, `ECO_ALLOC_HOIST_DUMP`, `ECO_CAPHOIST_FULL_DUMP`, `ECO_GCFREE_ALL_DUMP`, `ECO_GCFREE_LEAF_DUMP`, `ECO_CAPHOIST_PLAN_STATS`, `ECO_GCFREE_PLAN_STATS`, `ECO_ECO2LLVM_STATS`, `ECO_MLIR_SPLIT_STATS`, `ECO_REACH_STATS`, `ECO_GCFREE_CENSUS`, `ECO_GCFREE_CENSUS_OPS`, `ECO_GCPREPARE_CENSUS`, `ECO_CAP_INLINE_DEBUG`, `ECO_LIST_CURSOR_DEBUG`, `ECO_LIST_TEMPLATE_DEBUG`, `ECO_LIST_CURSOR_TRACE`, `ECO_CAPHOIST_VALIDATE`, `ECO_GCFREE_VALIDATE`, `ECO_REACH_VALIDATE`, `ECO_SYMREF_VALIDATE`, `ECO_OPT_PASS_TIMES` |
 | file-valued | keyed, plus a `file:` line with BLAKE3 of the file | `ECO_CAP_INLINE_LIST` |
@@ -712,7 +712,7 @@ input during a run; accepted and documented (Risks).
 `test/scripts/check-run-cache-env.py` scans the **built archives** listed in
 `<build>/eco-run-cache-archives.txt` (written by `file(GENERATE)`, step 2) for NUL-terminated
 `ECO_[A-Z0-9_]+` strings. Roles: `lowering` (`EcoPasses`, `EcoDialect`, `EcoNativeDriverStatic`)
-and `loader` (08's engine library and `EcoRunDriver`). Rules:
+and `loader` (05's engine library and `EcoRunDriver`). Rules:
 
 1. In a lowering archive, no name is run-only unless audited (`ECO_RUN_*` never is, M23).
 2. In a lowering archive, every name with a diagnostic suffix is of the bypass class.
@@ -802,7 +802,7 @@ invalid value keeps the default and is reported under `--verbose`. Off on Window
 directory is on a network file system (below). The reason is printed under `--verbose` and logged
 to the report file.
 
-**Location** (kept): `eco run` passes `<stuff dir>/jit-cache` (05); dev and optimized mode and
+**Location** (kept): `eco run` passes `<stuff dir>/jit-cache` (09); dev and optimized mode and
 every `--builddir` get their own directory, and deleting `eco-stuff` clears it. `jit-cache` becomes
 a reserved `--builddir` name, like `dev` (step 8), so that `--builddir=jit-cache` cannot make the
 stuff dir and the cache dir one directory.
@@ -845,7 +845,7 @@ locking reasons (Design 12).
 | killed while writing (any signal, `_exit`, power loss) | a temp file, removed by a later run after one hour; never a partial entry at an entry's name |
 | power loss after `rename` before the data reached the disk | verification rejects the entry; no `fsync` needed |
 | disk full, read-only directory, `EFBIG` | `store-failed`; the run goes on |
-| `RLIMIT_FSIZE` below an entry's size (06's `-- RLIMIT-FSIZE:` test) | the writer thread blocks `SIGXFSZ` for itself only, so its write fails with `EFBIG` (`store-failed`) while the guest's own writes keep the default action (Current state 13). No process-wide signal action is ever changed. |
+| `RLIMIT_FSIZE` below an entry's size (10's `-- RLIMIT-FSIZE:` test) | the writer thread blocks `SIGXFSZ` for itself only, so its write fails with `EFBIG` (`store-failed`) while the guest's own writes keep the default action (Current state 13). No process-wide signal action is ever changed. |
 | other processes on the same directory, in other pid namespaces or containers | no locks and no pid-based liveness anywhere; temp names carry 64 random bits and are created with `O_EXCL`; stale temp files are removed by age |
 
 ### 7. The writer thread
@@ -891,7 +891,7 @@ a fatal-signal exit path (which runs no `atexit` handler) and a normal one both 
 
 **Compile threads never wait for the writer.** `linked` and `lookup` take the writer's mutex only
 to push a job (a few hundred nanoseconds); the writer releases it before any file I/O. So neither
-the mutator's pause nor 15's exit wait (stopping speculative jobs before `exit`) depends on the
+the mutator's pause nor 06's exit wait (stopping speculative jobs before `exit`) depends on the
 disk.
 
 **What the writer may touch.** Only its own heap state, the object buffers it owns, POSIX calls,
@@ -921,21 +921,21 @@ checks the entry:
    order; for the data unit, `bodies` is empty;
 3. `llvm::object::ObjectFile::createObjectFile(object->getMemBufferRef())` parses, and the object
    defines (non-undefined, global) every name of `bodies`; for the data unit, every global the
-   frozen module defines (an `llvm.mlir.global` with an initialiser or region, the names 08's
-   per-unit check treats as program-defined, 08 Design 5).
+   frozen module defines (an `llvm.mlir.global` with an initialiser or region, the names 05's
+   per-unit check treats as program-defined, 05 Design 5).
 
 This costs one parse (which the linker does anyway) and catches an entry that is a valid object of
 the wrong unit, which only a key bug could produce. A failure is handled at once, on that thread:
 `cache.loadFailed`, then the unit is lowered afresh (Design 1); a speculative job then holds the
 fresh object.
 
-**A link that fails.** 08's `linkAndPublish` runs 04's per-unit check, then `EcoJIT::linkObject`,
-which removes its `ResourceTracker` on any failure (08 Design 9 step 2: the object's symbols are no
+**A link that fails.** 05's `linkAndPublish` runs 03's per-unit check, then `EcoJIT::linkObject`,
+which removes its `ResourceTracker` on any failure (05 Design 9 step 2: the object's symbols are no
 longer defined, so the same unit can be linked again; the slab bytes are lost), then the GC-leaf
 ledger and the initialisers. A failure of the first two leaves no trace of the unit; a later one
 leaves the object linked (unreachable: its slots never change), so a second link of the same unit
 would fail with a duplicate definition. Step 6.3 makes `linkAndPublish` say which: it wraps the
-errors of 04's per-unit check and of `linkObject` in `eco::jit::LinkLeftNoTrace` (an
+errors of 03's per-unit check and of `linkObject` in `eco::jit::LinkLeftNoTrace` (an
 `llvm::ErrorInfo` whose `message()` is the inner text, so hosts print the same line), and returns
 the ledger's and initialisers' errors as they are.
 
@@ -948,23 +948,23 @@ object:
 2. Lower the unit afresh (`buildUnitModule`, `lowerUnitModule`) and link the fresh object. The
    guest sees nothing. This happens on the thread that was linking: before `main`, a start-up
    compile thread; after `main`, the demand thread (thread 0, the only thread that links after
-   `main`, 15 Design 2), while the mutator stays parked. A held object that came from the cache
-   and fails to link at its first call (in `publishHeld`) is handled the same way (15's
-   requirement on 11).
-3. If the fresh object also fails to link, that is 08's lowering-or-link failure: one `eco-run: `
+   `main`, 06 Design 2), while the mutator stays parked. A held object that came from the cache
+   and fails to link at its first call (in `publishHeld`) is handled the same way (06's
+   requirement on 13).
+3. If the fresh object also fails to link, that is 05's lowering-or-link failure: one `eco-run: `
    line and status 125 after `main` (M33g), or `loadProgram`'s error before it.
 
 **Any other `linkAndPublish` error with a cached object** (the ledger: a callee stamped
 `gc-leaf-function` whose definition is not, CGEN_072): the facts are the ones the same lowering
 would produce, so a fresh object would fail the same way. The entry is purged (`loadFailed`, so a
-later run lowers afresh) and the error takes 08's failure path at once. No initialiser can fail on
+later run lowers afresh) and the error takes 05's failure path at once. No initialiser can fail on
 a hit: the only initialiser the backend emits is the call census's, under `ECO_CALL_CENSUS`
-(08 Design 5), which is a bypass variable (4.5), so no cached object has one.
+(05 Design 5), which is a bypass variable (4.5), so no cached object has one.
 
 A guarantee to keep in mind: a verified entry holds the bytes this same binary produced for this
 key, and lowering is deterministic, so a fresh object usually equals the cached one; step 2 then
 fails the same way and the run ends with 125, which is correct (the program cannot be linked) and
-costs one extra lowering. Step 6's test `relink-after-failed-load` checks the relink; 08's own
+costs one extra lowering. Step 6's test `relink-after-failed-load` checks the relink; 05's own
 test of the tracker removal is in its Design 9 (the review's spike showed the duplicate definition
 without it).
 
@@ -1005,7 +1005,7 @@ on a hit and by the store, guarded by its own mutex and leaked like the rest of 
 #### 10.1 The last-run record
 
 `v1/last/<program id>.run`, where the program id is BLAKE3 of the current directory, a newline and
-`--program-name` (03; under `eco run` the `.elm` path as typed, M6; the input path is not used
+`--program-name` (07; under `eco run` the `.elm` path as typed, M6; the input path is not used
 because under `eco run` it holds a pid, M5):
 
 ```
@@ -1046,18 +1046,18 @@ Prefetch reads only; it links nothing and never delays `main`.
 
 On a warm run a unit's first call still costs the mutator, unless speculation already holds the
 unit: `buildUnitModule`, the digest, the lookup, the check and the link, against the link alone
-for a held unit. Speculation (15, on by default) predicts units from the reference graph; the
+for a held unit. Speculation (06, on by default) predicts units from the reference graph; the
 last-run record knows the units the previous run linked. Two ways to use the record:
 
-- **(a) Seeding** (15's offer to 11, "Requirements on later plans"). Before `markMainStarted`
+- **(a) Seeding** (06's offer to 13, "Requirements on later plans"). Before `markMainStarted`
   (after `loadProgram`'s start-up units), the engine calls
   `unitCache->lastRunHeads(CachedKind::CodeUnit)`, maps each head to this run's unit through
   `plan.index.byName` (skipping heads that no longer exist), and passes the list, in plan order,
-  to `LazyEngine::seedSpeculation(units)` (15 Design 3, 4). Speculative threads take seeded units
+  to `LazyEngine::seedSpeculation(units)` (06 Design 3, 4). Speculative threads take seeded units
   first, once each, before the policy's own order, and skip a unit that is not `NotStarted`
-  (08's state for "nothing done"); there is no separate queue key or state. Speculative threads
+  (05's state for "nothing done"); there is no separate queue key or state. Speculative threads
   then look them up in `produceHeld`, hit, and hold them; their first calls only link. Nothing is
-  lowered or looked up before `main` (the list is only handed over); the work runs on threads 15 already runs at nice +10; 15's held budget (256 MiB)
+  lowered or looked up before `main` (the list is only handed over); the work runs on threads 15 already runs at nice +10; 06's held budget (256 MiB)
   bounds it; a seeded unit whose key misses is lowered like any speculated unit (the run changed).
   Off whenever speculation is off (`--speculate=off`, `--eager`, one compile thread, M33c).
 - **(b) Preload** (the draft's): after 3.1.4 and before `runProgram`, the driver maps the record's
@@ -1075,7 +1075,7 @@ with speculation at its default, `--report-lowering` and `ECO_RUN_UNIT_LOG`:
   of `released_s - request_s - link`, `link` being that unit's link time (`objects.csv`); this is
   the pause seeding could remove if every such unit were held in time. **Build seeding iff
   `G_seed >= 5 %` of that run's time to exit at either level.**
-- **Preload** (only if seeding is not built). Read the lazy pause total `P` (08's report), the
+- **Preload** (only if seeding is not built). Read the lazy pause total `P` (05's report), the
   summed `  cache digest` + `  cache lookup` + `  cache check` time `D` of non-speculative lookups
   (the report file's `why` field, Design 11), the summed link and publish time `L` of those units
   and the compile thread count `T`. Estimated gain on time to exit `G = P - (D / T + L)`; estimated
@@ -1100,12 +1100,12 @@ with speculation at its default, `--report-lowering` and `ECO_RUN_UNIT_LOG`:
   ```
 
   The build-ID line is printed even when the cache is off. The last two lines are printed at exit
-  by 03's exit-time report path (they read atomic counters; nothing waits for the writer). No line
+  by 07's exit-time report path (they read atomic counters; nothing waits for the writer). No line
   per unit (a compiler run has tens of thousands).
 - **`ECO_RUN_CACHE_REPORT=<file>`**: one tab-separated line per decision,
   `<event>\t<kind>\t<key 64 hex or ->\t<head or ->\t<why>\t<reason>\t<ms>`, each written with
   one `write` on a descriptor opened `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC`, mode 0600; errors
-  ignored. `why` is the lowering reason of the thread (15's `currentLoweringReason()`: `start`,
+  ignored. `why` is the lowering reason of the thread (06's `currentLoweringReason()`: `start`,
   `eager`, `demand`, `speculative`), or `-` for events of the driver and the writer. Events:
   `off`, `hit`, `miss` (reasons `absent`, `rejected:<why>`, `io-error`), `linked` (reason `hit` or
   `miss`: the unit linked, written by `Cache::linked`; a store can follow only a `linked miss`),
@@ -1117,15 +1117,15 @@ with speculation at its default, `--report-lowering` and `ECO_RUN_UNIT_LOG`:
 - **`--report-lowering`** (M12). Cache work on the compile threads is link-and-load work and is
   recorded under the top-level phase `JIT link + load` with the sub-phases `  cache digest`,
   `  cache lookup` and `  cache check`. The writer's totals are added by `Cache::recordInto(stats)`,
-  which 03's exit-time report calls just before `LoweringStats::print`, as one recording each:
+  which 07's exit-time report calls just before `LoweringStats::print`, as one recording each:
   `  cache store (background)` and `  cache evict (background)`. The writer itself never touches
   `LoweringStats` (Current state 8). Speculative jobs record their cache work under the same
   names (`LoweringStats::record` is thread-safe); the share on the mutator's critical path is read
   from the report file's `why` field. Counts (hits, misses, stores) are in the `--verbose` summary
   and the report file.
-- **The unit log** (08 Design 18, `ECO_RUN_UNIT_LOG`): the `cache` column of `events.csv` is `none`
+- **The unit log** (05 Design 18, `ECO_RUN_UNIT_LOG`): the `cache` column of `events.csv` is `none`
   when the cache is off, else `hit` or `miss` for the lowering the row describes (start, eager,
-  `call:` and 15's `spec` rows); a hit whose load failed and that was lowered afresh is `miss`. A
+  `call:` and 06's `spec` rows); a hit whose load failed and that was lowered afresh is `miss`. A
   `call:` row of a held unit (`spec` `held`) carries the `cache` value of the speculative job that
   produced it. No column or file is added.
 
@@ -1136,7 +1136,7 @@ with speculation at its default, `--report-lowering` and `ECO_RUN_UNIT_LOG`:
 | exit hung joining a writer blocked on LMDB's cross-process write lock (`3fe7487bbe`); a livelocked eviction at shutdown hung exit (`6bf4d15f13`); a condition-variable wait at exit after a fatal signal aborted on FreeBSD (`f3828f1f95`) | yes, any background writer can | the writer is detached and never joined; `onExit` only sets a flag and notifies, takes no lock and waits for nothing; there is no cross-process lock; eviction is bounded, runs only when idle and never after `exiting`; pending writes are dropped (Julia now also drops them, `objcache.h:44-45`) |
 | start-up stalled behind other processes' write locks: every process opened the cache with a write transaction (`5ce4cd0a32`) | the risk applies to any shared store | there is no lock: `Cache::open` does `statfs`, `stat` and `mkdir` (`EEXIST` is fine); a lookup is `open` + `pread`; nothing waits on another process |
 | LMDB's process-shared mutexes do not exclude across pid namespaces, and on network file systems locking fails; the cache refuses both (`06727fa9bc`); QEMU without robust mutexes (`c976f0eb1a`); SysV semaphores leaked or denied (`f3a56bf808`, `2c211c024c`) | the locking part does not: nothing here locks or uses pids for liveness | correctness rests on `rename` atomicity and per-entry digests, which hold in any namespace and on NFS; temp names carry random bits; stale temp files go by age. The cache is still off on network file systems, for speed (Design 6) |
-| the key missed `jl_tls_offset`, so code with another process's TLS offset was loaded (`7b72c53f39`) | partly: 10's inline-TLS objects reach two thread-locals | 10 resolves the offsets at link time (no offset in the object); the key holds the flavour and both offsets anyway (Design 4.4), and the build ID covers the binary that defines them |
+| the key missed `jl_tls_offset`, so code with another process's TLS offset was loaded (`7b72c53f39`) | partly: 12's inline-TLS objects reach two thread-locals | 12 resolves the offsets at link time (no offset in the object); the key holds the flavour and both offsets anyway (Design 4.4), and the build ID covers the binary that defines them |
 | the key missed the GC configuration (`918172583d`) | the runtime's compiled-in GC layout: yes; run-time heap settings: no | the build ID covers everything compiled in; heap variables are run-only only because no lowering code reads them, which rule 1 of the archive check (4.7) enforces |
 | databases of different targets shared a depot (`e247c1fc47`) | entries of another target must never load | the triple, CPU and features are key lines; the build-ID directory separates binaries; the file format has no target-dependent layout |
 | a stale generated hash of the codegen sources froze the key (`9e3e28594b`) | yes for any hand-maintained producer stamp | the producer identity is the linker's build ID of the running binary, computed over its final bytes; nothing generated or hand-listed |
@@ -1145,7 +1145,7 @@ with speculation at its default, `--report-lowering` and `ECO_RUN_UNIT_LOG`:
 ### 13. Why one file per entry, not packs
 
 The compiler has 80,545 functions (Current state 3), so a few tens of thousands of units; the
-smallest-unit stress leg of 06 (`ECO_JIT_UNIT_MAX_OPS=0`, M35d) makes one per function.
+smallest-unit stress leg of 10 (`ECO_JIT_UNIT_MAX_OPS=0`, M35d) makes one per function.
 
 | | one file per entry (chosen) | packs of many entries |
 |---|---|---|
@@ -1163,24 +1163,24 @@ size: 40,000 entries in 256 shards is about 156 files per directory; a 1 GiB cap
 
 ### 14. Interplay
 
-- **08's modes.** Lazy and `--eager` produce the same units with the same keys; only the time of
+- **05's modes.** Lazy and `--eager` produce the same units with the same keys; only the time of
   the lookup differs. A lazy run fills the entries of the units it called; an `--eager` run after it
   hits those and lowers the rest (E2E `eager-and-lazy`).
-- **15 (speculation).** Speculative jobs look up first and hold hits (Design 1); entries are
+- **06 (speculation).** Speculative jobs look up first and hold hits (Design 1); entries are
   committed only after a link, so never-called units are never stored; `--speculate` and
   `ECO_RUN_SPECULATE` are not keyed. On a settled cache, a speculative run turns lowering into
   lookups on idle threads and most first calls into link-only pauses. Seeding (Design 10.3) is the
   one optional link between the two plans.
-- **09 and 10.** Read through `__has_include` (Design 4.4). Linker-neutral: the cache hands a
+- **11 and 12.** Read through `__has_include` (Design 4.4). Linker-neutral: the cache hands a
   `LoweredUnit` to `linkAndPublish`, which calls `linkObject` on either linker (one object per
-  call, 09); any object transform 10 adds (its `GOTTPOFF` rewrite) runs inside the engine's link
+  call, 11); any object transform 12 adds (its `GOTTPOFF` rewrite) runs inside the engine's link
   path on hit and miss alike, because entries hold the bytes `lowerUnitModule` returned.
-- **12** (tiering, measurement and design only) runs with `--no-cache`. The unit log's `cache`
-  column is an existing column's values, which 12's readers ignore. A later tiering series keys
-  re-lowered objects by adding a level line to the unit's key (12 Appendix A.10).
-- **13** documents the cache from Design 6 and 11; its tooling events come from `linkAndPublish`,
-  so cached units get them like fresh ones (08 Design 9 step 4: "after 11, a cached object").
-- **14.** The frame walk registers JIT code by address from `linkAndPublish` (14's step), so cached
+- **14** (tiering, measurement and design only) runs with `--no-cache`. The unit log's `cache`
+  column is an existing column's values, which 14's readers ignore. A later tiering series keys
+  re-lowered objects by adding a level line to the unit's key (14 Appendix A.10).
+- **15** documents the cache from Design 6 and 11; its tooling events come from `linkAndPublish`,
+  so cached units get them like fresh ones (05 Design 9 step 4: "after 13, a cached object").
+- **08.** The frame walk registers JIT code by address from `linkAndPublish` (08's step), so cached
   units are covered.
 - **Dev and optimized mode** have different MLIR, levels and directories.
 - **`--delete-input`**: the input is deleted after its one read; the cache never needs it again.
@@ -1188,9 +1188,9 @@ size: 40,000 entries in 256 shards is about 156 files per directory; a 1 GiB cap
 ## Implementation steps
 
 Before starting, read `design_docs/invariants.csv` rows CGEN_081, CGEN_103, CGEN_106, HEAP_020,
-HEAP_035, HEAP_082, HEAP_102, SYS_007, SYS_008, SYS_009, 15's `JitSpeculativeLowering` row (and
-CGEN_104, CGEN_105 if 10 or 09 landed). Prerequisites (M34): 01, 02, 04, 07, 08, 15, 03, 14, 05,
-06 are done; 09 and 10 are done or stopped. Record which, and 15's resolved defaults:
+HEAP_035, HEAP_082, HEAP_102, SYS_007, SYS_008, SYS_009, 06's `JitSpeculativeLowering` row (and
+CGEN_104, CGEN_105 if 12 or 11 landed). Prerequisites (M34): 01, 02, 03, 04, 05, 06, 07, 08, 09,
+10 are done; 11 and 12 are done or stopped. Record which, and 06's resolved defaults:
 
 ```sh
 mkdir -p /tmp/eco-run-11
@@ -1206,8 +1206,8 @@ file needs `cmake --preset build` first (sources are listed at configure time).
 
 ### Step 0: MLIR determinism of the front end (precondition, go/no-go; kept)
 
-1. In 03's test project (`build/test/eco-run/proj`, present after `run-eco-run-tests` ran once),
-   run 03's Stage 1 command for `HelloRun.elm` twice, to `/tmp/eco-run-11/det/a.mlir` and
+1. In 07's test project (`build/test/eco-run/proj`, present after `run-eco-run-tests` ran once),
+   run 07's Stage 1 command for `HelloRun.elm` twice, to `/tmp/eco-run-11/det/a.mlir` and
    `b.mlir` (the second with warm front-end caches, as a repeated `eco run`); `cmp`.
 2. The same with `--text-mlir` (`compiler/src/Terminal/Main.elm`), outputs `at.mlir`, `bt.mlir`.
 3. With a bootstrapped `eco` (`build/compiler/build-kernel/bin/eco`), in a copy of
@@ -1221,7 +1221,7 @@ file needs `cmake --preset build` first (sources are listed at configure time).
 
 ### Step 1: build IDs (kept)
 
-Files: new `runtime/src/jit/EcoRunBuildId.{h,cpp}`; 03's `runtime/src/jit/EcoRun.cmake` and
+Files: new `runtime/src/jit/EcoRunBuildId.{h,cpp}`; 07's `runtime/src/jit/EcoRun.cmake` and
 `EcoRunDriver.cpp`.
 
 ```cpp
@@ -1280,7 +1280,7 @@ static std::string noteBuildId(const dl_phdr_info *info) {
 `add_executable(eco-run ...)`:
 
 ```cmake
-# eco-run's own identity for the object cache (plans/eco-run-jit-11-warm-start-cache.md,
+# eco-run's own identity for the object cache (plans/eco-run-jit-13-warm-start-cache.md,
 # Design 3). LLD and BFD accept it; the last --build-id on the line wins over the driver's default.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(eco-run PRIVATE "LINKER:--build-id=sha1")
@@ -1303,7 +1303,7 @@ program headers at the linker-defined `__ehdr_start` instead of `dl_iterate_phdr
 ### Step 2: the environment table and its check (kept, adapted)
 
 Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-env.py`,
-`test/scripts/check-run-cache-env-test.sh`; 03's `EcoRun.cmake`; top-level `CMakeLists.txt`.
+`test/scripts/check-run-cache-env-test.sh`; 07's `EcoRun.cmake`; top-level `CMakeLists.txt`.
 
 1. `EcoRunCacheEnv.def`: X-macros, one per line, a comment above each group naming its class
    (Design 4.5). The members are exactly that table: `ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_RUN_")`
@@ -1317,7 +1317,7 @@ Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-e
 2. `EcoRun.cmake`, at its end:
 
    ```cmake
-   # The archives check-run-cache-env.py scans (plans/eco-run-jit-11-warm-start-cache.md,
+   # The archives check-run-cache-env.py scans (plans/eco-run-jit-13-warm-start-cache.md,
    # Design 4.7): lowering code, and the engine and driver code around it.
    if(TARGET EcoProgramLoader AND TARGET EcoRunDriver)
        file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/eco-run-cache-archives.txt CONTENT
@@ -1330,9 +1330,9 @@ Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-e
    endif()
    ```
 
-   `EcoProgramLoader` is the CMake target 08 compiles its loader and engine into (08 "Provides");
-   15's `EcoSpeculation.cpp` is in it too. Check with `grep -n 'add_library' runtime/src/codegen/
-   CMakeLists.txt runtime/src/jit/*.cmake`; if the engine or 15's code landed in another library,
+   `EcoProgramLoader` is the CMake target 05 compiles its loader and engine into (05 "Provides");
+   06's `EcoSpeculation.cpp` is in it too. Check with `grep -n 'add_library' runtime/src/codegen/
+   CMakeLists.txt runtime/src/jit/*.cmake`; if the engine or 06's code landed in another library,
    add a `loader` line for it.
 3. `check-run-cache-env.py <repo-root> <archives-list> [--def <path>] [--sources <root>]`, Python 3,
    standard library only, implementing rules 1-4 of Design 4.7:
@@ -1350,16 +1350,16 @@ Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-e
    # Base names of files compiled into no scanned archive, or whose reads are not lowering
    # inputs. Each entry names its target.
    HOST_ONLY = {"ecoc.cpp", "eco-boot.cpp", "EcoRunner.cpp", "eco_entry.cpp",   # hosts
-                "eco_run_main.cpp", "EcoRunDriver.cpp",                       # 03 (input MLIR)
+                "eco_run_main.cpp", "EcoRunDriver.cpp",                       # 07 (input MLIR)
                 "EcoRunCache.cpp", "EcoRunBuildId.cpp",                       # 11 (the cache)
-                "EcoRunLaunch.cpp",                                           # 05, in eco
-                "LibcallProbe.cpp"}                                           # 04's probe
+                "EcoRunLaunch.cpp",                                           # 09, in eco
+                "LibcallProbe.cpp"}                                           # 03's probe
    ```
 
    Run-only means an exact `RUN_ONLY` name or a `RUN_ONLY_PREFIX` match. Rule texts and the error
    line format `check-run-cache-env: <archive or file>: <NAME or count>: <rule>` as in the draft;
    exit 1 on any error; a missing archive or list file is an error ("build eco-run first").
-   **Verify first**: the tree has files from 03-10 this text could not scan. For each rule-4 error
+   **Verify first**: the tree has files from 03-05, 07 and 09-12 this text could not scan. For each rule-4 error
    on a file compiled into no scanned archive, add its base name to `HOST_ONLY` with its target;
    for one compiled into a scanned archive, read the site and classify it (a file-valued input:
    `ECO_RUN_CACHE_ENV_FILE` + `READ_SITES`; an output: `READ_SITES` with a comment), and record it
@@ -1389,7 +1389,7 @@ Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-e
 
    ```cmake
    # Every ECO_* variable lowering names is keyed, bypasses, or is audited run-only for the
-   # eco-run object cache (plans/eco-run-jit-11-warm-start-cache.md, JITC_002).
+   # eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md, JITC_002).
    set(_eco_run_cache_checks)
    if(NOT WIN32 AND EXISTS ${CMAKE_BINARY_DIR}/eco-run-cache-archives.txt OR
       (NOT WIN32 AND TARGET EcoRunDriver))
@@ -1407,10 +1407,10 @@ Files: new `runtime/src/jit/EcoRunCacheEnv.def`, `test/scripts/check-run-cache-e
 Check: `cmake --preset build`; build `eco-run`; run both scripts teed to `s2a.txt`, `s2b.txt`.
 Expected: 11 `PASS` lines and status 0; the archive check exits 0 with no output.
 
-### Step 3: key inputs in 08's code, the content digest and the facts (no behaviour change)
+### Step 3: key inputs in 05's code, the content digest and the facts (no behaviour change)
 
 Files: new `runtime/src/jit/EcoUnitDigest.{h,cpp}`, new `runtime/src/jit/EcoUnitLoweringKey.{h,cpp}`,
-new `test/jit/EcoUnitDigestTest.cpp`; `runtime/src/codegen/EcoBackend.{h,cpp}`; 08's
+new `test/jit/EcoUnitDigestTest.cpp`; `runtime/src/codegen/EcoBackend.{h,cpp}`; 05's
 `runtime/src/codegen/EcoUnitLowering.{h,cpp}` and `runtime/src/jit/EcoProgramLoader.{h,cpp}`; the
 CMake file that defines `EcoProgramLoader`.
 
@@ -1418,7 +1418,7 @@ CMake file that defines `EcoProgramLoader`.
 
    ```cpp
    // Content digests and unit facts of the eco-run object cache's entries
-   // (plans/eco-run-jit-11-warm-start-cache.md, Design 2).
+   // (plans/eco-run-jit-13-warm-start-cache.md, Design 2).
    namespace eco::jit {
    using Digest = std::array<uint8_t, 32>;
    // BLAKE3-256 of `module` printed in generic form, locations included, nothing elided, with
@@ -1476,7 +1476,7 @@ CMake file that defines `EcoProgramLoader`.
 2. **Lowering key lines.** New `runtime/src/jit/EcoUnitLoweringKey.h`:
 
    ```cpp
-   // Key lines of the eco-run object cache (plans/eco-run-jit-11-warm-start-cache.md, Design 4).
+   // Key lines of the eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md, Design 4).
    namespace eco::jit {
    // One "name=value\n" line per field of `options` that changes a unit's object (Design 4.2).
    // Returns false, appending nothing, when `options` asks for a side output.
@@ -1491,13 +1491,13 @@ CMake file that defines `EcoProgramLoader`.
    `EcoUnitLoweringKey.cpp` defines the three with the field-count assertions of Design 4.2.
    **Verify first:** read the four structs in the tree and set `kObjectLoweringOptionsFields`,
    `kUnitRequestFields`, `kCodegenOptionsFields` and `kBackendJobFields` to their field counts
-   (without 10's `jitInlineTls` and 15's `cancel`, which the `requires` tests add); the plan's
-   values 4, 3, 1 and 17 are 08's text. A field the plan does not classify is classified here by
+   (without 12's `jitInlineTls` and 06's `cancel`, which the `requires` tests add); the plan's
+   values 4, 3, 1 and 17 are 05's text. A field the plan does not classify is classified here by
    Design 4.2's rules and recorded in "Notes". Add both files to `EcoProgramLoader`.
-3. **One source for the options.** In 08's code, two small refactors, behaviour unchanged:
+3. **One source for the options.** In 05's code, two small refactors, behaviour unchanged:
    - `EcoUnitLowering.h`: `eco::EcoObjectCodegenOptions eco::unitCodegenOptions();` returning
      `{.dwarfUnwindAlways = <true on Apple, else false>}`; `lowerUnitModule` calls it where it
-     built the options inline (08 Design 5 step 2).
+     built the options inline (05 Design 5 step 2).
    - `EcoProgramLoader.h`: `llvm::Expected<eco::ObjectLoweringOptions>
      eco::jit::objectLoweringOptionsFor(const LoadOptions &options);` returning `{optLevel,
      ObjectFlavour::Jit, unitMaxOps, verbose}` with `unitMaxOps` from
@@ -1508,28 +1508,28 @@ CMake file that defines `EcoProgramLoader`.
    ```cpp
    struct EcoTargetIdentity { std::string triple, cpu, features; };
    // The triple, CPU and feature string of the target machine createEcoTargetMachine makes with
-   // `codegen` (plans/eco-run-jit-11-warm-start-cache.md, Design 4.8), on a scratch module.
+   // `codegen` (plans/eco-run-jit-13-warm-start-cache.md, Design 4.8), on a scratch module.
    // Calls initializeLLVMNativeTarget. All three empty if no target machine can be made.
    EcoTargetIdentity ecoTargetIdentity(const EcoObjectCodegenOptions &codegen = {});
    ```
 
    `EcoBackend.cpp`: build a scratch `llvm::Module` in a scratch `llvm::LLVMContext`, call
-   `createEcoTargetMachine(scratch, 0, codegen)` (08's signature with the codegen options, 08
+   `createEcoTargetMachine(scratch, 0, codegen)` (05's signature with the codegen options, 05
    step 2), return `{tm->getTargetTriple().str(), tm->getTargetCPU().str(),
    tm->getTargetFeatureString().str()}` or `{}`. The driver passes `eco::unitCodegenOptions()`.
 5. **Engine facts.** In `EcoProgramLoader.{h,cpp}`, `EngineKeyFacts` and `engineKeyFacts` of
    Design 4.4:
 
    ```cpp
-   #if __has_include("EcoJITLink.h")   // sub-plan 09 (GO)
+   #if __has_include("EcoJITLink.h")   // sub-plan 11 (GO)
    #include "EcoJITLink.h"
    #endif
-   #if __has_include("EcoJitTls.h")    // sub-plan 10 (GO)
+   #if __has_include("EcoJitTls.h")    // sub-plan 12 (GO)
    #include "EcoJitTls.h"
    #endif
 
    llvm::Expected<EngineKeyFacts> engineKeyFacts(const LoadOptions &options) {
-       // Must equal what the engine decides (sub-plan 11, Design 4.4).
+       // Must equal what the engine decides (sub-plan 13, Design 4.4).
        EngineKeyFacts f;
    #if __has_include("EcoJITLink.h")
        llvm::Expected<JITLinkerKind> kind = selectJITLinker(options.engine.linker);
@@ -1549,9 +1549,9 @@ CMake file that defines `EcoProgramLoader`.
    }
    ```
 
-   **Verify first** (`worlds.txt`): the engine must call exactly these deciding functions. If 09
+   **Verify first** (`worlds.txt`): the engine must call exactly these deciding functions. If 11
    left a JITLink branch the engine selects otherwise (contrary to M28), use the engine's own
-   expression; if 10's decision is made elsewhere, call that function. The two must agree.
+   expression; if 12's decision is made elsewhere, call that function. The two must agree.
 6. **Digest test.** `test/jit/EcoUnitDigestTest.cpp` (executable `eco-unit-digest-test`, target
    `run-eco-unit-digest-test`, both in `EcoRun.cmake`, `EXCLUDE_FROM_ALL`, linking
    `EcoProgramLoader` and MLIR's LLVM dialect and parser libraries as it does): cases in Tests.
@@ -1569,7 +1569,7 @@ Files: new `runtime/src/jit/EcoUnitCache.h`, new `runtime/src/jit/EcoRunCache.{h
 `EcoRun.cmake`.
 
 ```cmake
-# The eco-run object cache (plans/eco-run-jit-11-warm-start-cache.md, Design 5-11).
+# The eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md, Design 5-11).
 add_library(EcoRunCache STATIC ${_eco_run_dir}/EcoRunCache.cpp)
 target_include_directories(EcoRunCache PUBLIC ${_eco_run_dir})
 target_link_libraries(EcoRunCache PUBLIC LLVMSupport)
@@ -1577,13 +1577,13 @@ target_compile_features(EcoRunCache PUBLIC cxx_std_20)
 ```
 
 before `EcoRunDriver`, which gains `target_link_libraries(EcoRunDriver PRIVATE EcoRunCache)`
-(`_eco_run_dir`: whatever 03's `EcoRun.cmake` names its directory variable).
+(`_eco_run_dir`: whatever 07's `EcoRun.cmake` names its directory variable).
 
-**`EcoUnitCache.h`** (LLVM Support types and 15's LLVM-free `EcoJITTypes.h` only; included by
-08's engine and by the cache):
+**`EcoUnitCache.h`** (LLVM Support types and 06's LLVM-free `EcoJITTypes.h` only; included by
+05's engine and by the cache):
 
 ```cpp
-// The lazy engine's view of the eco-run object cache (plans/eco-run-jit-11-warm-start-cache.md).
+// The lazy engine's view of the eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md).
 // Every call may come from any compile thread at once. None touches the Elm heap, reaches a GC
 // safepoint (M33e) or waits for the writer, and none fails the run: a problem is a miss.
 namespace eco::jit {
@@ -1593,7 +1593,7 @@ struct UnitCacheKey {
     Digest digest;
     CachedKind kind;
     std::string head;          // the unit's head public name; "eco-data" for the data unit
-    LowerReason why;           // 15's reason of the job that looked it up (report file only)
+    LowerReason why;           // 06's reason of the job that looked it up (report file only)
 };
 struct CachedUnit {            // a verified entry, owned by the caller
     std::unique_ptr<llvm::MemoryBuffer> object;
@@ -1727,7 +1727,7 @@ Files: new `test/jit/EcoRunCacheTest.cpp`, new `test/jit/eco-run-cache-tool.cpp`
 top-level `CMakeLists.txt`.
 
 ```cmake
-# The eco-run object cache (plans/eco-run-jit-11-warm-start-cache.md): store unit tests and the
+# The eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md): store unit tests and the
 # entry tool the E2E tests use. Neither is built by ALL, installed or shipped. The cache's source
 # is compiled again here with ECO_RUN_CACHE_TESTING, which adds the two test seams; the
 # EcoRunCache library that eco-run links has none (M8). Children are started with spawnChild
@@ -1754,7 +1754,7 @@ endif()
 ```
 
 (`EcoRun.cmake` is included from `runtime/src/codegen/CMakeLists.txt`, so `CMAKE_CURRENT_SOURCE_DIR`
-is that directory and the `ECO_SPAWN_HAVE_ADDCHDIR_NP` source property set there applies; if 03
+is that directory and the `ECO_SPAWN_HAVE_ADDCHDIR_NP` source property set there applies; if 07
 includes it from elsewhere, use the path of `runtime/src/platform/Spawn.cpp` and copy the
 property.)
 
@@ -1781,34 +1781,34 @@ Check: `cmake --preset build`; `cmake --build build --target run-eco-run-cache-t
 
 ### Step 6: engine and driver integration
 
-Files: 08's `EcoLazyEngine.{h,cpp}` and `EcoProgramLoader.{h,cpp}`; 15's `EcoSpeculation.cpp`
-and its speculative job in `EcoLazyEngine.cpp`; 03's `EcoRunDriver.{h,cpp}`, `usageText()` and
-exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
+Files: 05's `EcoLazyEngine.{h,cpp}` and `EcoProgramLoader.{h,cpp}`; 06's `EcoSpeculation.cpp`
+and its speculative job in `EcoLazyEngine.cpp`; 07's `EcoRunDriver.{h,cpp}`, `usageText()` and
+exit-time report; 07's `test/eco-run/run-eco-run-tests.sh`.
 
-0. **Check the names** of the table "Names from 08 and 15 (final)" against the landed code
-   (`grep -n` for each); write any difference and its mapping into this plan's "Notes". 08's plan
+0. **Check the names** of the table "Names from 05 and 06 (final)" against the landed code
+   (`grep -n` for each); write any difference and its mapping into this plan's "Notes". 05's plan
    keeps the three stages separate, so no split is expected; if the landed code fused two stages,
    split them at that point into two functions, unchanged in behaviour. Check: build;
    `run-eco-run-tests`, `build/test/test` and `build/test/stress-test` (one at a time) give the
    same totals as before.
-1. **The seam.** `LazyEngineOptions::unitCache` and `LoadOptions::unitCache` exist (08); check that
+1. **The seam.** `LazyEngineOptions::unitCache` and `LoadOptions::unitCache` exist (05); check that
    `loadProgram` copies the one into the other and that a null pointer leaves every path as it was.
 2. **The calls.** In the engine's work function for a unit (start-up, pinned, eager and demand
-   items of `UnitScheduler`, the data unit, and 15's speculative job), the sequence `produce` of
+   items of `UnitScheduler`, the data unit, and 06's speculative job), the sequence `produce` of
    Design 1, with `LoweringStats::Scope`s named `  cache digest`, `  cache lookup` and
    `  cache check` (under the engine's existing `JIT link + load` scope if one is open there;
    otherwise each sub-phase is recorded and `JIT link + load` gets the same duration with
-   `record`, as 03 does elsewhere). `why` is `currentLoweringReason()` (15). The copy for the store
+   `record`, as 07 does elsewhere). `why` is `currentLoweringReason()` (06). The copy for the store
    is `CachedUnit{llvm::MemoryBuffer::getMemBufferCopy(lowered.object->getBuffer(),
    lowered.object->getBufferIdentifier()), encodeUnitFacts(lowered)}`, taken just before
    `linkAndPublish` consumes `lowered`, on the linking thread (for a held unit: in `publishHeld`,
    on thread 0 at its first call).
    The pre-link check of Design 8 is a file-static `llvm::Error preLinkCheck(const LoweredUnit &,
-   CachedKind, uint32_t u)` in `EcoLazyEngine.cpp`. In 15's speculative job the lookup goes into
+   CachedKind, uint32_t u)` in `EcoLazyEngine.cpp`. In 06's speculative job the lookup goes into
    `LazyEngine::produceHeld(u, cancel)`, between `buildUnitModule` and `lowerUnitModule` (the
    latter called with the job's `cancel`): a hit (after the check) becomes a `HeldUnit` with the
-   decoded `LoweredUnit`, whose `bytes` count toward 15's held budget exactly as a lowered
-   object's; the job's `spec` row gets `cache=hit`. Add `UnitCacheKey key` and `bool hit` to 15's
+   decoded `LoweredUnit`, whose `bytes` count toward 06's held budget exactly as a lowered
+   object's; the job's `spec` row gets `cache=hit`. Add `UnitCacheKey key` and `bool hit` to 06's
    `HeldUnit` (`EcoLazyEngine.h`), so `LazyEngine::publishHeld` (thread 0, at the first call) calls
    `cache.linked(key, why, copy)` only after `linkAndPublish` succeeded, and `cache.loadFailed`
    with that key when a held hit fails to link (Design 8). The unit log's `cache` column is
@@ -1816,9 +1816,9 @@ exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
 3. **Relink after a failed load** (Design 8). In `EcoLazyEngine.h` add
 
    ```cpp
-   // linkAndPublish failed before anything of the unit stayed linked (04's per-unit check, or
+   // linkAndPublish failed before anything of the unit stayed linked (03's per-unit check, or
    // EcoJIT::linkObject, which removes its ResourceTracker on failure), so the unit may be linked
-   // again (sub-plan 11, Design 8). message() is the inner error's text.
+   // again (sub-plan 13, Design 8). message() is the inner error's text.
    class LinkLeftNoTrace : public llvm::ErrorInfo<LinkLeftNoTrace> {
    public:
        static char ID;
@@ -1833,11 +1833,11 @@ exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
    and in `linkAndPublish` wrap the errors of the per-unit check and of `linkObject` in it (the
    ledger's and initialisers' errors stay as they are). Hosts that print the error see the same
    text. Then write the E2E case `relink-after-failed-load` (step 7) and run it: it must pass with
-   08's tracker removal alone. If it fails with a duplicate definition, 08's `linkObject` does not
+   05's tracker removal alone. If it fails with a duplicate definition, 05's `linkObject` does not
    remove its tracker on that failure path: fix it there (`ResourceTracker::remove()` on every
    error return) and record it in "Notes".
-4. **The driver** (03's `EcoRunDriver.cpp`, in `prepareProgram` where it builds the
-   `eco::jit::LoadOptions lo` it passes to `loadProgram`; 03's requirement on 11):
+4. **The driver** (07's `EcoRunDriver.cpp`, in `prepareProgram` where it builds the
+   `eco::jit::LoadOptions lo` it passes to `loadProgram`; 07's requirement on 13):
 
    ```cpp
    namespace cache = eco::run::cache;
@@ -1886,10 +1886,10 @@ exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
    (M33f, "never freed"), it lives until the process ends. `environmentStrings()` copies
    `environ`. The verbose `off` reasons come from `resolveConfig` (`--no-cache`,
    `ECO_RUN_CACHE=0`, `no --cache-dir`) or from the checks above.
-5. **Exit summary.** In 03's exit-time report path (where it calls `LoweringStats::print` at exit,
-   contract 4 row 03), before the print: `if (cache) cache->recordInto(stats);`; under `--verbose`,
+5. **Exit summary.** In 07's exit-time report path (where it calls `LoweringStats::print` at exit,
+   contract 4 row 07), before the print: `if (cache) cache->recordInto(stats);`; under `--verbose`,
    print the two summary lines of Design 11 from `cache->counters()` and
-   `cache->changedSettings()`. If 03 prints the report only with `--report-lowering`, the verbose
+   `cache->changedSettings()`. If 07 prints the report only with `--report-lowering`, the verbose
    lines are printed on the same exit path regardless.
 6. **Help text.** The `--cache-dir` line of `usageText()` becomes `  --cache-dir=<dir>     reuse and
    store lowered units in <dir> (private to the user)`; the `--no-cache` line `  --no-cache
@@ -1902,14 +1902,14 @@ exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
      ECO_RUN_CACHE_REPORT=<file> append one line per cache decision to <file>
    ```
 
-   Delete 03's `--verbose` line saying the switches have no effect yet. 03's header comments for
-   `cacheDir` and `noCache` become `// object cache directory (sub-plan 11); empty: no cache` and
+   Delete 07's `--verbose` line saying the switches have no effect yet. 07's header comments for
+   `cacheDir` and `noCache` become `// object cache directory (sub-plan 13); empty: no cache` and
    `// --no-cache: no object cache even with --cache-dir`.
-7. **03's `cache-switches` case.** Replace 03's `cache-switches-accepted` case (rename it
+7. **07's `cache-switches` case.** Replace 07's `cache-switches-accepted` case (rename it
    `cache-switches` in the script's header comment and case list) by:
 
    ```sh
-   # cache-switches: --cache-dir and --no-cache, the later wins (sub-plan 11, Design 6)
+   # cache-switches: --cache-dir and --no-cache, the later wins (sub-plan 13, Design 6)
    run cs1 "$R" --cache-dir="$WORK/c1" "$MLIR/exit_code.mlir"
    run cs2 "$R" --no-cache "$MLIR/exit_code.mlir"
    run cs3 "$R" --verbose --no-cache --cache-dir="$WORK/c2" "$MLIR/exit_code.mlir"
@@ -1926,7 +1926,7 @@ exit-time report; 03's `test/eco-run/run-eco-run-tests.sh`.
    result cache-switches $ok "$seen"
    ```
 
-   (`run`, `result`, `$R`, `$MLIR` and `$WORK` as 03's script names them.) After `set -eu` add
+   (`run`, `result`, `$R`, `$MLIR` and `$WORK` as 07's script names them.) After `set -eu` add
    `unset ECO_RUN_CACHE ECO_RUN_CACHE_MAX_SIZE ECO_RUN_CACHE_REPORT ECO_RUN_CACHE_SEED
    ECO_RUN_CACHE_PRELOAD`.
 
@@ -1947,15 +1947,15 @@ entries are normally stored within its own lifetime; if some were dropped, run 2
 
 ### Step 7: E2E cache tests
 
-Files: new `test/eco-run/run_cache_test.py`, new `test/eco-run/src/CacheEdit.elm`; 03's
+Files: new `test/eco-run/run_cache_test.py`, new `test/eco-run/src/CacheEdit.elm`; 07's
 `test/eco-run/run-eco-run-tests.sh`; the `run-eco-run-tests` target in the top-level
-`CMakeLists.txt` (03).
+`CMakeLists.txt` (07).
 
-- **Inputs.** `CacheEdit.elm` is 03's `ArgsRun.elm` (same imports and `main` shape) with two
+- **Inputs.** `CacheEdit.elm` is 07's `ArgsRun.elm` (same imports and `main` shape) with two
   top-level functions added, `scale n = n * 37` and `offset n = n + 1000`, and its output line
   replaced by `String.fromInt (scale (List.length args + 5)) ++ " " ++ String.fromInt (offset 2)`
   where `args` are the guest's arguments as `ArgsRun.elm` reads them (so no stage can fold the call
-  to a constant). 03's script, after building `ArgsRun.mlir`, builds with the same Stage 1 command
+  to a constant). 07's script, after building `ArgsRun.mlir`, builds with the same Stage 1 command
   `$WORK/CacheEditA.mlir` from `CacheEdit.elm` and `$WORK/CacheEditB.mlir` from a copy in which
   `sed 's/scale n = n \* 37/scale n = n * 38/'` changed that one line (the script checks that the
   copy differs in exactly one line).
@@ -1965,7 +1965,7 @@ Files: new `test/eco-run/run_cache_test.py`, new `test/eco-run/src/CacheEdit.elm
   `<cache-tool>`):
 
   ```sh
-  # the object cache, end to end (sub-plan 11, run_cache_test.py)
+  # the object cache, end to end (sub-plan 13, run_cache_test.py)
   cache_rc=0
   python3 -I "$1/test/eco-run/run_cache_test.py" --eco-run "$3" --work "$WORK" \
       --mlir "$1/test/eco-run/mlir" --tool "<the cache-tool argument>" || cache_rc=$?
@@ -1998,12 +1998,12 @@ cmake --build build --target run-jit-run-e2e-quick 2>&1 | tee /tmp/eco-run-11/s7
 ```
 
 Expected: the same pass and fail totals as before this plan (no cache in any of them).
-`test/support/heap-tiny-nursery.json` and `run-jit-run-e2e-quick` are 06's (index 3.5); neither
+`test/support/heap-tiny-nursery.json` and `run-jit-run-e2e-quick` are 10's (index 3.5); neither
 exists in the tree of 2026-12-15.
 
-### Step 8: front-end name reservation and 05's script (kept)
+### Step 8: front-end name reservation and 09's script (kept)
 
-Files: `compiler/src/Terminal/Make.elm`, `compiler/tests/Terminal/MakeModeTest.elm`, 05's
+Files: `compiler/src/Terminal/Make.elm`, `compiler/tests/Terminal/MakeModeTest.elm`, 09's
 `test/scripts/check-eco-run-cli.sh`.
 
 1. `Make.elm`, beside `devFolder` (`:780-783`):
@@ -2011,7 +2011,7 @@ Files: `compiler/src/Terminal/Make.elm`, `compiler/tests/Terminal/MakeModeTest.e
    ```elm
    {-| The folder of `eco run`'s object cache inside the stuff dir (and inside each `--builddir`
    and `dev` folder); `eco-run` gets it as `--cache-dir`
-   (plans/eco-run-jit-11-warm-start-cache.md).
+   (plans/eco-run-jit-13-warm-start-cache.md).
    -}
    jitCacheFolder : String
    jitCacheFolder =
@@ -2020,7 +2020,7 @@ Files: `compiler/src/Terminal/Make.elm`, `compiler/tests/Terminal/MakeModeTest.e
 
    In `parseBuildDir` (`:1136-1145`) the condition becomes `String.isEmpty dir || dir == devFolder
    || dir == jitCacheFolder`, and its doc comment says "other than `dev` and `jit-cache`, which are
-   dev mode's folder and the object cache of `eco run`". In 05's `handleRunOutput`,
+   dev mode's folder and the object cache of `eco run`". In 09's `handleRunOutput`,
    `CacheIn (stuff ++ "/jit-cache")` becomes `CacheIn (stuff ++ "/" ++ jitCacheFolder)`.
 2. `MakeModeTest.elm`, after the `devx` test (`:125-126`):
 
@@ -2030,13 +2030,13 @@ Files: `compiler/src/Terminal/Make.elm`, `compiler/tests/Terminal/MakeModeTest.e
    ```
 
 3. `check-eco-run-cli.sh`: after `set -eu`, `export ECO_RUN_CACHE=0   # cases below run uncached;
-   cache-warm opts in`; a new case `cache-warm` after 05's `warm` case: two `eco run --optimize`
-   runs of 05's `Hello` program with `ECO_RUN_CACHE` unset and `ECO_RUN_CACHE_REPORT=$W/cw.tsv`;
+   cache-warm opts in`; a new case `cache-warm` after 09's `warm` case: two `eco run --optimize`
+   runs of 09's `Hello` program with `ECO_RUN_CACHE` unset and `ECO_RUN_CACHE_REPORT=$W/cw.tsv`;
    both print `hello`; run 1's `linked` lines all say `miss`; run 2, or a third run if run 2 is
    not settled (stores of run 1 dropped at exit), is settled (every `linked` line says `hit`;
    speculative `miss` lines of units Hello never calls are allowed, Design 11);
-   `eco-stuff/*/jit-cache/v1` exists. (`$W`, `$ECO`, `result` and 05's `--local-package` argument
-   as 05 names them.)
+   `eco-stuff/*/jit-cache/v1` exists. (`$W`, `$ECO`, `result` and 09's `--local-package` argument
+   as 09 names them.)
 
 Check: `build/toolchain/bin/elm-test-rs --project build/compiler/build-xhr --compiler
 compiler/scripts/elm-stock-post-processed --fuzz 1 compiler/tests/Terminal/MakeModeTest.elm 2>&1 |
@@ -2048,7 +2048,7 @@ then `not evaluated`.
 ### Step 9: measurement
 
 With 01's harness, one session at a time, no `ECO_RUN_*` set. `D=$(date +%Y%m%d)`; the compiler
-rows need a bootstrap (else `not evaluated`). Speculation stays at its default (15's
+rows need a bootstrap (else `not evaluated`). Speculation stays at its default (06's
 `kDefaultSpeculatePolicy`, recorded from `worlds.txt`) except where an item says
 `--speculate=off`.
 
@@ -2056,7 +2056,7 @@ rows need a bootstrap (else `not evaluated`). Speculation stays at its default (
    `--engines=eco-run`, once without and once with `--eco-run-flags=--cache-dir=/tmp/eco-run-11/
    warm-$D` (01 makes an untimed fill run first; before timing, run the fill until its report is
    settled, as step 7 does). Record per program and level: time to `main`, time to exit, units
-   lowered, lazy pause count and total, the speculation rows of 15 (units lowered, used, unused),
+   lowered, lazy pause count and total, the speculation rows of 06 (units lowered, used, unused),
    and from the raw stats CSVs the `  cache digest`, `  cache lookup`, `  cache check`,
    `  cache store (background)` totals; the report file's hit and miss counts split by `why`;
    entry count and disk use (`find /tmp/eco-run-11/warm-$D/v1 -name '*.o' | wc -l`, `du -sk`).
@@ -2094,7 +2094,7 @@ rows need a bootstrap (else `not evaluated`). Speculation stays at its default (
    -O2 (speculation at its default, `ECO_RUN_UNIT_LOG=/tmp/eco-run-11/ul-<level>` added to one
    untimed warm run each): `G_seed`; if seeding is not built, `G` and `A`. Write the numbers and the
    decision (seeding, preload or neither) into "Notes".
-7. Bound A2 (14) on a cache hit: 08's compiler-sized run with GC, with `--cache-dir` added, twice;
+7. Bound A2 (08) on a cache hit: 05's compiler-sized run with GC, with `--cache-dir` added, twice;
    on the second run's `Stack walk (HEAP_101):` block, `time per walk: mean` is at most 1.25 x the
    native executable's and `public unwinder lookups:` reads `0 (failed 0)`.
 
@@ -2111,9 +2111,9 @@ If step 9.6 said to build neither, write "seeding: not built (G_seed = ...); pre
    `options_.unitCache` is set, `kSeedSpeculationFromCache` is true (or `ECO_RUN_CACHE_SEED=1`;
    `=0` turns it off; run-only), and the resolved policy is not `Off`: `for (const std::string &h :
    unitCache->lastRunHeads(CachedKind::CodeUnit))`, look `h` up in `plan_.index.byName` and
-   collect its unit `u`; sort the list by unit id (plan order) and pass it once to 15's
+   collect its unit `u`; sort the list by unit id (plan order) and pass it once to 06's
    `LazyEngine::seedSpeculation(units)`. The scheduler skips units that are not `NotStarted` when a
-   speculative thread reaches them (15 Design 3); no state is set here. Write the report line
+   speculative thread reaches them (06 Design 3); no state is set here. Write the report line
    `seed` with the number of units passed.
 2. **Measure** as step 9.1 on the compiler and Hello, warm, at -O0 and -O2, seeding on and off.
    **Default on iff**, at both levels, the compiler's time to exit falls by at least 5 % and
@@ -2124,7 +2124,7 @@ If step 9.6 said to build neither, write "seeding: not built (G_seed = ...); pre
 
 **10b. Preload.**
 
-1. **Engine.** A function `LazyEngine::preloadFromCache(llvm::ArrayRef<std::string> heads)` (08's
+1. **Engine.** A function `LazyEngine::preloadFromCache(llvm::ArrayRef<std::string> heads)` (05's
    engine, new): maps each head to its unit through `plan_.index.byName`, skips missing heads and
    units already published, and runs `produce` of Design 1 in *preload mode* (stop after a miss;
    never lower) for each unit on the compile threads (`UnitScheduler::runAll`), waiting for all.
@@ -2159,10 +2159,10 @@ design_docs/invariants.csv` prints nothing.
   digest, request, options, engine facts, target, `ECO_*`, build IDs); the entry file and its
   verification; the writer thread and the exit rule; load failure and re-lowering (M33g); the
   speculative lookup and the store-after-link rule; eviction, prefetch (and seeding or preload if
-  built); location and switches; the edits to 03's, 05's, 08's and 15's code; the tests.
+  built); location and switches; the edits to 07's, 09's, 05's and 06's code; the tests.
 - When the acceptance criteria hold: front matter `status: done`, `updated: <date>` (or
   `status: partial` with `remaining:` naming what is open, for example the musl build-ID check or
-  the bootstrap-dependent rows), and the index's Part 4 row 11 to the same status. On a step-0
+  the bootstrap-dependent rows), and the index's Part 4 row 13 to the same status. On a step-0
   NO-GO keep `not-started`, `updated: <date>`, and record the result in "Notes" and the index row.
 
 Check: `grep -ciE 'co-authored-by|claude-session|generated with' /work/commit.txt` prints `0`.
@@ -2221,7 +2221,7 @@ Each case parses LLVM-dialect MLIR text into a fresh `MLIRContext`.
 | `OrderChanges` | swapping two functions changes the digest |
 | `LargeConstantNotElided` | a 100,000-element `dense<...>` global: changing its last element changes the digest, also after `mlir::registerAsmPrinterCLOptions()` and parsing `--mlir-elide-elementsattrs-if-larger=4` with `llvm::cl::ParseCommandLineOptions` |
 | `LocationCounts` | the same op with `loc(unknown)` and with `loc("a.elm":1:1)` gives two digests |
-| `HiddenDeclChanges` | the same `llvm.func` declaration with and without `hidden` visibility gives two digests (the hidden-declaration flavour of 08 is in the content) |
+| `HiddenDeclChanges` | the same `llvm.func` declaration with and without `hidden` visibility gives two digests (the hidden-declaration flavour of 05 is in the content) |
 | `FactsRoundTrip` | a `LoweredUnit` with names holding `\`, a newline and byte 0x01, and empty lists, encodes and decodes to equal `bodies`, `gcReport` and `externalNames`; encoding twice gives the same bytes |
 | `FactsHostile` | a wrong header, a section out of order, a count larger than the lines present, a count of 10 digits, trailing bytes: each makes `decodeUnitFacts` fail and leaves the `LoweredUnit` unchanged |
 | `KeyFieldCounts` | compiles only with the static assertions of Design 4.2 (a build of the test is the check); prints the four counts |
@@ -2239,7 +2239,7 @@ otherwise (step 7).
 | `deterministic-keys` | two cold runs into two fresh caches give the same set of (kind, key) lookups; so do `--jit-threads=1` and `--jit-threads=8`. Two more cold runs with speculation at its default: every (kind, head) looked up in both maps to one key |
 | `eager-and-lazy` | a settled lazy cache; an `--eager` run hits every key the lazy run looked up and misses only the others; after it settles, a lazy run has only hits |
 | `edit-reuse` | `CacheEditA.mlir` settled at -O0 with arguments `a b`; then `CacheEditB.mlir` with the same arguments on that cache: exactly one `miss` of kind `code`, its key not among A's keys; the data unit `hit`; every other lookup `hit`; output `266 1002` (B) against `259 1002` (A), each equal to its `--no-cache` run. At -O2: at least one `hit`, every `miss` key absent from A's keys, outputs correct |
-| `key-components` | against a settled cache, each row changes one thing and expects every lookup to miss: `-O0` vs `-O2`; `ECO_JIT_UNIT_MAX_OPS=0`; `ECO_INLINE_ALLOC=0`; `ECO_NEW_UNKNOWN=1`; `ECO_JIT_TLS=0` (if 10 landed); `ECO_CAP_INLINE_LIST` pointing to a file edited between two runs (at -O2). Rows that expect only hits: `ECO_GC_EXIT_MAJOR=1`, `ECO_GC_WALK_CHECK=1` (14's variable), `ECO_RUNNER_FLAGS=-O0`, `ECO_E2E_DEV_MODE=1`, `ECO_RUN_CODE_SLAB_MB=1024`, `ECO_JIT_EAGER=1`, `--jit-threads=1`, `--program-name=x`, other guest arguments, another working directory (absolute input path), `ECO_LOWERING_STATS_CSV=<file>` with `--report-lowering` (the CSV is written), `ECO_RUN_UNIT_LOG=<prefix>` (the five files are written; `events.csv` rows have `cache` `hit`). Rows with speculation on, which expect no `linked miss` and every `miss` key absent from the settled cache (`eco-run-cache-tool verify` lists its keys): speculation at its default; `--speculate=plan --jit-threads=$(nproc)`; `ECO_RUN_SPECULATE=refs` |
+| `key-components` | against a settled cache, each row changes one thing and expects every lookup to miss: `-O0` vs `-O2`; `ECO_JIT_UNIT_MAX_OPS=0`; `ECO_INLINE_ALLOC=0`; `ECO_NEW_UNKNOWN=1`; `ECO_JIT_TLS=0` (if 12 landed); `ECO_CAP_INLINE_LIST` pointing to a file edited between two runs (at -O2). Rows that expect only hits: `ECO_GC_EXIT_MAJOR=1`, `ECO_GC_WALK_CHECK=1` (08's variable), `ECO_RUNNER_FLAGS=-O0`, `ECO_E2E_DEV_MODE=1`, `ECO_RUN_CODE_SLAB_MB=1024`, `ECO_JIT_EAGER=1`, `--jit-threads=1`, `--program-name=x`, other guest arguments, another working directory (absolute input path), `ECO_LOWERING_STATS_CSV=<file>` with `--report-lowering` (the CSV is written), `ECO_RUN_UNIT_LOG=<prefix>` (the five files are written; `events.csv` rows have `cache` `hit`). Rows with speculation on, which expect no `linked miss` and every `miss` key absent from the settled cache (`eco-run-cache-tool verify` lists its keys): speculation at its default; `--speculate=plan --jit-threads=$(nproc)`; `ECO_RUN_SPECULATE=refs` |
 | `changed-settings` | after `-O0` settles, a `-O2 --verbose` run prints `settings changed since the last run of this program:` naming `optLevel` (the lowering line's name) |
 | `bypass` | `ECO_PAP_HISTO=` (empty) on `exit_code.mlir` gives an `off` line naming it, no entry is written, and the output is correct |
 | `build-id` | the `--verbose` build ID has 40 hex digits and equals `readelf -n` of the binary |
@@ -2258,12 +2258,12 @@ otherwise (step 7).
 | `input-rewritten-during-runs` | a writer thread rewrites `in.mlir` in place, alternating `exit_code.mlir` and `exit_38.mlir`, during 10 runs with `-O2 --cache-dir`: each exits 37 or 38; then with `in.mlir` = 37-contents a run exits 37, and with 38-contents one exits 38 (an entry stored under the wrong key would give the other code) |
 | `eviction` | `ECO_RUN_CACHE_MAX_SIZE=1M` and three inputs run in turn: `evict` lines appear, every output stays correct, the directory stays below 1 MiB plus one run's entries |
 | `evict-while-running` | 4 processes, 10 runs each, over the three inputs with the 1 MiB cap: every output correct; report events only `hit`, `miss`, `linked`, `store`, `evict`, `prefetch`, `exit` |
-| `file-size-limit` (06's rule) | with a fresh cache and `RLIMIT_FSIZE` set by `preexec_fn` to 1024: output correct, status the program's, `store-failed` lines present, no entry file written, process not killed |
+| `file-size-limit` (10's rule) | with a fresh cache and `RLIMIT_FSIZE` set by `preexec_fn` to 1024: output correct, status the program's, `store-failed` lines present, no entry file written, process not killed |
 | `exit-not-delayed` | `HelloRun.mlir` on a fresh cache, 5 runs with the cache and 5 with `--no-cache`, alternating: the median wall time with the cache is at most 20 ms above the median without (a coarse check; step 9 measures the real numbers) |
 | `prefetch` | after a settled run, a run's report has a `prefetch` line whose count equals the number of entry lines in the last-run record |
 | `no-cache-dir` | no `--cache-dir`, `HOME` an empty temp dir, run from an empty temp dir: an `off` line; nothing created in `HOME` or the working directory |
 | `off-switch` | `ECO_RUN_CACHE=0` with `--cache-dir=<e>`: `off`, and `<e>` not created |
-| `speculation-seed` (only if step 10a kept seeding) | a settled cache (`--speculate=off`) of `CacheEditA.mlir` with `ECO_JIT_UNIT_MAX_OPS=0`; a run with `ECO_RUN_CACHE_SEED=1` and `ECO_RUN_UNIT_LOG`: a `seed` line whose count is the number of code-unit lines of the last-run record (heads that still exist; the scheduler skips the start-up units, already published, 15 Design 3); the first `spec` rows of `events.csv` are seeded units; output correct; no `store`; `ECO_RUN_CACHE_SEED=0` gives no `seed` line; with `--speculate=off` no `seed` line either |
+| `speculation-seed` (only if step 10a kept seeding) | a settled cache (`--speculate=off`) of `CacheEditA.mlir` with `ECO_JIT_UNIT_MAX_OPS=0`; a run with `ECO_RUN_CACHE_SEED=1` and `ECO_RUN_UNIT_LOG`: a `seed` line whose count is the number of code-unit lines of the last-run record (heads that still exist; the scheduler skips the start-up units, already published, 06 Design 3); the first `spec` rows of `events.csv` are seeded units; output correct; no `store`; `ECO_RUN_CACHE_SEED=0` gives no `seed` line; with `--speculate=off` no `seed` line either |
 | `preload` (only if step 10b kept it) | on a settled cache, a run with `ECO_RUN_CACHE_PRELOAD=1` has all its code-unit `hit` lines before the guest's first output byte (the report is unbuffered; compare against stdout with `--ready-file` timing) and the same output; `ECO_RUN_CACHE_PRELOAD=0` restores lazy lookups |
 
 ### Check script and fixtures
@@ -2272,11 +2272,11 @@ otherwise (step 7).
 
 ### Existing suites that must stay green
 
-One at a time: `run-eco-run-tests` (03); `build/test/test` (JIT E2E, same engine, no cache);
+One at a time: `run-eco-run-tests` (07); `build/test/test` (JIT E2E, same engine, no cache);
 `build/test/stress-test`; one `stress-test` under `ECO_HEAP_CONFIG=test/support/heap-tiny-nursery.json`;
-`run-jit-run-e2e-quick` (06, in `full`) (M8). On the user's go only: `full`; then `run-jit-run-e2e`
+`run-jit-run-e2e-quick` (10, in `full`) (M8). On the user's go only: `full`; then `run-jit-run-e2e`
 twice with `ECO_RUN_EXTRA_FLAGS=--cache-dir=<build>/test/eco-run-e2e/cache`, tags `cold` then
-`warm` (06), both with `ECO_RUN_CACHE_MAX_SIZE=8G` and `ECO_RUN_CACHE_REPORT=/tmp/eco-run-11/
+`warm` (10), both with `ECO_RUN_CACHE_MAX_SIZE=8G` and `ECO_RUN_CACHE_REPORT=/tmp/eco-run-11/
 e2e-<tag>.tsv`: both give the same totals as an uncached run, and every `miss` of the warm report
 is a key whose `store` the cold report lacks (dropped at exit, `store-failed` or `store-skipped`);
 any other miss is a nondeterminism to report. `ECO_HEAP_VALIDATE` once at the end of the series.
@@ -2305,18 +2305,18 @@ any other miss is a nondeterminism to report. `ECO_HEAP_VALIDATE` once at the en
       by that decision.
 - [ ] `grep -c ';JitCache;' design_docs/invariants.csv` is 3.
 - [ ] `/work/commit.txt` written per GITSTYLE.md with no attribution trailers; front matter and the
-      index's Part 4 row 11 updated (step 12).
+      index's Part 4 row 13 updated (step 12).
 
 ## Invariants and documentation
 
 Constraining rows:
 
-- **CGEN_106 `JitLazyUnits`** (08): units are static and deterministic and lazy units only declare
+- **CGEN_106 `JitLazyUnits`** (05): units are static and deterministic and lazy units only declare
   data, which is what makes per-unit keys stable and lets the data unit be one entry.
-- **HEAP_102 `JitLazyResolve`** (08): lookups run on compile threads while the mutator is parked
+- **HEAP_102 `JitLazyResolve`** (05): lookups run on compile threads while the mutator is parked
   (or, in a speculative job, while it runs); no Elm heap use, no safepoint; a cached object is
   published in M33f's order like a fresh one.
-- **`JitSpeculativeLowering`** (15): a speculative job may look up and hold a cached object but
+- **`JitSpeculativeLowering`** (06): a speculative job may look up and hold a cached object but
   never links it; it is linked only on the unit's first call, while the mutator is parked.
 - **CGEN_103 `ObjectFlavour`**: cached objects are lazy-flavour objects and go through the same
   link path and checks.
@@ -2331,13 +2331,13 @@ New rows (M1: ids JITC_001..003, category `JitCache`, phase `Runtime`, six field
 separated by `, `, no `;` inside a field):
 
 ```
-JITC_001;Runtime;JitCache;enforced;ECO-RUN OBJECT CACHE KEY AND HIT (plans/eco-run-jit-11-warm-start-cache.md). An entry holds the object of one code unit or of the data unit of the lazy engine together with the unit's facts (body names and GC-leaf report and external names) that linkAndPublish needs. The stub block is never cached. Its key is BLAKE3 of the engine key (the eco-run build ID and the build IDs of its loaded shared libraries and the LLVM version and the target triple CPU and features and every field of ObjectLoweringOptions and EcoObjectCodegenOptions guarded by field counts (the effective ECO_JIT_UNIT_MAX_OPS among them) and the JIT linker and inline-TLS flavour and TLS offsets the run actually uses and every ECO_* variable not classified run-only in EcoRunCacheEnv.def and BLAKE3 of every file-valued variable's contents) together with the entry kind and the content digest (BLAKE3 of the unit module printed in generic form with locations and nothing elided: the same module object that is then translated, so the hidden visibility of its declarations is covered) and every field of UnitRequest guarded by a field count. Run-only settings (--eager --jit-threads --speculate ECO_RUN_SPECULATE ECO_JIT_EAGER ECO_RUN_UNIT_LOG) are not keyed. A hit is used only when the header key equals the computed key and the BLAKE3 of object and facts equals the stored digest on the heap buffers then handed to the engine, the facts decode and name the unit's bodies and the object defines them. Any failed check is a miss that lowers afresh. A verified entry whose pre-link check fails or whose link fails without trace (LinkLeftNoTrace) is deleted and its unit lowered afresh on the same thread (M33g). A present variable of the bypass class turns the cache off for the run;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoUnitDigest.cpp, runtime/src/jit/EcoUnitLoweringKey.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/jit/EcoUnitDigestTest.cpp, test/eco-run/run_cache_test.py
-JITC_002;Runtime;JitCache;enforced;ECO-RUN CACHE ENVIRONMENT CLASSES (plans/eco-run-jit-11-warm-start-cache.md). In the built lowering archives (EcoPasses, EcoDialect, EcoNativeDriverStatic) no ECO_* name is run-only unless listed as audited in EcoRunCacheEnv.def (ECO_RUN_* never is: M23), and every name with a diagnostic suffix (_DUMP _STATS _CENSUS _CENSUS_OPS _REPORT _DEBUG _TRACE _VALIDATE _TIMES) is of the bypass class. In the engine and driver archives every ECO_* name is ECO_RUN_* or ECO_JIT_* or classified (ECO_JIT_EAGER is run-only by the lazy contract). Every file read in the lowering sources is at a listed site, so a new file-valued input is classified. Checked by test/scripts/check-run-cache-env.py in check and full, whose fixture test shows each rule failing;runtime/src/jit/EcoRunCacheEnv.def, test/scripts/check-run-cache-env.py, test/scripts/check-run-cache-env-test.sh
-JITC_003;Runtime;JitCache;enforced;ECO-RUN CACHE STORE (plans/eco-run-jit-11-warm-start-cache.md). An entry is one file under the cache directory, written by a single detached writer thread to a temporary file and published by rename only after the engine linked and published its unit. A unit lowered or found by a speculative job (sub-plan 15) is queued for storing only when its first call linked it, so a unit that is never called is never stored. Compile threads only enqueue and never wait for the writer. The writer blocks every signal for itself (so SIGXFSZ makes its writes fail with EFBIG without killing the process) and is never joined: at exit a flag is set without taking any lock and pending writes are dropped, so the cache never delays the guest's start or the process exit. No lock is shared between processes. An entry is read into owned heap buffers and verified before use. A rejected entry is unlinked only while its name still refers to the inode that was checked. Eviction runs in the writer when idle and bounded and removes only names of the store's own patterns. A cache directory not owned by the effective user or writable by group or others or on a network file system turns the cache off. An entry that is not a regular file owned by that user without group or other write permission or is a symlink is rejected;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/eco-run/run_cache_test.py
+JITC_001;Runtime;JitCache;enforced;ECO-RUN OBJECT CACHE KEY AND HIT (plans/eco-run-jit-13-warm-start-cache.md). An entry holds the object of one code unit or of the data unit of the lazy engine together with the unit's facts (body names and GC-leaf report and external names) that linkAndPublish needs. The stub block is never cached. Its key is BLAKE3 of the engine key (the eco-run build ID and the build IDs of its loaded shared libraries and the LLVM version and the target triple CPU and features and every field of ObjectLoweringOptions and EcoObjectCodegenOptions guarded by field counts (the effective ECO_JIT_UNIT_MAX_OPS among them) and the JIT linker and inline-TLS flavour and TLS offsets the run actually uses and every ECO_* variable not classified run-only in EcoRunCacheEnv.def and BLAKE3 of every file-valued variable's contents) together with the entry kind and the content digest (BLAKE3 of the unit module printed in generic form with locations and nothing elided: the same module object that is then translated, so the hidden visibility of its declarations is covered) and every field of UnitRequest guarded by a field count. Run-only settings (--eager --jit-threads --speculate ECO_RUN_SPECULATE ECO_JIT_EAGER ECO_RUN_UNIT_LOG) are not keyed. A hit is used only when the header key equals the computed key and the BLAKE3 of object and facts equals the stored digest on the heap buffers then handed to the engine, the facts decode and name the unit's bodies and the object defines them. Any failed check is a miss that lowers afresh. A verified entry whose pre-link check fails or whose link fails without trace (LinkLeftNoTrace) is deleted and its unit lowered afresh on the same thread (M33g). A present variable of the bypass class turns the cache off for the run;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoUnitDigest.cpp, runtime/src/jit/EcoUnitLoweringKey.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/jit/EcoUnitDigestTest.cpp, test/eco-run/run_cache_test.py
+JITC_002;Runtime;JitCache;enforced;ECO-RUN CACHE ENVIRONMENT CLASSES (plans/eco-run-jit-13-warm-start-cache.md). In the built lowering archives (EcoPasses, EcoDialect, EcoNativeDriverStatic) no ECO_* name is run-only unless listed as audited in EcoRunCacheEnv.def (ECO_RUN_* never is: M23), and every name with a diagnostic suffix (_DUMP _STATS _CENSUS _CENSUS_OPS _REPORT _DEBUG _TRACE _VALIDATE _TIMES) is of the bypass class. In the engine and driver archives every ECO_* name is ECO_RUN_* or ECO_JIT_* or classified (ECO_JIT_EAGER is run-only by the lazy contract). Every file read in the lowering sources is at a listed site, so a new file-valued input is classified. Checked by test/scripts/check-run-cache-env.py in check and full, whose fixture test shows each rule failing;runtime/src/jit/EcoRunCacheEnv.def, test/scripts/check-run-cache-env.py, test/scripts/check-run-cache-env-test.sh
+JITC_003;Runtime;JitCache;enforced;ECO-RUN CACHE STORE (plans/eco-run-jit-13-warm-start-cache.md). An entry is one file under the cache directory, written by a single detached writer thread to a temporary file and published by rename only after the engine linked and published its unit. A unit lowered or found by a speculative job (sub-plan 06) is queued for storing only when its first call linked it, so a unit that is never called is never stored. Compile threads only enqueue and never wait for the writer. The writer blocks every signal for itself (so SIGXFSZ makes its writes fail with EFBIG without killing the process) and is never joined: at exit a flag is set without taking any lock and pending writes are dropped, so the cache never delays the guest's start or the process exit. No lock is shared between processes. An entry is read into owned heap buffers and verified before use. A rejected entry is unlinked only while its name still refers to the inode that was checked. Eviction runs in the writer when idle and bounded and removes only names of the store's own patterns. A cache directory not owned by the effective user or writable by group or others or on a network file system turns the cache off. An entry that is not a regular file owned by that user without group or other write permission or is a symlink is rejected;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/eco-run/run_cache_test.py
 ```
 
 Documentation: file comments of `EcoRunCache.h`, `EcoUnitCache.h` and `EcoUnitDigest.h`; the help
-text (step 6.6); 13's user documentation (from Design 6 and 11).
+text (step 6.6); 15's user documentation (from Design 6 and 11).
 
 ## Risks and fallbacks
 
@@ -2347,35 +2347,35 @@ text (step 6.6); 13's user documentation (from Design 6 and 11).
 | the up-front pipeline is nondeterministic | `deterministic-keys` fails | find the pass (compare the printed modules of two runs); only misses meanwhile |
 | global numbering makes edits miss widely | step 9.4 (c): most units miss after adding a call | open question 2 (stable names in the front end) |
 | the text printer is too slow for the digest | step 9.2: compiler digest above 15 % of lowering time | digest with `mlir::writeBytecodeToFile` into the same `Blake3Stream` (`BytecodeWriterConfig` with a fixed producer string); add a `digest=bytecode` line to the engine key so old entries miss; re-run the digest tests and step 9 |
-| a key input missed (a new option reaching lowering outside 08's structs) | a stale hit; possibly a wrong program | the field-count assertions; `engineKeyFacts` calls the engine's own deciding functions; a comment at 03's option table and 08's options struct that every option reaching lowering must go through the keyed structs |
+| a key input missed (a new option reaching lowering outside 05's structs) | a stale hit; possibly a wrong program | the field-count assertions; `engineKeyFacts` calls the engine's own deciding functions; a comment at 07's option table and 05's options struct that every option reaching lowering must go through the keyed structs |
 | the writer falls behind on a slow disk | `store-skipped: queue full`, more misses next run | intended; the guest never waits |
 | short programs exit before their entries are written | a second run still misses some units | intended (writes are never awaited); a later run fills the rest; measured in step 9.1 |
-| a failed link poisons the engine for the unit | `relink-after-failed-load` fails with a duplicate definition | 08's `linkObject` removes its `ResourceTracker` on every failure (step 6.3 fixes a path that does not); a failure after the link (the ledger) is not retried (Design 8); if a linker cannot unlink, M33g's 125 on the re-link |
-| the facts block misses a field 08 adds to `LoweredUnit` | a hit links but the ledger or 04's check sees too little | `LoweredUnit` is not field-counted by this plan; step 6.0 compares its fields with `encodeUnitFacts`, and `FactsRoundTrip` compares every field; a new field gets a new section and `eco-unit-facts=2` (old entries are rejected and re-stored) |
+| a failed link poisons the engine for the unit | `relink-after-failed-load` fails with a duplicate definition | 05's `linkObject` removes its `ResourceTracker` on every failure (step 6.3 fixes a path that does not); a failure after the link (the ledger) is not retried (Design 8); if a linker cannot unlink, M33g's 125 on the re-link |
+| the facts block misses a field 05 adds to `LoweredUnit` | a hit links but the ledger or 03's check sees too little | `LoweredUnit` is not field-counted by this plan; step 6.0 compares its fields with `encodeUnitFacts`, and `FactsRoundTrip` compares every field; a new field gets a new section and `eco-unit-facts=2` (old entries are rejected and re-stored) |
 | speculation multiplies lookups of units never stored | many `miss` lines with `why` `speculative` on every warm run; disk reads on idle threads | intended (Design 1: never-called units are never stored); the lookups run at nice +10 off the critical path; an absent entry costs 4 us |
 | musl `dl_iterate_phdr` misses the note | step 1's check fails in the release image | read the program headers through `__ehdr_start` |
 | no build ID (another linker, `--build-id=none`) | `off: eco-run has no build ID` | safe; add the link option |
 | a network file system not in the list | slow lookups | add its `f_type`; the cache stays correct |
 | a project on NFS loses the cache | `off: ... network file system` | documented; open question 4 |
 | `ECO_CAP_INLINE_LIST` edited during a run | entries keyed on old contents, once | accepted (a debugging input) |
-| landed names differ from 08's and 15's final ones, or 01's harness names | step 6.0 or step 9 cannot find a name | map them and record the map in "Notes"; the plan depends only on roles |
+| landed names differ from 05's and 06's final ones, or 01's harness names | step 6.0 or step 9 cannot find a name | map them and record the map in "Notes"; the plan depends only on roles |
 | the code slab (M19) fills while linking a hit | `linkAndPublish` fails: the entry is purged, the re-link fails the same way, 125 (M33g) | intended; `ECO_RUN_CODE_SLAB_MB` raises the slab |
 
 ## Contract changes
 
-The index's names and rows for 11 (3.2, 3.5, the environment table, Part 4 row 11, open decision
-11) need these updates.
+The index's names and rows for 13 (3.2, 3.5, the environment table, Part 4 row 13, open decision
+13) need these updates.
 
-1. **Part 4, row 11**: "one verified file per linked unit (code units and the data unit; the stub
+1. **Part 4, row 13**: "one verified file per linked unit (code units and the data unit; the stub
    block is not cached, M35j), holding the object and the unit's facts, keyed by the unit's content
    digest and every field of `ObjectLoweringOptions`, `UnitRequest` and the codegen options, linker
    and TLS flavour and offsets, target, non-run-only `ECO_*` variables and build IDs; looked up up
    front for data, start-up and pinned units, on first call for the rest and first in every
-   speculative job of 15; committed only after the unit linked (never-called speculated units are
+   speculative job of 06; committed only after the unit linked (never-called speculated units are
    never stored) by a background writer never awaited at exit; a failed load re-lowers (M33g);
-   prefetch of the last run's entries; optional seeding of 15's queue or preload, at most one, only
-   on measurement; 1 GiB cap; linker-neutral; JITC_001..003." Dependencies: 01, 03, 04, 05, 06,
-   08, 14, 15 (09, 10 if GO).
+   prefetch of the last run's entries; optional seeding of 06's queue or preload, at most one, only
+   on measurement; 1 GiB cap; linker-neutral; JITC_001..003." Dependencies: 01, 07, 03, 09, 10,
+   05, 08, 06 (11, 12 if GO).
 2. **Index 3.3 / M4**: M4's "no in-process retry, exit 125" is replaced by M33g for the cache (the
    row "a verified cache entry whose objects fail to load" becomes "is deleted and its unit lowered
    afresh; 125 only if the fresh object fails too").
@@ -2391,25 +2391,25 @@ The index's names and rows for 11 (3.2, 3.5, the environment table, Part 4 row 1
    `eco::appendObjectLoweringKey` in `EcoObjectLoweringKey.cpp` (now in `EcoUnitLoweringKey.cpp`),
    the pack format and its `members` tool command, the `split-auto-threads`, `split`,
    `parallel-opt` key lines (contract 3.8 removes `--split`/`--parallel-opt`), and, in this round,
-   `stubContentDigest`, `StubInput`, `CachedKind::StubObject`, `UnitLoweringOptions` (08's name is
+   `stubContentDigest`, `StubInput`, `CachedKind::StubObject`, `UnitLoweringOptions` (05's name is
    `ObjectLoweringOptions`), `lastRunCodeRoots` (now `lastRunHeads`).
 4. **Environment table**: `ECO_JIT_EAGER` is run-only (contract 3.8), an exception to M23's "every
-   `ECO_JIT_*` is keyed"; `ECO_RUN_SPECULATE` is run-only by its prefix (15).
+   `ECO_JIT_*` is keyed"; `ECO_RUN_SPECULATE` is run-only by its prefix (06).
 5. **Open decision 11 (edit reuse)**: answered by design; the remaining limit is the front end's
    global numbering (open question 2).
 
-**08's requests from the draft are met by 08's revised plan:** R1 (a failed link leaves no trace:
-08 Design 9 step 2, a `ResourceTracker` per link, removed on failure); R2 (three separate stages
-and `LazyEngineOptions::unitCache`: 08 Design 5 and 12); R3 (deterministic module name
-`eco-unit-<head>`: 08 Design 5). One request remains, still not a requirement (M29: 11 lands
-after 08 and makes the change itself in step 6.3 otherwise):
+**05's requests from the draft are met by 05's revised plan:** R1 (a failed link leaves no trace:
+05 Design 9 step 2, a `ResourceTracker` per link, removed on failure); R2 (three separate stages
+and `LazyEngineOptions::unitCache`: 05 Design 5 and 12); R3 (deterministic module name
+`eco-unit-<head>`: 05 Design 5). One request remains, still not a requirement (M29: 13 lands
+after 05 and makes the change itself in step 6.3 otherwise):
 
-- R4 (to 08). Let `linkAndPublish` tell a failure that left nothing linked (04's per-unit check,
+- R4 (to 05). Let `linkAndPublish` tell a failure that left nothing linked (03's per-unit check,
   `linkObject`) from one after the link (the ledger, the initialisers), for example with the error
   class `LinkLeftNoTrace` of Design 8; and consider running the ledger's check before the link
   (it needs only the report), so that every failure before the slot stores leaves no trace.
 
-**15's requirements on 11 are met:** the speculative lookup is in `LazyEngine::produceHeld`,
+**06's requirements on 13 are met:** the speculative lookup is in `LazyEngine::produceHeld`,
 between `buildUnitModule` and `lowerUnitModule`, `why = Speculative` (hit -> a `HeldUnit` without
 lowering, `cache=hit` in its `spec` row): Design 1, step 6.2; `HeldUnit` gains `UnitCacheKey` and
 the hit flag: step 6.2; `cache.linked` is called in `publishHeld` only after `linkAndPublish`

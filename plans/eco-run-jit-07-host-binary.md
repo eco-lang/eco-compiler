@@ -3,44 +3,44 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 03: the `eco-run` host binary
+# `eco run` JIT 07: the `eco-run` host binary
 
 Part of the series indexed in `plans/eco-run-jit.md`. The lazy-round contract (M33, the
 master's `CONTRACT-LAZY.md` of 2026-12-15) and master rulings M1, M5, M6, M7, M9, M12, M15, M16,
 M17 (confirmed by the user, M31 U5), M19, M22, M23, M24, M29, M30, M31 U2, M32, M34 and M35 apply
-here. Implementation order (M34): 01, 02, 04, 07, 08, **15, then this plan**, then 14, 05, 06,
-09, 10, 11, 12, 13. This plan builds `eco-run` directly on sub-plan 08's lazy engine, with 15's
-speculation already in it. It conforms to 02's "Final API", to 04's hand-over H1-H6, to 08's
-final names (08 Design 12) and to 15's requirements, as listed in "Depends on / provides"; it
-provides what 01, 05, 06, 11 and 13 use.
+here. Implementation order (M34): 01, 02, 03, 04, 05, **06, then this plan**, then 08, 09, 10,
+11, 12, 13, 14, 15. This plan builds `eco-run` directly on sub-plan 05's lazy engine, with 06's
+speculation already in it. It conforms to 02's "Final API", to 03's hand-over H1-H6, to 05's
+final names (05 Design 12) and to 06's requirements, as listed in "Depends on / provides"; it
+provides what 01, 09, 10, 13 and 15 use.
 
-**Reconciliation (2026-12-15, after 08's revision and 15).** Every name of 08 is now 08's final
-one (the table N1-N9 maps them); the EcoJIT is `linked.engine->jit()`. The bound B-03 proposed
-here is withdrawn: 01 owns B-03, T-08, LZ-S and LZ-L (M35a), and this plan cites them. The
-late-failure fixture is 08's `test/codegen/jit_lazy_late_failure.mlir` (M35b); this plan's own
+**Reconciliation (2026-12-15, after 05's revision and 06).** Every name of 05 is now 05's final
+one (the table N1-N9 maps them); the EcoJIT is `linked.engine->jit()`. The bound B-07 proposed
+here is withdrawn: 01 owns B-07, T-05, LZ-S and LZ-L (M35a), and this plan cites them. The
+late-failure fixture is 05's `test/codegen/jit_lazy_late_failure.mlir` (M35b); this plan's own
 fixture is gone. On a failure after `main` the ready file is rewritten to `failed\n` and deleted
-only if the rewrite fails (M35c). `beforeMain` no longer echoes session errors (08's failure text
-carries them, 04 open question 3). 15's `--speculate=off|plan` (`refs` only if 15's step 11 keeps
+only if the rewrite fails (M35c). `beforeMain` no longer echoes session errors (05's failure text
+carries them, 03 open question 3). 06's `--speculate=off|plan` (`refs` only if 06's step 11 keeps
 it), its `--verbose` lines and its five report rows are added; the LLVM fatal-error and bad-alloc
-handlers call 15's `absorbSpeculativeFatal` first, so a fatal error on a speculative job parks
-that compile thread and the run continues (15 Design 8, M35s); there is no ` (speculative)` tag.
-Step 5 applies 15's SP-1 to SP-4 (and SP-2) to the compiler through 01's `compare.py`. 01's six
+handlers call 06's `absorbSpeculativeFatal` first, so a fatal error on a speculative job parks
+that compile thread and the run continues (06 Design 8, M35s); there is no ` (speculative)` tag.
+Step 5 applies 06's SP-1 to SP-4 (and SP-2) to the compiler through 01's `compare.py`. 01's six
 new report rows are printed. `markMainStarted` is called in `beforeMain`, `finishForExit` on every
 exit path. `kMaxJitThreads` = 256; the automatic count is `min(Elm::gc::availableCpus(),
-kDefaultJitThreadsCap)` (08's rule as 15 Design 6 changes it; M35f).
+kDefaultJitThreadsCap)` (05's rule as 06 Design 6 changes it; M35f).
 
 **Changes in the lazy rewrite (2026-12-15).** The user decided that the JIT must lower lazily,
 on the first call of each function (M32 U8). The earlier text of this plan built `eco-run` as an
-eager walking skeleton on today's `EcoJIT` IR path, before 08. That skeleton is gone: 08 now lands
+eager walking skeleton on today's `EcoJIT` IR path, before 05. That skeleton is gone: 05 now lands
 first and is `eco-run`'s first and only engine. What changed here: `eco-run` hands the MLIR bytes
-to 08's loader and keeps the buffer, the MLIR context and the LLVM-dialect module alive for the
+to 05's loader and keeps the buffer, the MLIR context and the LLVM-dialect module alive for the
 whole run (M5, contract 3.1); the command line has `--jit-threads=<n>` and `--eager` instead of
 `--split` and `--parallel-opt`, and the platform rule M33c; a lowering or link failure after the
 guest started is a 125 too (M33g), with the ready file marked failed; LLVM's fatal-error handlers stay
 installed for the whole run; the lowering report is printed at exit, with the run's lazy totals;
 the bounds are 01's (M35a). The shared pipeline helpers
 (`closedWorldPipelineOptions`, `runEcoToLLVMPipeline`) and the `EcoJITOptions` fields
-`verifyTranslation` and `objectCompiled` are no longer this plan's (the first moves to 08, which
+`verifyTranslation` and `objectCompiled` are no longer this plan's (the first moves to 05, which
 lands first and uses it in contract 3.1; the second dies with the IR path). The binary, its CMake
 recipe, the static musl link, the malloc, the size record, the Docker check, the exit-status
 table, the test script, Windows and macOS are kept.
@@ -54,15 +54,15 @@ eco-run [options] <program.mlir> [-- guest-arg ...]
 ```
 
 It reads a whole-program eco MLIR file (text or bytecode) into private memory once, hands the
-bytes to sub-plan 08's loader, which parses them, runs the closed-world MLIR pipeline, plans the
-lazy units, links the stub block (the stub object of contract 3.4, made as bytes by 08), the data
+bytes to sub-plan 05's loader, which parses them, runs the closed-world MLIR pipeline, plans the
+lazy units, links the stub block (the stub object of contract 3.4, made as bytes by 05), the data
 unit, the start-up units (those of `__eco_init_globals` and `eco_main`) and the pinned units
 ("prepare the lazy program", contract 3.1), and then runs the guest through sub-plan
 02's `eco::runProgram` on the 64 MiB program thread. Every other unit is lowered on its first
-call, on 08's compile threads. The buffer, the MLIR context and the module live until the
+call, on 05's compile threads. The buffer, the MLIR context and the module live until the
 process ends. `eco-run` exits with the guest's exit code; or with 125 and one `eco-run: ` line
 for every failure it detects itself, before the guest's `main` or after it (M33g); or by the
-signal of a crash. `--speculate=off|plan` selects 15's speculation policy. With
+signal of a crash. `--speculate=off|plan` selects 06's speculation policy. With
 `--report-lowering` it prints the lowering report at exit. It is built
 for every configuration that builds the MLIR half of the runtime, static musl included. It has its
 own test script.
@@ -70,19 +70,19 @@ own test script.
 Non-goals (each belongs to another sub-plan):
 
 - The lazy engine itself: the unit plan, stubs, slots, the resolver, the data unit, compile
-  threads, publishing, the code slab (08), and speculation (15). This plan only drives them.
-- The `eco run` command in `eco` (05). The corpus parity gate (06): the tests here compare a
+  threads, publishing, the code slab (05), and speculation (06). This plan only drives them.
+- The `eco run` command in `eco` (09). The corpus parity gate (10): the tests here compare a
   handful of programs with their native executables, no more.
-- JITLink, TLS fast paths (09, 10). The object cache (11): `--cache-dir` and `--no-cache` are
-  accepted and ignored here (M9). Tiering (12, measurement and design only). Speculation's
-  design and its Bench defaults (15; this plan adds the option and re-checks the defaults on the
+- JITLink, TLS fast paths (11, 12). The object cache (13): `--cache-dir` and `--no-cache` are
+  accepted and ignored here (M9). Tiering (14, measurement and design only). Speculation's
+  design and its Bench defaults (06; this plan adds the option and re-checks the defaults on the
   compiler, step 5).
-- The frame-record GC walk and the registration of JIT code with `JitCode` (14, after this plan;
+- The frame-record GC walk and the registration of JIT code with `JitCode` (08, after this plan;
   until then the GC walk over JIT frames uses today's path, M33b, M34).
-- A crash reporter (13, M24). Until 13 adds one, `eco-run` installs no crash handler of its own;
-  a crash signal ends the process by that signal, before and after 13.
+- A crash reporter (15, M24). Until 15 adds one, `eco-run` installs no crash handler of its own;
+  a crash signal ends the process by that signal, before and after 15.
 - The Windows switch: the CMake option `ECO_RUN_WINDOWS` (default ON, M31 U2) and the refusal of
-  a build with it OFF are sub-plan 05's (M30); 13 ships `eco-run.exe` in the Windows bundle and
+  a build with it OFF are sub-plan 09's (M30); 15 ships `eco-run.exe` in the Windows bundle and
   documents the Windows gap list. This plan does not gate `eco-run` on Windows: `eco-run.exe` is
   built there and `eco run` uses it, unverified (`windows-low-priority`), and in eager mode
   (M33c). The known defect of M31 U2 applies: the Windows JIT registers no unwind data, so a GC
@@ -102,88 +102,88 @@ Header `runtime/src/platform/ProgramStart.hpp`, in `EcoRuntimeStatic`: `eco::Pro
 `runtime/src/allocator/RuntimeExports.h`: `extern "C" void eco_set_guest_argv(int argc, const
 char *const *argv)` (copies its input).
 
-How `eco-run` meets 02's contract with 03 (items 1-7):
+How `eco-run` meets 02's contract with 07 (items 1-7):
 
 | 02 item | `eco-run` |
 |---|---|
 | 1 | `initProgramProcess()` is the first call in `main`; `installExitStatistics()` only after `prepareProgram` succeeded, immediately before `runProgram` |
 | 2 | `eco_set_guest_argv` before `runProgram`, from a local vector (02 copies it) |
-| 3 | `prepareProgram` returns only after 08 linked the stub block, the data unit, the start-up units (of `__eco_init_globals` and `eco_main`) and the pinned units (every unit under `--eager`), each with its stack-map section added; `installStackMap` only asks the engine whether it is ready (`LinkedProgram::stackMapsComplete()`) |
-| 4 | module initializers of the up-front objects ran inside 08's `loadProgram`, before `runProgram` |
+| 3 | `prepareProgram` returns only after 05 linked the stub block, the data unit, the start-up units (of `__eco_init_globals` and `eco_main`) and the pinned units (every unit under `--eager`), each with its stack-map section added; `installStackMap` only asks the engine whether it is ready (`LinkedProgram::stackMapsComplete()`) |
+| 4 | module initializers of the up-front objects ran inside 05's `loadProgram`, before `runProgram` |
 | 5 | `newThread = true`, `honourExitMajorGc = true`; `callMain` calls `eco_main` (its stub's address) directly as `int64_t (*)()` |
 | 6 | every status other than `Ran` gives `eco-run: <reason>` and 125; on Windows the process ends with `eco_terminate_process(status)` |
 | 7 | the heap configuration is validated on the main thread with `Elm::Allocator::environmentConfig` before anything is read (125 if it throws) |
 
-### Uses from sub-plan 04
+### Uses from sub-plan 03
 
 - CMake static library `EcoJitSymbols` (`runtime/src/jit/symbols/CMakeLists.txt`): the generated
   table; linking it pulls every runtime-callable kernel member. No whole-archive, no exported
   symbols, no `dlsym` (CGEN_102 `JitSymbolResolution`).
 - `eco::registerRuntimeSymbols(eco::EcoJIT &)` with its pre-check over every external
-  declaration of the up-front module (`eco::externalDeclarationNames`; called inside 08's loader;
-  its failure reaches this plan as `LoweringStage::Symbols`). 04's per-unit check runs inside 08's
+  declaration of the up-front module (`eco::externalDeclarationNames`; called inside 05's loader;
+  its failure reaches this plan as `LoweringStage::Symbols`). 03's per-unit check runs inside 05's
   link of a unit; after `main` its failure arrives through `lateFailure` with the session errors
-  appended (04's `appendSessionErrors`, 08 Design 9 step 2).
+  appended (03's `appendSessionErrors`, 05 Design 9 step 2).
 - The `check-jit-symbols` target, whose host list this plan extends with `eco-run`.
 
-04's H1-H6 are adopted: H1 in step 3 (link line, musl allocator function, `check-jit-symbols`),
-H2 in step 2, **without the echo**: 04's open question 3 recommends (a), and 08's failure text
+03's H1-H6 are adopted: H1 in step 3 (link line, musl allocator function, `check-jit-symbols`),
+H2 in step 2, **without the echo**: 03's open question 3 recommends (a), and 05's failure text
 already carries the captured session errors, so `beforeMain` does not call
 `echoSessionErrors("eco-run: ")` (a second `eco-run: JIT session error: ...` line would break
-"one line" of M33g); the error paths are inside 08's loader and mapped in "Exit status". H3 in
+"one line" of M33g); the error paths are inside 05's loader and mapped in "Exit status". H3 in
 step 3's check, H4 in step 4 (cases `link-failure` and `http-server-kernel`), H5 in step 6, H6 in
-step 7. `EcoJIT::echoSessionErrors` stays 04's debugging aid; `eco-run` never calls it.
+step 7. `EcoJIT::echoSessionErrors` stays 03's debugging aid; `eco-run` never calls it.
 
-### Uses from sub-plan 08 (final names, 08 Design 12)
+### Uses from sub-plan 05 (final names, 05 Design 12)
 
-08 lands before this plan (M34) and its names are final (08's revision of 2026-12-15). The needs
-N1-N9 of the lazy rewrite are kept as labels; the third column is 08's name for each.
+05 lands before this plan (M34) and its names are final (05's revision of 2026-12-15). The needs
+N1-N9 of the lazy rewrite are kept as labels; the third column is 05's name for each.
 
-| # | need | 08's final name (header) | used in |
+| # | need | 05's final name (header) | used in |
 |---|---|---|---|
-| N1 | the loader library | CMake static library `EcoProgramLoader` (08 step 3: in `runtime/src/codegen/CMakeLists.txt` after `EcoNativeDriverStatic`, inside the same `if`; it links `EcoNativeDriverStatic`, `EcoJitSymbols`, `LLVMOrcJIT`), header `runtime/src/jit/EcoProgramLoader.h`; built wherever `EcoNativeDriverStatic` is (glibc, static musl, macOS, Windows); holds no runtime | step 3 |
-| N2 | prepare the program, contract 3.1 | `llvm::Expected<eco::jit::LinkedProgram> eco::jit::loadProgram(std::unique_ptr<llvm::MemoryBuffer> mlir, const eco::jit::LoadOptions &)` (08 Design 2 steps 1-8: parse and verify, `runEcoToLLVMPipeline` with `closedWorldPipelineOptions()`, unit plan, 04's up-front check, stub block, data unit, start-up and pinned units; every unit when eager). The returned program owns the buffer, the `MLIRContext` and the module for the run (08 Design 12). Errors: `eco::LoweringError` (an `llvm::ErrorInfo` with `stage` and `text`; step 2 writes `e.stage()` and `e.text()`, adjust to fields if 08 lands them as such) with `eco::LoweringStage { Parse, Pipeline, Plan, Symbols, Backend, Link }` (`EcoObjectLowering.h`, 08 step 2); a `Backend` or `Link` text of a unit names the unit's function; a full code slab names `ECO_RUN_CODE_SLAB_MB` | step 2 `prepareProgram` |
-| N3 | load options | `eco::jit::LoadOptions` fields used: `optLevel`, `jitThreads` (0..256, 0 automatic), `eager`, `closedWorld` (true), `verbose`, `stats`, `lateFailure` (`eco::jit::LateFailure` = `std::function<void(llvm::StringRef function, llvm::StringRef error)>`, `EcoLazyEngine.h`), `epochMonotonicNs`; plus 15's `speculate` (`SpeculatePolicy`). `fatalPrefix` keeps its default `"eco-run: "`; `engine`, `compileThreadHooks` and `unitCache` keep their defaults (13 and 11 set them in their own steps). `lateFailure` runs on a compile thread, the requesting mutator parked, nothing of the unit published (08 Design 14); it must flush stdio before `_Exit` | step 2 |
-| N4 | the linked program | `eco::jit::LinkedProgram { std::unique_ptr<LazyEngine> engine; int64_t (*entry)(); void (*initGlobals)(); bool lazy; unsigned compileThreads; lazyTotals(); stackMapsComplete(); finishForExit(); }`. `engine` is the **lazy engine**; the `EcoJIT` is `linked.engine->jit()`. `linked.stackMapsComplete()` is the ready check (call it on the mutator). `linked.engine->markMainStarted()` marks `main` (08 Design 12; 15 starts speculation there) | steps 2, 4 |
-| N5 | quiet engine at exit | `LinkedProgram::finishForExit()` = `LazyEngine::finishForExit()` = `UnitScheduler::finishForExit()`: idempotent, from any thread; returns once nothing is in flight (with 15: speculative jobs cancelled at their next cancellation point); afterwards nothing is lowered, linked or recorded, so `LoweringStats::print` may run (`LoweringStats.h:122-124`) | step 2 `finishRun` |
-| N6 | totals | `eco::jit::LazyTotals` (`EcoUnitScheduler.h`): `functions`, `units`, `unitsLowered`, `functionsLowered`, `unitTime`, `opsPlanned`, `opsLoweredBeforeMain`, `opsLoweredAfterMain`, `pauses`, `pausesBeforeMain`, `pauseTotal`, `pauseTotalBeforeMain`, `pauseMax` (durations are `std::chrono::steady_clock::duration`); 15 adds `policy`, `specThreads`, `specLowered`, `specUsed`, `specFailed`, `specFatal`, `specCancelled`, `specNs`, `specUnusedNs`, `heldPeakBytes`, `exitWaitNs` (15 Design 13). "Before main" in 08's fields means before `markMainStarted` | step 2 report rows |
-| N7 | the requesting function on a compile thread | `llvm::StringRef eco::jit::currentLoweringFunction()` (`EcoLazyEngine.h`; thread-local; the head for start-up, pinned, eager and speculative units); 15 adds `eco::jit::currentLoweringReason()` (`LowerReason { Start, Eager, Demand, Speculative }`, `EcoJITTypes.h`; set before `unitBegins`) and `void eco::jit::absorbSpeculativeFatal(const char *reason)` (`EcoLazyEngine.h`: on a compile thread running a speculative job it marks the unit speculation-failed, parks the thread for ever and never returns; elsewhere it returns) | step 2 `fatalLlvmError` |
-| N8 | LLVM and MLIR error diagnostics become unit failures | 08 Design 12 "Diagnostics": an MLIR handler on the engine's context and a `DS_Error`-recording handler on each unit's `LLVMContext` (no code in `runtime/src` installs one today, Current state) | case `late-lowering-failure` |
-| N9 | the host owns the fatal handlers | 08 Design 12: "08 installs no `llvm::install_fatal_error_handler` or bad-alloc handler: the host owns those" (one process-wide handler, `ErrorHandling.h:27-43`). 15 adds `eco::jit::installDefaultFatalHandlers(llvm::StringRef prefix)` for 08's hosts (`EcoRunner`, `ecoc -emit=jit`, 15 step 6). `eco-run` does not call it: it installs its own `fatalLlvmError` (step 2), which does what 15's default does (`absorbSpeculativeFatal` first, then the one-line message, flush, `_Exit(125)`) and also marks the ready file failed | step 2 `runTool` |
-| - | the platform rule (M33c) | `llvm::StringRef eco::jit::lazyUnsupportedReason()` (empty on Linux x86-64, `"platform"` elsewhere; `loadProgram` then runs eager by itself); 08's Mac step edits that function | step 2 `lazyVerifiedHere` |
-| - | the automatic compile-thread count | `eco::jit::kDefaultJitThreadsCap` (`EcoUnitScheduler.h`; 8 in 08, 15 sets it by SP-2, M35f): 0 means `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (`availableCpus()` is the affinity mask lowered to the cgroup quota, `GCHelperPool.hpp:510-516`; 15 Design 6 replaces 08's `hardware_concurrency()`) | step 2 `usageText` |
-| - | the late-failure fixture | `test/codegen/jit_lazy_late_failure.mlir` (08, M35b): `main` calls, from a block not certain to run, a function whose `llvm.inline_asm` is not a valid instruction | cases `late-lowering-failure*` |
+| N1 | the loader library | CMake static library `EcoProgramLoader` (05 step 3: in `runtime/src/codegen/CMakeLists.txt` after `EcoNativeDriverStatic`, inside the same `if`; it links `EcoNativeDriverStatic`, `EcoJitSymbols`, `LLVMOrcJIT`), header `runtime/src/jit/EcoProgramLoader.h`; built wherever `EcoNativeDriverStatic` is (glibc, static musl, macOS, Windows); holds no runtime | step 3 |
+| N2 | prepare the program, contract 3.1 | `llvm::Expected<eco::jit::LinkedProgram> eco::jit::loadProgram(std::unique_ptr<llvm::MemoryBuffer> mlir, const eco::jit::LoadOptions &)` (05 Design 2 steps 1-8: parse and verify, `runEcoToLLVMPipeline` with `closedWorldPipelineOptions()`, unit plan, 03's up-front check, stub block, data unit, start-up and pinned units; every unit when eager). The returned program owns the buffer, the `MLIRContext` and the module for the run (05 Design 12). Errors: `eco::LoweringError` (an `llvm::ErrorInfo` with `stage` and `text`; step 2 writes `e.stage()` and `e.text()`, adjust to fields if 05 lands them as such) with `eco::LoweringStage { Parse, Pipeline, Plan, Symbols, Backend, Link }` (`EcoObjectLowering.h`, 05 step 2); a `Backend` or `Link` text of a unit names the unit's function; a full code slab names `ECO_RUN_CODE_SLAB_MB` | step 2 `prepareProgram` |
+| N3 | load options | `eco::jit::LoadOptions` fields used: `optLevel`, `jitThreads` (0..256, 0 automatic), `eager`, `closedWorld` (true), `verbose`, `stats`, `lateFailure` (`eco::jit::LateFailure` = `std::function<void(llvm::StringRef function, llvm::StringRef error)>`, `EcoLazyEngine.h`), `epochMonotonicNs`; plus 06's `speculate` (`SpeculatePolicy`). `fatalPrefix` keeps its default `"eco-run: "`; `engine`, `compileThreadHooks` and `unitCache` keep their defaults (15 and 13 set them in their own steps). `lateFailure` runs on a compile thread, the requesting mutator parked, nothing of the unit published (05 Design 14); it must flush stdio before `_Exit` | step 2 |
+| N4 | the linked program | `eco::jit::LinkedProgram { std::unique_ptr<LazyEngine> engine; int64_t (*entry)(); void (*initGlobals)(); bool lazy; unsigned compileThreads; lazyTotals(); stackMapsComplete(); finishForExit(); }`. `engine` is the **lazy engine**; the `EcoJIT` is `linked.engine->jit()`. `linked.stackMapsComplete()` is the ready check (call it on the mutator). `linked.engine->markMainStarted()` marks `main` (05 Design 12; 06 starts speculation there) | steps 2, 4 |
+| N5 | quiet engine at exit | `LinkedProgram::finishForExit()` = `LazyEngine::finishForExit()` = `UnitScheduler::finishForExit()`: idempotent, from any thread; returns once nothing is in flight (with 06: speculative jobs cancelled at their next cancellation point); afterwards nothing is lowered, linked or recorded, so `LoweringStats::print` may run (`LoweringStats.h:122-124`) | step 2 `finishRun` |
+| N6 | totals | `eco::jit::LazyTotals` (`EcoUnitScheduler.h`): `functions`, `units`, `unitsLowered`, `functionsLowered`, `unitTime`, `opsPlanned`, `opsLoweredBeforeMain`, `opsLoweredAfterMain`, `pauses`, `pausesBeforeMain`, `pauseTotal`, `pauseTotalBeforeMain`, `pauseMax` (durations are `std::chrono::steady_clock::duration`); 06 adds `policy`, `specThreads`, `specLowered`, `specUsed`, `specFailed`, `specFatal`, `specCancelled`, `specNs`, `specUnusedNs`, `heldPeakBytes`, `exitWaitNs` (06 Design 13). "Before main" in 05's fields means before `markMainStarted` | step 2 report rows |
+| N7 | the requesting function on a compile thread | `llvm::StringRef eco::jit::currentLoweringFunction()` (`EcoLazyEngine.h`; thread-local; the head for start-up, pinned, eager and speculative units); 06 adds `eco::jit::currentLoweringReason()` (`LowerReason { Start, Eager, Demand, Speculative }`, `EcoJITTypes.h`; set before `unitBegins`) and `void eco::jit::absorbSpeculativeFatal(const char *reason)` (`EcoLazyEngine.h`: on a compile thread running a speculative job it marks the unit speculation-failed, parks the thread for ever and never returns; elsewhere it returns) | step 2 `fatalLlvmError` |
+| N8 | LLVM and MLIR error diagnostics become unit failures | 05 Design 12 "Diagnostics": an MLIR handler on the engine's context and a `DS_Error`-recording handler on each unit's `LLVMContext` (no code in `runtime/src` installs one today, Current state) | case `late-lowering-failure` |
+| N9 | the host owns the fatal handlers | 05 Design 12: "05 installs no `llvm::install_fatal_error_handler` or bad-alloc handler: the host owns those" (one process-wide handler, `ErrorHandling.h:27-43`). 06 adds `eco::jit::installDefaultFatalHandlers(llvm::StringRef prefix)` for 05's hosts (`EcoRunner`, `ecoc -emit=jit`, 06 step 6). `eco-run` does not call it: it installs its own `fatalLlvmError` (step 2), which does what 06's default does (`absorbSpeculativeFatal` first, then the one-line message, flush, `_Exit(125)`) and also marks the ready file failed | step 2 `runTool` |
+| - | the platform rule (M33c) | `llvm::StringRef eco::jit::lazyUnsupportedReason()` (empty on Linux x86-64, `"platform"` elsewhere; `loadProgram` then runs eager by itself); 05's Mac step edits that function | step 2 `lazyVerifiedHere` |
+| - | the automatic compile-thread count | `eco::jit::kDefaultJitThreadsCap` (`EcoUnitScheduler.h`; 8 in 05, 06 sets it by SP-2, M35f): 0 means `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (`availableCpus()` is the affinity mask lowered to the cgroup quota, `GCHelperPool.hpp:510-516`; 06 Design 6 replaces 05's `hardware_concurrency()`) | step 2 `usageText` |
+| - | the late-failure fixture | `test/codegen/jit_lazy_late_failure.mlir` (05, M35b): `main` calls, from a block not certain to run, a function whose `llvm.inline_asm` is not a valid instruction | cases `late-lowering-failure*` |
 
-`eco-run` reads `ECO_JIT_EAGER` itself only to name the reason in its `--verbose` line; 08's
+`eco-run` reads `ECO_JIT_EAGER` itself only to name the reason in its `--verbose` line; 05's
 loader honours the variable too, with the same result. `eco::closedWorldPipelineOptions()` and
-`eco::runEcoToLLVMPipeline(...)` are created by 08 (`EcoPipeline.h`) and used inside
+`eco::runEcoToLLVMPipeline(...)` are created by 05 (`EcoPipeline.h`) and used inside
 `loadProgram`; this plan neither creates nor calls them. `--verbose` sets `LoadOptions::verbose`;
-08's loader prints `eco-run: pinned units: <k>` when `k > 0` (08 Design 8, with `fatalPrefix`).
+05's loader prints `eco-run: pinned units: <k>` when `k > 0` (05 Design 8, with `fatalPrefix`).
 If the landed loader does not print it, step 2 adds `unsigned pinnedUnits` to `LinkedProgram` (an
-edit of 08's code made in this plan's step, M29) and `runTool` prints the line after
+edit of 05's code made in this plan's step, M29) and `runTool` prints the line after
 `eco-run: prepared`.
 
-### Uses from sub-plan 15 (its "Requirements on later plans", row 03)
+### Uses from sub-plan 06 (its "Requirements on later plans", row 07)
 
 - `eco::jit::SpeculatePolicy { Default, Off, Plan, Refs }` and `parseSpeculatePolicy(std::string_view,
   SpeculatePolicy &)` (`EcoJITTypes.h`); `LoadOptions::speculate`; the resolved policy in
   `LazyTotals::policy` (0 off, 1 plan, 2 refs) and `specThreads`. The accepted values are `off`
-  and `plan`; `refs` is accepted only if 15's step 11 keeps it (15 Design 5; the option table,
+  and `plan`; `refs` is accepted only if 06's step 11 keeps it (06 Design 5; the option table,
   `parseCommandLine` and the tests then add it back).
 - `ECO_RUN_SPECULATE=off|plan` (run-only, M23), read by `loadProgram` when the option gives no
   policy; any other value is a start-up error with the text `ECO_RUN_SPECULATE: expected off or
-  plan, got '<v>'` (15 Design 11; `off, plan or refs` while `refs` exists). `eco-run` checks the
+  plan, got '<v>'` (06 Design 11; `off, plan or refs` while `refs` exists). `eco-run` checks the
   variable itself in `parseCommandLine` with the same text, so the message is not lost behind the
   `Pipeline` stage.
-- `eco_set_before_exit_hook` (15 step 1): `System.exit` and `eco_terminate_process` call
-  `finishForExit` before `std::exit`. `eco-run` sets no hook itself; the engine does (15 Design 9).
-- `eco::jit::absorbSpeculativeFatal(reason)` (15 Design 8): the first statement of `eco-run`'s
+- `eco_set_before_exit_hook` (06 step 1): `System.exit` and `eco_terminate_process` call
+  `finishForExit` before `std::exit`. `eco-run` sets no hook itself; the engine does (06 Design 9).
+- `eco::jit::absorbSpeculativeFatal(reason)` (06 Design 8): the first statement of `eco-run`'s
   fatal-error and bad-alloc handler. A speculative job's fatal error never reaches `eco-run`'s
   message: the thread parks, the unit is lowered again on its first call by thread 0, and only a
   failure there ends the run (125). No handler path calls `exit`.
-- `Elm::gc::availableCpus()` for the automatic thread count (15 Design 6, done by 15's step 4 in
-  08's loader; `eco-run` only prints the result).
-- The five report rows of 15 Design 13, the `--verbose` lines of 15's requirement (Speculation,
+- `Elm::gc::availableCpus()` for the automatic thread count (06 Design 6, done by 06's step 4 in
+  05's loader; `eco-run` only prints the result).
+- The five report rows of 06 Design 13, the `--verbose` lines of 06's requirement (Speculation,
   below), and the compiler sessions of step 5: SP-1, SP-3 and SP-4 with `compare.py rules
   --sp-off/--sp-plan[/--sp-refs]`, SP-2 with `--sp-threads` on `compiler/self` (01 owns the rules,
   M35a, M35r), and LZ-L and LZ-S on the compiler with the defaults.
@@ -191,41 +191,41 @@ edit of 08's code made in this plan's step, M29) and `runTool` prints the line a
 ### Uses from sub-plan 01
 
 The lowering report contract (M12, 01 "The lowering report": items 1-8, the 16 reserved
-`eco-run: ` rows of item 4 of which ten were proposed here, plus 15's five, M35m); the rules B-03,
-T-08, LZ-S and LZ-L (01 owns every numeric rule, M35a; 01 "Rules" table); the sessions of 01's
-step 10 row 03 (`startup.py`, `peak.sh`, `compare.py rules`); and the history folder
+`eco-run: ` rows of item 4 of which ten were proposed here, plus 06's five, M35m); the rules B-07,
+T-05, LZ-S and LZ-L (01 owns every numeric rule, M35a; 01 "Rules" table); the sessions of 01's
+step 10 row 07 (`startup.py`, `peak.sh`, `compare.py rules`); and the history folder
 `local-dev/bench-run-history/` (step 6 writes the size record there).
 
 ### Provides to later sub-plans
 
 | item | form | used by |
 |---|---|---|
-| `eco-run` executable | CMake target `eco-run`, in ALL; `$<TARGET_FILE:eco-run>`, in the `build` tree `build/runtime/src/codegen/eco-run` | 01, 05, 06, 13 |
-| command line | "Command line" below (contract 3.8): options only as `--name=value`, `-O0`..`-O3`, flags; last occurrence wins; first `--` ends options | 01, 05, 06 |
-| modes | lazy by default; `--eager` or `ECO_JIT_EAGER=1`; forced eager off Linux x86-64 (M33c), with the `--verbose` line `eco-run: lazy: off (platform)`; speculation `--speculate=off\|plan` or `ECO_RUN_SPECULATE` (15), `--verbose` lines `eco-run: speculate: ...` | 01, 06, 13 |
-| exit status | guest's code; 125 with `eco-run: ` on stderr for every failure `eco-run` detects, before or after `main` (M33g) | 05, 06 |
-| ready file | `--ready-file=<path>` holds `ready\n`, written by `beforeMain` (its last observable action; only `markMainStarted` follows), and rewritten to `failed\n` if `eco-run` fails after that (deleted only if the rewrite fails, M35c) | 06 |
-| lowering report | `--report-lowering` or `ECO_RUN_REPORT_LOWERING=1`: printed at exit on stderr, title `eco-run lowering stats`, CSV through `ECO_LOWERING_STATS_CSV`; every `eco-run: ` row 01 reserves (16) and 15's five | 01, 09, 11, 13 |
-| report helpers | `static eco::LoweringStats::Clock::time_point eco::LoweringStats::processEpoch()`; `void eco::LoweringStats::print(llvm::raw_ostream &os, llvm::StringRef title) const`; `void eco::LoweringStats::recordTotal(llvm::StringRef name, Duration total, uint64_t count)` | 01 (reads what they feed), 11, 13 |
-| driver library | CMake static library `EcoRunDriver` (`EcoRunDriver.cpp`) | 11, 13 |
-| driver API | `runtime/src/jit/EcoRunDriver.h`, namespace `eco::run` (LLVM-free header, below) | 09, 10, 11, 13 |
-| link recipe | `runtime/src/jit/EcoRun.cmake`; `cmake/EcoMuslAllocator.cmake` with `eco_link_musl_memfuncs_and_allocator(target)` | 11, 13, 14 |
-| tests | `test/eco-run/`, CMake target `run-eco-run-tests`, run by `full` | 06 relies on; 09, 10, 11, 13 extend |
+| `eco-run` executable | CMake target `eco-run`, in ALL; `$<TARGET_FILE:eco-run>`, in the `build` tree `build/runtime/src/codegen/eco-run` | 01, 09, 10, 15 |
+| command line | "Command line" below (contract 3.8): options only as `--name=value`, `-O0`..`-O3`, flags; last occurrence wins; first `--` ends options | 01, 09, 10 |
+| modes | lazy by default; `--eager` or `ECO_JIT_EAGER=1`; forced eager off Linux x86-64 (M33c), with the `--verbose` line `eco-run: lazy: off (platform)`; speculation `--speculate=off\|plan` or `ECO_RUN_SPECULATE` (06), `--verbose` lines `eco-run: speculate: ...` | 01, 10, 15 |
+| exit status | guest's code; 125 with `eco-run: ` on stderr for every failure `eco-run` detects, before or after `main` (M33g) | 09, 10 |
+| ready file | `--ready-file=<path>` holds `ready\n`, written by `beforeMain` (its last observable action; only `markMainStarted` follows), and rewritten to `failed\n` if `eco-run` fails after that (deleted only if the rewrite fails, M35c) | 10 |
+| lowering report | `--report-lowering` or `ECO_RUN_REPORT_LOWERING=1`: printed at exit on stderr, title `eco-run lowering stats`, CSV through `ECO_LOWERING_STATS_CSV`; every `eco-run: ` row 01 reserves (16) and 06's five | 01, 11, 13, 15 |
+| report helpers | `static eco::LoweringStats::Clock::time_point eco::LoweringStats::processEpoch()`; `void eco::LoweringStats::print(llvm::raw_ostream &os, llvm::StringRef title) const`; `void eco::LoweringStats::recordTotal(llvm::StringRef name, Duration total, uint64_t count)` | 01 (reads what they feed), 13, 15 |
+| driver library | CMake static library `EcoRunDriver` (`EcoRunDriver.cpp`) | 13, 15 |
+| driver API | `runtime/src/jit/EcoRunDriver.h`, namespace `eco::run` (LLVM-free header, below) | 11, 12, 13, 15 |
+| link recipe | `runtime/src/jit/EcoRun.cmake`; `cmake/EcoMuslAllocator.cmake` with `eco_link_musl_memfuncs_and_allocator(target)` | 13, 15, 08 |
+| tests | `test/eco-run/`, CMake target `run-eco-run-tests`, run by `full` | 10 relies on; 11, 12, 13, 15 extend |
 
 Later plans change what this plan creates, each in its own steps (M29), and nothing here forbids
-it. Known edits: 14 adds its private unwinder to `eco-run`'s link line (`target_link_libraries(eco-run
-PRIVATE eco::private_unwind)` in `EcoRun.cmake`, 14 step 4); 09 and 10 add `--verbose`
-lines and cases; 11 puts the cache into `prepareProgram` (`--cache-dir`, `--no-cache` get
+it. Known edits: 08 adds its private unwinder to `eco-run`'s link line (`target_link_libraries(eco-run
+PRIVATE eco::private_unwind)` in `EcoRun.cmake`, 08 step 4); 11 and 12 add `--verbose`
+lines and cases; 13 puts the cache into `prepareProgram` (`--cache-dir`, `--no-cache` get
 meaning), `runTool`, `EcoRun.cmake` and the test script (its `cache-switches` case replaces
-`cache-switches-accepted`; its writer never delays `finishRun`); 13 replaces the version computation, installs its crash reporter in
+`cache-switches-accepted`; its writer never delays `finishRun`); 15 replaces the version computation, installs its crash reporter in
 `runTool`, renames or adds report rows and adds tooling and cases. The parts that are
 `eco-run`-only (command line, version text, heap-configuration check, mode and platform rule,
 hooks, ready file, report, failure paths, status mapping) stay in `EcoRunDriver.cpp`, never in
-08's shared loader.
+05's shared loader.
 
 ## Current state (verified 2026-12-15)
 
-The tree today is before 01, 02, 04, 07, 08 and 15; this plan lands after all six. What those plans
+The tree today is before 01, 02, 03, 04, 05 and 06; this plan lands after all six. What those plans
 add is taken from their texts and from the contract, not from the tree. The facts below are of
 today's tree.
 
@@ -249,7 +249,7 @@ today's tree.
   starts (`eco_entry.cpp:148`, `runtime/src/embed/eco_embed.cpp:226`,
   `runtime/src/codegen/EcoRunner.cpp:250`, `runtime/src/codegen/ecoc.cpp:424`) and lazily by
   `getRootSetSlow` (`runtime/src/allocator/Allocator.cpp:403-407`). So at exit no other mutator can
-  be parked in 08's resolver.
+  be parked in 05's resolver.
 - `Allocator::environmentConfig(const HeapConfig &, uint32_t &)` is static
   (`runtime/src/allocator/Allocator.hpp:161`, body `Allocator.cpp:209`, used by `initialize` at
   `:229`) and throws `std::invalid_argument`, for example "ECO_GC_THREAD must be 0, 1 or 2"
@@ -267,7 +267,7 @@ today's tree.
   diagnostic handlers are MLIR's, `runtime/src/max/MaxVerify.cpp:97`,
   `runtime/src/codegen/Passes/EcoParallel.h:5`). What LLVM does with an error diagnostic when no
   handler is installed (print it, then `exit(1)` in `LLVMContext::diagnose`) is in LLVM's library
-  source, not in this tree: **UNVERIFIED** here; 08 installs its own `DS_Error` handler per unit
+  source, not in this tree: **UNVERIFIED** here; 05 installs its own `DS_Error` handler per unit
   (N8), and step 4's `late-lowering-failure` case shows the result on the real engine.
 - `MemoryBuffer::getFile(Filename, IsText, RequiresNullTerminator, IsVolatile, Alignment)`
   (`MemoryBuffer.h:92-101`). With `IsVolatile` LLVM reads the file instead of mapping it (its
@@ -276,8 +276,8 @@ today's tree.
 - `eco::initializeLLVMNativeTarget()` is idempotent (`runtime/src/codegen/EcoNativeDriver.cpp:440-449`).
   `EcoNativeDriver.cpp` keeps the GC strategy in any binary that links it (`:83-89`) and defines
   the strong `eco_native_lower_and_link` (`:1486`).
-- The late-failure fixture `test/codegen/jit_lazy_late_failure.mlir` does not exist today; 08
-  creates it (08 step 12, Design 14). This plan reuses it and writes no fixture of its own for
+- The late-failure fixture `test/codegen/jit_lazy_late_failure.mlir` does not exist today; 05
+  creates it (05 step 12, Design 14). This plan reuses it and writes no fixture of its own for
   that case (M35b). `ecoc` sets `eco_primitive_boxes_permitted` for hand-written MLIR and
   `eco-run` does not (above), so the fixture must not box a primitive (REP_BOX_002); step 4
   checks it once under `eco-run`.
@@ -341,8 +341,8 @@ main (eco_run_main.cpp) -> eco::run::runTool(argc, argv)
     read the file into memory once (M5) ; --delete-input: delete it now
     eco::jit::loadProgram(buffer, LoadOptions{level, jitThreads, eager, speculate, stats,
                                               lateFailure, epochMonotonicNs})
-      08: parse + verify, pipeline, unit plan, stub block, data unit,
-          start-up and pinned units (every unit when eager); 15 resolves the policy
+      05: parse + verify, pipeline, unit plan, stub block, data unit,
+          start-up and pinned units (every unit when eager); 06 resolves the policy
     any error -> "eco-run: ...", 125
   --verbose: "eco-run: speculate: ..." (from lazyTotals().policy)
   eco_set_guest_argv(program-name + guest args)
@@ -351,10 +351,10 @@ main (eco_run_main.cpp) -> eco::run::runTool(argc, argv)
     installStackMap: the engine's ready check (sections were added per unit)
     __eco_init_globals (lazy units may be lowered here), effect managers
     beforeMain: totals snapshot, report rows, ready file, engine->markMainStarted()
-                                         (15: speculation starts on threads 1..S)
-    callMain: eco_main()                 lazy units lowered on first call (08)
+                                         (06: speculation starts on threads 1..S)
+    callMain: eco_main()                 lazy units lowered on first call (05)
       a unit fails -> lateFailure: ready file -> "failed\n", "eco-run: ...", flush, _Exit(125)
-      System.exit / eco_terminate_process -> 15's before-exit hook: finishForExit()
+      System.exit / eco_terminate_process -> 06's before-exit hook: finishForExit()
   finishRun: linked.finishForExit(); report at exit (once; also from atExit)
   status != Ran -> "eco-run: <reason>", 125; else exitCode (Windows: eco_terminate_process)
   engine, module, buffer and stats are never destroyed
@@ -382,13 +382,13 @@ Rules:
 
 | option | value | field | effect |
 |---|---|---|---|
-| `-O0`..`-O3` | digit | `optLevel` (2) | level of every unit (IR optimiser and code generation, 08) |
-| `--jit-threads=<n>` | decimal, 0..256 (`kMaxJitThreads`) | `jitThreads` (0) | compile threads; 0 automatic: `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (08's rule with 15's CPU count; the cap is 08's constant, set by 15's SP-2, M35f); the effective count is printed under `--verbose` |
+| `-O0`..`-O3` | digit | `optLevel` (2) | level of every unit (IR optimiser and code generation, 05) |
+| `--jit-threads=<n>` | decimal, 0..256 (`kMaxJitThreads`) | `jitThreads` (0) | compile threads; 0 automatic: `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (05's rule with 06's CPU count; the cap is 05's constant, set by 06's SP-2, M35f); the effective count is printed under `--verbose` |
 | `--eager` | | `eager` | lower and link every unit before `main` (control mode, M33a); speculation off |
-| `--speculate=<p>` | `off` or `plan` (`refs` only if 15's step 11 keeps it) | `speculate` (empty: 15's default, `plan`) | 15's policy; resolved to off when eager or with one compile thread (15 Design 11) |
+| `--speculate=<p>` | `off` or `plan` (`refs` only if 06's step 11 keeps it) | `speculate` (empty: 06's default, `plan`) | 06's policy; resolved to off when eager or with one compile thread (06 Design 11) |
 | `--program-name=<s>` | non-empty | `programName` | guest `argv[0]`; default: the input path's stem |
-| `--cache-dir=<dir>` | non-empty | `cacheDir`, clears `noCache` | none until 11 (M9) |
-| `--no-cache` | | `noCache`, clears `cacheDir` | none until 11 (M9) |
+| `--cache-dir=<dir>` | non-empty | `cacheDir`, clears `noCache` | none until 13 (M9) |
+| `--no-cache` | | `noCache`, clears `cacheDir` | none until 13 (M9) |
 | `--delete-input` | | `deleteInput` | delete the input right after it is read (M5) |
 | `--ready-file=<p>` | non-empty | `readyFile` | `ready\n` written just before `main`; rewritten to `failed\n` on a later failure of `eco-run` |
 | `--report-lowering` | | `reportLowering` | the report at exit; also when `ECO_RUN_REPORT_LOWERING` is exactly `1` |
@@ -397,14 +397,14 @@ Rules:
 | `--help`, `-h` | | | usage text, exit 0 |
 
 Environment read by `parseCommandLine`: `ECO_RUN_REPORT_LOWERING` (exactly `1`: as
-`--report-lowering`), `ECO_JIT_EAGER` (exactly `1`: as `--eager`; the name is 08's, contract
-3.8) and `ECO_RUN_SPECULATE` (15's; only checked here: set to anything but `off` or `plan` it is
-a usage error with 15's text `ECO_RUN_SPECULATE: expected off or plan, got '<v>'`; the value itself is applied by 08's loader when `--speculate` is absent). Decimal values
+`--report-lowering`), `ECO_JIT_EAGER` (exactly `1`: as `--eager`; the name is 05's, contract
+3.8) and `ECO_RUN_SPECULATE` (06's; only checked here: set to anything but `off` or `plan` it is
+a usage error with 06's text `ECO_RUN_SPECULATE: expected off or plan, got '<v>'`; the value itself is applied by 05's loader when `--speculate` is absent). Decimal values
 are parsed with `std::from_chars` over the whole value (no sign, no spaces, no trailing
-characters). 256 (`kMaxJitThreads`) is the range 08 accepts (M35f); anything above is a usage
+characters). 256 (`kMaxJitThreads`) is the range 05 accepts (M35f); anything above is a usage
 error. The
-rules match the argv 06 builds (`<eco-run> -O<0|2> --program-name=<P> --ready-file=<R>
-[forwarded flags] <mlir>`) and the one 05 will build (requirement on 05 below). Without
+rules match the argv 10 builds (`<eco-run> -O<0|2> --program-name=<P> --ready-file=<R>
+[forwarded flags] <mlir>`) and the one 09 will build (requirement on 09 below). Without
 `--verbose` or a report, `eco-run` writes nothing of its own on stdout or stderr on success.
 
 ### Lazy and eager modes (M33a, M33c)
@@ -416,16 +416,16 @@ rules match the argv 06 builds (`<eco-run> -O<0|2> --program-name=<P> --ready-fi
 | Linux x86-64 with `ECO_JIT_EAGER=1` and no `--eager` | eager | `eco-run: lazy: off (ECO_JIT_EAGER=1)` |
 | any other platform (macOS arm64, Windows, Linux on another CPU) | eager, whatever the options | `eco-run: lazy: off (platform)` |
 
-The platform rule is 08's: `lazyVerifiedHere()` in `EcoRunDriver.cpp` returns
+The platform rule is 05's: `lazyVerifiedHere()` in `EcoRunDriver.cpp` returns
 `eco::jit::lazyUnsupportedReason().empty()` (empty only on Linux x86-64), and on any other platform
-08's `loadProgram` runs eager by itself whatever `LoadOptions::eager` says. On macOS arm64 08
-writes the resolver, but the run stays eager until 08's "needs a Mac" step passes; that step edits
-08's function and nothing here. On Windows no Win64 resolver exists in this series (M33c). The
+05's `loadProgram` runs eager by itself whatever `LoadOptions::eager` says. On macOS arm64 05
+writes the resolver, but the run stays eager until 05's "needs a Mac" step passes; that step edits
+05's function and nothing here. On Windows no Win64 resolver exists in this series (M33c). The
 platform reason wins over the others in the message.
 
-**Speculation (15).** After `prepareProgram`, with `--verbose`, `runTool` prints one line from the
-resolved policy (`lazyTotals().policy`: 0 off, 1 plan, 2 refs) and the reason when it is off (15's
-requirement on 03):
+**Speculation (06).** After `prepareProgram`, with `--verbose`, `runTool` prints one line from the
+resolved policy (`lazyTotals().policy`: 0 off, 1 plan, 2 refs) and the reason when it is off (06's
+requirement on 07):
 
 | situation | `--verbose` line |
 |---|---|
@@ -433,12 +433,12 @@ requirement on 03):
 | eager by `--eager` or `ECO_JIT_EAGER=1` | `eco-run: speculate: off (eager)` |
 | lazy, one compile thread (`compileThreads < 2`) | `eco-run: speculate: off (one compile thread)` |
 | lazy, policy off (`--speculate=off` or `ECO_RUN_SPECULATE=off`) | `eco-run: speculate: off` |
-| lazy, policy `plan` (15's default) | `eco-run: speculate: plan` (`eco-run: speculate: refs` only while `refs` exists) |
+| lazy, policy `plan` (06's default) | `eco-run: speculate: plan` (`eco-run: speculate: refs` only while `refs` exists) |
 
-Speculation itself starts at `markMainStarted`, which `beforeMain` calls last (15 Design 4). At
+Speculation itself starts at `markMainStarted`, which `beforeMain` calls last (06 Design 4). At
 exit, with `--verbose`, `finishRun` prints `eco-run: speculative lowering failed for <k> units
-(lowered on first call)` when `k = specFailed + specFatal` is above 0 (15's requirement on 03; the
-only place an absorbed failure is visible besides the unit log, 15 open question 2).
+(lowered on first call)` when `k = specFailed + specFatal` is above 0 (06's requirement on 07; the
+only place an absorbed failure is visible besides the unit log, 06 open question 2).
 
 ### Exit status (M33g, SYS_009)
 
@@ -446,23 +446,23 @@ only place an absorbed failure is visible besides the unit log, 15 open question
 |---|---|---|
 | guest ran and returned | `ProgramResult::exitCode` | guest's own |
 | guest called `exit(n)` | `n` | guest's own (the report, if asked, at exit) |
-| guest crashed, or a crash in `eco-run` at any time | killed by that signal (M24) | as the signal's default (13 adds a report) |
+| guest crashed, or a crash in `eco-run` at any time | killed by that signal (M24) | as the signal's default (15 adds a report) |
 | LLVM assertion failure during lowering, before or after `main` | `SIGABRT` | LLVM's assertion text |
 | bad arguments, or `ECO_RUN_SPECULATE` not `off` or `plan` | 125 | `eco-run: ...` |
 | invalid heap configuration | 125 | `eco-run: invalid heap configuration: <what()>` |
 | unreadable file | 125 | `eco-run: cannot read <path>: <message>` |
 | `LoweringStage::Parse` | 125 | MLIR diagnostics, then `eco-run: cannot load <path>` |
-| `LoweringStage::Pipeline` | 125 | pass diagnostics, then `eco-run: lowering failed`, followed by `: <08's text>` when the error carries a text |
-| `LoweringStage::Plan` (the unit plan, for example a malformed `ECO_JIT_UNIT_MAX_OPS`) | 125 | `eco-run: <08's text>` (names the variable) |
-| `LoweringStage::Symbols` (04's pre-check over every external declaration) | 125 | `eco-run: Failed to register runtime symbols: <04's text naming every missing symbol>` |
-| `LoweringStage::Backend` or `Link` before `main` (start-up and pinned units, the stub block, the data unit, every unit under `--eager`, a full code slab) | 125 | `eco-run: <08's text>` (names the unit's function, or `ECO_RUN_CODE_SLAB_MB`; a link text carries the ORC session errors, 04's `appendSessionErrors`) |
+| `LoweringStage::Pipeline` | 125 | pass diagnostics, then `eco-run: lowering failed`, followed by `: <05's text>` when the error carries a text |
+| `LoweringStage::Plan` (the unit plan, for example a malformed `ECO_JIT_UNIT_MAX_OPS`) | 125 | `eco-run: <05's text>` (names the variable) |
+| `LoweringStage::Symbols` (03's pre-check over every external declaration) | 125 | `eco-run: Failed to register runtime symbols: <03's text naming every missing symbol>` |
+| `LoweringStage::Backend` or `Link` before `main` (start-up and pinned units, the stub block, the data unit, every unit under `--eager`, a full code slab) | 125 | `eco-run: <05's text>` (names the unit's function, or `ECO_RUN_CODE_SLAB_MB`; a link text carries the ORC session errors, 03's `appendSessionErrors`) |
 | LLVM `report_fatal_error` or bad-alloc report, not while a unit is lowered | 125 | `eco-run: LLVM error: <reason>` |
 | `ProgramStatus::StackMapFailed` (the engine is not ready) | 125 | `eco-run: invalid stack map` |
 | `ProgramStatus::BeforeMainFailed` | 125 | `eco-run: cannot write <ready file>: <strerror>` |
 | `ProgramStatus::BadHooks`, `MainFailed` | 125 | `eco-run: internal error: <status name>` |
 | **a unit requested after `prepareProgram` returned fails to lower or link** (from `__eco_init_globals`, effect-manager registration or the guest's code), a full code slab included (`lateFailure`, N3) | 125 | `eco-run: cannot lower or link <function>: <error>` |
 | **LLVM fatal error or bad-alloc report while a unit is lowered** on demand, at start-up or eagerly (before or after `main`) | 125 | `eco-run: cannot lower or link <function>: LLVM error: <reason>` |
-| LLVM fatal error or bad-alloc report in a **speculative job** (15 Design 8, M35s) | none: the run continues | nothing: `absorbSpeculativeFatal` marks the unit speculation-failed and parks that compile thread for ever; the unit is lowered again on its first call (the row above, or the `lateFailure` row, if that fails too) |
+| LLVM fatal error or bad-alloc report in a **speculative job** (06 Design 8, M35s) | none: the run continues | nothing: `absorbSpeculativeFatal` marks the unit speculation-failed and parks that compile thread for ever; the unit is lowered again on its first call (the row above, or the `lateFailure` row, if that fails too) |
 | a speculative job failed with an `llvm::Error` or an error diagnostic | none: the run continues | nothing: the unit is lowered again on its first call; only a failure there is reported (the `lateFailure` row, 125) |
 
 Every `eco-run: ` failure is one line: newlines inside an error text become `; `.
@@ -472,14 +472,14 @@ Every `eco-run: ` failure is one line: newlines inside an error text become `; `
 first rewrites the file to hold exactly `failed\n` (`fopen(..., "wb")`, `fputs`, `fclose`); only
 if that rewrite fails is the file deleted (`std::remove`). So "status 125 and no file holding
 exactly `ready\n`" always means a failure `eco-run` detected, and "125 with `ready\n`" always
-means the guest exited 125. This is how the ready file tells the two apart (M33g); 06 reads it that
+means the guest exited 125. This is how the ready file tells the two apart (M33g); 10 reads it that
 way, and a file holding `failed\n` names the case positively.
 
 **How the mid-run failures end the process.** `lateFailure` runs on the compile thread while the
 mutator is parked in the resolver (M33d, M33e). It marks the ready file failed, writes its line
 with one `llvm::errs()` call (fd 2, unbuffered, so one `write`), flushes stdio
-(`std::cout.flush(); std::fflush(nullptr);`, 08 Design 14: `_Exit` does not flush, and a stream
-the guest's kernels buffer must not lose its bytes) and calls `std::_Exit(125)`. 08 lets only the
+(`std::cout.flush(); std::fflush(nullptr);`, 05 Design 14: `_Exit` does not flush, and a stream
+the guest's kernels buffer must not lose its bytes) and calls `std::_Exit(125)`. 05 lets only the
 first failing compile thread report (a process-wide flag); a later one blocks. No
 `atexit` handler runs: no GC statistics (the GC-statistics handler may collect, which must not
 happen while the mutator is in the resolver, M33e), no lowering report, no static destructor
@@ -488,12 +488,12 @@ stderr unbuffered, and the flush covers any other stream.
 
 **LLVM's handlers.** `runTool` installs `fatalLlvmError` with `llvm::install_fatal_error_handler`
 and `llvm::install_bad_alloc_error_handler` before `prepareProgram`, and never removes them:
-units are lowered until the process ends. These are `eco-run`'s own handlers, not 15's
+units are lowered until the process ends. These are `eco-run`'s own handlers, not 06's
 `installDefaultFatalHandlers` (which `EcoRunner` and `ecoc` use, N9): the same order, plus the
-ready file. The handler's **first statement** is 15's `eco::jit::absorbSpeculativeFatal(reason)`
+ready file. The handler's **first statement** is 06's `eco::jit::absorbSpeculativeFatal(reason)`
 (N7): on a compile thread running a speculative job it never returns (the unit is marked
 speculation-failed, the thread parks for ever, and the run continues; LLVM requires that a fatal
-handler not return, and it does not). Otherwise it returns, and the handler asks 08's
+handler not return, and it does not). Otherwise it returns, and the handler asks 05's
 `eco::jit::currentLoweringFunction()`: with a name it takes the `lateFailure` path with the text
 `LLVM error: <reason>`; otherwise it marks the ready file failed (a no-op before `main`), prints
 `eco-run: LLVM error: <reason>`, flushes and calls `std::_Exit(125)`. No path calls `exit`. Before
@@ -509,7 +509,7 @@ removed with `std::filesystem::remove(path, ec)` right after a successful read, 
 error. The buffer is moved into `loadProgram`, and the returned `LinkedProgram` owns it, the
 MLIRContext and the LLVM-dialect module for the whole run (N2): units are lowered from that module
 until exit, and bytecode resources may point into the buffer. Nothing of it is ever freed:
-`PreparedProgram` is released, not destroyed, before `runTool` returns. Sub-plan 11 hashes the
+`PreparedProgram` is released, not destroyed, before `runTool` returns. Sub-plan 13 hashes the
 same bytes.
 
 ### Starting the guest (02's hooks)
@@ -517,10 +517,10 @@ same bytes.
 | hook | `eco-run` |
 |---|---|
 | `registerKernelGcRoots` | `&Eco_Kernel_register_all_gc_roots` (`eco-kernel/src/eco-kernel/MVarExports.cpp:82`) |
-| `installStackMap` | returns `linked->stackMapsComplete()` (N4; on the mutator, which also runs 08's serialising instruction); false sets the error `invalid stack map` |
+| `installStackMap` | returns `linked->stackMapsComplete()` (N4; on the mutator, which also runs 05's serialising instruction); false sets the error `invalid stack map` |
 | `initGlobals` | `linked->initGlobals` (null when the module defines none) |
 | `registerEffectManagers` | `&eco_register_all_effect_managers` (`elm-kernel/src/KernelExports.h:998`) |
-| `beforeMain` | snapshot of `lazyTotals()`; the report rows `Runtime start` and `eco-run: process start to guest main`; the `--verbose` line `eco-run: guest main after <ms> ms`; the ready file; last, `linked->engine->markMainStarted()` (08 Design 12; 15 starts speculation there). No `echoSessionErrors` (04 open question 3, option a) |
+| `beforeMain` | snapshot of `lazyTotals()`; the report rows `Runtime start` and `eco-run: process start to guest main`; the `--verbose` line `eco-run: guest main after <ms> ms`; the ready file; last, `linked->engine->markMainStarted()` (05 Design 12; 06 starts speculation there). No `echoSessionErrors` (03 open question 3, option a) |
 | `callMain` | marks "main entered", then `*mainValue = entry()` |
 | `afterMain` | not set |
 | `newThread`, `honourExitMajorGc` | defaults (true) |
@@ -533,47 +533,47 @@ written, `beforeMain` returns false before `markMainStarted`; `finishRun` still 
 
 ### The lowering report at exit (M12 re-based; 01 owns the contract)
 
-With a report, `runTool` creates one `eco::LoweringStats` and passes it to 08 (`LoadOptions::stats`).
-08 records, from the main thread and its compile threads, the reserved phases `MLIR parse +
+With a report, `runTool` creates one `eco::LoweringStats` and passes it to 05 (`LoadOptions::stats`).
+05 records, from the main thread and its compile threads, the reserved phases `MLIR parse +
 verify`, `MLIR lowering pipeline`, `JIT unit plan` (optional), `JIT link + load` (all linking,
 relocation, symbol resolution, eh-frame and stack-map registration, of the stub block, the data
 unit and every unit, whenever they are linked) and its backend phases (any other top-level name),
 over the whole run. `eco-run` itself records every `eco-run: ` row of 01 "The lowering report"
-item 4 (16 rows, all required, 0 where nothing happened) and 15's five (15 Design 13). Counts are
+item 4 (16 rows, all required, 0 where nothing happened) and 06's five (06 Design 13). Counts are
 in `calls` with 0 seconds (`recordTotal`). `t` is `lazyTotals()` after `finishForExit`; `m` is the
-snapshot taken in `beforeMain` (just before `markMainStarted`, so it agrees with 08's "before
+snapshot taken in `beforeMain` (just before `markMainStarted`, so it agrees with 05's "before
 main" fields).
 
 | phase (top level) | recorded | seconds | calls | owner of the row |
 |---|---|---|---|---|
-| `MLIR parse + verify` | `prepareProgram` (reading the file; 08 adds its parse) | read time | 1 (08 adds its own) | 01 item 3 |
+| `MLIR parse + verify` | `prepareProgram` (reading the file; 05 adds its parse) | read time | 1 (05 adds its own) | 01 item 3 |
 | `Runtime start` | `beforeMain` | from `preparedAt` to `beforeMain`, minus `m.pauseTotal` (the pauses before `main`) | 1 | 01 item 3 |
-| `eco-run: process start to guest main` | `beforeMain` | from `LoweringStats::processEpoch()` | 1 | 03 |
-| `eco-run: process start to exit report` | at exit | from `processEpoch()` | 1 | 03 |
-| `eco-run: functions` | at exit | 0 | `t.functions` | 03 |
-| `eco-run: units` | at exit | 0 | `t.units` | 03 |
+| `eco-run: process start to guest main` | `beforeMain` | from `LoweringStats::processEpoch()` | 1 | 07 |
+| `eco-run: process start to exit report` | at exit | from `processEpoch()` | 1 | 07 |
+| `eco-run: functions` | at exit | 0 | `t.functions` | 07 |
+| `eco-run: units` | at exit | 0 | `t.units` | 07 |
 | `eco-run: ops` | at exit | 0 | `t.opsPlanned` | 01 |
-| `eco-run: units lowered before main` | at exit | `m.unitTime` | `m.unitsLowered` | 03 |
-| `eco-run: functions lowered before main` | at exit | 0 | `m.functionsLowered` | 03 |
+| `eco-run: units lowered before main` | at exit | `m.unitTime` | `m.unitsLowered` | 07 |
+| `eco-run: functions lowered before main` | at exit | 0 | `m.functionsLowered` | 07 |
 | `eco-run: ops lowered before main` | at exit | 0 | `t.opsLoweredBeforeMain` | 01 |
-| `eco-run: units lowered after main` | at exit | `t.unitTime - m.unitTime` | `t.unitsLowered - m.unitsLowered` | 03 |
-| `eco-run: functions lowered after main` | at exit | 0 | `t.functionsLowered - m.functionsLowered` | 03 |
+| `eco-run: units lowered after main` | at exit | `t.unitTime - m.unitTime` | `t.unitsLowered - m.unitsLowered` | 07 |
+| `eco-run: functions lowered after main` | at exit | 0 | `t.functionsLowered - m.functionsLowered` | 07 |
 | `eco-run: ops lowered after main` | at exit | 0 | `t.opsLoweredAfterMain` | 01 |
-| `eco-run: lazy pauses` | at exit | `t.pauseTotal` | `t.pauses` | 03 |
+| `eco-run: lazy pauses` | at exit | `t.pauseTotal` | `t.pauses` | 07 |
 | `eco-run: lazy pauses before main` | at exit | `t.pauseTotalBeforeMain` | `t.pausesBeforeMain` | 01 |
-| `eco-run: longest lazy pause` | at exit | `t.pauseMax` | 1, or 0 without a pause | 03 |
+| `eco-run: longest lazy pause` | at exit | `t.pauseMax` | 1, or 0 without a pause | 07 |
 | `eco-run: compile threads` | at exit | 0 | `compileThreads` (the effective count) | 01 |
 | `eco-run: lazy` | at exit | 0 | 1 if `LinkedProgram::lazy`, else 0 | 01 |
-| `eco-run: speculation` | at exit | 0 | `t.policy` (0 off, 1 plan, 2 refs) | 15 |
-| `eco-run: speculative units lowered` | at exit | `t.specNs` | `t.specLowered` | 15 |
-| `eco-run: speculative units used` | at exit | 0 | `t.specUsed` | 15 |
-| `eco-run: speculative units unused` | at exit | `t.specUnusedNs` | `t.specLowered - t.specUsed` | 15 |
-| `eco-run: speculation exit wait` | at exit | `t.exitWaitNs` | 1 if `t.exitWaitNs > 0`, else 0 | 15 |
+| `eco-run: speculation` | at exit | 0 | `t.policy` (0 off, 1 plan, 2 refs) | 06 |
+| `eco-run: speculative units lowered` | at exit | `t.specNs` | `t.specLowered` | 06 |
+| `eco-run: speculative units used` | at exit | 0 | `t.specUsed` | 06 |
+| `eco-run: speculative units unused` | at exit | `t.specUnusedNs` | `t.specLowered - t.specUsed` | 06 |
+| `eco-run: speculation exit wait` | at exit | `t.exitWaitNs` | 1 if `t.exitWaitNs > 0`, else 0 | 06 |
 
-Speculative units that are used count in the "units lowered after main" rows too (15 Design 13:
-08's counts keep their meaning for used units). The `...Ns` fields are converted with
-`std::chrono::nanoseconds`. 15 defines the last row's calls as "1 if it waited for a job";
-`LazyTotals` has no such flag, so `exitWaitNs > 0` stands for it (if 15's landed code records a
+Speculative units that are used count in the "units lowered after main" rows too (06 Design 13:
+05's counts keep their meaning for used units). The `...Ns` fields are converted with
+`std::chrono::nanoseconds`. 06 defines the last row's calls as "1 if it waited for a job";
+`LazyTotals` has no such flag, so `exitWaitNs > 0` stands for it (if 06's landed code records a
 flag, step 2 uses it).
 
 The report is printed with `stats.print(llvm::errs(), "eco-run lowering stats")` (so
@@ -582,8 +582,8 @@ The report is printed with `stats.print(llvm::errs(), "eco-run lowering stats")`
 guest calls `exit` (registered right after `installExitStatistics()`, so it runs before the
 GC-statistics handler). `finishRun` first calls `finishForExit()` (N5), always, report or not:
 this makes the print legal and keeps compile threads idle while static destructors run. On
-`System.exit` and `eco_terminate_process`, 15's before-exit hook has already called
-`finishForExit` before `std::exit` (15 Design 9); the second call returns at once. No report is
+`System.exit` and `eco_terminate_process`, 06's before-exit hook has already called
+`finishForExit` before `std::exit` (06 Design 9); the second call returns at once. No report is
 printed for a failure before `main` (as before) or for a 125 after it (`_Exit`).
 
 `unitTime` and `specNs` sum per-unit wall time over threads that may overlap: work, not elapsed
@@ -591,28 +591,28 @@ time. 01 reserves every `eco-run: ` row above (M35m) and excludes them from `llv
 
 ### The rules this plan records (01's, M35a)
 
-01 owns every numeric rule; this plan's own B-03 proposal of the lazy rewrite (5 % + 20 ms, 0.6,
-and a 1.25 x long-run rule) is withdrawn. Step 5 runs 01's sessions for 03 (01 step 10, row 03)
-and 15's compiler session, and records:
+01 owns every numeric rule; this plan's own B-07 proposal of the lazy rewrite (5 % + 20 ms, 0.6,
+and a 1.25 x long-run rule) is withdrawn. Step 5 runs 01's sessions for 07 (01 step 10, row 07)
+and 06's compiler session, and records:
 
-| rule | definition (01 "Rules", 15 Design 11) | role here |
+| rule | definition (01 "Rules", 06 Design 11) | role here |
 |---|---|---|
-| **B-03** | every short probe with `ok` `eco-run` and `aot` rows: `eco-run`'s `to_main_s` <= 1.5 x (`aot`'s `parse_s` + `mlir_pipeline_s`) + 0.25 s, and `eco-run`'s `first_output_s` <= `aot`'s `backend_wall_s` + `aot`'s `first_output_s` | **this plan's acceptance** |
-| **T-08** | run time: `jit-core` geomean of `eco-run / aot` <= 1.10 with the same `ok` set (peak session); lowering: `eco-run-eager`'s `to_main_s - start_s` <= 1.10 x `aot`'s `backend_wall_s` at the same thread count (start-up session with `--jit-threads=<cores>`) | 08's bar, evaluated in this plan's first peak session (M34, 08 Contract changes 7); recorded |
-| **LZ-S** | every short probe: lazy `exit_s` <= bar x eager `exit_s` (compiler 0.60 dev / 0.40 optimized, Bench 0.80, Hello 1.10) | recorded, with 15's default policy |
-| **LZ-L** | every work probe: lazy `exit_s` <= 1.10 x eager `exit_s` + 0.25 s | recorded on the compiler, with 15's default policy (gated on Bench by 15, M35a) |
-| **SP-1**, **SP-3**, **SP-4** (and SP-2 if memory allows) | 15's rules (15 Design 11, restated in 01 D-7) on the compiler's probes (step 5.1), through 01's `compare.py rules --sp-*` | may change `kDefaultSpeculatePolicy` or `kDefaultJitThreadsCap`; a verdict that differs from 15's changes the constant and is recorded with the reason (15's requirement on 03) |
-| contract 3.7 | `eco-run`'s peak RSS (`run_rss_kb`) on `compiler/version` and `compiler/self`, dev (-O0) and optimized (-O2), lazy and `--eager`; printed by T-08 as information, no bar | recorded (08 Design 15: "the `eco-run` figures of contract 3.7 are 03's") |
+| **B-07** | every short probe with `ok` `eco-run` and `aot` rows: `eco-run`'s `to_main_s` <= 1.5 x (`aot`'s `parse_s` + `mlir_pipeline_s`) + 0.25 s, and `eco-run`'s `first_output_s` <= `aot`'s `backend_wall_s` + `aot`'s `first_output_s` | **this plan's acceptance** |
+| **T-05** | run time: `jit-core` geomean of `eco-run / aot` <= 1.10 with the same `ok` set (peak session); lowering: `eco-run-eager`'s `to_main_s - start_s` <= 1.10 x `aot`'s `backend_wall_s` at the same thread count (start-up session with `--jit-threads=<cores>`) | 05's bar, evaluated in this plan's first peak session (M34, 05 Contract changes 7); recorded |
+| **LZ-S** | every short probe: lazy `exit_s` <= bar x eager `exit_s` (compiler 0.60 dev / 0.40 optimized, Bench 0.80, Hello 1.10) | recorded, with 06's default policy |
+| **LZ-L** | every work probe: lazy `exit_s` <= 1.10 x eager `exit_s` + 0.25 s | recorded on the compiler, with 06's default policy (gated on Bench by 06, M35a) |
+| **SP-1**, **SP-3**, **SP-4** (and SP-2 if memory allows) | 06's rules (06 Design 11, restated in 01 D-7) on the compiler's probes (step 5.1), through 01's `compare.py rules --sp-*` | may change `kDefaultSpeculatePolicy` or `kDefaultJitThreadsCap`; a verdict that differs from 06's changes the constant and is recorded with the reason (06's requirement on 07) |
+| contract 3.7 | `eco-run`'s peak RSS (`run_rss_kb`) on `compiler/version` and `compiler/self`, dev (-O0) and optimized (-O2), lazy and `--eager`; printed by T-05 as information, no bar | recorded (05 Design 15: "the `eco-run` figures of contract 3.7 are 07's") |
 
-A FAIL of T-08, LZ-S or LZ-L is recorded with its numbers and goes to the master; it does not
-change this host (the levers are 08's and 15's). B-03 decides this plan's status.
+A FAIL of T-05, LZ-S or LZ-L is recorded with its numbers and goes to the master; it does not
+change this host (the levers are 05's and 06's). B-07 decides this plan's status.
 
 ### Process settings
 
 - `initProgramProcess()` first in `main`: unbuffered stdio, SIGPIPE ignored, main thread recorded.
   `eco-run`'s own messages use `llvm::errs()` (fd 2, unbuffered); `--help`/`--version` use
   `llvm::outs()`.
-- No `llvm::InitLLVM`, no LLVM signal handler, and in this plan no crash reporter (13 adds it in
+- No `llvm::InitLLVM`, no LLVM signal handler, and in this plan no crash reporter (15 adds it in
   `runTool` right after `initProgramProcess()`, M24).
 - `installExitStatistics()` just before `runProgram`, so no failure up front prints statistics.
 - `eco_primitive_boxes_permitted` is never written; neither `EcoRunDriver` nor fixtures box a
@@ -630,17 +630,17 @@ static musl (or mimalloc if the top-level `ECO_MUSL_ECO_ALLOCATOR` is set to `mi
 LLVM libc's memory functions on static musl, from one function factored out of
 `eco_apply_unified_link`, so the two binaries cannot drift apart. macOS: the system malloc, as
 `eco`. This differs from `eco-boot-native` (jemalloc on glibc) and from a native user executable
-(mimalloc on static musl); it is a declared difference (index 3.7, 13's bundle text). It matters
-more now: the LLVM-dialect module stays in memory for the whole run (contract 3.7), and 08 and 01
+(mimalloc on static musl); it is a declared difference (index 3.7, 15's bundle text). It matters
+more now: the LLVM-dialect module stays in memory for the whole run (contract 3.7), and 05 and 01
 measure the peak.
 
 ### Platforms
 
 | platform | built | mode | verified here |
 |---|---|---|---|
-| Linux x86-64 glibc (`build`, `dev` presets) | yes | lazy, with speculation (15) | yes (steps 3-5) |
-| Linux x86-64 static musl (`release`, Docker) | yes | lazy, with speculation (15) | by the user, step 7 |
-| macOS arm64 | yes (no `-fuse-ld` or `-z notext`: those are for native executables' stack maps) | eager (platform) until 08's Mac step; speculation off | no Mac here: **UNVERIFIED** |
+| Linux x86-64 glibc (`build`, `dev` presets) | yes | lazy, with speculation (06) | yes (steps 3-5) |
+| Linux x86-64 static musl (`release`, Docker) | yes | lazy, with speculation (06) | by the user, step 7 |
+| macOS arm64 | yes (no `-fuse-ld` or `-z notext`: those are for native executables' stack maps) | eager (platform) until 05's Mac step; speculation off | no Mac here: **UNVERIFIED** |
 | Windows | yes, `eco-run.exe`; ends with `eco_terminate_process(status)`; `run-eco-run-tests` not defined (POSIX `sh`) | eager (platform); speculation off | no (M31 U2: enabled, unverified; known defect above) |
 
 ### The driver API (`runtime/src/jit/EcoRunDriver.h`, new)
@@ -651,7 +651,7 @@ No LLVM or MLIR header and no LLVM type.
 //===- EcoRunDriver.h - The eco-run host: command line, preparation, start ===//
 //
 // eco-run runs a whole-program eco MLIR file in memory on the lazy JIT engine
-// (plans/eco-run-jit-03-host-binary.md; the engine is plans/eco-run-jit-08-lazy-engine.md).
+// (plans/eco-run-jit-07-host-binary.md; the engine is plans/eco-run-jit-05-lazy-engine.md).
 // This header has no LLVM types, so that eco-run's main and tests need no LLVM headers.
 //
 //===----------------------------------------------------------------------===//
@@ -676,22 +676,22 @@ namespace eco::run {
 // The exit status of every failure eco-run detects itself, before or after the guest's main.
 inline constexpr int kHostFailureStatus = 125;
 
-// The largest --jit-threads value is sub-plan 08's eco::jit::kMaxJitThreads (256, defined once in
-// EcoUnitScheduler.h; master ruling M35f). 0 is automatic: sub-plan 08's kDefaultJitThreadsCap rule.
+// The largest --jit-threads value is sub-plan 05's eco::jit::kMaxJitThreads (256, defined once in
+// EcoUnitScheduler.h; master ruling M35f). 0 is automatic: sub-plan 05's kDefaultJitThreadsCap rule.
 using eco::jit::kMaxJitThreads;
 
 // What one eco-run invocation asks for. Defaults are the command line's defaults.
 struct Options {
     std::string inputPath;
     unsigned optLevel = 2;
-    unsigned jitThreads = 0;            // 0: automatic (sub-plan 08's rule)
+    unsigned jitThreads = 0;            // 0: automatic (sub-plan 05's rule)
     bool eager = false;                 // --eager
     bool eagerFromEnvironment = false;  // ECO_JIT_EAGER=1
-    std::string speculate;              // --speculate: "off" or "plan"; empty: sub-plan 15's
+    std::string speculate;              // --speculate: "off" or "plan"; empty: sub-plan 06's
                                         // resolution (ECO_RUN_SPECULATE, then its default)
     std::string programName;            // filled in by parseCommandLine when not given
-    std::string cacheDir;               // accepted, no effect before sub-plan 11
-    bool noCache = false;               // accepted, no effect before sub-plan 11
+    std::string cacheDir;               // accepted, no effect before sub-plan 13
+    bool noCache = false;               // accepted, no effect before sub-plan 13
     bool deleteInput = false;
     std::string readyFile;              // empty: none
     bool reportLowering = false;
@@ -701,7 +701,7 @@ struct Options {
 
 enum class Command { Run, Help, Version };
 
-// Parses argv[1..argc) by the rules of plans/eco-run-jit-03-host-binary.md, "Command line".
+// Parses argv[1..argc) by the rules of plans/eco-run-jit-07-host-binary.md, "Command line".
 // Returns false and sets `error` (no prefix) on a usage error. Reads ECO_RUN_REPORT_LOWERING and
 // ECO_JIT_EAGER, and checks the value of ECO_RUN_SPECULATE.
 bool parseCommandLine(int argc, const char *const *argv, Options &options, Command &command,
@@ -713,7 +713,7 @@ std::string versionText();
 // Why a run lowers every unit before main (master ruling M33c for Platform).
 enum class EagerReason { None, Flag, Environment, Platform };
 
-// Whether lazy lowering is verified for the platform this binary was built for: sub-plan 08's
+// Whether lazy lowering is verified for the platform this binary was built for: sub-plan 05's
 // eco::jit::lazyUnsupportedReason() is empty.
 bool lazyVerifiedHere();
 
@@ -735,7 +735,7 @@ struct PreparedProgram {
 };
 
 // Reads options.inputPath (deleting it after the read when options.deleteInput) and prepares it
-// with sub-plan 08's loader. On failure prints the reason, prefixed "eco-run: ", to stderr and
+// with sub-plan 05's loader. On failure prints the reason, prefixed "eco-run: ", to stderr and
 // returns null. `stats` may be null; it must outlive the process's compile threads.
 std::unique_ptr<PreparedProgram> prepareProgram(const Options &options, LoweringStats *stats);
 
@@ -755,13 +755,13 @@ int runTool(int argc, char **argv);
 ### CMake
 
 - `runtime/src/jit/EcoRun.cmake` (new), included at the end of the MLIR half of
-  `runtime/src/codegen/CMakeLists.txt` (before the `endif()` at `:1631`), after 08's
+  `runtime/src/codegen/CMakeLists.txt` (before the `endif()` at `:1631`), after 05's
   `EcoProgramLoader`, so it shares that directory's LLVM/MLIR setup.
 - `EcoRunDriver` (static): `EcoRunDriver.cpp`; `PUBLIC EcoProgramLoader EcoJitSymbols`.
 - `eco-run`: plain `add_executable` (no `--gc-sections`, as `eco`), `PRIVATE EcoRunDriver
   EcoRuntimeStatic`, no whole-archive, no `ENABLE_EXPORTS`, no `EcoEntryStatic`/`EcoEmbedStatic`
   (their `eco_native_stub.cpp` weak stand-ins must not meet `EcoKernel_NativeDriver`'s reference,
-  04 H1). `eco_native_lower_and_link` comes strong from `EcoNativeDriver.cpp.o`, which `eco-run`
+  03 H1). `eco_native_lower_and_link` comes strong from `EcoNativeDriver.cpp.o`, which `eco-run`
   pulls through `initializeLLVMNativeTarget`. System libraries come transitively from the kernel
   and runtime targets (curl, OpenSSL, Threads, `eco::llvm_libunwind`).
 - `ECO_STATIC AND NOT ECO_STATIC_MUSL`: `-static-libstdc++ -static-libgcc
@@ -775,11 +775,11 @@ int runTool(int argc, char **argv);
 | alternative | why not |
 |---|---|
 | Print the report before `main` only (M12 as first written) | under a lazy engine most lowering happens after `main`; the report would miss it. The phases before `main` are still recorded at `beforeMain` and printed at exit |
-| Let 08's engine print the mid-run failure and exit by itself | the ready file and its `failed\n` rewrite are `eco-run`'s; `EcoRunner` and `ecoc` need other behaviour; so 08 calls a host callback (`lateFailure`) |
+| Let 05's engine print the mid-run failure and exit by itself | the ready file and its `failed\n` rewrite are `eco-run`'s; `EcoRunner` and `ecoc` need other behaviour; so 05 calls a host callback (`lateFailure`) |
 | End a mid-run failure with `exit(125)` | runs `atexit` handlers: the GC-statistics handler may collect while the mutator is in the resolver (M33e), and static destructors would run under live compile threads |
-| Keep `--split` and `--parallel-opt` as accepted no-ops | nothing has shipped with them; 05 lands after this plan and passes only `-O<n>` about lowering (its own `eco run` settings of those names are accepted and ignored there) |
-| A platform rule of `eco-run`'s own (`#if __linux__ && __x86_64__`) | 08 now provides `lazyUnsupportedReason()` and applies it in `loadProgram`; two copies could disagree after 08's Mac step |
-| Print the speculation line from the requested policy | the resolved policy (`LazyTotals::policy`) is what runs; 15's resolution also turns it off for eager runs and one thread |
+| Keep `--split` and `--parallel-opt` as accepted no-ops | nothing has shipped with them; 09 lands after this plan and passes only `-O<n>` about lowering (its own `eco run` settings of those names are accepted and ignored there) |
+| A platform rule of `eco-run`'s own (`#if __linux__ && __x86_64__`) | 05 now provides `lazyUnsupportedReason()` and applies it in `loadProgram`; two copies could disagree after 05's Mac step |
+| Print the speculation line from the requested policy | the resolved policy (`LazyTotals::policy`) is what runs; 06's resolution also turns it off for eager runs and one thread |
 | `llvm::cl` for the command line | LLVM's global options would leak into `eco-run`'s and guest arguments must pass untouched |
 
 ## Implementation steps
@@ -787,11 +787,11 @@ int runTool(int argc, char **argv);
 Every step leaves the tree building. Checks run each test command once, tee to a file under
 `/tmp/`, and never run two test binaries of the `build` tree at once. "Build" means
 `cmake --build build --target <targets> 2>&1 | tee /tmp/eco-run-03-step<N>-build.txt`.
-Prerequisites: 01, 02, 04, 07, 08 and 15 are implemented (M34).
+Prerequisites: 01, 02, 03, 04, 05 and 06 are implemented (M34).
 
 ### Step 1. `LoweringStats`: process epoch, titled print, totals
 
-Files: `runtime/src/codegen/LoweringStats.h`, `LoweringStats.cpp`. Skip any of the three that 08
+Files: `runtime/src/codegen/LoweringStats.h`, `LoweringStats.cpp`. Skip any of the three that 05
 already added (check with `grep -n 'processEpoch\|recordTotal\|StringRef title'
 runtime/src/codegen/LoweringStats.h`).
 
@@ -844,7 +844,7 @@ Files (new): `runtime/src/jit/EcoRunDriver.h` (as in Design), `runtime/src/jit/E
 
 ```cpp
 // The eco-run executable: runs a whole-program eco MLIR file in memory on the lazy JIT engine
-// (plans/eco-run-jit-03-host-binary.md). The work is in EcoRunDriver.
+// (plans/eco-run-jit-07-host-binary.md). The work is in EcoRunDriver.
 #include "EcoRunDriver.h"
 
 int main(int argc, char **argv) { return eco::run::runTool(argc, argv); }
@@ -855,8 +855,8 @@ int main(int argc, char **argv) { return eco::run::runTool(argc, argv); }
 ```cpp
 //===- EcoRunDriver.cpp - The eco-run host ----------------------------------===//
 //
-// eco-run prepares a whole-program eco MLIR file on sub-plan 08's lazy engine and runs it
-// (plans/eco-run-jit-03-host-binary.md). This file holds only what eco-run has and the shared
+// eco-run prepares a whole-program eco MLIR file on sub-plan 05's lazy engine and runs it
+// (plans/eco-run-jit-07-host-binary.md). This file holds only what eco-run has and the shared
 // loader must not: the command line, the version text, the heap configuration check, the mode
 // and platform rule, the program hooks, the ready file, the lowering report at exit and the
 // mapping of every failure to status 125 (SYS_009).
@@ -864,14 +864,14 @@ int main(int argc, char **argv) { return eco::run::runTool(argc, argv); }
 //===----------------------------------------------------------------------===//
 #include "EcoRunDriver.h"
 
-#include "EcoJITTypes.h"        // eco::jit::SpeculatePolicy, parseSpeculatePolicy, LowerReason (15)
+#include "EcoJITTypes.h"        // eco::jit::SpeculatePolicy, parseSpeculatePolicy, LowerReason (06)
 #include "EcoLazyEngine.h"       // eco::jit::LazyEngine, currentLoweringFunction,
-                                 // currentLoweringReason (08, 15)
+                                 // currentLoweringReason (05, 06)
 #include "EcoNativeDriver.h"     // eco::initializeLLVMNativeTarget
-#include "EcoObjectLowering.h"   // eco::LoweringError, eco::LoweringStage (08)
+#include "EcoObjectLowering.h"   // eco::LoweringError, eco::LoweringStage (05)
 #include "EcoProgramLoader.h"    // eco::jit::loadProgram, LoadOptions, LinkedProgram,
-                                 // lazyUnsupportedReason (08)
-#include "EcoUnitScheduler.h"    // eco::jit::LazyTotals, kDefaultJitThreadsCap (08)
+                                 // lazyUnsupportedReason (05)
+#include "EcoUnitScheduler.h"    // eco::jit::LazyTotals, kDefaultJitThreadsCap (05)
 #include "LoweringStats.h"
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
@@ -956,7 +956,7 @@ void markReadyFileFailed() {
 }
 
 // Ends the process with 125 without atexit handlers, after flushing every stdio stream (sub-plan
-// 08 Design 14: _Exit does not flush, and guest output must not be lost).
+// 05 Design 14: _Exit does not flush, and guest output must not be lost).
 [[noreturn]] void exitHostFailure() {
     std::cout.flush();
     std::fflush(nullptr);
@@ -965,7 +965,7 @@ void markReadyFileFailed() {
 
 // A unit failed to lower or link after prepareProgram returned, or LLVM reported a fatal error
 // while one was being lowered on demand, at start-up or eagerly (M33g). Runs on the compile thread,
-// the mutator parked; 08 lets only one thread report. Speculative jobs never get here (15 Design 8).
+// the mutator parked; 05 lets only one thread report. Speculative jobs never get here (06 Design 8).
 [[noreturn]] void failUnit(llvm::StringRef function, llvm::StringRef error) {
     markReadyFileFailed();
     llvm::errs() << ("eco-run: cannot lower or link " + function.str() + ": " + oneLine(error) +
@@ -975,7 +975,7 @@ void markReadyFileFailed() {
 
 // LLVM's fatal-error and bad-alloc handler for the whole run. Never returns.
 void fatalLlvmError(void *, const char *reason, bool) {
-    // Sub-plan 15 Design 8: a speculative job's fatal error parks its thread for ever (never
+    // Sub-plan 06 Design 8: a speculative job's fatal error parks its thread for ever (never
     // returns); the unit is lowered again on its first call. Returns on any other thread.
     jit::absorbSpeculativeFatal(reason);
     const llvm::StringRef function = jit::currentLoweringFunction();
@@ -1011,7 +1011,7 @@ bool installStackMap(void *) {
 bool beforeMain(void *) {
     HostState &h = host();
     PreparedProgram &p = *h.program;
-    // No echoSessionErrors: 08's failure texts carry the session errors (04 open question 3).
+    // No echoSessionErrors: 05's failure texts carry the session errors (03 open question 3).
     const Clock::time_point now = Clock::now();
     h.atMain = p.linked->lazyTotals();
     if (h.stats) {
@@ -1033,7 +1033,7 @@ bool beforeMain(void *) {
         }
         h.readyWritten.store(true);
     }
-    p.linked->engine->markMainStarted();   // last: 08's split of the totals; 15 speculates from here
+    p.linked->engine->markMainStarted();   // last: 05's split of the totals; 06 speculates from here
     return true;
 }
 
@@ -1051,7 +1051,7 @@ void finishRun() {
     if (!h.program || h.finished.exchange(true))
         return;
     jit::LinkedProgram &linked = *h.program->linked;
-    linked.finishForExit();   // 08 (N5): nothing in flight, speculation stopped (15), no recording
+    linked.finishForExit();   // 05 (N5): nothing in flight, speculation stopped (06), no recording
     if (!h.mainEntered.load())
         return;
     const jit::LazyTotals t = linked.lazyTotals();
@@ -1062,7 +1062,7 @@ void finishRun() {
         auto ns = [](uint64_t n) {
             return std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(n));
         };
-        // 01 "The lowering report" item 4 (all 16 rows are required) and 15 Design 13.
+        // 01 "The lowering report" item 4 (all 16 rows are required) and 06 Design 13.
         s.recordTotal("eco-run: process start to exit report",
                       Clock::now() - LoweringStats::processEpoch(), 1);
         s.recordTotal("eco-run: functions", zero, t.functions);
@@ -1094,7 +1094,7 @@ void finishRun() {
         llvm::errs() << "eco-run: lowered " << t.unitsLowered << " of " << t.units << " units ("
                      << t.functionsLowered << " of " << t.functions << " functions), "
                      << t.pauses << " lazy pauses, longest " << millis(t.pauseMax) << " ms\n";
-        if (const uint64_t k = uint64_t(t.specFailed) + t.specFatal; k > 0)   // sub-plan 15
+        if (const uint64_t k = uint64_t(t.specFailed) + t.specFatal; k > 0)   // sub-plan 06
             llvm::errs() << "eco-run: speculative lowering failed for " << k
                          << " units (lowered on first call)\n";
     }
@@ -1127,7 +1127,7 @@ void reportPrepareError(const Options &o, llvm::Error err) {
                                      ? std::string("eco-run: lowering failed\n")
                                      : "eco-run: lowering failed: " + oneLine(e.text()) + "\n");
                 break;
-            case LoweringStage::Plan:       // e.g. a malformed ECO_JIT_UNIT_MAX_OPS (08)
+            case LoweringStage::Plan:       // e.g. a malformed ECO_JIT_UNIT_MAX_OPS (05)
                 llvm::errs() << ("eco-run: " + oneLine(e.text()) + "\n");
                 break;
             case LoweringStage::Symbols:
@@ -1150,8 +1150,8 @@ PreparedProgram::PreparedProgram() = default;
 PreparedProgram::~PreparedProgram() = default;
 
 bool lazyVerifiedHere() {
-    // 08's platform rule (M33c): empty on Linux x86-64; "platform" on macOS arm64 until 08's Mac
-    // step passes, on Windows in this series, and on any other CPU. 08's loader applies the same
+    // 05's platform rule (M33c): empty on Linux x86-64; "platform" on macOS arm64 until 05's Mac
+    // step passes, on Windows in this series, and on any other CPU. 05's loader applies the same
     // rule by itself; eco-run asks only to name the reason in --verbose.
     return jit::lazyUnsupportedReason().empty();
 }
@@ -1209,7 +1209,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
                 }
                 continue;
             }
-            if (name == "--speculate") {   // sub-plan 15 (add "refs" only if 15's step 11 keeps it)
+            if (name == "--speculate") {   // sub-plan 06 (add "refs" only if 06's step 11 keeps it)
                 if (v != "off" && v != "plan") {
                     error = "--speculate expects off or plan, not '" + v + "'";
                     return false;
@@ -1245,7 +1245,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
         o.reportLowering = true;
     if (const char *v = std::getenv("ECO_JIT_EAGER"); v && std::strcmp(v, "1") == 0)
         o.eagerFromEnvironment = true;
-    // Applied by 08's loader (15 Design 11); checked here so the message reaches the user as is.
+    // Applied by 05's loader (06 Design 11); checked here so the message reaches the user as is.
     if (const char *v = std::getenv("ECO_RUN_SPECULATE")) {
         jit::SpeculatePolicy p;
         if (!jit::parseSpeculatePolicy(v, p)) {
@@ -1260,7 +1260,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
 `versionText()` returns `"eco-run " ECO_RUN_VERSION "\nLLVM " LLVM_VERSION_STRING "\n"`.
 `usageText()` starts `usage: eco-run [options] <program.mlir> [-- guest-arg ...]`, then one line
 per row of the option table of "Command line" (so it lists `--eager`, `--jit-threads=<n>` and
-`--speculate=off|plan`, 13's requirement), the `--jit-threads` line reading `compile
+`--speculate=off|plan`, 15's requirement), the `--jit-threads` line reading `compile
 threads, 0..256; 0 = min(available CPUs, <kDefaultJitThreadsCap>)` with the constant's value
 formatted in, then `environment: ECO_RUN_REPORT_LOWERING=1, ECO_JIT_EAGER=1,
 ECO_RUN_SPECULATE=off|plan`.
@@ -1297,12 +1297,12 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
     lo.jitThreads = o.jitThreads;
     lo.eager = eagerReason(o) != EagerReason::None;
     lo.closedWorld = true;
-    lo.verbose = o.verbose;   // 08 prints "eco-run: pinned units: <k>" with it
+    lo.verbose = o.verbose;   // 05 prints "eco-run: pinned units: <k>" with it
     lo.stats = stats;
     lo.lateFailure = [](llvm::StringRef function, llvm::StringRef error) {
         failUnit(function, error);
     };
-    lo.epochMonotonicNs = static_cast<uint64_t>(   // the unit log's epoch (08 Design 18)
+    lo.epochMonotonicNs = static_cast<uint64_t>(   // the unit log's epoch (05 Design 18)
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             LoweringStats::processEpoch().time_since_epoch()).count());
     if (!o.speculate.empty())
@@ -1413,7 +1413,7 @@ int runTool(int argc, char **argv) {
         llvm::errs() << "eco-run: prepared " << o.inputPath << " in "
                      << millis(LoweringStats::Clock::now() - t0) << " ms, "
                      << program->compileThreads << " compile threads\n";
-        // Sub-plan 15's line ("Lazy and eager modes", Speculation). policy: 0 off, 1 plan, 2 refs.
+        // Sub-plan 06's line ("Lazy and eager modes", Speculation). policy: 0 off, 1 plan, 2 refs.
         static const char *const kPolicy[] = {"off", "plan", "refs"};
         const unsigned policy = program->linked->lazyTotals().policy;
         if (eager == EagerReason::Platform)
@@ -1449,7 +1449,7 @@ becomes a call), `runtime/src/jit/symbols/CMakeLists.txt` (host list).
 
 ```cmake
 # The memory functions and malloc of a static musl host binary that lowers MLIR (eco, eco-run;
-# plans/eco-run-jit-03-host-binary.md, master ruling M17). eco's own allocator replaces musl's
+# plans/eco-run-jit-07-host-binary.md, master ruling M17). eco's own allocator replaces musl's
 # malloc: jemalloc by default (top-level ECO_MUSL_ECO_ALLOCATOR; benchmarks/lowering-mem-loop.md,
 # M1), its whole archive plus eco_jemalloc_musl.cpp, or mimalloc's object; LLVM libc's memory
 # functions replace musl's (plans/bundle-runtime-performance.md, B and D). With jemalloc, lld
@@ -1472,10 +1472,10 @@ endfunction()
 
 ```cmake
 # eco-run: runs a whole-program eco MLIR file in memory on the lazy JIT engine
-# (plans/eco-run-jit-03-host-binary.md; engine: EcoProgramLoader, plans/eco-run-jit-08-lazy-engine.md).
+# (plans/eco-run-jit-07-host-binary.md; engine: EcoProgramLoader, plans/eco-run-jit-05-lazy-engine.md).
 # Included from runtime/src/codegen/CMakeLists.txt after EcoProgramLoader, whose LLVM/MLIR setup
 # it uses. Every runtime and kernel symbol JIT code may call comes from the generated table
-# (plans/eco-run-jit-04-symbol-table.md): no --whole-archive of kernels, no exported symbols,
+# (plans/eco-run-jit-03-symbol-table.md): no --whole-archive of kernels, no exported symbols,
 # no dlsym.
 include(${CMAKE_SOURCE_DIR}/cmake/EcoMuslAllocator.cmake)
 
@@ -1518,12 +1518,12 @@ eco_link_musl_memfuncs_and_allocator(eco-run)
 eco-boot-native CLI` (`:1631` today):
 
 ```cmake
-# eco-run (plans/eco-run-jit-03-host-binary.md).
+# eco-run (plans/eco-run-jit-07-host-binary.md).
 include(${CMAKE_SOURCE_DIR}/runtime/src/jit/EcoRun.cmake)
 ```
 
 `runtime/src/jit/symbols/CMakeLists.txt`: add `eco-run` to the `foreach(t ...)` host list of
-`check-jit-symbols` (04 wrote it as `foreach(t ecoc test stress-test)`).
+`check-jit-symbols` (03 wrote it as `foreach(t ecoc test stress-test)`).
 
 Also create now `test/eco-run/mlir/exit_code.mlir` and `init_globals_gc.mlir` (texts in "Tests",
 Inputs); step 4 adds the rest.
@@ -1533,7 +1533,7 @@ Check:
 1. `cmake --preset build 2>&1 | tee /tmp/eco-run-03-step3-configure.txt` (new sources need a
    configure); build `eco-run`: no error.
 2. `build/runtime/src/codegen/eco-run --version; echo $?`: `eco-run 0.2.0-dev`, `LLVM 24.0.0git`, 0.
-3. 04 H3: `nm build/runtime/src/codegen/eco-run | grep -c ' T Eco_Kernel_WebSocket_'` = 11;
+3. 03 H3: `nm build/runtime/src/codegen/eco-run | grep -c ' T Eco_Kernel_WebSocket_'` = 11;
    `... | grep -c ' T Eco_Kernel_Socket_'` = 17; `nm ... | grep ' eco_native_lower_and_link$'`
    shows `T`; `readelf --dyn-syms build/runtime/src/codegen/eco-run | grep -c Eco_Kernel_` = 0;
    `nm ... | grep ' T __register_frame$'` shows one line (from `eco::llvm_libunwind`);
@@ -1555,10 +1555,10 @@ Files (new): `test/eco-run/run-eco-run-tests.sh`, `test/eco-run/mlir/invalid_syn
 `undefined_symbol.mlir`, `unlowerable_op.mlir`, `test/eco-run/small-nursery.json`,
 `test/eco-run/src/HelloRun.elm`, `ArgsRun.elm`, `ExitRun.elm`, `DeepRecursionRun.elm`,
 `GcChurnRun.elm`, `PipeRun.elm`. Edit: top-level `CMakeLists.txt`. Contents in "Tests". The
-late-failure cases use 08's fixture `test/codegen/jit_lazy_late_failure.mlir` (M35b); this plan
+late-failure cases use 05's fixture `test/codegen/jit_lazy_late_failure.mlir` (M35b); this plan
 writes no fixture of its own for them.
 
-Before the script, run 08's fixture once by hand under `eco-run` (it was written for `ecoc`,
+Before the script, run 05's fixture once by hand under `eco-run` (it was written for `ecoc`,
 which permits primitive boxes and `eco-run` does not, Current state):
 
 ```sh
@@ -1570,28 +1570,28 @@ build/runtime/src/codegen/eco-run --verbose --ready-file=$F test/codegen/jit_laz
 prints 125 and `failed`, and `/tmp/eco-run-03-step4-late.err` has exactly one line starting
 `eco-run: cannot lower or link `, after the line `eco-run: guest main after`. A different status
 with a message about primitive boxes means the fixture boxes a primitive (REP_BOX_002): report it
-to the master as a defect of 08's fixture (it must run under every host, M35b) rather than copy
+to the master as a defect of 05's fixture (it must run under every host, M35b) rather than copy
 it; the two late-failure cases stay red until it is fixed.
 
 Check: `cmake --build build --target run-eco-run-tests 2>&1 | tee /tmp/eco-run-03-tests.txt`;
 then `grep -c '^PASS' /tmp/eco-run-03-tests.txt` (equals the number of cases the script prints at
 the end) and `grep '^FAIL' /tmp/eco-run-03-tests.txt` (empty). Run once.
 
-### Step 5. Measurements: 15's compiler check, then 01's sessions for 03
+### Step 5. Measurements: 06's compiler check, then 01's sessions for 07
 
 After step 4 is green, on a quiet machine (load below 1.0 at each start), each command once.
 Sessions with `compiler` rows need the bootstrapped compiler MLIR (01 D-2); `--target bootstrap`
 runs only on the user's explicit go. Without it the compiler rows are `not evaluated`, 5.1 is
 skipped, and the plan stays `partial` (step 8).
 
-**5.1 Speculation on the compiler (15's requirement on 03; M35r).** Two start-up sessions (three
-only if 15's step 11 kept `refs`) that differ only in the policy (`--speculate` last wins, so 01's
+**5.1 Speculation on the compiler (06's requirement on 07; M35r).** Two start-up sessions (three
+only if 06's step 11 kept `refs`) that differ only in the policy (`--speculate` last wins, so 01's
 default flags stay intact), each with lazy and eager rows (SP-1 (b) is LZ-L), then 01's rule
-evaluation (01 owns the rules, M35a; 01 D-7, rows SP-1 to SP-4; 01 step 10, row 03):
+evaluation (01 owns the rules, M35a; 01 D-7, rows SP-1 to SP-4; 01 step 10, row 07):
 
 ```sh
 H=local-dev/bench-run-history/bin
-for p in off plan; do   # add refs only if 15's step 11 kept it
+for p in off plan; do   # add refs only if 06's step 11 kept it
   $H/startup.py --programs=compiler --probes=all --engines=eco-run,eco-run-eager \
     --eco-run-flags=--speculate=$p l03-spec-$p 2>&1 | tee /tmp/eco-run-03-spec-$p.txt
 done
@@ -1600,21 +1600,21 @@ $H/compare.py rules --sp-off=<id of l03-spec-off> --sp-plan=<id of l03-spec-plan
 ```
 
 `compare.py rules --sp-*` prints SP-1, SP-3 and SP-4 with their numbers and one verdict each
-(15 Design 11, as 01 D-7 restates it). It refuses a session of the wrong policy or of another
+(06 Design 11, as 01 D-7 restates it). It refuses a session of the wrong policy or of another
 `llvm_assertions` (01 D-9). On the compiler: (a) each row's status and output digest
 `out_sha256` (stdout and the written MLIR file) equal `off`'s; (b) LZ-L on **`compiler/self`
 only** (`compiler/make-hello`'s LZ-L is reported, never used, M35r); (c) the short probes
 `compiler/version`, `compiler/help` within 1.05 x `off` + 0.05 s; Q sums `compiler/version` and
 `compiler/help`. SP-3 reads the chosen default policy's session (`exit_wait_s` at most 0.5 s).
 SP-4 compares the demand thread's time per op under the default and `off` from the sessions'
-unit logs (15 step 8 adds it to `compare.py`); `not evaluated` is recorded as such.
+unit logs (06 step 8 adds it to `compare.py`); `not evaluated` is recorded as such.
 
-If the SP-1 verdict differs from 15's Bench verdict (`kDefaultSpeculatePolicy` in
+If the SP-1 verdict differs from 06's Bench verdict (`kDefaultSpeculatePolicy` in
 `EcoSpeculation.h`), change the constant, rebuild `eco-run`, and record both verdicts and the
-session ids in NOTES.txt and in this plan's results (step 8), with the reason (15's requirement
-on 03). A verdict "plan (stop rule ...)" (no policy passes LZ-L) goes to the master with 15's stop
-rule levers (15 Acceptance, Risks row 4); "bug: ..." (an output differs from `off`'s) stops the
-step and is reported. SP-3 FAIL: 15's Risks row 1 fallback. SP-4 FAIL: 15's Risks row 7 fallback
+session ids in NOTES.txt and in this plan's results (step 8), with the reason (06's requirement
+on 07). A verdict "plan (stop rule ...)" (no policy passes LZ-L) goes to the master with 06's stop
+rule levers (06 Acceptance, Risks row 4); "bug: ..." (an output differs from `off`'s) stops the
+step and is reported. SP-3 FAIL: 06's Risks row 1 fallback. SP-4 FAIL: 06's Risks row 7 fallback
 (S halved), then SP-4 once more.
 **SP-2 (optional, memory).** Only if `MemAvailable` is at least 14 GiB:
 
@@ -1630,7 +1630,7 @@ $H/compare.py rules --sp-threads=<id of l03-t8>,<id of l03-t16>,<id of l03-t24> 
 with the default policy as SP-1 left it; SP-2's verdict may change `kDefaultJitThreadsCap`
 (`EcoUnitScheduler.h`). Otherwise record "SP-2 on the compiler: skipped (memory)".
 
-**5.2 01's sessions for 03 (01 step 10, row 03)**, with the defaults as 5.1 left them:
+**5.2 01's sessions for 07 (01 step 10, row 07)**, with the defaults as 5.1 left them:
 
 ```sh
 $H/startup.py --probes=all l03 2>&1 | tee /tmp/eco-run-03-l03.txt
@@ -1643,16 +1643,16 @@ $H/compare.py rules --startup=<l03-threads> 2>&1 | tee -a /tmp/eco-run-03-rules.
 ```
 
 `<cores>` is the session index's `cores` (24 on the development machine). The first `rules`
-prints B-03, LZ-S, LZ-L and T-08's run-time arm, with the contract 3.7 memory table (`run_rss_kb`
+prints B-07, LZ-S, LZ-L and T-05's run-time arm, with the contract 3.7 memory table (`run_rss_kb`
 of `compiler/version` and `compiler/self`, dev and optimized, `eco-run` and `eco-run-eager`); the
-second prints T-08's lowering arm. The peak session is the series' first with `eco-run`, so T-08
-is evaluated there (08 Contract changes 7, M35a).
+second prints T-05's lowering arm. The peak session is the series' first with `eco-run`, so T-05
+is evaluated there (05 Contract changes 7, M35a).
 
-Check: the rule lines and run ids are in NOTES.txt and in the plan's results (step 8). B-03
-`PASS`, or the plan stays `partial` with `remaining: "B-03: <line>"`. A FAIL of T-08, LZ-S or
-LZ-L is recorded with its numbers and reported to the master (their levers are 08's and 15's).
+Check: the rule lines and run ids are in NOTES.txt and in the plan's results (step 8). B-07
+`PASS`, or the plan stays `partial` with `remaining: "B-07: <line>"`. A FAIL of T-05, LZ-S or
+LZ-L is recorded with its numbers and reported to the master (their levers are 05's and 06's).
 
-### Step 6. Size record (04 H5)
+### Step 6. Size record (03 H5)
 
 ```sh
 cd /work/build && { date -I; for b in runtime/src/codegen/eco-run runtime/src/codegen/ecoc \
@@ -1660,11 +1660,11 @@ cd /work/build && { date -I; for b in runtime/src/codegen/eco-run runtime/src/co
   | tee -a /work/local-dev/bench-run-history/eco-run-size.txt
 ```
 
-Expected: `eco-run` text+data about 82-87 MB (04's estimate, plus 08's loader). If stripped
+Expected: `eco-run` text+data about 82-87 MB (03's estimate, plus 05's loader). If stripped
 `eco-run` exceeds stripped `eco` by more than 30 MB, add a line to Risks and look at
-`-Wl,--why-extract` before 13 ships it. No threshold otherwise (D1).
+`-Wl,--why-extract` before 15 ships it. No threshold otherwise (D1).
 
-### Step 7. Static musl check in Docker (04 H6; the user runs `docker/build-dist.sh`)
+### Step 7. Static musl check in Docker (03 H6; the user runs `docker/build-dist.sh`)
 
 File: `docker/static-build.Dockerfile`.
 
@@ -1672,7 +1672,7 @@ File: `docker/static-build.Dockerfile`.
    (`:272-273`), add:
 
    ```dockerfile
-   # eco-run (plans/eco-run-jit-03-host-binary.md): fully static, no NEEDED entries.
+   # eco-run (plans/eco-run-jit-07-host-binary.md): fully static, no NEEDED entries.
    RUN --mount=type=cache,target=/ccache,sharing=locked \
        cmake --build build-static --target eco-run \
     && strip -s build-static/runtime/src/codegen/eco-run \
@@ -1714,8 +1714,8 @@ File: `docker/static-build.Dockerfile`.
 
 Check (user, on the host): the Docker build ends with no `FATAL`, both sizes printed, and the `OK:`
 line. Release builds have no GC statistics, so `cmp` compares the three lines. **UNVERIFIED**
-here: the static musl link of `eco-run` and of 08's loader, `--local-package` with the bundled
-`eco` in the container, and the musl libcall list (04's risk row).
+here: the static musl link of `eco-run` and of 05's loader, `--local-package` with the bundled
+`eco` in the container, and the musl libcall list (03's risk row).
 
 ### Step 8. Invariants, comments, plan status, commit message
 
@@ -1723,12 +1723,12 @@ here: the static musl link of `eco-run` and of 08's loader, `--local-package` wi
 2. Comments: `RuntimeSymbols.h` (name `eco-run` among the JIT hosts); `LoweringStats.h`'s file
    comment names `eco-run` as a user of the titled print.
 3. Results: a new section "Results" in this plan (above "Tests") with step 5's run ids, every
-   rule line (B-03, T-08 both arms, LZ-S, LZ-L, SP-1, SP-3, SP-4, SP-2 or its skip), the contract 3.7
+   rule line (B-07, T-05 both arms, LZ-S, LZ-L, SP-1, SP-3, SP-4, SP-2 or its skip), the contract 3.7
    memory table, any default changed in 5.1 and why, and each row's `llvm_assertions`.
 4. Front matter: `status: done` and today's date, or `partial` with `remaining` (for example
-   B-03, the compiler rows owed to a bootstrap, or the Docker check of step 7 until the user has
-   run it). In the index (`plans/eco-run-jit.md`, Part 4 table, row 03) append to the scope cell:
-   `Landed <date>: <done | partial: what remains>; B-03 <verdict>; T-08 <verdict>; LZ-S
+   B-07, the compiler rows owed to a bootstrap, or the Docker check of step 7 until the user has
+   run it). In the index (`plans/eco-run-jit.md`, Part 4 table, row 07) append to the scope cell:
+   `Landed <date>: <done | partial: what remains>; B-07 <verdict>; T-05 <verdict>; LZ-S
    <verdict>; LZ-L <verdict>; speculation default on the compiler <policy>; eco-run size
    <text+data> MB.`
 5. Write `/work/commit.txt` by `GITSTYLE.md`, no tool or assistant attribution trailer:
@@ -1744,7 +1744,7 @@ here: the static musl link of `eco-run` and of 08's loader, `--local-package` wi
    It exits with the guest's code, or with 125 and one "eco-run: " line for every failure it
    detects, before main or after it (a unit that fails to lower or link, LLVM fatal errors on a
    compile thread); after main the ready file is rewritten to "failed" first, so 125 without a
-   "ready" file is always eco-run's own failure (plans/eco-run-jit-03-host-binary.md, SYS_009).
+   "ready" file is always eco-run's own failure (plans/eco-run-jit-07-host-binary.md, SYS_009).
 
    --jit-threads, --eager (or ECO_JIT_EAGER=1) and --speculate choose the compile threads, the
    control mode and the speculation policy; off Linux x86-64 the run is eager ("eco-run: lazy:
@@ -1810,7 +1810,7 @@ module {
 `init_globals_gc.mlir` (the 2026-12-14 fixture, verbatim):
 
 ```mlir
-// eco-run fixture (plans/eco-run-jit-03-host-binary.md): the JIT stack map must be installed
+// eco-run fixture (plans/eco-run-jit-07-host-binary.md): the JIT stack map must be installed
 // before __eco_init_globals runs. __eco_init_globals and @control_setup have the same body: build
 // a tuple of two unboxed Ints (kinds 01|01 = 5, no primitive box, REP_BOX_002), collect while the
 // tuple is referenced only from the function's frame, then store it in a registered global.
@@ -1908,7 +1908,7 @@ module {
 }
 ```
 
-`undefined_symbol.mlir` (lowers; 04's pre-check fails before `main`, naming it):
+`undefined_symbol.mlir` (lowers; 03's pre-check fails before `main`, naming it):
 
 ```mlir
 module {
@@ -1920,7 +1920,7 @@ module {
 }
 ```
 
-The late-failure cases use 08's `test/codegen/jit_lazy_late_failure.mlir` (M35b; 08 Design 14):
+The late-failure cases use 05's `test/codegen/jit_lazy_late_failure.mlir` (M35b; 05 Design 14):
 its `main` prints, then calls from a block not certain to run a function whose inline assembly is
 not a valid instruction, so that unit fails only when it is lowered. No copy lives here.
 
@@ -2081,7 +2081,7 @@ Other inputs: `test/eco-run/small-nursery.json` = `{"nursery_block_count": 4,
 `R` = the `eco-run` argument; `M` = `$ROOT/test/eco-run/mlir`; `F` = `--ready-file=$WORK/<case>.ready`
 (removed before the case); "ready" = the file holds exactly `ready\n` (`printf 'ready\n' | cmp -
 <file>`); "no ready" = no file holding exactly `ready\n`; "failed" = the file holds exactly
-`failed\n` (M35c); `L` = `$ROOT/test/codegen/jit_lazy_late_failure.mlir` (08's); `mode_line on`
+`failed\n` (M35c); `L` = `$ROOT/test/codegen/jit_lazy_late_failure.mlir` (05's); `mode_line on`
 etc. as in the helpers.
 
 | name | command | asserts |
@@ -2112,11 +2112,11 @@ etc. as in the helpers.
 | `ready-file-unwritable` | `R --ready-file=$WORK/no/such/dir/r M/exit_code.mlir` | 125; `eco-run: cannot write` |
 | `init-globals-order-O0`, `-O2`, `-O0-eager`, `-O2-eager` | `R -O0` / `-O2 [--eager] M/init_globals_gc.mlir` | 0 each (91 = the init unit's section came too late; 92/93/94 = fixture broken) |
 | `late-lowering-failure` | `R F --verbose L` | 125; exactly one stderr line starts `eco-run: cannot lower or link `; on a lazy host the line `eco-run: guest main after` comes before it and the ready file is "failed"; no ready (on a platform-eager host the case asserts what `late-lowering-failure-eager` asserts) |
-| `late-lowering-failure-eager` | `R F --verbose --eager L` | 125; a stderr line starts `eco-run: ` (08's `Backend` text naming the function); no `eco-run: guest main after` line; no ready file at all (the failure is before `main`) |
-| `late-lowering-failure-speculate` | `R F --speculate=plan --jit-threads=4 L` | as `late-lowering-failure` (15 Design 8: a speculative failure is never reported; the unit is lowered again on its first call, and that failure takes the same path; on a platform-eager host as `late-lowering-failure-eager`) |
-| `spec-failure-uncalled` (only `LAZY=1`) | `R F --verbose --speculate=plan --jit-threads=4 $ROOT/test/codegen/jit_spec_failure_uncalled.mlir` (15's fixture: `@bad` is reachable but never called) | 0; ready; no stderr line starts `eco-run: cannot lower or link`; the line `eco-run: speculative lowering failed for 1 units (lowered on first call)` when the speculative job reached `@bad`'s unit before exit (the case accepts its absence: timing) |
+| `late-lowering-failure-eager` | `R F --verbose --eager L` | 125; a stderr line starts `eco-run: ` (05's `Backend` text naming the function); no `eco-run: guest main after` line; no ready file at all (the failure is before `main`) |
+| `late-lowering-failure-speculate` | `R F --speculate=plan --jit-threads=4 L` | as `late-lowering-failure` (06 Design 8: a speculative failure is never reported; the unit is lowered again on its first call, and that failure takes the same path; on a platform-eager host as `late-lowering-failure-eager`) |
+| `spec-failure-uncalled` (only `LAZY=1`) | `R F --verbose --speculate=plan --jit-threads=4 $ROOT/test/codegen/jit_spec_failure_uncalled.mlir` (06's fixture: `@bad` is reachable but never called) | 0; ready; no stderr line starts `eco-run: cannot lower or link`; the line `eco-run: speculative lowering failed for 1 units (lowered on first call)` when the speculative job reached `@bad`'s unit before exit (the case accepts its absence: timing) |
 | `speculate-option` | `R --speculate=off M/exit_code.mlir`; `=plan`; `R --speculate=off --speculate=plan M/exit_code.mlir` | 37 each |
-| `bad-speculate` | `R --speculate=fast M/exit_code.mlir`; `R --speculate M/exit_code.mlir`; `R --speculate=refs M/exit_code.mlir` (while 15 has not kept `refs`); `ECO_RUN_SPECULATE=fast R M/exit_code.mlir`; `ECO_RUN_SPECULATE= R M/exit_code.mlir` | 125 each; the fourth stderr has `eco-run: ECO_RUN_SPECULATE: expected off or plan, got 'fast'` |
+| `bad-speculate` | `R --speculate=fast M/exit_code.mlir`; `R --speculate M/exit_code.mlir`; `R --speculate=refs M/exit_code.mlir` (while 06 has not kept `refs`); `ECO_RUN_SPECULATE=fast R M/exit_code.mlir`; `ECO_RUN_SPECULATE= R M/exit_code.mlir` | 125 each; the fourth stderr has `eco-run: ECO_RUN_SPECULATE: expected off or plan, got 'fast'` |
 | `speculate-verbose` (only `LAZY=1`) | `R --verbose --speculate=plan --jit-threads=2 M/exit_code.mlir`; `R --verbose --eager --speculate=plan M/exit_code.mlir`; `R --verbose --speculate=plan --jit-threads=1 M/exit_code.mlir`; `ECO_RUN_SPECULATE=off R --verbose --jit-threads=2 M/exit_code.mlir` | 37 each; stderr lines `eco-run: speculate: plan`; `eco-run: speculate: off (eager)`; `eco-run: speculate: off (one compile thread)`; `eco-run: speculate: off`. With `LAZY=0` one run, `R --verbose M/exit_code.mlir`: `eco-run: speculate: off (platform)` |
 | `hello-O0`, `hello-O2` | `R -O0` / `-O2 HelloRun.mlir` | 0; `filt_out` is `Hello from eco-run`; `filt_err` empty |
 | `hello-eager`, `hello-one-thread` | `R --eager HelloRun.mlir`; `R --jit-threads=1 HelloRun.mlir` | as `hello-O2` |
@@ -2128,13 +2128,13 @@ etc. as in the helpers.
 | `args-parity` | `R --program-name=$WORK/ArgsRun.exe ArgsRun.mlir -- a b` vs `$WORK/ArgsRun.exe a b` | equal `filt_out` |
 | `exit-set`, `exit-now` | `R ExitRun.mlir -- set 3`; `-- now 4` | 3; 4; `filt_out` `exiting` |
 | `exit-now-125` | `R F ExitRun.mlir -- now 125` | 125 and ready |
-| `exit-now-speculate` | `ECO_LOWERING_STATS_CSV=$WORK/x.csv R --report-lowering --speculate=plan --jit-threads=4 ExitRun.mlir -- now 4` | 4; `filt_out` `exiting`; the title exactly once (15's before-exit hook stopped speculation, then `atExit` printed); when `LAZY=1`, `csv_calls $WORK/x.csv 'eco-run: speculation'` = 1 |
+| `exit-now-speculate` | `ECO_LOWERING_STATS_CSV=$WORK/x.csv R --report-lowering --speculate=plan --jit-threads=4 ExitRun.mlir -- now 4` | 4; `filt_out` `exiting`; the title exactly once (06's before-exit hook stopped speculation, then `atExit` printed); when `LAZY=1`, `csv_calls $WORK/x.csv 'eco-run: speculation'` = 1 |
 | `exit-parity` | the two above vs `ExitRun.exe set 3`, `now 4` | equal status and `filt_out` |
 | `deep-recursion` | see below; lazy and `--eager` | both 0, `filt_out` equal to native's at `D/2` |
 | `stack-overflow-parity` | `R DeepRecursionRun.mlir -- $((2*D))` vs the `.exe` | both statuses above 128 and equal |
 | `gc-small-nursery` | `ECO_HEAP_CONFIG=$ROOT/test/eco-run/small-nursery.json R GcChurnRun.mlir`, again with `--eager` and with `--jit-threads=1` | 0 each; with `<stats>` = 1 stdout **must** contain `Minor GC cycles:` with a count above 0 |
 | `gc-small-nursery-parity` | same environment vs `GcChurnRun.exe` | equal `filt_out`, status |
-| `gc-small-nursery-speculate` | same environment, `R --speculate=plan --jit-threads=4 GcChurnRun.mlir` | 0; `filt_out` equal to `GcChurnRun.exe`'s (collections while speculative jobs run, 15 Design 10) |
+| `gc-small-nursery-speculate` | same environment, `R --speculate=plan --jit-threads=4 GcChurnRun.mlir` | 0; `filt_out` equal to `GcChurnRun.exe`'s (collections while speculative jobs run, 06 Design 10) |
 | `pipe-closed` | `{ R PipeRun.mlir; echo $? > $WORK/pj.rc; } \| head -c 0`; same for `PipeRun.exe` into `pn.rc` | equal statuses, neither 141 (SIGPIPE ignored by `initProgramProcess`) |
 | `bad-heap-config` | `ECO_GC_THREAD=9 R F HelloRun.mlir` | 125; `eco-run: invalid heap configuration`; no ready; stdout empty |
 | `delete-input` | copy `HelloRun.mlir` to `$WORK/del.mlir`; `ECO_LOWERING_STATS_CSV=$WORK/del.csv R --report-lowering --delete-input $WORK/del.mlir` | 0; hello output; `del.mlir` gone; when `LAZY=1`, `csv_calls $WORK/del.csv 'eco-run: units lowered after main'` >= 1 (units were lowered from the module after the file was gone) |
@@ -2146,7 +2146,7 @@ etc. as in the helpers.
 | `report-lowering-early-failure` | `R --report-lowering M/invalid_syntax.mlir` | 125; no title on stderr |
 | `verbose` | `R --verbose HelloRun.mlir` | 0; stderr has lines starting `eco-run: preparing`, `eco-run: lazy: `, `eco-run: prepared`, `eco-run: speculate: `, `eco-run: guest main after`, `eco-run: lowered `; no line `eco-run: JIT session error` |
 | `quiet` | `R HelloRun.mlir` | `filt_err` empty (nothing of `eco-run`'s own) |
-| `http-server-kernel` (04 H4) | `ECO_TEST_PORT=<free> R HttpServerMethodsTest.mlir` | 0; `check_lines` of its `-- CHECK:` lines passes |
+| `http-server-kernel` (03 H4) | `ECO_TEST_PORT=<free> R HttpServerMethodsTest.mlir` | 0; `check_lines` of its `-- CHECK:` lines passes |
 
 **Deep recursion.** The script bisects the native overflow depth `D` of `DeepRecursionRun.exe`
 (64 MiB program thread) in log space: `lo=1000`, `hi=268435456` (not run; assumed to pass and to
@@ -2158,7 +2158,7 @@ depth D, about <64 MiB / D> bytes per frame`. `eco-run` at `D/2` needs about 32 
 times an 8 MiB default stack: it passes only on the 64 MiB program thread with JIT frames no more
 than twice the size of AOT frames, and, lazily, only if lowering `bottom`'s unit does not use the
 mutator's stack (M33d). If the unit plan puts `bottom` into `depth`'s unit, the case still passes
-but does not exercise a lazy first call at depth; 08's own tests cover M33d precisely.
+but does not exercise a lazy first call at depth; 05's own tests cover M33d precisely.
 
 ### Target and gate
 
@@ -2166,7 +2166,7 @@ Top-level `CMakeLists.txt`, after the `run-driver-cli-tests` block (`:1777-1789`
 
 ```cmake
 # run-eco-run-tests: the eco-run host's own checks (test/eco-run/run-eco-run-tests.sh,
-# plans/eco-run-jit-03-host-binary.md). `full` runs it after the driver CLI checks.
+# plans/eco-run-jit-07-host-binary.md). `full` runs it after the driver CLI checks.
 set(_full_eco_run)
 if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     if(ECO_GC_STATS)
@@ -2193,12 +2193,12 @@ on Windows the target is not defined, as for `run-driver-cli-tests`.)
 
 `run-driver-cli-tests` and `eco-boot-native`'s title (step 1); `check-jit-symbols` (step 3);
 `run-eco-run-tests` (step 4); the full gate on the user's explicit go only (it runs
-`build/test/test`, `stress-test` and the quick `eco-run` leg of 06 once that exists).
+`build/test/test`, `stress-test` and the quick `eco-run` leg of 10 once that exists).
 
 ## Acceptance criteria
 
 - [ ] `cmake --build build --target eco-run` builds in the `build` preset; `eco-run` is in ALL.
-- [ ] 04 H3: kernel counts 11 and 17, strong `eco_native_lower_and_link`, no `Eco_Kernel_` in the
+- [ ] 03 H3: kernel counts 11 and 17, strong `eco_native_lower_and_link`, no `Eco_Kernel_` in the
       dynamic symbols, `check-jit-symbols` reports `eco-run: 0 shadowed`; `eco`'s link line
       unchanged on glibc.
 - [ ] `run-eco-run-tests` prints no `FAIL` and exits 0, with `init-globals-order-*` (four),
@@ -2211,9 +2211,9 @@ on Windows the target is not defined, as for `run-driver-cli-tests`.)
       `args-test`, `cache-switches-accepted`, `deep-recursion` and `gc-small-nursery` among the
       `PASS` lines.
 - [ ] `gc-small-nursery` in the `build` preset (`ECO_GC_STATS` ON) saw `Minor GC cycles:` above 0.
-- [ ] B-03 (step 5.2, 01's rule) prints `PASS`, or the plan stays `partial` with `remaining:
-      "B-03: <line>"`.
-- [ ] T-08 (both arms), LZ-S and LZ-L verdicts, the contract 3.7 memory table and 15's SP-1,
+- [ ] B-07 (step 5.2, 01's rule) prints `PASS`, or the plan stays `partial` with `remaining:
+      "B-07: <line>"`.
+- [ ] T-05 (both arms), LZ-S and LZ-L verdicts, the contract 3.7 memory table and 06's SP-1,
       SP-3 and SP-4 (and SP-2 or its skip) on the compiler (step 5.1) are recorded in "Results" with their run ids, or recorded as
       owed to a bootstrap (then `partial`); any default 5.1 changed is in `EcoSpeculation.h` /
       `EcoUnitScheduler.h` with its reason.
@@ -2225,16 +2225,16 @@ on Windows the target is not defined, as for `run-driver-cli-tests`.)
       name; `grep -n echoSessionErrors runtime/src/jit/EcoRunDriver.cpp` finds nothing; no file
       `test/eco-run/mlir/late_lowering_failure.mlir` exists.
 - [ ] `;EcoRunHostContract;` row present with 6 fields.
-- [ ] Front matter and the index's Part 4 row 03 updated (step 8 item 4).
+- [ ] Front matter and the index's Part 4 row 07 updated (step 8 item 4).
 - [ ] `/work/commit.txt` written, with no attribution trailer.
 
 ## Invariants and documentation
 
 Read for this work: HEAP_020 (stack-map roots), HEAP_035 (CAF slots are JIT roots), HEAP_082
 (`environmentConfig` is the one builder of the heap configuration), HEAP_099 `ProgramStartOrder`
-(02), CGEN_102 `JitSymbolResolution` (04), HEAP_100 `StackMapSections` (07), CGEN_103
-`ObjectFlavour`, CGEN_106 `JitLazyUnits` and HEAP_102 `JitLazyResolve` (08), `JitSpeculativeLowering`
-(15; id from the master), REP_BOX_002, SYS_008. No allocator, codegen pass or engine code changes
+(02), CGEN_102 `JitSymbolResolution` (03), HEAP_100 `StackMapSections` (04), CGEN_103
+`ObjectFlavour`, CGEN_106 `JitLazyUnits` and HEAP_102 `JitLazyResolve` (05), `JitSpeculativeLowering`
+(06; id from the master), REP_BOX_002, SYS_008. No allocator, codegen pass or engine code changes
 here, except the two constants step 5.1 may change (`kDefaultSpeculatePolicy`,
 `kDefaultJitThreadsCap`), which change no object and no row's text.
 
@@ -2242,34 +2242,34 @@ New row (M1: id SYS_009, row name `EcoRunHostContract`; six fields, no `;` insid
 entries separated by `, `):
 
 ```
-SYS_009;Runtime;EcoRunHostContract;enforced;ECO-RUN EXITS 125 WITH ONE LINE STARTING "eco-run: " ON STDERR FOR EVERY FAILURE IT DETECTS ITSELF, BEFORE OR AFTER THE GUEST'S main, AND ITS READY FILE HOLDS "ready\n" ONLY FROM JUST BEFORE main UNTIL SUCH A FAILURE (added 2026-12-15 via plans/eco-run-jit-03-host-binary.md). Before main: usage errors (a bad ECO_RUN_SPECULATE included), an invalid heap configuration, an unreadable file, MLIR that does not parse or verify, a failing pipeline or unit plan, symbols missing from the JIT table, a backend or link error of the stub block, the data unit, a start-up or pinned unit (every unit under --eager), a full code slab, LLVM fatal errors and bad-alloc reports, a malformed stack map and an unwritable ready file. After the guest started: a unit that fails to lower or link when it is requested (a unit whose speculative lowering failed is lowered again on its first call and only that failure counts) and an LLVM fatal error or bad-alloc report while a unit is lowered on demand. A failure of a speculative job is never reported and never ends the run: eco-run's fatal-error and bad-alloc handler calls absorbSpeculativeFatal first which parks that compile thread for ever (JitSpeculativeLowering). The line names the function whose call requested the unit, the ready file is first rewritten to "failed\n" (deleted only if the rewrite fails), stdio is flushed, and the process ends with _Exit(125), so no atexit handler, GC statistics or lowering report runs. LLVM's fatal-error and bad-alloc handlers are eco-run's for the whole run and no path of theirs calls exit. LLVM assertion failures and crashes are not detected: they end the process by their signal, never with 125. Otherwise eco-run exits with the guest's code or by the guest's signal. The run is lazy on Linux x86-64 unless --eager or ECO_JIT_EAGER=1, and eager on every other platform (--verbose prints "eco-run: lazy: off (platform)"). The guest's argv is the --program-name value (default the input path's stem) followed by every argument after the first --, set with eco_set_guest_argv before eco::runProgram, and System.applicationPath is eco-run's own path. eco-run never sets eco_primitive_boxes_permitted and never destroys its engine, the MLIR module or the input bytes before the process ends. It calls markMainStarted as the last action before main and finishForExit on every exit path that runs atexit handlers. The lowering report, when asked for, is printed once at exit after the engine stopped lowering and speculating, and only if main was entered;runtime/src/jit/EcoRunDriver.cpp, runtime/src/jit/eco_run_main.cpp, test/eco-run/run-eco-run-tests.sh
+SYS_009;Runtime;EcoRunHostContract;enforced;ECO-RUN EXITS 125 WITH ONE LINE STARTING "eco-run: " ON STDERR FOR EVERY FAILURE IT DETECTS ITSELF, BEFORE OR AFTER THE GUEST'S main, AND ITS READY FILE HOLDS "ready\n" ONLY FROM JUST BEFORE main UNTIL SUCH A FAILURE (added 2026-12-15 via plans/eco-run-jit-07-host-binary.md). Before main: usage errors (a bad ECO_RUN_SPECULATE included), an invalid heap configuration, an unreadable file, MLIR that does not parse or verify, a failing pipeline or unit plan, symbols missing from the JIT table, a backend or link error of the stub block, the data unit, a start-up or pinned unit (every unit under --eager), a full code slab, LLVM fatal errors and bad-alloc reports, a malformed stack map and an unwritable ready file. After the guest started: a unit that fails to lower or link when it is requested (a unit whose speculative lowering failed is lowered again on its first call and only that failure counts) and an LLVM fatal error or bad-alloc report while a unit is lowered on demand. A failure of a speculative job is never reported and never ends the run: eco-run's fatal-error and bad-alloc handler calls absorbSpeculativeFatal first which parks that compile thread for ever (JitSpeculativeLowering). The line names the function whose call requested the unit, the ready file is first rewritten to "failed\n" (deleted only if the rewrite fails), stdio is flushed, and the process ends with _Exit(125), so no atexit handler, GC statistics or lowering report runs. LLVM's fatal-error and bad-alloc handlers are eco-run's for the whole run and no path of theirs calls exit. LLVM assertion failures and crashes are not detected: they end the process by their signal, never with 125. Otherwise eco-run exits with the guest's code or by the guest's signal. The run is lazy on Linux x86-64 unless --eager or ECO_JIT_EAGER=1, and eager on every other platform (--verbose prints "eco-run: lazy: off (platform)"). The guest's argv is the --program-name value (default the input path's stem) followed by every argument after the first --, set with eco_set_guest_argv before eco::runProgram, and System.applicationPath is eco-run's own path. eco-run never sets eco_primitive_boxes_permitted and never destroys its engine, the MLIR module or the input bytes before the process ends. It calls markMainStarted as the last action before main and finishForExit on every exit path that runs atexit handlers. The lowering report, when asked for, is printed once at exit after the engine stopped lowering and speculating, and only if main was entered;runtime/src/jit/EcoRunDriver.cpp, runtime/src/jit/eco_run_main.cpp, test/eco-run/run-eco-run-tests.sh
 ```
 
-Documentation: `docs/eco-run.md` is 13's (it documents `--jit-threads`, `--eager`,
-`--speculate`, `ECO_JIT_EAGER`, `ECO_RUN_SPECULATE` and the platform rule, contract row 13).
+Documentation: `docs/eco-run.md` is 15's (it documents `--jit-threads`, `--eager`,
+`--speculate`, `ECO_JIT_EAGER`, `ECO_RUN_SPECULATE` and the platform rule, contract row 15).
 Comments in step 8.
 
 ## Risks and fallbacks
 
 | risk | how it shows | what to do |
 |---|---|---|
-| B-03 fails (01's bound: to `main` within 1.5 x AOT parse + pipeline + 0.25 s, or first output later than AOT build + start) | `compare.py rules` FAIL; the row's `llvm_backend_s` (start-up units) or `start_s` dominates | report the phase table to the master; the levers are 08's (unit cap `ECO_JIT_UNIT_MAX_OPS`, compile threads, start-up unit size), not this host's; the plan stays `partial` |
-| LZ-L fails on the compiler (01 D-8 predicts the risk) | `compare.py rules` LZ-L FAIL in `l03` | recorded and reported; the remedy is 15's policy or thread cap (step 5.1) or 08's levers, not this host |
-| 15's Bench default is wrong for the compiler | SP-1 on the compiler prefers another policy | step 5.1 changes `kDefaultSpeculatePolicy` and records why (15's requirement on 03) |
-| 08 does not turn an LLVM error diagnostic into a unit failure (N8) | `late-lowering-failure` exits 1 (LLVM's default) instead of 125 | a defect of 08 to fix there (its Design 12 handler on every unit's `LLVMContext`); the case stays red until then |
-| 08's fixture boxes a primitive or relies on `ecoc` | step 4's hand run fails before `main` | a defect of 08's fixture (M35b: it serves 03 and 06 too); report it; no copy here |
-| `finishForExit` waits long at exit | a guest that exits while speculative jobs run takes up to the longest uninterruptible stage of one unit longer to end (15 Design 9) | bounded by 15's SP-3 (at most 0.5 s), re-checked on the compiler in step 5.1; with one mutator no demand unit can be in flight at exit |
-| `_Exit(125)` on a mid-run failure loses buffered output | missing last lines before the `eco-run:` line | `failUnit` flushes every stdio stream first (08 Design 14), and stdout and stderr are unbuffered (`initProgramProcess`) |
-| an absorbed fatal error in a speculative job left an MLIR or LLVM lock held (15 Risks row 6) | a hang after the unit log's `spec` row `fatal`, or the `--verbose` exit line counts a failure | `--speculate=off`; the backend bug is fixed at its source; 13's crash report names parked threads |
-| `report_fatal_error` holds its handler mutex while the handler runs (15 Design 8, UNVERIFIED) | 15's `JitSpec/FatalParks` hangs | 15's Risks row 9 fallback (fatal errors on speculative jobs then end the run with 125); `fatalLlvmError` needs no change, since `absorbSpeculativeFatal` decides |
+| B-07 fails (01's bound: to `main` within 1.5 x AOT parse + pipeline + 0.25 s, or first output later than AOT build + start) | `compare.py rules` FAIL; the row's `llvm_backend_s` (start-up units) or `start_s` dominates | report the phase table to the master; the levers are 05's (unit cap `ECO_JIT_UNIT_MAX_OPS`, compile threads, start-up unit size), not this host's; the plan stays `partial` |
+| LZ-L fails on the compiler (01 D-8 predicts the risk) | `compare.py rules` LZ-L FAIL in `l03` | recorded and reported; the remedy is 06's policy or thread cap (step 5.1) or 05's levers, not this host |
+| 06's Bench default is wrong for the compiler | SP-1 on the compiler prefers another policy | step 5.1 changes `kDefaultSpeculatePolicy` and records why (06's requirement on 07) |
+| 05 does not turn an LLVM error diagnostic into a unit failure (N8) | `late-lowering-failure` exits 1 (LLVM's default) instead of 125 | a defect of 05 to fix there (its Design 12 handler on every unit's `LLVMContext`); the case stays red until then |
+| 05's fixture boxes a primitive or relies on `ecoc` | step 4's hand run fails before `main` | a defect of 05's fixture (M35b: it serves 07 and 10 too); report it; no copy here |
+| `finishForExit` waits long at exit | a guest that exits while speculative jobs run takes up to the longest uninterruptible stage of one unit longer to end (06 Design 9) | bounded by 06's SP-3 (at most 0.5 s), re-checked on the compiler in step 5.1; with one mutator no demand unit can be in flight at exit |
+| `_Exit(125)` on a mid-run failure loses buffered output | missing last lines before the `eco-run:` line | `failUnit` flushes every stdio stream first (05 Design 14), and stdout and stderr are unbuffered (`initProgramProcess`) |
+| an absorbed fatal error in a speculative job left an MLIR or LLVM lock held (06 Risks row 6) | a hang after the unit log's `spec` row `fatal`, or the `--verbose` exit line counts a failure | `--speculate=off`; the backend bug is fixed at its source; 15's crash report names parked threads |
+| `report_fatal_error` holds its handler mutex while the handler runs (06 Design 8, UNVERIFIED) | 06's `JitSpec/FatalParks` hangs | 06's Risks row 9 fallback (fatal errors on speculative jobs then end the run with 125); `fatalLlvmError` needs no change, since `absorbSpeculativeFatal` decides |
 | JIT frames over twice AOT frames | `deep-recursion` fails while native passes | report the frame sizes; the test depth becomes `D/4` only with the master's agreement |
-| `ElmKernel_Http`'s `curl_global_init` constructor runs in every `eco-run` process (`HttpExports.cpp:1017-1021`) | start-up cost (OpenSSL set-up) for guests without HTTP | accepted; B-03 includes it; 01's start-up session measures it |
+| `ElmKernel_Http`'s `curl_global_init` constructor runs in every `eco-run` process (`HttpExports.cpp:1017-1021`) | start-up cost (OpenSSL set-up) for guests without HTTP | accepted; B-07 includes it; 01's start-up session measures it |
 | `__register_frame` binds to libgcc's instead of LLVM libunwind's | GC misses JIT frames: `init-globals-order` or `gc-small-nursery` fails | `eco::llvm_libunwind` comes from `EcoRuntimeStatic` (PUBLIC, `:678`); step 3's `nm` check |
 | the transitive system libraries do not cover a link (a platform without curl's targets) | undefined `curl_*`/`SSL_*` at the `eco-run` link | add exactly the missing ones as `eco_apply_unified_link` does for that platform |
-| a name of 08's or 15's landed code differs from the table N1-N9 or "Uses from sub-plan 15" | step 2 does not compile | use the landed name; the behaviour listed is what matters; report a missing behaviour to the master |
+| a name of 05's or 06's landed code differs from the table N1-N9 or "Uses from sub-plan 06" | step 2 does not compile | use the landed name; the behaviour listed is what matters; report a missing behaviour to the master |
 | `eco-run` in ALL slows builds | longer `cmake --build build` | measured cost: one link like `ecoc`'s, 1.2 s and under 1 GB |
 | a package download fails now and then in the Docker smoke | step 7's `eco make` fails although nothing is wrong with `eco-run` | the three-attempt loop of step 7 (as `docker/static-build.Dockerfile:313-319`) |
-| glibc malloc in lowering on glibc builds (M17) | lowering slower or larger than `eco-boot-native` (jemalloc); the module stays resident | accepted by M17 (confirmed, M31 U5); recorded in 01's and 08's memory measurements |
+| glibc malloc in lowering on glibc builds (M17) | lowering slower or larger than `eco-boot-native` (jemalloc); the module stays resident | accepted by M17 (confirmed, M31 U5); recorded in 01's and 05's memory measurements |
 
 ## Contract changes
 
@@ -2279,58 +2279,58 @@ Items 1-6 and 8 were proposed in the lazy rewrite; the master accepted or supers
 1. **The lowering report is printed at exit, not from `beforeMain`** (M12 item 1, index 3.2).
    Adopted by 01 ("The lowering report", item 1).
 2. **Reserved report rows.** 01 adopted this plan's ten `eco-run: ` rows with their spelling and
-   added six; 15 adds five (M35m). This plan prints all 21 ("The lowering report at exit").
+   added six; 06 adds five (M35m). This plan prints all 21 ("The lowering report at exit").
 3. **The ready file after a 125 after `main` holds `failed\n`**; it is deleted only if the rewrite
-   fails (M35c, replacing this plan's earlier "remove, else overwrite"). 06 treats "125 and no
+   fails (M35c, replacing this plan's earlier "remove, else overwrite"). 10 treats "125 and no
    file holding exactly `ready\n`" as `eco-run`'s failure.
 4. **Index 3.3:** the M33g row (`eco-run: cannot lower or link <function>: <error>`, 125, ready
    file `failed\n`, stdio flushed); LLVM fatal errors and bad-alloc reports are handled for the
    whole run, with a function name while a unit is lowered; on a speculative job the handler's
-   first call, 15's `absorbSpeculativeFatal`, parks the thread and the run continues (15 Design
+   first call, 06's `absorbSpeculativeFatal`, parks the thread and the run continues (06 Design
    8, M35s; the earlier ` (speculative)` tag is withdrawn); a speculative failure is never
    reported, and the unit is lowered again on its first call.
 5. **Index 3.2:** the option list of contract 3.8 (`--jit-threads=<n>` 0..256, `--eager`) plus
-   15's `--speculate=off|plan` (`refs` only if 15 keeps it); `--split` and `--parallel-opt` rejected as unknown options;
+   06's `--speculate=off|plan` (`refs` only if 06 keeps it); `--split` and `--parallel-opt` rejected as unknown options;
    `ECO_JIT_EAGER=1`, `ECO_RUN_SPECULATE`; the `--verbose` lines `eco-run: lazy: ...` and
    `eco-run: speculate: ...` of "Lazy and eager modes".
 6. **Index 3.5, names of this plan:** `eco::run::PreparedProgram`, `prepareProgram`,
    `runPreparedProgram` (they replace the eager draft's `LoadedProgram`, `lowerAndLink`,
    `runLoadedProgram`), `HostState` (replaces `RunContext`), `reportPrepareError` (replaces
    `failLoad`), `finishRun`, `failUnit`, `markReadyFileFailed`, `fatalLlvmError`;
-   `eco::run::EagerReason`, `eagerReason`, `lazyVerifiedHere` (now a wrapper of 08's
+   `eco::run::EagerReason`, `eagerReason`, `lazyVerifiedHere` (now a wrapper of 05's
    `lazyUnsupportedReason`), `kMaxJitThreads` = 256, `Options::{jitThreads, eager,
    eagerFromEnvironment, speculate}`; `eco::LoweringStats::recordTotal`, `processEpoch`,
    `print(os, title)`. Removed from this plan: the fixture `late_lowering_failure.mlir` (M35b),
    `EcoJITOptions::verifyTranslation` and `objectCompiled` (gone with the IR path),
-   `closedWorldPipelineOptions` / `runEcoToLLVMPipeline` (08's).
-7. **B-03** is 01's (M35a); this plan's lazy-round proposal and its 1.25 x long-run rule are
-   withdrawn. T-08 is evaluated in this plan's peak session; LZ-S and LZ-L are recorded here.
-8. **CGEN_081**: the earlier amendment by this plan is withdrawn; any amendment is 08's.
-9. **SP on the compiler (M35r):** 03 evaluates 15's SP-1 to SP-4 on the compiler through 01's
+   `closedWorldPipelineOptions` / `runEcoToLLVMPipeline` (05's).
+7. **B-07** is 01's (M35a); this plan's lazy-round proposal and its 1.25 x long-run rule are
+   withdrawn. T-05 is evaluated in this plan's peak session; LZ-S and LZ-L are recorded here.
+8. **CGEN_081**: the earlier amendment by this plan is withdrawn; any amendment is 05's.
+9. **SP on the compiler (M35r):** 07 evaluates 06's SP-1 to SP-4 on the compiler through 01's
    `compare.py rules --sp-off/--sp-plan[/--sp-refs]/--sp-threads` (step 5.1); the earlier
-   `compiler-rules` subcommand of a 15 script is withdrawn. SP-1 (b) is LZ-L on `compiler/self`
+   `compiler-rules` subcommand of a 06 script is withdrawn. SP-1 (b) is LZ-L on `compiler/self`
    only; `compiler/make-hello` is reported, not used.
 
 ## Open questions for the master
 
 1. **Closed:** the speculation line on an eager platform is `eco-run: speculate: off (platform)`
-   (15 Design 16 now says so, "03's wording").
+   (06 Design 16 now says so, "07's wording").
 2. **No report on a mid-run 125.** A report would need the print to run while compile threads may
    still record (forbidden by `LoweringStats.h:122-124`) and after the mutator was parked.
    Recommendation: none, as now. Assumed: none.
 3. **Version string.** `eco-run --version` shows `version.txt` plus `-dev` (or the override), not
-   `eco`'s `-dev-<hash>[-dirty]`. Recommendation: accept now, unify in 13 (`cmake/EcoVersion.cmake`).
+   `eco`'s `-dev-<hash>[-dirty]`. Recommendation: accept now, unify in 15 (`cmake/EcoVersion.cmake`).
    Assumed: accepted.
 
-Resolved since the lazy rewrite: 08's names (now final, N1-N9), where the platform rule lives
-(08's `lazyUnsupportedReason`), B-03's thresholds (01's, M35a).
+Resolved since the lazy rewrite: 05's names (now final, N1-N9), where the platform rule lives
+(05's `lazyUnsupportedReason`), B-07's thresholds (01's, M35a).
 
 ## Requirements this plan places on later sub-plans (M29)
 
 | plan | requirement |
 |---|---|
-| 05 | `eco run` passes `-O<n> --program-name=<p> (--cache-dir=<d> \| --no-cache) --delete-input <mlir> -- <args>` and nothing else: no `--split` or `--parallel-opt` (unknown options, 125), no `--jit-threads`, `--eager` or `--speculate` (`ECO_JIT_EAGER`, `ECO_RUN_SPECULATE` and `ECO_JIT_UNIT_MAX_OPS` reach `eco-run` through the environment) |
-| 06 | 125 with no file holding exactly `ready\n` is `eco-run`'s failure, also after the guest started (the file then holds `failed\n`, M35c); the late-failure control uses 08's `test/codegen/jit_lazy_late_failure.mlir` (M35b), lazy and `--eager`; the eager leg passes `--eager`; the speculation legs pass `--speculate=<p>` through `ECO_RUN_EXTRA_FLAGS` or `ECO_RUN_SPECULATE` (M35n) |
-| 11 | the cache lives in `prepareProgram` (through `LoadOptions::unitCache`, 08's per-unit stages); its writer never delays `finishRun` or the exit; cache sub-phases go under `JIT link + load`; its `cache-switches` case replaces `cache-switches-accepted` |
-| 13 | documents `--jit-threads`, `--eager`, `--speculate=off\|plan`, `ECO_JIT_EAGER`, `ECO_RUN_SPECULATE`, the platform rule, the exit report and the `--verbose` exit line for absorbed speculative failures (this plan's `usageText()` already lists the three options); its crash report names compile threads parked by `absorbSpeculativeFatal` (15's requirement on 13); installs its crash reporter in `runTool` after `initProgramProcess()` and again after `installExitStatistics()`; uses this plan's final names (`prepareProgram`, `runPreparedProgram`, `HostState`, `reportPrepareError`), not the eager draft's `lowerAndLink`, `runLoadedProgram`, `RunContext`, `failLoad` |
-| 14 | adds its private unwinder to `eco-run`'s link line in `EcoRun.cmake` (`target_link_libraries(eco-run PRIVATE eco::private_unwind)`, 14 step 4) |
+| 09 | `eco run` passes `-O<n> --program-name=<p> (--cache-dir=<d> \| --no-cache) --delete-input <mlir> -- <args>` and nothing else: no `--split` or `--parallel-opt` (unknown options, 125), no `--jit-threads`, `--eager` or `--speculate` (`ECO_JIT_EAGER`, `ECO_RUN_SPECULATE` and `ECO_JIT_UNIT_MAX_OPS` reach `eco-run` through the environment) |
+| 10 | 125 with no file holding exactly `ready\n` is `eco-run`'s failure, also after the guest started (the file then holds `failed\n`, M35c); the late-failure control uses 05's `test/codegen/jit_lazy_late_failure.mlir` (M35b), lazy and `--eager`; the eager leg passes `--eager`; the speculation legs pass `--speculate=<p>` through `ECO_RUN_EXTRA_FLAGS` or `ECO_RUN_SPECULATE` (M35n) |
+| 13 | the cache lives in `prepareProgram` (through `LoadOptions::unitCache`, 05's per-unit stages); its writer never delays `finishRun` or the exit; cache sub-phases go under `JIT link + load`; its `cache-switches` case replaces `cache-switches-accepted` |
+| 15 | documents `--jit-threads`, `--eager`, `--speculate=off\|plan`, `ECO_JIT_EAGER`, `ECO_RUN_SPECULATE`, the platform rule, the exit report and the `--verbose` exit line for absorbed speculative failures (this plan's `usageText()` already lists the three options); its crash report names compile threads parked by `absorbSpeculativeFatal` (06's requirement on 15); installs its crash reporter in `runTool` after `initProgramProcess()` and again after `installExitStatistics()`; uses this plan's final names (`prepareProgram`, `runPreparedProgram`, `HostState`, `reportPrepareError`), not the eager draft's `lowerAndLink`, `runLoadedProgram`, `RunContext`, `failLoad` |
+| 08 | adds its private unwinder to `eco-run`'s link line in `EcoRun.cmake` (`target_link_libraries(eco-run PRIVATE eco::private_unwind)`, 08 step 4) |

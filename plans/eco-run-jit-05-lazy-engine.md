@@ -3,13 +3,13 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 08: the lazy engine
+# `eco run` JIT 05: the lazy engine
 
 Part of the series indexed in `plans/eco-run-jit.md`. Contract: `CONTRACT-LAZY.md` section 3 is
 this plan's specification. Master rulings applied: M33a-M33k (lazy lowering) as amended by M34
-(speculation is plan 15, right after 08; order 01, 02, 04, 07, 08, 15, 03, 14, 05, 06, 09, 10,
-11, 12, 13), M19 (one code slab),
-M21 and M28 (linker-neutral interfaces), M2 and M3 (07's stack map API), M1 (invariant ids), M23
+(speculation is plan 06, right after 05; order 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12,
+13, 14, 15), M19 (one code slab),
+M21 and M28 (linker-neutral interfaces), M2 and M3 (04's stack map API), M1 (invariant ids), M23
 (environment names), M29 (requirements only on later plans), M30 (`ECO_RUNNER_FLAGS`), M31 U2 and
 U4 (Windows unverified; rows carry the LLVM assertion mode).
 
@@ -22,12 +22,12 @@ resolver. The eager mode (`--eager`) lowers every unit before `main`, with the s
 
 **Revision after review (2026-12-15).** After `reviews/08-lazy.md` and M34: a full slab fails one
 unit instead of aborting (Design 9); the library reorganisation is its own early step, and every
-step builds and keeps the suites green; `finishForExit` meets 03's exit contract; acceptance
+step builds and keeps the suites green; `finishForExit` meets 07's exit contract; acceptance
 bounds the cost of laziness on Bench; the stub block's unwind bytes are given in full; one ORC
-`ResourceTracker` per link; 04's per-unit check is kept; the fault-injection variable is gone and
+`ResourceTracker` per link; 03's per-unit check is kept; the fault-injection variable is gone and
 `jit_lazy_late_failure.mlir` is the late-failure control; functions the resolver cannot serve go
-into pinned units; 08 stays non-speculative but its scheduler takes 15's work later; names follow
-01, 03, 11, 12, 13 and 15.
+into pinned units; 05 stays non-speculative but its scheduler takes 06's work later; names follow
+01, 07, 13, 14, 15 and 06.
 
 ## Goal
 
@@ -46,47 +46,47 @@ Build the first engine that `eco-run` will have (M33b): a JIT that
 8. leaves AOT output unchanged byte for byte (M33j).
 
 It is built and proven inside today's hosts: `EcoRunner` (the JIT E2E suite in `build/test/test`,
-and `build/test/stress-test`) and `ecoc -emit=jit`. It does not depend on 03, 06 or 14.
+and `build/test/stress-test`) and `ecoc -emit=jit`. It does not depend on 07, 10 or 08.
 
 ## Depends on / provides
 
-**Depends on** (all land before 08, M34 order 01, 02, 04, 07, 08):
+**Depends on** (all land before 05, M34 order 01, 02, 03, 04, 05):
 
 | plan | what this plan uses | assumption if the landed text differs |
 |---|---|---|
 | 01 | `local-dev/bench-run-history/bin/startup.py`, `compare.py rules` (LZ-S, LZ-L), engines `aot` and `ecoc-jit`, probes `hello/run`, `bench/list`, `bench/ep1`, `bench/ep`; `LoweringStats::timelineMark`; the phase name `JIT link + load` | step 13 says what to measure without them |
-| 02 | `eco::runProgram`, `eco::ProgramHooks` (`installStackMap`, `initGlobals`, `callMain`, ...), `eco::initProgramProcess`, `EcoRunner::Options::programThread`, `kProgramStackSize` | 08 rewrites the hook bodies of `EcoRunner` and `ecoc` (02 says so) |
-| 04 | `eco::registerRuntimeSymbols(EcoJIT&)`, the generated table (`EcoJitSymbols`), the third group `kEngineSymbols` (declared in `JitSymbolTable.h`, defined empty by 04 in `runtime/src/jit/JitEngineSymbols.cpp`, compiled beside `RuntimeSymbols.cpp`; 08 fills it, M35e), `EcoJIT::initialize()` public, `echoSessionErrors`, `appendSessionErrors(std::string &, size_t from)` and `sessionErrorCount()`, the empty process-symbols JITDylib, `eco::externalDeclarationNames`, `eco::collectExternalNames` (header-only `runtime/src/jit/JitExternalNames.h`) | 08 runs the up-front check and the per-unit check (Design 5, 11) |
-| 07 | `Elm::StackMap::addSection(data, size, Ownership::Borrow, loadBase, error) -> SectionId`, `removeSection`, `removeSections(ids, count)` (one call at engine teardown), `numSections`, `verifySections`; `addSection` thread-safe while the mutator runs; snapshots in two levels (`base` and `recent`) | step 13.8 measures the snapshot cost under many units |
+| 02 | `eco::runProgram`, `eco::ProgramHooks` (`installStackMap`, `initGlobals`, `callMain`, ...), `eco::initProgramProcess`, `EcoRunner::Options::programThread`, `kProgramStackSize` | 05 rewrites the hook bodies of `EcoRunner` and `ecoc` (02 says so) |
+| 03 | `eco::registerRuntimeSymbols(EcoJIT&)`, the generated table (`EcoJitSymbols`), the third group `kEngineSymbols` (declared in `JitSymbolTable.h`, defined empty by 03 in `runtime/src/jit/JitEngineSymbols.cpp`, compiled beside `RuntimeSymbols.cpp`; 05 fills it, M35e), `EcoJIT::initialize()` public, `echoSessionErrors`, `appendSessionErrors(std::string &, size_t from)` and `sessionErrorCount()`, the empty process-symbols JITDylib, `eco::externalDeclarationNames`, `eco::collectExternalNames` (header-only `runtime/src/jit/JitExternalNames.h`) | 05 runs the up-front check and the per-unit check (Design 5, 11) |
+| 04 | `Elm::StackMap::addSection(data, size, Ownership::Borrow, loadBase, error) -> SectionId`, `removeSection`, `removeSections(ids, count)` (one call at engine teardown), `numSections`, `verifySections`; `addSection` thread-safe while the mutator runs; snapshots in two levels (`base` and `recent`) | step 13.8 measures the snapshot cost under many units |
 
 **Provides** (names marked "new" are created here):
 
 | thing | name | used by |
 |---|---|---|
-| unit plan, program index (new) | `runtime/src/codegen/EcoUnitPlan.{h,cpp}`: `eco::UnitPlan`, `eco::ProgramIndex`, `eco::IndexedFunction`, `eco::buildUnitPlan`, `eco::unitMaxOpsFromEnvironment`, `eco::kDefaultUnitMaxOps` | 11 (key), 12 (measurement), 15 |
-| unit extraction (new) | `EcoSplit.h`: `eco::SplitFacts`, `eco::buildSplitFacts`, `eco::UnitModuleSpec`, `eco::cloneUnitModule` | the engine; 11 |
-| unit lowering (new) | `runtime/src/codegen/EcoUnitLowering.{h,cpp}`: `eco::UnitRequest`, `eco::lowerUnitModule`, `eco::LoweredUnit`, `eco::GcLeafLedger`, `eco::unitCodegenOptions()` | the engine; 10, 11, 15 |
-| object flavour, errors | `runtime/src/codegen/EcoObjectLowering.h`: `eco::ObjectFlavour { Linker, Jit }`, `eco::ObjectLoweringOptions`, `eco::LoweringStage`, `eco::LoweringError` | 03, 09, 10, 11 |
-| flavour fields | `EcoBackendJob::inlineTls`, `EcoBackendJob::objectBuffer`, `EcoBackendJob::lazyUnit`, `EcoObjectCodegenOptions::dwarfUnwindAlways` | 10, 15 |
-| pipeline helpers (moved here from 03, Contract changes) | `eco::closedWorldPipelineOptions()`, `eco::runEcoToLLVMPipeline(...)` in `EcoPipeline.h` | 03 |
-| code slab | `runtime/src/jit/CodeSlab.{h,cpp}`: `eco::jit::CodeSlab` | 09, 13, 14 |
-| stub block (new) | `runtime/src/jit/EcoStubBlock.{h,cpp}`: `eco::jit::StubBlock` (reported to listeners as the stub object `<eco stub object>`) | 09, 13, 14 |
-| resolver (new) | `runtime/src/jit/EcoJitResolver.cpp`: `__eco_jit_resolver` (assembly), `extern "C" void *eco_jit_resolve(uint32_t)`, the end label `__eco_jit_resolver_end` (14); 08 fills 04's `kEngineSymbols` in `runtime/src/jit/JitEngineSymbols.cpp` (04 creates it empty) | 04, 13, 14 |
-| scheduler (new) | `runtime/src/jit/EcoUnitScheduler.{h,cpp}`: `eco::jit::UnitScheduler`, `UnitState`, `WorkKind`, `LazyTotals`, `kDefaultJitThreadsCap`, `kMaxJitThreads` | the engine; 03, 15 |
-| lazy engine (new) | `runtime/src/jit/EcoLazyEngine.{h,cpp}`: `eco::jit::LazyEngine` (`buildUnitModule`, `buildDataUnitModule`, `linkAndPublish`, `stackMapsComplete`, `finishForExit`, `jit()`), `LazyEngineOptions` (with `unitCache`), `LateFailure`, `LinkLeftNoTrace` (11's), `currentLoweringFunction()` | loader; 03, 11, 12, 13, 15 |
-| loader | `runtime/src/jit/EcoProgramLoader.{h,cpp}`, CMake `EcoProgramLoader`: `eco::jit::loadProgram`, `LoadOptions` (`optLevel`, `jitThreads`, `eager`, `closedWorld`, `lateFailure`, `compileThreadHooks`, `unitCache`, ...), `LinkedProgram` (`engine`, `entry`, `initGlobals`, `lazy`, `compileThreads`, `pinnedUnits`, `lazyTotals()`, `stackMapsComplete()`, `finishForExit()`), `objectLoweringOptionsFor`, `applyLoadFlags`, `lazyUnsupportedReason` (new) | 03, 10, 11, 13, 15 |
-| object engine | `EcoJIT::create(const EcoJITOptions &)`, `linkObject`, `announceObject`, `lookupAll`, `defineAbsolute`, `expectExternalNames`, `checkUnitSymbols`, `codeSlab`, `codeSlabRange`, `stackMapSectionCount`; `EcoJITOptions::{codeSlabBytes, stackMap, objectListeners}` | 09 implements the same interface |
-| linker-neutral types (M28, first user) | `runtime/src/jit/EcoJITTypes.h` (new here; 09's file name): `eco::jit::JitSymbol`, `JitObject`, `JitObjectListener`, `ObjectRecord` (the per-object link record, for 09's `EcoJITLink.h`), `CompileThreadHooks` (13's shape) | 09, 13, 15 |
-| unit object dump tool | `eco-native-lower-check` (`EXCLUDE_FROM_ALL`): a dump and inspection tool for unit, data and stub objects | 10, 13 |
-| unit log | `ECO_RUN_UNIT_LOG=<prefix>`: `<prefix>.{functions,plan,events,code,objects}.csv` (Design 18) | 12, 15 |
-| EcoRunner levels | `EcoRunner::Options::{optLevel, jitThreads, eager}` (replace `enableOpt`) | 06 |
-| environment | `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `ECO_RUN_CODE_SLAB_MB`, `ECO_RUNNER_FLAGS`, `ECO_RUN_UNIT_LOG` (new) | 03, 06, 11, 12, 13 |
-| tests | RUN harness `not --status=<n>` (new); fixture `test/codegen/jit_lazy_late_failure.mlir` (the M33g control, reused by 03 and 06); target `jit-scheduler-tsan` (new) | 03, 06 |
+| unit plan, program index (new) | `runtime/src/codegen/EcoUnitPlan.{h,cpp}`: `eco::UnitPlan`, `eco::ProgramIndex`, `eco::IndexedFunction`, `eco::buildUnitPlan`, `eco::unitMaxOpsFromEnvironment`, `eco::kDefaultUnitMaxOps` | 13 (key), 14 (measurement), 06 |
+| unit extraction (new) | `EcoSplit.h`: `eco::SplitFacts`, `eco::buildSplitFacts`, `eco::UnitModuleSpec`, `eco::cloneUnitModule` | the engine; 13 |
+| unit lowering (new) | `runtime/src/codegen/EcoUnitLowering.{h,cpp}`: `eco::UnitRequest`, `eco::lowerUnitModule`, `eco::LoweredUnit`, `eco::GcLeafLedger`, `eco::unitCodegenOptions()` | the engine; 12, 13, 06 |
+| object flavour, errors | `runtime/src/codegen/EcoObjectLowering.h`: `eco::ObjectFlavour { Linker, Jit }`, `eco::ObjectLoweringOptions`, `eco::LoweringStage`, `eco::LoweringError` | 07, 11, 12, 13 |
+| flavour fields | `EcoBackendJob::inlineTls`, `EcoBackendJob::objectBuffer`, `EcoBackendJob::lazyUnit`, `EcoObjectCodegenOptions::dwarfUnwindAlways` | 12, 06 |
+| pipeline helpers (moved here from 07, Contract changes) | `eco::closedWorldPipelineOptions()`, `eco::runEcoToLLVMPipeline(...)` in `EcoPipeline.h` | 07 |
+| code slab | `runtime/src/jit/CodeSlab.{h,cpp}`: `eco::jit::CodeSlab` | 11, 15, 08 |
+| stub block (new) | `runtime/src/jit/EcoStubBlock.{h,cpp}`: `eco::jit::StubBlock` (reported to listeners as the stub object `<eco stub object>`) | 11, 15, 08 |
+| resolver (new) | `runtime/src/jit/EcoJitResolver.cpp`: `__eco_jit_resolver` (assembly), `extern "C" void *eco_jit_resolve(uint32_t)`, the end label `__eco_jit_resolver_end` (08); 05 fills 03's `kEngineSymbols` in `runtime/src/jit/JitEngineSymbols.cpp` (03 creates it empty) | 03, 15, 08 |
+| scheduler (new) | `runtime/src/jit/EcoUnitScheduler.{h,cpp}`: `eco::jit::UnitScheduler`, `UnitState`, `WorkKind`, `LazyTotals`, `kDefaultJitThreadsCap`, `kMaxJitThreads` | the engine; 07, 06 |
+| lazy engine (new) | `runtime/src/jit/EcoLazyEngine.{h,cpp}`: `eco::jit::LazyEngine` (`buildUnitModule`, `buildDataUnitModule`, `linkAndPublish`, `stackMapsComplete`, `finishForExit`, `jit()`), `LazyEngineOptions` (with `unitCache`), `LateFailure`, `LinkLeftNoTrace` (13's), `currentLoweringFunction()` | loader; 07, 13, 14, 15, 06 |
+| loader | `runtime/src/jit/EcoProgramLoader.{h,cpp}`, CMake `EcoProgramLoader`: `eco::jit::loadProgram`, `LoadOptions` (`optLevel`, `jitThreads`, `eager`, `closedWorld`, `lateFailure`, `compileThreadHooks`, `unitCache`, ...), `LinkedProgram` (`engine`, `entry`, `initGlobals`, `lazy`, `compileThreads`, `pinnedUnits`, `lazyTotals()`, `stackMapsComplete()`, `finishForExit()`), `objectLoweringOptionsFor`, `applyLoadFlags`, `lazyUnsupportedReason` (new) | 07, 12, 13, 15, 06 |
+| object engine | `EcoJIT::create(const EcoJITOptions &)`, `linkObject`, `announceObject`, `lookupAll`, `defineAbsolute`, `expectExternalNames`, `checkUnitSymbols`, `codeSlab`, `codeSlabRange`, `stackMapSectionCount`; `EcoJITOptions::{codeSlabBytes, stackMap, objectListeners}` | 11 implements the same interface |
+| linker-neutral types (M28, first user) | `runtime/src/jit/EcoJITTypes.h` (new here; 11's file name): `eco::jit::JitSymbol`, `JitObject`, `JitObjectListener`, `ObjectRecord` (the per-object link record, for 11's `EcoJITLink.h`), `CompileThreadHooks` (15's shape) | 11, 15, 06 |
+| unit object dump tool | `eco-native-lower-check` (`EXCLUDE_FROM_ALL`): a dump and inspection tool for unit, data and stub objects | 12, 15 |
+| unit log | `ECO_RUN_UNIT_LOG=<prefix>`: `<prefix>.{functions,plan,events,code,objects}.csv` (Design 18) | 14, 06 |
+| EcoRunner levels | `EcoRunner::Options::{optLevel, jitThreads, eager}` (replace `enableOpt`) | 10 |
+| environment | `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `ECO_RUN_CODE_SLAB_MB`, `ECO_RUNNER_FLAGS`, `ECO_RUN_UNIT_LOG` (new) | 07, 10, 13, 14, 15 |
+| tests | RUN harness `not --status=<n>` (new); fixture `test/codegen/jit_lazy_late_failure.mlir` (the M33g control, reused by 07 and 10); target `jit-scheduler-tsan` (new) | 07, 10 |
 | invariant rows | CGEN_103 `ObjectFlavour`, CGEN_106 `JitLazyUnits`, HEAP_102 `JitLazyResolve` | everyone |
 
 ## Current state (verified 2026-12-15)
 
-Line numbers are today's tree, before 01, 02, 04 and 07 land. Where those plans change a file, the
+Line numbers are today's tree, before 01, 02, 03 and 04 land. Where those plans change a file, the
 step that touches it says so.
 
 ### 1. Today's JIT
@@ -198,7 +198,7 @@ step that touches it says so.
   `:740`; `PageWork.cpp:141`); none waits for the mutator. No timer- or signal-driven collection
   exists (no `SIGALRM`, `setitimer` or `SIGPROF` in `runtime/src/allocator`, review's grep).
 
-### 5. RuntimeDyld facts (old 08's spikes, still true)
+### 5. RuntimeDyld facts (old 05's spikes, still true)
 
 - EcoSplit's cross-partition references are `R_X86_64_PLT32` calls and `R_X86_64_REX_GOTPCRELX`
   loads, because declarations have Default visibility (`EcoSplit.cpp:669`, `:677`).
@@ -216,7 +216,7 @@ step that touches it says so.
   cause goes to the session error reporter (same review spike, `unresolved` mode).
 - The ORC lazy facilities do not fit: `LazyObjectLinkingLayer` and `LazyReexportsManager` need the
   ORC runtime, which this LLVM does not ship; `IndirectStubsManager` allocates outside the slab;
-  `CompileOnDemandLayer` and `ReOptimizeLayer` work on IR (archived 12, Current state 1).
+  `CompileOnDemandLayer` and `ReOptimizeLayer` work on IR (archived 14, Current state 1).
 
 ### 6. The spike of this rewrite
 
@@ -235,7 +235,7 @@ linked up front; unit B is lowered from IR **in process on a compile thread** on
    `__eco_body.f`, then the host's `main`.
 3. (One link at a time, lookup and link on the same thread.) The listener sees the unit's text
    pages already `r-x` (finalised) in `notifyObjectLoaded`, and
-   the lookup returns after it; the slot store comes after the lookup. 09 reads ORC as calling
+   the lookup returns after it; the slot store comes after the lookup. 11 reads ORC as calling
    listeners after `notifyEmitted`, which matters with concurrent links; Design 9 therefore does
    not depend on this order.
 4. **Steady state:** 2e8 calls: direct 0.49 ns per call, through the stub 0.74 ns: **+0.24 ns per
@@ -272,10 +272,10 @@ The compiler's MLIR is not in the build tree today (`build/compiler/build-kernel
 compiler figures are UNVERIFIED; step 13.7 measures them when a bootstrap has written that MLIR
 (`build/compiler/build-kernel/bin/eco-compiler-boot.mlir`).
 
-### 8. What does not exist when 08 lands
+### 8. What does not exist when 05 lands
 
-`eco-run` (03), its CLI (05), the parity gate (06), `JitCode` (14) and the cache (11) come later.
-The GC walk uses today's FDE-scan path. The archived plans name things 08 does not create: the
+`eco-run` (07), its CLI (09), the parity gate (10), `JitCode` (08) and the cache (13) come later.
+The GC walk uses today's FDE-scan path. The archived plans name things 05 does not create: the
 whole-program `eco::lowerMlirToObjects`, `materializeAll`, the `eco-native-lower-check` tool,
 `ECO_JIT_MAX_SYMBOLS_PER_OBJECT`; none of them exists in the tree.
 
@@ -308,7 +308,7 @@ initialisers, closures, the runtime's lookups). Calls inside a unit go to the bo
    (`EcoSplit.cpp:832-845`); from here the module is never changed again.
 4. `buildUnitPlan` (Design 3) with the ABI facts (Design 8), and `buildSplitFacts` (Design 4)
    (`Plan`).
-5. `EcoJIT::create` with the code slab; `registerRuntimeSymbols` (04); 04's up-front check:
+5. `EcoJIT::create` with the code slab; `registerRuntimeSymbols` (03); 03's up-front check:
    `expectExternalNames(eco::externalDeclarationNames(module))`. A missing name stops here, before
    anything is linked (`Symbols`).
 6. The stub block (Design 7): write it, define `n` and `__eco_slot.n` as absolute symbols, announce
@@ -378,8 +378,8 @@ function per unit, and so does cap 1 (every function has at least one op, so a h
 callee exceeds 1).
 
 **Properties.** The plan depends only on the module, so it is deterministic (M33h). Each defined
-function is in exactly one unit. A unit's identity for 11 is its sorted member names plus their
-content; 08 exposes `members` and leaves the key to 11. Cost: one pass over the CFGs, linear in
+function is in exactly one unit. A unit's identity for 13 is its sorted member names plus their
+content; 05 exposes `members` and leaves the key to 13. Cost: one pass over the CFGs, linear in
 ops except the post-dominator fixpoint; Python takes 0.9 s on Bench (Current state 7), and C++ with
 `forEachChunk` over functions is expected below 0.1 s; step 5 measures it (`  unit plan` row).
 
@@ -426,7 +426,7 @@ visited. The cost is linear in the unit's edges plus the sort.
 A unit module contains: the owned functions (cloned, keeping their linkage, solo stamp applied as
 `:741-743` does); `$cap` import copies when imports are on (as `:647-665`); leaf import copies
 under `cgu` at -O1 and above; declarations of what the owned functions and copies reference, and
-nothing else (09 measured 11 times RuntimeDyld's per-unit cost under JITLink when every function
+nothing else (11 measured 11 times RuntimeDyld's per-unit cost under JITLink when every function
 of the program was declared); the module flags (with `eco-list-chunks` as `:687-707`). It holds no
 global definitions; the data unit holds them all (Design 6). `info.exports` lists **every** owned
 function and `info.exportsLate` is empty: every body must survive the `$cap` prepass, because any
@@ -444,21 +444,21 @@ instrumented, so a sanitizer could not see a race inside it (Risks).
 
 ### 5. Lowering a unit: three stages (`EcoUnitLowering.{h,cpp}`, new)
 
-Making a unit's code is three separate stages (11's R2), each callable on its own:
+Making a unit's code is three separate stages (13's R2), each callable on its own:
 
 ```cpp
 namespace eco {
-// Every argument of lowerUnitModule other than the module (11 keys it, field-counted).
+// Every argument of lowerUnitModule other than the module (13 keys it, field-counted).
 struct UnitRequest {
     std::string moduleName;               // "eco-unit-<head public name>"; "eco-data"
     std::vector<std::string> owned;       // public names, member order
-    ObjectLoweringOptions lowering;       // optLevel, flavour Jit; 10 adds jitInlineTls
+    ObjectLoweringOptions lowering;       // optLevel, flavour Jit; 12 adds jitInlineTls
 };
 struct LoweredUnit {
     std::unique_ptr<llvm::MemoryBuffer> object;
     std::vector<std::string> bodies;      // "__eco_body.<n>" per member, member order
     GcLeafPartitionReport gcReport;       // original names
-    std::vector<std::string> externalNames;   // of the final LLVM module, for 04's per-unit check
+    std::vector<std::string> externalNames;   // of the final LLVM module, for 03's per-unit check
 };
 // Stage 2: translation, the eco backend, the per-unit symbol names, code generation.
 // Thread-safe; one LLVMContext per call.
@@ -476,16 +476,16 @@ public:
 
 Stage 1 is the engine's `buildUnitModule(UnitId)` (calls `cloneUnitModule` with
 `hiddenProgramDecls = true`) and `buildDataUnitModule()`; stage 3 is the engine's
-`linkAndPublish(UnitId, LoweredUnit)` (Design 9). 11's cache sits between stages 1 and 2 and after
+`linkAndPublish(UnitId, LoweredUnit)` (Design 9). 13's cache sits between stages 1 and 2 and after
 stage 3 (`LazyEngineOptions::unitCache`, Design 12).
 
-**Stages are cancellable later (for 15).** `lowerUnitModule` keeps no state outside its own
+**Stages are cancellable later (for 06).** `lowerUnitModule` keeps no state outside its own
 `LLVMContext` and its result, and runs translation, the backend's passes and emission in that
 order; a unit that stops between two of them leaves nothing behind (it is not linked, the ledger
-has not seen it). 15 adds `EcoBackendJob::cancel` checks at those boundaries; 08 adds none.
+has not seen it). 06 adds `EcoBackendJob::cancel` checks at those boundaries; 05 adds none.
 
 **The module name** given to translation is `eco-unit-<head public name>` (the data unit:
-`eco-data`). It depends only on the plan, so a unit's object is the same bytes in every run (11's
+`eco-data`). It depends only on the plan, so a unit's object is the same bytes in every run (13's
 R3); it ends up in the object only as the source file name of the module.
 
 `lowerUnitModule`:
@@ -494,7 +494,7 @@ R3); it ends up in the object only as the source file name of the module.
 2. `translateModuleToLLVMIR(unitModule, ctx, request.moduleName, kDisableLLVMVerify)`; rename
    `main` to `eco_main`; `finishReachability(*lm, {}, true)`; `createEcoTargetMachine(*lm,
    optLevel, unitCodegenOptions())`, where `eco::EcoObjectCodegenOptions unitCodegenOptions()`
-   (`EcoUnitLowering.h`, the one source 11 keys) returns `{.dwarfUnwindAlways = <Apple>}`; exactly
+   (`EcoUnitLowering.h`, the one source 13 keys) returns `{.dwarfUnwindAlways = <Apple>}`; exactly
    as the EcoSplit worker
    (`EcoSplit.cpp:922-942`).
 3. `runEcoBackend` with this job, every field listed (the worker copies the driver's `base`,
@@ -515,7 +515,7 @@ R3); it ends up in the object only as the source file name of the module.
    | `stats` | the engine's `LoweringStats` | rows "(sum over workers)" |
    | dump paths, `objectFilePath` | empty | |
    | `objectBuffer` | the call's buffer | in-memory emission |
-   | `inlineTls` | false | CGEN_103 (10 may set it) |
+   | `inlineTls` | false | CGEN_103 (12 may set it) |
    | `lazyUnit` | the owned names and the `bodies` output | renaming |
 
 4. In `runEcoBackend`'s single-object tail, after `optimizePartitionModule` and before emission
@@ -532,9 +532,9 @@ R3); it ends up in the object only as the source file name of the module.
    ```
 
    A use is a callee use when it is the called operand of a `CallBase`, or operand 2 of a
-   `gc.statepoint` (the archived 12's `isCalleeUse`). Stack map records name their function by
+   `gc.statepoint` (the archived 14's `isCalleeUse`). Stack map records name their function by
    relocation to the body, as they must: return addresses are in the bodies. After the renaming
-   the tail collects `externalNames` (04's `eco::collectExternalNames` from `JitExternalNames.h`,
+   the tail collects `externalNames` (03's `eco::collectExternalNames` from `JitExternalNames.h`,
    on the final module).
 5. Emission: `emitObjectFile` writes into `*job.objectBuffer`; the gate at `EcoBackend.cpp:5631`
    becomes `!job.objectFilePath.empty() || job.objectBuffer`. The buffer is wrapped in a
@@ -544,15 +544,15 @@ R3); it ends up in the object only as the source file name of the module.
 program-defined function or global has hidden visibility (EcoSplit keeps Default, `:669`, `:677`).
 Data references then use `PC32` into the data unit, with no GOT load (spike 5); the slab keeps
 every target within 2 GiB (M19). Calls stay `PLT32`; RuntimeDyld stubs them anyway (spike 4), and
-09's JITLink can relax them. Declarations of runtime functions stay Default: the host is outside
+11's JITLink can relax them. Declarations of runtime functions stay Default: the host is outside
 the slab and is reached through GOT and stubs inside the slab.
 
-**04's per-unit check** (kept, in addition to the up-front check, M34). Before a unit's object is
+**03's per-unit check** (kept, in addition to the up-front check, M34). Before a unit's object is
 linked, the engine drops from `externalNames` the names the program defines (the program index's
 public names and the data unit's globals) and checks the rest against the table
 (`EcoJIT::checkUnitSymbols`). A miss is a backend bug (a name the backend inserts outside the
 table): the unit is not linked and fails (Design 14) naming the missing names. Libcalls are not
-in the IR; 04's probe covers them, and a libcall missing at link time fails the link by name
+in the IR; 03's probe covers them, and a libcall missing at link time fails the link by name
 (Design 9).
 
 **GC-leaf ledger.** Program functions are stamped `gc-leaf-function` by the MLIR pass
@@ -611,8 +611,8 @@ the intra-procedure-call scratch registers, which no eco function receives argum
 *resolver)` writes the parts for functions `[first, first + count)` while they are writable,
 computes every displacement from final addresses, flips the code part to read-execute and the
 unwind part to read-only (`sys::Memory::protectMappedMemory`, which also flushes the instruction
-cache where needed), registers the FDE, and returns. One call covers the whole index in 08; the
-range parameters let a later engine split it (the layout has no cross-range references; 09's
+cache where needed), registers the FDE, and returns. One call covers the whole index in 05; the
+range parameters let a later engine split it (the layout has no cross-range references; 11's
 mitigation B).
 
 **Unwind data, in full.** Stubs and lazy entries only jump, so at every instruction in them the
@@ -633,7 +633,7 @@ x86-64 (all fields little-endian; `.eh_frame` format, 8-byte aligned records):
 | 14 | `10` | return address column 16 (`rip`) |
 | 15 | `01` | augmentation data length 1 |
 | 16 | `1b` | FDE pointer encoding `DW_EH_PE_pcrel \| DW_EH_PE_sdata4` |
-| 17 | `0c 07 08` | `DW_CFA_def_cfa rsp, 8` |
+| 17 | `0c 04 05` | `DW_CFA_def_cfa rsp, 8` |
 | 20 | `90 01` | `DW_CFA_offset rip, cfa-8` |
 | 22 | `00 00` | `DW_CFA_nop` padding |
 | 24 | `14 00 00 00` | FDE length 20 (record is 24 bytes) |
@@ -645,7 +645,7 @@ x86-64 (all fields little-endian; `.eh_frame` format, 8-byte aligned records):
 | 48 | `00 00 00 00` | terminator |
 
 arm64 differs in the CIE only: return address column 30 (`1e`), initial instructions
-`DW_CFA_def_cfa sp, 0` (`0c 1f 00`) and `DW_CFA_same_value x30` (`08 1e`), padding to 24 bytes.
+`DW_CFA_def_cfa sp, 0` (`0c 1f 00`) and `DW_CFA_same_value x30` (`05 1e`), padding to 24 bytes.
 Step 9's test parses the written bytes in place with `llvm::DWARFDebugFrame` (EH frame mode, the
 section's real address, so `pc_begin` resolves) and compares the CIE program and the FDE's range
 with this table.
@@ -659,8 +659,8 @@ No unit references a slot. The engine addresses slot `i` as `slots + 8 + 8 * i`.
 **The stub object, as listeners see it.** The stub block is reported to the object listeners
 (Design 9) as one `JitObject` named `<eco stub object>`, with its code and data ranges and its
 symbols: every `n`, every `__eco_slot.n` and every `__eco_lazy.n`. It is the one object that
-defines every `__eco_slot.*` (13). It never goes through a linker, so 09's JITLink cost for a
-large stub object (17.3 s for 16,000 stubs under assertions) does not arise, and 11 has no stub
+defines every `__eco_slot.*` (15). It never goes through a linker, so 11's JITLink cost for a
+large stub object (17.3 s for 16,000 stubs under assertions) does not arise, and 13 has no stub
 object to cache.
 
 ### 8. The resolver (`EcoJitResolver.cpp`, new)
@@ -681,7 +681,7 @@ the upper halves of the vector registers are not arguments. `%rsp` is 8 modulo 1
 entry, as at any function entry; after `push %rbp`, eight 8-byte pushes and 128 bytes of `xmm`
 saves it is 0 modulo 16 at the `call`.
 
-**Frame rule (13 and 14 rely on it; part of HEAP_102; 08 owns it).** The stub and the lazy entry
+**Frame rule (15 and 08 rely on it; part of HEAP_102; 05 owns it).** The stub and the lazy entry
 only jump, so on entry to the resolver the caller's return address is at `sp` (x86-64: `(%rsp)`;
 arm64: in `x30`, with `sp` as the caller left it). The resolver's first instructions build a
 standard frame record (x86-64: `push %rbp; mov %rsp, %rbp`; arm64: `stp x29, x30, [sp, #-16]!;
@@ -736,8 +736,8 @@ __eco_jit_resolver_end:
 This is the spike's resolver (`stubs.s`), which passed the 18-argument test (spike 1) and the
 backtrace test (spike 2). It lives in the host binary, so its CFI is in the host's `.eh_frame`,
 registered by the loader like any host function. The lazy entries reach it through the resolver
-cell, so the distance from the slab does not matter. Both names are listed in 04's third table
-group `kEngineSymbols`, which 04 creates empty in `runtime/src/jit/JitEngineSymbols.cpp` and
+cell, so the distance from the slab does not matter. Both names are listed in 03's third table
+group `kEngineSymbols`, which 03 creates empty in `runtime/src/jit/JitEngineSymbols.cpp` and
 this plan fills (M35e), although no object references them by name.
 
 **`eco_jit_resolve(uint32_t i)`** (C++, same file):
@@ -782,13 +782,13 @@ prints `<fatalPrefix>pinned units: <k>` when `k > 0`, and `LinkedProgram::pinned
 ### 9. Linking and publishing on RuntimeDyld
 
 The code slab, `EcoSectionMemoryManager(jit::CodeSlab &)` with `ReserveAlloc = true` and the
-platform FDE registration are the archived 08's design (`CodeSlab.{h,cpp}`,
+platform FDE registration are the archived 05's design (`CodeSlab.{h,cpp}`,
 `kDefaultCodeSlabBytes = 1536 MiB`, `kMaxCodeSlabBytes = 2048 MiB`, `ECO_RUN_CODE_SLAB_MB`,
 `exhaustedMessage()` "JIT code slab full: ... set ECO_RUN_CODE_SLAB_MB (at most 2048)"), with two
 changes.
 
-**The engine's own order.** 09 found that on RuntimeDyld ORC calls object listeners after
-`notifyEmitted` (`RTDyldObjectLinkingLayer.cpp:381-397`, per 09), so with concurrent links a
+**The engine's own order.** 11 found that on RuntimeDyld ORC calls object listeners after
+`notifyEmitted` (`RTDyldObjectLinkingLayer.cpp:381-397`, per 11), so with concurrent links a
 symbol can resolve before its object's stack map is added. The engine therefore does not rely on
 ORC's listener timing: `EcoSectionMemoryManager` records, for its one object, every allocated
 section's name, address and size, and whether `registerEHFrames` and `finalizeMemory` have run.
@@ -806,38 +806,38 @@ is at most 20). Links are serialised and the slab is a bump allocator, so no oth
 come between the check and the link. If the slab's free bytes are below the bound, `linkObject`
 returns `exhaustedMessage()` without calling ORC.
 
-**`EcoJIT::linkObject(buffer, anchors) -> Expected<JitObject>`** (09's name) links one object and
+**`EcoJIT::linkObject(buffer, anchors) -> Expected<JitObject>`** (11's name) links one object and
 runs every publication step that is not a slot store. Callers hold the engine's `linkMutex_`: one
 link at a time, one object per lookup, on both linkers and in every mode including `--eager`
-(09's finding 1; it also bounds the compile thread's stack, about 19 KiB per link). In order:
+(11's finding 1; it also bounds the compile thread's stack, about 19 KiB per link). In order:
 
 1. The capacity check above.
-2. `mark = sessionErrorCount()` (04). A new ORC `ResourceTracker` for this object.
+2. `mark = sessionErrorCount()` (03). A new ORC `ResourceTracker` for this object.
    `addObject(tracker, buffer)`, then one lookup of
    `anchors` (the unit's body names) with `MatchAllSymbols`. When it returns, RuntimeDyld has
    loaded the object into one slab block, applied relocations, registered its FDEs and finalised
    protections, which invalidates the instruction cache where the platform needs it. The engine
    checks the memory manager's record says so. **On any failure** the tracker is removed
    (`ResourceTracker::remove()`), so the object's symbols are no longer defined and the same unit
-   can be linked again (11's R1; the review's spike showed a second `addObject` otherwise fails
+   can be linked again (13's R1; the review's spike showed a second `addObject` otherwise fails
    with `duplicate definition`); the slab bytes are lost. The returned error carries the
-   session errors captured since `mark` (04's `appendSessionErrors(text, mark)`): ORC's lookup
+   session errors captured since `mark` (03's `appendSessionErrors(text, mark)`): ORC's lookup
    error alone says only `Failed to materialize symbols`.
-3. 07's `addSection(bytes, size, Ownership::Borrow, loadBase, error)` for the object's
+3. 04's `addSection(bytes, size, Ownership::Borrow, loadBase, error)` for the object's
    `.llvm_stackmaps` section, from the record (no section, no call). If it fails, the tracker is
    removed as in step 2 and the error returned; no section was added.
-4. The `JitObjectListener`s of `EcoJITOptions::objectListeners` (M28; 13's): called once for this
+4. The `JitObjectListener`s of `EcoJITOptions::objectListeners` (M28; 15's): called once for this
    object with its `JitObject` (name, ranges from the record, defined symbols with addresses, and
    the `.init_array` range), on this thread. The same call is made for the stub object
-   (`announceObject`), the data unit and, after 11, a cached object.
+   (`announceObject`), the data unit and, after 13, a cached object.
 5. Return the `JitObject`.
 
 Steps 1-4 are timed into `LoadOptions::stats` under the phase `JIT link + load` (01's name, a
 duration summed over links, recorded with `record` from any thread; `LoweringStats` is
 thread-safe, `LoweringStats.h:15-21`), with sub-phases `  JIT link (RuntimeDyld)` (step 2) and
-`  JIT publish` (steps 3-4). No 08 phase name begins with `eco-run: ` (01).
+`  JIT publish` (steps 3-4). No 05 phase name begins with `eco-run: ` (01).
 
-**The record** (`ObjectRecord`, in `EcoJITTypes.h` so that 09's `EcoJITLink.h` fills the same
+**The record** (`ObjectRecord`, in `EcoJITTypes.h` so that 11's `EcoJITLink.h` fills the same
 type from a `LinkGraph`):
 
 ```cpp
@@ -849,11 +849,11 @@ struct ObjectRecord {
 };
 ```
 
-`linkAndPublish(u, lowered)` (11's R1: a failure before the unit is reachable leaves no trace),
+`linkAndPublish(u, lowered)` (13's R1: a failure before the unit is reachable leaves no trace),
 all under `linkMutex_`:
 
-6. Before step 1: 04's per-unit check (Design 5) and `GcLeafLedger::check`. Then steps 1-5
-   (`linkObject`). Any error of these is returned wrapped in `LinkLeftNoTrace` (11's
+6. Before step 1: 03's per-unit check (Design 5) and `GcLeafLedger::check`. Then steps 1-5
+   (`linkObject`). Any error of these is returned wrapped in `LinkLeftNoTrace` (13's
    `llvm::ErrorInfo` in `EcoLazyEngine.h`, whose message is the inner text): nothing of the unit
    stayed linked, so the same unit can be linked again. Then `GcLeafLedger::commit` and the
    initialisers (Design 5); an initialiser cannot return an error (a refused `.ctors` section is
@@ -872,8 +872,8 @@ all under `linkMutex_`:
 This is M33f's order. Unwind registration (2), instruction-cache coherence (2) and the stack map
 section (3) are unordered among themselves; all three, and the listeners (4), happen after the
 object is linked and relocated and before the first slot store (8); the mutator is released
-after the last (10). No thread can observe the order among the three, because nothing points into
-the unit before step 8 (07's HEAP_100 says the same). A body
+after the last (12). No thread can observe the order among the three, because nothing points into
+the unit before step 8 (04's HEAP_100 says the same). A body
 symbol that ORC can resolve early is harmless: no object references `__eco_body.n` (units
 reference `n`, the stub), and the engine reads body addresses only from step 5.
 
@@ -911,20 +911,20 @@ serialising instruction. arm64: `finalizeMemory` invalidates the range on the co
    pause as usual (`OldGenSpace.cpp:4576-4598`).
 5. A compile thread holds no lock the mutator or a collector needs, and touches no heap. Its locks
    are: the scheduler's mutex, the engine's `linkMutex_`, the slab's mutex, ORC's and LLVM's own
-   locks, `__register_frame`'s object-list lock, 07's writer lock and `malloc`'s. The mutator holds
+   locks, `__register_frame`'s object-list lock, 04's writer lock and `malloc`'s. The mutator holds
    none of these while it runs compiled code (it takes the scheduler's mutex only inside `resolve`
-   and releases it while waiting; 07's lock is held by `addSection`, not across a walk; the
+   and releases it while waiting; 04's lock is held by `addSection`, not across a walk; the
    unwinder's lock is held inside one FDE search, not across a call into compiled code). Markers
-   take none of them (07: GC helpers never read the stack map). No cycle of waits exists. This
-   holds whether or not the compile thread runs while the mutator runs, so it stays true under 15.
-6. Fork (`GCFork.cpp`): which locks a forked child may meet is HEAP_100's rule (07). 08 adds
-   nothing a child uses: the child does not run the engine. In 08 a compile thread works only
+   take none of them (04: GC helpers never read the stack map). No cycle of waits exists. This
+   holds whether or not the compile thread runs while the mutator runs, so it stays true under 06.
+6. Fork (`GCFork.cpp`): which locks a forked child may meet is HEAP_100's rule (04). 05 adds
+   nothing a child uses: the child does not run the engine. In 05 a compile thread works only
    before `main` or while the mutator is parked (no speculation), so at a fork, which the mutator
-   performs, compile threads are waiting on the scheduler's queue; 15 must re-check this item.
+   performs, compile threads are waiting on the scheduler's queue; 06 must re-check this item.
 
 HEAP_102 states these rules.
 
-### 11. `EcoJIT`'s interface (linker-neutral, for 09)
+### 11. `EcoJIT`'s interface (linker-neutral, for 11)
 
 `EcoJIT.h` keeps no MLIR and no packed calling convention:
 
@@ -950,12 +950,12 @@ public:
     void announceObject(const JitObject &object);   // a region the engine wrote (stub object)
     llvm::Expected<std::vector<uint64_t>> lookupAll(llvm::ArrayRef<std::string> names);
     llvm::Error registerSymbols(llvm::function_ref<llvm::orc::SymbolMap(llvm::orc::MangleAndInterner)>);
-    // 04's up-front pre-check, fed once with eco::externalDeclarationNames(module).
+    // 03's up-front pre-check, fed once with eco::externalDeclarationNames(module).
     llvm::Error expectExternalNames(llvm::ArrayRef<std::string> names);
-    // 04's per-unit check: names of one unit's final LLVM module not defined by the program.
+    // 03's per-unit check: names of one unit's final LLVM module not defined by the program.
     llvm::Error checkUnitSymbols(llvm::ArrayRef<std::string> names);
-    llvm::Error initialize();              // 04 (public)
-    void echoSessionErrors(llvm::StringRef prefix, llvm::raw_ostream &os);   // 04
+    llvm::Error initialize();              // 03 (public)
+    void echoSessionErrors(llvm::StringRef prefix, llvm::raw_ostream &os);   // 03
     jit::CodeSlab &codeSlab();
     std::pair<uint64_t, uint64_t> codeSlabRange() const;
     unsigned stackMapSectionCount() const;
@@ -964,7 +964,7 @@ public:
 ```
 
 ```cpp
-// runtime/src/jit/EcoJITTypes.h (new; LLVM-free; 09 keeps the file name)
+// runtime/src/jit/EcoJITTypes.h (new; LLVM-free; 11 keeps the file name)
 namespace eco::jit {
 struct JitSymbol { std::string name; uint64_t address = 0, size = 0; bool code = false; };
 struct JitObject {
@@ -980,7 +980,7 @@ struct JitObjectListener {
     // before any slot points into the object. The data stays valid for the engine's life.
     virtual void objectLinked(const JitObject &object) = 0;
 };
-// 13's shape, verbatim (13, "CompileThreadHooks"). Null members are skipped. They must not call
+// 15's shape, verbatim (15, "CompileThreadHooks"). Null members are skipped. They must not call
 // into the engine, allocate on the Elm heap or block (M33e).
 struct CompileThreadHooks {
     void (*threadStarted)() = nullptr;                       // first thing on a new compile thread
@@ -991,7 +991,7 @@ struct CompileThreadHooks {
 }
 ```
 
-`linkObject` is the archived 12's `linkLate` for one object, plus the publication steps. Deleted:
+`linkObject` is the archived 14's `linkLate` for one object, plus the publication steps. Deleted:
 `create(mlir::Operation *, ...)`, `lookup`, `lookupPacked`, `invokePacked`, `getStackMapData`,
 `StackMapData`, `packFunctionArguments`, `EcoJITOptions::transformer` and `jitCodeGenOptLevel`.
 `EcoJIT.h` no longer includes MLIR.
@@ -1005,9 +1005,9 @@ totals, exit) and the **lazy engine** (the three stages, linking, the stub block
 // runtime/src/jit/EcoUnitScheduler.h (new; LLVM-free)
 namespace eco::jit {
 enum class UnitState : uint8_t { NotStarted, InProgress, Published, Failed };
-// The kind of work a queue item is. 08 uses Demand only; 15 adds a lower-priority kind.
+// The kind of work a queue item is. 05 uses Demand only; 06 adds a lower-priority kind.
 enum class WorkKind : uint8_t { Demand };
-struct LazyTotals {                      // 03's N6 plus 01's ops and before-main fields
+struct LazyTotals {                      // 07's N6 plus 01's ops and before-main fields
     using Duration = std::chrono::steady_clock::duration;
     uint64_t functions = 0, units = 0;   // the plan (stub object and data unit not counted)
     uint64_t unitsLowered = 0, functionsLowered = 0;
@@ -1029,66 +1029,66 @@ public:
     void demand(uint32_t unit, uint32_t requester);
     void markMainStarted();
     LazyTotals totals() const;            // safe on any thread at any time
-    void finishForExit();                 // 03's N5, below
+    void finishForExit();                 // 07's N5, below
     unsigned threads() const;
 };
 }
 ```
 
 `unitBegins` receives the unit's head public name, a string owned by the program index and
-alive for the run (13's `rootFunction`).
+alive for the run (15's `rootFunction`).
 
-**The seam 15 splits (M35s).** The engine's `Work` for unit `u` is exactly three calls in a row,
+**The seam 06 splits (M35s).** The engine's `Work` for unit `u` is exactly three calls in a row,
 `m = buildUnitModule(u)`, `lowered = lowerUnitModule(*m, request(u))`, `linkAndPublish(u,
-std::move(lowered))`, in one function `LazyEngine::makeUnit(u, requester)`. 15 splits the
+std::move(lowered))`, in one function `LazyEngine::makeUnit(u, requester)`. 06 splits the
 scheduler's single callback at the second call: a lowering callback (stages 1-2, returns a held
 `LoweredUnit`) and a publishing callback (stage 3), with no change to the stages themselves.
 
-**Queue and where 15 plugs in.** The queue holds items `{unit, requester, WorkKind}`; a compile
+**Queue and where 06 plugs in.** The queue holds items `{unit, requester, WorkKind}`; a compile
 thread takes the highest-priority item, and items of one kind in arrival order. A unit's state
 moves `NotStarted -> InProgress -> Published | Failed` under the scheduler's mutex; `demand`
 queues a `NotStarted` unit and waits on its state for any other, so it already covers a unit that
-another thread started. 15 adds a `WorkKind` of lower priority, the items it queues, and possibly
+another thread started. 06 adds a `WorkKind` of lower priority, the items it queues, and possibly
 a state between `InProgress` and `Published` for a unit lowered but not yet published (published
-only on demand, while the mutator is parked, M34). 08 designs no policy for it.
+only on demand, while the mutator is parked, M34). 05 designs no policy for it.
 
 **Threads.** `--jit-threads=<n>` accepts 0..256; 0 means `min(std::thread::hardware_concurrency(),
 kDefaultJitThreadsCap)`, at least 1, with `constexpr unsigned kDefaultJitThreadsCap = 8;` and
-`constexpr unsigned kMaxJitThreads = 256;` in `EcoUnitScheduler.h` (M35f: 08 defines both, as it
-lands first; 03 uses `kMaxJitThreads`; 15 raises the cap's value, not the rule). They are
+`constexpr unsigned kMaxJitThreads = 256;` in `EcoUnitScheduler.h` (M35f: 05 defines both, as it
+lands first; 07 uses `kMaxJitThreads`; 06 raises the cap's value, not the rule). They are
 `llvm::thread`s created with an explicit 8 MiB stack: MLIR translation, LLVM's optimiser and code
-generation recurse deeply on large functions, one ORC link takes about 19 KiB (09), and platform
+generation recurse deeply on large functions, one ORC link takes about 19 KiB (11), and platform
 defaults differ (static musl's is small, 128 KiB UNVERIFIED); 8 MiB is the usual glibc main-thread
-limit, reserved, not committed. In 08, lazy mode uses one compile thread at a time after `main` (one
+limit, reserved, not committed. In 05, lazy mode uses one compile thread at a time after `main` (one
 request at a time); the others serve start-up, pinned units and eager mode. One large unit cannot
 use several threads: a unit is one LLVM module, and splitting it would mean sub-objects calling each
 other through stubs; the cap bounds a unit at about 4,096 ops plus its head.
 
-**`finishForExit()`** (03's N5): idempotent, callable from an `atexit` handler on any thread. It
+**`finishForExit()`** (07's N5): idempotent, callable from an `atexit` handler on any thread. It
 sets `closing_` under the mutex and waits until `inFlight` (units taken from the queue and not yet
 `Published` or `Failed`) is 0. Afterwards no compile thread takes an item, a `demand` for a new
 unit blocks for ever, and nothing more is recorded into `LoadOptions::stats`, `LazyTotals` or the
 unit log, because Design 9 step 9 does all of a unit's recording before the `inFlight` decrement.
 So `LoweringStats::print` may run. Exit paths that bypass `atexit` (`_Exit`) need nothing.
 
-**Why 08 needs no before-exit hook.** 15 adds `eco_set_before_exit_hook` because its compile
+**Why 05 needs no before-exit hook.** 06 adds `eco_set_before_exit_hook` because its compile
 threads work while the mutator runs, so `std::exit` can start destroying LLVM's function-local
-statics under a running job before an `atexit` handler is reached. In 08 a compile thread works
+statics under a running job before an `atexit` handler is reached. In 05 a compile thread works
 only before `loadProgram` returns, or for a unit the parked mutator demanded. `std::exit` and a
 return from `main` run on the mutator (`System.exit`, `eco_terminate_process`, the host's return),
 and a parked mutator calls neither, so at every such exit `inFlight` is already 0 and idle compile
 threads wait on the scheduler's condition variable without touching LLVM. Step 11 checks the
 premise with a grep for `exit(` in `runtime/src` and `system-kernel/src` for any call that can
-run on a thread other than the mutator (UNVERIFIED until then); if one exists, 08 defines
-`eco_set_before_exit_hook` in `RuntimeExports.{h,cpp}` under 15's name and signature and calls
-`finishForExit` from it, and 15 reuses it.
+run on a thread other than the mutator (UNVERIFIED until then); if one exists, 05 defines
+`eco_set_before_exit_hook` in `RuntimeExports.{h,cpp}` under 06's name and signature and calls
+`finishForExit` from it, and 06 reuses it.
 
 ```cpp
 // runtime/src/jit/EcoLazyEngine.h (new)
 namespace eco::jit {
-class UnitObjectCache;                   // 11's
+class UnitObjectCache;                   // 13's
 // linkAndPublish failed before anything of the unit stayed linked (Design 9 step 6), so the unit
-// may be linked again (11's R1). message() is the inner error's text.
+// may be linked again (13's R1). message() is the inner error's text.
 class LinkLeftNoTrace : public llvm::ErrorInfo<LinkLeftNoTrace> {
 public:
     static char ID;
@@ -1099,19 +1099,19 @@ private:
     std::string text_;
 };
 using LateFailure = std::function<void(llvm::StringRef function, llvm::StringRef error)>;
-struct LazyEngineOptions {               // 11's name for these options
+struct LazyEngineOptions {               // 13's name for these options
     unsigned threads = 0;                // --jit-threads; 0 automatic
     bool eager = false;
     std::string fatalPrefix = "eco-run: ";
-    LateFailure lateFailure;             // 03; null: Design 14's default
-    CompileThreadHooks compileThreadHooks;   // 13
-    UnitObjectCache *unitCache = nullptr;    // 11; null: no cache
+    LateFailure lateFailure;             // 07; null: Design 14's default
+    CompileThreadHooks compileThreadHooks;   // 15
+    UnitObjectCache *unitCache = nullptr;    // 13; null: no cache
     LoweringStats *stats = nullptr;
-    uint64_t epochMonotonicNs = 0;       // unit log epoch (03 passes processEpoch); 0: now
+    uint64_t epochMonotonicNs = 0;       // unit log epoch (07 passes processEpoch); 0: now
 };
 // On a compile thread lowering or linking a unit: the public name of the function whose call
 // requested it (the head for start-up, pinned and eager units); empty otherwise. For the host's
-// LLVM fatal-error handler (03's N7); 08 installs no such handler itself.
+// LLVM fatal-error handler (07's N7); 05 installs no such handler itself.
 llvm::StringRef currentLoweringFunction();
 class LazyEngine final : public ResolveTarget {
 public:
@@ -1119,10 +1119,10 @@ public:
         std::unique_ptr<mlir::MLIRContext>, mlir::OwningOpRef<mlir::ModuleOp> frozen,
         UnitPlan plan, ObjectLoweringOptions lowering, std::unique_ptr<EcoJIT> jit,
         LazyEngineOptions options);
-    // Design 2 steps 6-8, then setResolveTarget(this). 14 registers its JitCode ranges (slab,
+    // Design 2 steps 6-8, then setResolveTarget(this). 08 registers its JitCode ranges (slab,
     // stub code, resolver) here and removes them in ~LazyEngine().
     llvm::Error start();
-    // The three stages (11's R2).
+    // The three stages (13's R2).
     llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> buildUnitModule(uint32_t unit);
     llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> buildDataUnitModule();
     llvm::Error linkAndPublish(uint32_t unit, LoweredUnit lowered);
@@ -1133,7 +1133,7 @@ public:
     LazyTotals totals() const;
     void finishForExit();
     unsigned compileThreads() const;
-    EcoJIT &jit();                       // 04's echoSessionErrors, codeSlabRange, ...
+    EcoJIT &jit();                       // 03's echoSessionErrors, codeSlabRange, ...
     static LazyEngine *running();        // the engine that is the resolve target, or null
     ~LazyEngine();                       // finishForExit, setResolveTarget(nullptr), joins threads
 };
@@ -1143,20 +1143,20 @@ public:
 - `running()` reads the resolve target (one process-wide atomic pointer). One program runs at a time
   (`EcoRunner.hpp:10-12`); `create` fails if another engine is running.
 - The `MLIRContext` is created with threading enabled and owned by the engine, with the module and
-  the MLIR buffer, for the whole run (contract 3.1; 03's N2).
-- **The ready check** (02, 03's N4) is `stackMapsComplete()`: true once every unit linked so far
+  the MLIR buffer, for the whole run (contract 3.1; 07's N2).
+- **The ready check** (02, 07's N4) is `stackMapsComplete()`: true once every unit linked so far
   has added its stack map section and `verifySections()` passes; it also executes the
   serialising instruction of Design 9 on the calling thread.
-- **Diagnostics** (03's N8, N9). The engine installs one MLIR diagnostic handler on its own
+- **Diagnostics** (07's N8, N9). The engine installs one MLIR diagnostic handler on its own
   context at creation; it routes each error to the unit of the calling thread (a `thread_local`
   pointer set during stages 1-2) and otherwise passes it on. `lowerUnitModule` sets a diagnostic
   handler on its own `LLVMContext` that records `DS_Error` diagnostics (an inline assembly error,
-  for example) and makes the unit fail with their text, instead of LLVM's default handling. 08
+  for example) and makes the unit fail with their text, instead of LLVM's default handling. 05
   installs no `llvm::install_fatal_error_handler` or bad-alloc handler: the host owns those, and
   `currentLoweringFunction()` lets them name the function.
 
 ```cpp
-// runtime/src/jit/EcoProgramLoader.h (the archived 08's file, reshaped; 03's N1-N4)
+// runtime/src/jit/EcoProgramLoader.h (the archived 05's file, reshaped; 07's N1-N4)
 namespace eco::jit {
 struct LoadOptions {
     unsigned optLevel = 2;                 // every unit; ECO_JIT_UNIT_MAX_OPS is read here too
@@ -1165,27 +1165,27 @@ struct LoadOptions {
     bool closedWorld = true;               // false is refused: Pipeline, "open world is not supported"
     bool verbose = false;
     LoweringStats *stats = nullptr;
-    EcoJITOptions engine;                  // slab size, stack map, objectListeners (13)
+    EcoJITOptions engine;                  // slab size, stack map, objectListeners (15)
     std::string fatalPrefix = "eco-run: ";
-    LateFailure lateFailure;               // 03
-    CompileThreadHooks compileThreadHooks; // 13
-    UnitObjectCache *unitCache = nullptr;  // 11
+    LateFailure lateFailure;               // 07
+    CompileThreadHooks compileThreadHooks; // 15
+    UnitObjectCache *unitCache = nullptr;  // 13
     uint64_t epochMonotonicNs = 0;         // unit log epoch
 };
 struct LinkedProgram {
-    std::unique_ptr<LazyEngine> engine;    // engine->jit() is the EcoJIT (03's N4 names EcoJIT here)
+    std::unique_ptr<LazyEngine> engine;    // engine->jit() is the EcoJIT (07's N4 names EcoJIT here)
     int64_t (*entry)() = nullptr;          // the stub of eco_main
     void (*initGlobals)() = nullptr;       // the stub of __eco_init_globals, or null
     bool lazy = true;                      // false when eager, or by platform
     unsigned compileThreads = 0;           // the effective count
-    unsigned pinnedUnits = 0;              // Design 8; 03 prints it under --verbose
+    unsigned pinnedUnits = 0;              // Design 8; 07 prints it under --verbose
     LazyTotals lazyTotals() const { return engine->totals(); }
     bool stackMapsComplete() const { return engine->stackMapsComplete(); }
     void finishForExit() { engine->finishForExit(); }
 };
 llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> mlir,
                                           const LoadOptions &options);
-// The one source of a run's lowering options (11 keys it): {optLevel, ObjectFlavour::Jit,
+// The one source of a run's lowering options (13 keys it): {optLevel, ObjectFlavour::Jit,
 // unitMaxOpsFromEnvironment(), verbose}; loadProgram calls it.
 llvm::Expected<ObjectLoweringOptions> objectLoweringOptionsFor(const LoadOptions &options);
 // Blank-separated flags in eco-run's spelling: -O0..-O3, --eager, --jit-threads=<n> (0..256).
@@ -1198,7 +1198,7 @@ llvm::StringRef lazyUnsupportedReason();
 
 `entry` and `initGlobals` are stub addresses, valid when `loadProgram` returns (02); calling them
 before `installStackMap` is the host's error. `lazyUnsupportedReason()` is empty on Linux x86-64
-(glibc and static musl) and `"platform"` elsewhere; there `loadProgram` runs eager and 03 prints
+(glibc and static musl) and `"platform"` elsewhere; there `loadProgram` runs eager and 07 prints
 `eco-run: lazy: off (platform)` with `--verbose`. `ECO_JIT_EAGER=1` sets `eager` (run-only, M23).
 `ECO_SPLIT_COMPACT_CALLS` is ignored by the JIT, which always compacts (so it is not an input of a
 unit object and needs no key, R08L-23).
@@ -1213,36 +1213,36 @@ unit object and needs no key, R08L-23).
 
 A cap of 1 also gives one function per unit: every function has at least one op, so a head plus
 any callee exceeds 1. 0 is the canonical value in every plan (M35d); 1 gives the same plan. Because
-the objects do not depend on the mode, 11's key needs no mode bit; it needs `ECO_JIT_UNIT_MAX_OPS`
+the objects do not depend on the mode, 13's key needs no mode bit; it needs `ECO_JIT_UNIT_MAX_OPS`
 (M23: `ECO_JIT_*` changes objects).
 
 ### 14. Errors (M33g)
 
-"After the guest started" means after `loadProgram` returned (03's N3): `__eco_init_globals`,
+"After the guest started" means after `loadProgram` returned (07's N3): `__eco_init_globals`,
 effect-manager registration and the guest's code all count. Before that, a unit failure is
 `loadProgram`'s error.
 
 | when | where it shows | text |
 |---|---|---|
-| inside `loadProgram` (parse, pipeline, plan, symbols, slab, start-up and pinned units, eager units) | `LoweringError` with accessors `stage()` and `text()` (03 calls them); hosts map it as the archived 08's table did | `EcoRunner`: `Failed to create execution engine: <text>`; `ecoc`: same, status 1 |
-| a unit after `loadProgram` returned (stage 1 or 2 error, an LLVM or MLIR error diagnostic, 04's per-unit check, the ledger, the slab, the link, an initialiser) | the compile thread | `lateFailure(function, error)` when set (03); otherwise Design 14's default below |
-| an LLVM assertion or `report_fatal_error` | LLVM, then the host's handler (03), which reads `currentLoweringFunction()` | `SIGABRT` or the host's text |
+| inside `loadProgram` (parse, pipeline, plan, symbols, slab, start-up and pinned units, eager units) | `LoweringError` with accessors `stage()` and `text()` (07 calls them); hosts map it as the archived 05's table did | `EcoRunner`: `Failed to create execution engine: <text>`; `ecoc`: same, status 1 |
+| a unit after `loadProgram` returned (stage 1 or 2 error, an LLVM or MLIR error diagnostic, 03's per-unit check, the ledger, the slab, the link, an initialiser) | the compile thread | `lateFailure(function, error)` when set (07); otherwise Design 14's default below |
+| an LLVM assertion or `report_fatal_error` | LLVM, then the host's handler (07), which reads `currentLoweringFunction()` | `SIGABRT` or the host's text |
 
 `function` is the public name of the function whose call requested the unit. **One reporter:**
 the compile thread that fails first takes a process-wide `std::atomic_flag`; any later failing
 thread blocks for ever, and the mutator stays parked. **The default** (no `lateFailure`): write
 `<fatalPrefix>cannot lower or link <function>: <error>` as one line on stderr, then
 `std::cout.flush(); std::fflush(nullptr);` (the guest's buffered output must not be lost: with
-stdout a pipe it is fully buffered, and `_Exit` does not flush; 03's `lateFailure` must do the
+stdout a pipe it is fully buffered, and `_Exit` does not flush; 07's `lateFailure` must do the
 same), then `std::_Exit(125)`. `EcoRunner` sets `fatalPrefix = "EcoRunner: "` and no
 `lateFailure`; each E2E program runs in its own child process (Current state 1).
 
-**The late-failure fixture** is `test/codegen/jit_lazy_late_failure.mlir` (new, owned by 08): its
+**The late-failure fixture** is `test/codegen/jit_lazy_late_failure.mlir` (new, owned by 05): its
 `main` calls, from a block that is not certain to run (so the callee is not in a start-up unit), a
 function holding an `llvm.inline_asm` whose text is not a valid instruction. Code generation reports
 the error through the `LLVMContext` handler, the unit fails, and the run ends with 125 and one line
-naming the function and the assembler's message. 03 and 06 reuse this file, lazy and eager (M35b,
-M35n); no other late-failure fixture exists. Because `eco-run` never permits primitive boxes (03's
+naming the function and the assembler's message. 07 and 10 reuse this file, lazy and eager (M35b,
+M35n); no other late-failure fixture exists. Because `eco-run` never permits primitive boxes (07's
 SYS_009), the fixture boxes no primitive (REP_BOX_002): no `Int`, `Float` or `Char` value reaches a
 boxed position (its RUN line passes `ecoc -forbid-primitive-boxes`, `ecoc.cpp:195-201`, which
 withdraws `ecoc`'s permission as `eco-run` never grants it; the default build has
@@ -1261,7 +1261,7 @@ The module, the plan, the stub block and every published unit stay for the run. 
 
 Step 13 measures peak RSS of `ecoc -emit=jit` lazy and eager at -O0 and -O2 on Bench and, after a
 bootstrap, of `-jit-load-only` on the compiler's MLIR, against `eco-boot-native`'s lowering peak.
-The `eco-run` figures of contract 3.7 are 03's.
+The `eco-run` figures of contract 3.7 are 07's.
 
 ### 16. Hosts
 
@@ -1286,7 +1286,7 @@ argv after the program name, given to 02's `eco_set_guest_argv`, so 01's probes 
 
 **Closed world.** Both become closed world: the packed wrappers that forced open world are gone,
 so the `-exe-reachability` refusal goes and `test/codegen/reach_jit_rejected.mlir` becomes
-`reach_jit_closed_world.mlir` (it runs and checks the result). The archived 08's census decides
+`reach_jit_closed_world.mlir` (it runs and checks the result). The archived 05's census decides
 whether any fixture needs an `-jit-open-world` option; none is expected.
 
 ### 17. What is deleted (contract 3.6)
@@ -1297,12 +1297,12 @@ the IR path of `EcoJIT` (Design 11); `EcoRunner::Impl::executeJIT` and `runPipel
 and the "JIT objects equal AOT objects" check are not created (they were the archived plan's).
 `ECO_JIT_PATH=ir`, a temporary switch of steps 12-13, is deleted in step 14.
 
-### 18. The unit log (`ECO_RUN_UNIT_LOG`, for 12)
+### 18. The unit log (`ECO_RUN_UNIT_LOG`, for 14)
 
-`ECO_RUN_UNIT_LOG=<prefix>` (new; run-only by its prefix, never in 11's key) makes the engine
-write five files. The four files 12 reads keep 12's format exactly (12, Contract changes item 1),
-with columns only **appended** at the end of a row and no rows 12 does not define; everything else
-goes into a fifth file 12 does not read. Unset, each event costs one predicted branch on a
+`ECO_RUN_UNIT_LOG=<prefix>` (new; run-only by its prefix, never in 13's key) makes the engine
+write five files. The four files 14 reads keep 14's format exactly (14, Contract changes item 1),
+with columns only **appended** at the end of a row and no rows 14 does not define; everything else
+goes into a fifth file 14 does not read. Unset, each event costs one predicted branch on a
 `const bool`. Every row is formatted into a stack buffer and written with one `write(2)` on a file
 opened `O_APPEND`, by the thread the event happens on, before the unit's `inFlight` decrement
 (Design 9 step 9), so the files are complete on any exit path and nothing allocates on the Elm
@@ -1311,29 +1311,29 @@ heap. Times are seconds since the epoch (`epochMonotonicNs`, `CLOCK_MONOTONIC`),
 - `<prefix>.functions.csv`, when the plan is built: header `index,name,unit,ops`; one row per
   defined function (`ops` appended: the MLIR op count, the plan's cost).
 - `<prefix>.plan.csv`, at the same time: first line `# eco-run unit plan v1 plan_hash=<16 hex>
-  units=<n> functions=<n> max_ops=<cap>`, then header `unit,ops,members,refs` (12's): `members`
+  units=<n> functions=<n> max_ops=<cap>`, then header `unit,ops,members,refs` (14's): `members`
   the space-separated function indices in member order, `refs` the space-separated ascending ids
   of other units that the members call or take the address of, plus the units of functions named
   by the initialiser of any global the members reference, transitively through globals named by
-  such initialisers (15: on Bench direct calls reach 5 functions, references through globals all).
+  such initialisers (06: on Bench direct calls reach 5 functions, references through globals all).
   `plan_hash` is the first 8 bytes of SHA-256 over the units and their member names in order.
 - `<prefix>.events.csv`: first line `# eco-run unit events v1 epoch_monotonic_ns=<n> level=<0-3>
   mode=<lazy|eager> threads=<n> plan_hash=<hex>`, then header
   `unit,trigger,requester_tid,request_s,start_s,lowered_s,published_s,released_s,thread,object_bytes,cache`
-  (`cache` appended: `none` until 11, then `hit` or `miss`). Rows only for 12's triggers: `main`
+  (`cache` appended: `none` until 13, then `hit` or `miss`). Rows only for 14's triggers: `main`
   (unit -1, written by `markMainStarted`, the program thread's tid, its time in both `request_s`
   and `released_s`, other time columns empty), `start` (start-up and pinned
   units), `eager`, `call:<function index>` (a first call; `requester_tid` from `gettid()` in
   `eco_jit_resolve`). `thread` is the compile thread's number.
-- `<prefix>.code.csv`: header `function,start,size` (12's): one row per body of a published unit
+- `<prefix>.code.csv`: header `function,start,size` (14's): one row per body of a published unit
   (start in hex), written in Design 9 step 7, and one row `-2` for the stub object's code part.
-- `<prefix>.objects.csv` (not read by 12): header
+- `<prefix>.objects.csv` (not read by 14): header
   `object,unit,code_start,code_size,data_start,data_size,link_s`: one row per linked object, with
   `object` = `stub`, `data` or `unit`, `unit` = -2, -3 or the unit id.
 
 **Extending the format.** Only three extensions are allowed, and every reader must accept them: a
 column appended at the end of a header and its rows; a `key=value` pair appended to a first line;
-in `events.csv`, a new `trigger` value, which readers skip when they do not know it. 15 adds the
+in `events.csv`, a new `trigger` value, which readers skip when they do not know it. 06 adds the
 triggers `spec` and `exit`, the column `spec` after `cache`, and header keys this way.
 
 Unit ids are assigned in plan construction order (Design 3: roots first), identical across
@@ -1419,10 +1419,10 @@ step needs `EcoSplit.cpp` and new files in `test`, `ecoc` and `EcoRunner` togeth
 
 1. New CMake library `EcoProgramLoader` (STATIC, in `runtime/src/codegen/CMakeLists.txt` after
    `EcoNativeDriverStatic`, inside the same `if`): sources `../jit/EcoProgramLoader.cpp`,
-   `../jit/EcoJIT.cpp`, `RuntimeSymbols.cpp`, `../jit/JitEngineSymbols.cpp` (04's file, which
+   `../jit/EcoJIT.cpp`, `RuntimeSymbols.cpp`, `../jit/JitEngineSymbols.cpp` (03's file, which
    moves with `RuntimeSymbols.cpp`); `target_link_libraries(EcoProgramLoader PUBLIC
    EcoNativeDriverStatic EcoJitSymbols LLVMOrcJIT)`; include directories and exception flags as
-   the archived 08's block. Every later step adds its new `.cpp` files to `EcoProgramLoader` (the
+   the archived 05's block. Every later step adds its new `.cpp` files to `EcoProgramLoader` (the
    `runtime/src/jit/` files) or to `EcoNativeDriverStatic` (the `runtime/src/codegen/` lowering
    files), and to nothing else.
 2. `ecoc` and `EcoRunner` drop `EcoBackend.cpp`, `EcoPipeline.cpp`, `LoweringStats.cpp`,
@@ -1481,26 +1481,26 @@ Files: new `runtime/src/codegen/EcoUnitLowering.{h,cpp}` (into `EcoNativeDriverS
 1. Design 5 and 6 as free functions: `UnitRequest`, `lowerUnitModule`, `GcLeafLedger`, and a
    test-facing `buildUnitModuleFor(module, facts, plan, u)` that the engine's stage 1 wraps later.
 2. `eco-native-lower-check <in.mlir> -O<l> --out=<dir> [--unit-max-ops=<n>] [--units=<k,...>]`
-   (the archived 08's name, kept for 10 and 13; now a dump and inspection tool): runs Design 2
+   (the archived 05's name, kept for 12 and 15; now a dump and inspection tool): runs Design 2
    steps 1-4 and writes `<dir>/plan.txt`, `<dir>/unit-<k>.o` for every unit (or the listed
-   ones) and `<dir>/data.o`, lowered in parallel with `ObjectLoweringOptions` (10 adds
+   ones) and `<dir>/data.o`, lowered in parallel with `ObjectLoweringOptions` (12 adds
    `--jit-inline-tls`). Step 9 adds `<dir>/stubs.bin` and `<dir>/stubs.txt`.
 
 Check: for one E2E fixture, `eco-native-lower-check`; `llvm-nm` shows `__eco_body.*` definitions,
 hidden undefined `n` references and no `n` definitions; `llvm-readelf -r` shows `PC32` for
-globals; two runs give byte-identical objects (11's R3); hashes equal; the suites.
+globals; two runs give byte-identical objects (13's R3); hashes equal; the suites.
 
 ### Step 7: the code slab and the object engine
 
 Files: new `runtime/src/jit/CodeSlab.{h,cpp}`, `runtime/src/jit/EcoJITTypes.h`;
 `runtime/src/jit/EcoJIT.{h,cpp}`; new `test/jit/JitObjectsTest.cpp`.
 
-1. `CodeSlab` as the archived 08, plus `freeBytes()`.
+1. `CodeSlab` as the archived 05, plus `freeBytes()`.
 2. `EcoJIT`: `create(const EcoJITOptions &)`, `defineAbsolute`, `linkObject` (Design 9 steps 1-5:
    capacity check, `ResourceTracker`, record, stack map section, listeners), `announceObject`,
    `lookupAll`, `expectExternalNames`, `checkUnitSymbols`, `codeSlabRange`,
    `stackMapSectionCount`. The IR `create` and its `StackMapListener` stay until step 14 (two
-   constructors, one class). 04's process-symbol rules apply to both.
+   constructors, one class). 03's process-symbol rules apply to both.
 
 Check: build; `$T/test --filter JitObjects` (Tests); the suites.
 
@@ -1525,7 +1525,7 @@ $B/test/jit-scheduler-tsan/jit-scheduler-tsan 2>&1 | tee s8-tsan.txt` prints `ok
 ### Step 9: stub block and resolver
 
 Files: new `runtime/src/jit/EcoStubBlock.{h,cpp}`, `EcoJitResolver.cpp`; `JitEngineSymbols.cpp`
-(04's file: fill `kEngineSymbols` with `eco_jit_resolve` and `__eco_jit_resolver`);
+(03's file: fill `kEngineSymbols` with `eco_jit_resolve` and `__eco_jit_resolver`);
 `EcoNativeLowerCheck.cpp` (stub dump); new `test/jit/JitStubTest.cpp`.
 
 1. Design 7 (layout, CIE/FDE bytes, symbols, `JitObject` of the stub object) and Design 8
@@ -1556,7 +1556,7 @@ Files: `EcoLazyEngine.cpp`, `EcoUnitLowering.cpp`, `EcoUnitScheduler.cpp`; `JitL
 1. Design 12 "Diagnostics", `LazyTotals` complete, `timelineMark`, stats phases, the unit log
    (Design 18), `currentLoweringFunction`, `finishForExit` wiring, the late-failure default.
 
-2. The exit premise of Design 12 ("Why 08 needs no before-exit hook"): `grep -rn
+2. The exit premise of Design 12 ("Why 05 needs no before-exit hook"): `grep -rn
    '\b_\?exit(' runtime/src system-kernel/src elm-kernel/src` and, for each call, whether it
    can run on a thread other than the mutator; the result goes into NOTES.txt, and a call that can
    adds `eco_set_before_exit_hook` to this step (Design 12).
@@ -1574,7 +1574,7 @@ Files: `EcoRunner.{hpp,cpp}`; `ecoc.cpp`; `test/codegen/CodegenIsolatedTest.hpp`
    (`CodegenIsolatedTest.hpp:13-14` checks only zero, non-zero and crash today).
 3. The census, each once: `ECO_JIT_PATH=ir $T/test --filter codegen`, then `$T/test --filter
    codegen`; equal failure sets to step 0, except fixtures that change for closed world (handled
-   as the archived 08's step 6.5).
+   as the archived 05's step 6.5).
 
 Check: the census; the legs of Tests.
 
@@ -1591,7 +1591,7 @@ machine (load below 1.0 at each start); each command once.
    `units_exit`) and `compare.py rules --lazy-engine/--eager-engine`. This step runs one
    `startup.py --programs=bench --probes=bench/list --engines=ecoc-lazy,ecoc-eager check08` and
    compares its `to_main_s`, pause count and `units_exit` with the unit log of the same run by
-   hand; a mismatch is fixed in 08's unit log if 08 writes it wrong, otherwise reported to 01's
+   hand; a mismatch is fixed in 05's unit log if 05 writes it wrong, otherwise reported to 01's
    owner (M29: the fix is this step's).
 2. **Stub cost.** Fixture `test/jit/lazy_stub_call.mlir`: `main` loops 2e8 times calling a small
    non-inlined `@callee` and returns the sum. `ECO_JIT_UNIT_MAX_OPS=0` (callee in another unit:
@@ -1615,15 +1615,15 @@ machine (load below 1.0 at each start); each command once.
 7. **The compiler (owed to a bootstrap).** Only when `--target bootstrap` has run on the user's go
    and written `build/compiler/build-kernel/bin/eco-compiler-boot.mlir`: `ecoc <it> -emit=jit
    -jit-load-only` eager at -O0 and -O2 with `/usr/bin/time` (the only scale test of the stub
-   block, ORC symbol counts and slab use before 03), and `-emit=unit-plan` statistics. Without a
+   block, ORC symbol counts and slab use before 07), and `-emit=unit-plan` statistics. Without a
    bootstrap these rows are recorded as "owed" in NOTES.txt and in the acceptance report.
-8. **07's snapshot cost.** With `ECO_JIT_UNIT_MAX_OPS=0` and `stress-test`'s heaviest program under
-   a tiny nursery (`ECO_HEAP_CONFIG` pointing at `test/support/heap-tiny-nursery.json` when 06 has
-   made it, otherwise a JSON written to `/tmp/eco-jit-08/tiny.json` with the smallest nursery 07's
-   tests use), measure the time spent in `addSection` (07's two-level snapshot: a `recent` level
-   rebuilt per add, merged into `base` every 256 adds) and in the walk's map lookups, with 07's
-   stats or a temporary counter. Above 1 % of wall: record it and report to the master (07's
-   design is the remedy's owner); 08 changes no allocator code.
+8. **04's snapshot cost.** With `ECO_JIT_UNIT_MAX_OPS=0` and `stress-test`'s heaviest program under
+   a tiny nursery (`ECO_HEAP_CONFIG` pointing at `test/support/heap-tiny-nursery.json` when 10 has
+   made it, otherwise a JSON written to `/tmp/eco-jit-08/tiny.json` with the smallest nursery 04's
+   tests use), measure the time spent in `addSection` (04's two-level snapshot: a `recent` level
+   rebuilt per add, merged into `base` every 256 adds) and in the walk's map lookups, with 04's
+   stats or a temporary counter. Above 1 % of wall: record it and report to the master (04's
+   design is the remedy's owner); 05 changes no allocator code.
 
 Check: NOTES.txt holds every number; Acceptance holds or the step's stop rule applies.
 
@@ -1693,10 +1693,10 @@ After step 14 the same legs run through `check` (`ECO_RUNNER_FLAGS=--eager cmake
    spike: 0.24 ns).
 5. **Lazy against eager on Bench** (step 13.5, both modes): LZ-S passes for `bench/list` (01's
    bar 0.80; M35a). `hello/run`'s LZ-S and LZ-L for `bench/ep1` and `bench/ep` (lazy `exit_s` at
-   most 1.10 x eager `exit_s` + 0.25 s) are **recorded, not gated**: 15 gates LZ-L (M35a). Time to
+   most 1.10 x eager `exit_s` + 0.25 s) are **recorded, not gated**: 06 gates LZ-L (M35a). Time to
    `main` (`to_main_s`), time to first output, `exit_s`, and the pause count, total and longest
    pause are recorded per probe, engine and mode.
-6. **JIT code against AOT** (early warning for 03's T-08): eager steady state of `bench/ep`
+6. **JIT code against AOT** (early warning for 07's T-05): eager steady state of `bench/ep`
    (`exit_s - to_main_s`) at most 1.10 x `aot`'s, per mode. Recorded either way.
 7. The JIT E2E suite wall, lazy, at most step 0's `T0`.
 8. Peak RSS recorded for every row of step 13.6; eager peak at most 1.3 x `eco-boot-native`'s
@@ -1707,7 +1707,7 @@ After step 14 the same legs run through `check` (`ECO_RUNNER_FLAGS=--eager cmake
 11. Rows carry the LLVM assertion mode where they cite a time (`llvm-config --assertion-mode`, ON
     today, M31 U4).
 
-**Stop rule.** 08 lands `done` when criteria 1-11 hold, whatever LZ-L shows (M35a: 15 must make
+**Stop rule.** 05 lands `done` when criteria 1-11 hold, whatever LZ-L shows (M35a: 06 must make
 LZ-L pass). If 5 (LZ-S on `bench/list`), 6 or 7 fails: keep the numbers, set `status: partial`
 with `remaining: "lazy cost bars"` and the failing bar, and report to the master with the levers
 of Risks rows 1 and 2 and the pause data. Nothing else is weakened to make a bar pass.
@@ -1724,36 +1724,36 @@ behaviour).
 
 Rows to edit:
 
-- CGEN_081: add "The JIT (`eco::jit::loadProgram`) is closed world too (plans/eco-run-jit-08-lazy-engine.md)".
+- CGEN_081: add "The JIT (`eco::jit::loadProgram`) is closed world too (plans/eco-run-jit-05-lazy-engine.md)".
 - CGEN_083: replace "-O>0" with "any -O level" (stale since PR 43, index Part 1) and add "a lazy
   unit is built by `cloneUnitModule`, which clones and never changes the source module".
-Rows to check, not edit (their plans already carry 08's sentence; step 14 greps each and edits
+Rows to check, not edit (their plans already carry 05's sentence; step 14 greps each and edits
 only if the landed row lacks it):
 
-- CGEN_102 (04's): the up-front check over `eco::externalDeclarationNames` and the per-unit check
+- CGEN_102 (03's): the up-front check over `eco::externalDeclarationNames` and the per-unit check
   over `eco::collectExternalNames` before each unit's link.
 - HEAP_099 (02's): the lazy engine links the data unit, the units of `__eco_init_globals` and
   `eco_main` and the pinned units before `runProgram`, and `stackMapsComplete` is the ready check.
-- HEAP_100 (07's): a JIT adds a unit's section after the link and before the stores that make its
+- HEAP_100 (04's): a JIT adds a unit's section after the link and before the stores that make its
   functions reachable; its unwind data may be registered first.
 
 Rows to add (six `;`-separated fields):
 
 ```
-CGEN_103;MLIR_Codegen;ObjectFlavour;enforced;JIT objects are produced by the AOT partition worker (runEcoBackend with EcoBackendJob::partition) and differ from AOT objects only in their flavour: inlineTls false (the TLS bump state and root-stack cursor are reached by calls because RuntimeDyld mis-links initial-exec TLS) and on Apple dwarfUnwindAlways, plus for lazy units the renaming and hidden declarations of CGEN_106. The target CPU is pinned (kEcoTargetCPU) in both. Changing either flavour field changes the objects and so the JIT cache key (plans/eco-run-jit-08-lazy-engine.md);EcoBackend.cpp|EcoBackend.h|EcoObjectLowering.h|EcoUnitLowering.cpp
-CGEN_106;MLIR_Codegen;JitLazyUnits;enforced;The JIT runs the whole-program MLIR pipeline closed world once and then never changes the LLVM-dialect module. buildUnitPlan cuts it into units deterministically from that module alone: a head plus its certain-to-run callees (blocks on every entry-to-return path and loops containing or entered from them) not already placed and within ECO_JIT_UNIT_MAX_OPS ops (0 or 1 = one function per unit) with heads in the order __eco_init_globals then main (DFS over direct calls) then the rest by name. Every defined function is in exactly one unit. The unit plan and unit ids do not depend on the optimisation level or --eager or the compile thread count or the cache or whether a unit is lowered on demand or ahead of demand, and a unit's object depends only on its unit module and the lowering options. cloneUnitModule clones a unit (never moving or changing the source) with EcoSplit's import copies and fact check, declarations of only the symbols the unit references, hidden declarations of program symbols (lazy units only, AOT keeps Default) and the module name eco-unit-<head>. All global definitions are in one data unit linked before any other unit. In each unit object every owned function n is renamed __eco_body.n after optimisation and every non-callee use refers to n which is the function's stub in the stub block (an indirect jump through a slot) so every function address is its stub. Bodies stay non-local (external with hidden visibility) while LLVM optimises so their C ABI is never changed and no code or data stores a body address __eco_body.n except its slot __eco_slot.n. A function the resolver cannot serve (non-C convention or a vector or x86_fp80 parameter or a swift or inalloca or preallocated attribute) is in a pinned unit published before main. AOT output is unchanged byte for byte (plans/eco-run-jit-08-lazy-engine.md);EcoUnitPlan.cpp|EcoSplit.cpp|EcoUnitLowering.cpp|EcoBackend.cpp|EcoStubBlock.cpp
-HEAP_102;Runtime_Heap;JitLazyResolve;enforced;A stub whose slot still points at its lazy entry jumps (never calls) to __eco_jit_resolver so the caller's return address is at the stack pointer on entry and the resolver first builds a standard frame record (x86-64 push rbp then mov rsp to rbp, arm64 stp x29 x30) with CFI describing it until it is popped before the final jump. The resolver saves every argument register (x86-64 rdi rsi rdx rcx r8 r9 rax r10 xmm0-7, arm64 x0-x8 q0-q7) and calls eco_jit_resolve(index) on the mutator. The mutator only waits: lowering and linking run on compile threads (never on the mutator stack). eco_jit_resolve never allocates on the Elm heap and never reaches a safepoint so no collection starts while the mutator is parked (collections run only on the mutator: Allocator.cpp minorGC and shouldCollectAtSafepoint use tl_heap_ and background markers never wait for the mutator). A compile thread never calls the allocator and holds no lock the mutator or a collector needs. Links are serialised (one object per lookup with one ResourceTracker removed on failure) and preceded by a slab capacity check because RuntimeDyld aborts instead of reporting a full slab. A failure before a unit is reachable (the per-unit symbol check, the GC-leaf ledger check, the link, addSection) leaves no trace of the unit, so it can be linked again. A unit is published in this order: linked and relocated in the code slab, then its unwind data registered and the instruction cache made coherent and its stack map section added (Ownership::Borrow) by the engine itself (never from ORC listener timing) in any order among these three, then the object listeners called once on the compile thread then its initialisers run then each slot written with one release store then all of the unit's recording done then the mutator released and it executes a core-serialising instruction before jumping to the body (the units linked before main are covered by the same instruction in stackMapsComplete). Published units are never freed until the engine is destroyed. After finishForExit returns no compile thread lowers or links or records anything. A failure after the guest started (including an LLVM or MLIR error diagnostic and a full slab) goes to the host's lateFailure or prints one line naming the requesting function then flushes stdio and exits 125, the engine installs no LLVM fatal-error handler (plans/eco-run-jit-08-lazy-engine.md);EcoJitResolver.cpp|EcoLazyEngine.cpp|EcoUnitScheduler.cpp|EcoJIT.cpp|StackMap.cpp
+CGEN_103;MLIR_Codegen;ObjectFlavour;enforced;JIT objects are produced by the AOT partition worker (runEcoBackend with EcoBackendJob::partition) and differ from AOT objects only in their flavour: inlineTls false (the TLS bump state and root-stack cursor are reached by calls because RuntimeDyld mis-links initial-exec TLS) and on Apple dwarfUnwindAlways, plus for lazy units the renaming and hidden declarations of CGEN_106. The target CPU is pinned (kEcoTargetCPU) in both. Changing either flavour field changes the objects and so the JIT cache key (plans/eco-run-jit-05-lazy-engine.md);EcoBackend.cpp|EcoBackend.h|EcoObjectLowering.h|EcoUnitLowering.cpp
+CGEN_106;MLIR_Codegen;JitLazyUnits;enforced;The JIT runs the whole-program MLIR pipeline closed world once and then never changes the LLVM-dialect module. buildUnitPlan cuts it into units deterministically from that module alone: a head plus its certain-to-run callees (blocks on every entry-to-return path and loops containing or entered from them) not already placed and within ECO_JIT_UNIT_MAX_OPS ops (0 or 1 = one function per unit) with heads in the order __eco_init_globals then main (DFS over direct calls) then the rest by name. Every defined function is in exactly one unit. The unit plan and unit ids do not depend on the optimisation level or --eager or the compile thread count or the cache or whether a unit is lowered on demand or ahead of demand, and a unit's object depends only on its unit module and the lowering options. cloneUnitModule clones a unit (never moving or changing the source) with EcoSplit's import copies and fact check, declarations of only the symbols the unit references, hidden declarations of program symbols (lazy units only, AOT keeps Default) and the module name eco-unit-<head>. All global definitions are in one data unit linked before any other unit. In each unit object every owned function n is renamed __eco_body.n after optimisation and every non-callee use refers to n which is the function's stub in the stub block (an indirect jump through a slot) so every function address is its stub. Bodies stay non-local (external with hidden visibility) while LLVM optimises so their C ABI is never changed and no code or data stores a body address __eco_body.n except its slot __eco_slot.n. A function the resolver cannot serve (non-C convention or a vector or x86_fp80 parameter or a swift or inalloca or preallocated attribute) is in a pinned unit published before main. AOT output is unchanged byte for byte (plans/eco-run-jit-05-lazy-engine.md);EcoUnitPlan.cpp|EcoSplit.cpp|EcoUnitLowering.cpp|EcoBackend.cpp|EcoStubBlock.cpp
+HEAP_102;Runtime_Heap;JitLazyResolve;enforced;A stub whose slot still points at its lazy entry jumps (never calls) to __eco_jit_resolver so the caller's return address is at the stack pointer on entry and the resolver first builds a standard frame record (x86-64 push rbp then mov rsp to rbp, arm64 stp x29 x30) with CFI describing it until it is popped before the final jump. The resolver saves every argument register (x86-64 rdi rsi rdx rcx r8 r9 rax r10 xmm0-7, arm64 x0-x8 q0-q7) and calls eco_jit_resolve(index) on the mutator. The mutator only waits: lowering and linking run on compile threads (never on the mutator stack). eco_jit_resolve never allocates on the Elm heap and never reaches a safepoint so no collection starts while the mutator is parked (collections run only on the mutator: Allocator.cpp minorGC and shouldCollectAtSafepoint use tl_heap_ and background markers never wait for the mutator). A compile thread never calls the allocator and holds no lock the mutator or a collector needs. Links are serialised (one object per lookup with one ResourceTracker removed on failure) and preceded by a slab capacity check because RuntimeDyld aborts instead of reporting a full slab. A failure before a unit is reachable (the per-unit symbol check, the GC-leaf ledger check, the link, addSection) leaves no trace of the unit, so it can be linked again. A unit is published in this order: linked and relocated in the code slab, then its unwind data registered and the instruction cache made coherent and its stack map section added (Ownership::Borrow) by the engine itself (never from ORC listener timing) in any order among these three, then the object listeners called once on the compile thread then its initialisers run then each slot written with one release store then all of the unit's recording done then the mutator released and it executes a core-serialising instruction before jumping to the body (the units linked before main are covered by the same instruction in stackMapsComplete). Published units are never freed until the engine is destroyed. After finishForExit returns no compile thread lowers or links or records anything. A failure after the guest started (including an LLVM or MLIR error diagnostic and a full slab) goes to the host's lateFailure or prints one line naming the requesting function then flushes stdio and exits 125, the engine installs no LLVM fatal-error handler (plans/eco-run-jit-05-lazy-engine.md);EcoJitResolver.cpp|EcoLazyEngine.cpp|EcoUnitScheduler.cpp|EcoJIT.cpp|StackMap.cpp
 ```
 
-`design_docs/` other than `invariants.csv`: none; 13 writes the user page.
+`design_docs/` other than `invariants.csv`: none; 15 writes the user page.
 
 ## Risks and fallbacks
 
 | risk | sign | fallback |
 |---|---|---|
-| Serial first-call lowering makes long runs slower than eager (about 0.9 ms per function at -O0 on Bench, Current state 7; 12's model says 2-3 x eager for the compiler at -O2) | step 13.5 LZ-L | 15 (speculative lowering, right after 08); the levers below; `--eager` |
-| Stub calls cost: every closure call takes one extra indirect jump and every cross-unit direct call two (RuntimeDyld's PLT stub plus eco's, spike 4); at -O2 no unit sees its callees in other units or the data unit's constants | step 13.2, 13.5 (T-08 warning) | levers, each measured first: cross-unit calls as `call *__eco_slot.n(%rip)` (one indirect call, no stubs; rewritten at the renaming point, keeping the call site's `gc-leaf-function` attribute); `available_externally` copies of constant globals in units at -O2; merging small non-certain callees into units; 09's JITLink relaxes `PLT32` |
-| 07's per-add snapshot work costs too much under many small units | step 13.8 above 1 % | report to the master; a larger default cap (fewer sections) |
+| Serial first-call lowering makes long runs slower than eager (about 0.9 ms per function at -O0 on Bench, Current state 7; 14's model says 2-3 x eager for the compiler at -O2) | step 13.5 LZ-L | 06 (speculative lowering, right after 05); the levers below; `--eager` |
+| Stub calls cost: every closure call takes one extra indirect jump and every cross-unit direct call two (RuntimeDyld's PLT stub plus eco's, spike 4); at -O2 no unit sees its callees in other units or the data unit's constants | step 13.2, 13.5 (T-05 warning) | levers, each measured first: cross-unit calls as `call *__eco_slot.n(%rip)` (one indirect call, no stubs; rewritten at the renaming point, keeping the call site's `gc-leaf-function` attribute); `available_externally` copies of constant globals in units at -O2; merging small non-certain callees into units; 11's JITLink relaxes `PLT32` |
+| 04's per-add snapshot work costs too much under many small units | step 13.8 above 1 % | report to the master; a larger default cap (fewer sections) |
 | Three pages per unit inflate RSS for programs that touch many small units | step 13.6 | a larger default cap; or packing read-only and read-write groups of several units into shared pages (code stays page-separate from writable data) |
 | Concurrent clones from one `MLIRContext` race somewhere MLIR does not document | wrong or crashing extraction; step 4's 8-thread check | extract units under one mutex (extraction is a small part of a unit's cost; measure) |
 | The slab bound of Design 9 is too small for some object | `LLVM ERROR: Unable to allocate section memory!` | raise the per-relocation margin; the test of `JitObjects` covers the common shape |
@@ -1768,21 +1768,21 @@ M34 accepted items 1-9 of the earlier draft. They stand, as revised here:
 1. **The stub object is a stub block of bytes** (contract 3.4 allows "bytes directly"). It is
    reported to listeners as one object, `<eco stub object>`, defining every `n`, `__eco_slot.n`
    and `__eco_lazy.n`; `n` and `__eco_slot.n` are ORC absolute symbols (mangled).
-2. **`closedWorldPipelineOptions` and `runEcoToLLVMPipeline` are 08's.**
+2. **`closedWorldPipelineOptions` and `runEcoToLLVMPipeline` are 05's.**
 3. **M33f's order is done by the engine, not by ORC's listener timing**: serialised links, one
    object per lookup, on both linkers and in every mode; unwind registration may precede the
-   stack map section (07's rule 1 is amended, Invariants).
-4. **One up-front missing-symbol check plus 04's per-unit check** (M34).
+   stack map section (04's rule 1 is amended, Invariants).
+4. **One up-front missing-symbol check plus 03's per-unit check** (M34).
 5. **`EcoRunner::Options` is `{optLevel, jitThreads, eager}`** (plus 02's fields);
    `ECO_RUNNER_FLAGS` accepts `-O0..-O3`, `--eager`, `--jit-threads=<n>` (0..256).
 6. **Removed names:** `ECO_JIT_FUNCTION_SECTIONS`, `ECO_JIT_MAX_SYMBOLS_PER_OBJECT`,
    `eco::lowerMlirToObjects`, `LoweredObjects`, `materializeAll`, `ECO_RUN_FAULT_LOWER` (M34).
    `eco-native-lower-check` stays, as a dump tool.
-7. **T-08 of 01 is evaluated by 03**; 08 records its early warning (Acceptance 6) and LZ-S/LZ-L on
+7. **T-05 of 01 is evaluated by 07**; 05 records its early warning (Acceptance 6) and LZ-S/LZ-L on
    Bench through `ecoc` (Acceptance 5).
-8. **Late failures go through the host** (`LoadOptions::lateFailure`, 03's text by default), after
+8. **Late failures go through the host** (`LoadOptions::lateFailure`, 07's text by default), after
    a flush.
-9. **The unit log is 08's**, in 12's format with appended columns only; the object ranges are in a
+9. **The unit log is 05's**, in 14's format with appended columns only; the object ranges are in a
    fifth file.
 
 New in this revision:
@@ -1790,26 +1790,26 @@ New in this revision:
 10. **Pinned units** replace the ABI refusal: a function the resolver cannot serve is published
     before `main`.
 11. **`LazyEngineOptions`**, **`UnitScheduler`** and the three stages `buildUnitModule`,
-    `lowerUnitModule`, `linkAndPublish` take 11's names; EcoSplit's function is
+    `lowerUnitModule`, `linkAndPublish` take 13's names; EcoSplit's function is
     `cloneUnitModule`.
-12. **`CompileThreadHooks` is 13's struct verbatim**, in `EcoJITTypes.h`.
+12. **`CompileThreadHooks` is 15's struct verbatim**, in `EcoJITTypes.h`.
 
 Contract version unchanged.
 
 ## Open questions for the master
 
-None. (Closed by M35: the `ecoc` developer engines stay, M35i; LZ-L is gated in 15, M35a.)
+None. (Closed by M35: the `ecoc` developer engines stay, M35i; LZ-L is gated in 06, M35a.)
 
 ## Requirements on later plans
 
 | plan | requirement |
 |---|---|
-| 15 | plug into `UnitScheduler` (a second `WorkKind`, lower priority; a state between `InProgress` and `Published` for held units; publication only on demand, while the mutator is parked, M34); split the scheduler's callback at `LazyEngine::makeUnit`'s second call (Design 12, M35s); read `currentLoweringReason()` rather than change `CompileThreadHooks` (M35h); raise `kDefaultJitThreadsCap` only by its measurement (M35f); add `eco_set_before_exit_hook` unless step 11 of 08 already did (M35g); re-check Design 10 item 6 (compile threads run while the mutator runs, so at a fork) and the `finishForExit` contract with speculative items in flight |
-| 03 | call `eco::jit::loadProgram` with `lateFailure` (flush before `_Exit`), `epochMonotonicNs = processEpoch()` and its own fatal handlers (which may read `currentLoweringFunction()`); `installStackMap` = `linked.stackMapsComplete()` on the mutator; call `markMainStarted` in its last hook before `main` and `finishForExit()` on every exit path; reach the `EcoJIT` as `linked.engine->jit()`; print `eco-run: lazy: off (platform)` and `pinned units` with `--verbose`; options `--eager`, `--jit-threads` (0..256); reuse `test/codegen/jit_lazy_late_failure.mlir` (M35b); print `pinned units` from `LinkedProgram::pinnedUnits` if it prints its own line; evaluate T-08, LZ-S and LZ-L, and contract 3.7's eco-run peak RSS on the compiler |
-| 06 | the legs of M35n (`ECO_JIT_UNIT_MAX_OPS=0` canonical); run `jit_lazy_late_failure.mlir` lazy and eager as the late-failure control |
-| 09 | implement Design 11's interface (`linkObject` with a `ResourceTracker` per link, removed on any failure including `addSection`'s, filling `ObjectRecord` from the graph, and the capacity check, `announceObject`, `defineAbsolute` mangled, ...) on JITLink with the same serialised one-object links; `linkObject` returns `JitObject` (09 assumed addresses; map them from `symbols`) |
-| 10 | add `jitInlineTls` to `ObjectLoweringOptions` and `--jit-inline-tls` to `eco-native-lower-check`; per unit through the object transform |
-| 11 | plug into `LazyEngineOptions::unitCache` between `buildUnitModule` and `lowerUnitModule` and after `linkAndPublish`; key per unit from `UnitRequest` (module name `eco-unit-<head>`) and `ECO_JIT_UNIT_MAX_OPS`; call `linkObject` and the listeners for a cached object; fill the unit log's `cache` column; no stub object to cache (it is bytes, M35j); relink after `LinkLeftNoTrace` (Design 9 step 6); key `objectLoweringOptionsFor` and `unitCodegenOptions` |
-| 12 | read the unit log of Design 18 (four files unchanged but for appended columns; ignore `objects.csv`) |
-| 13 | listeners through `EcoJITOptions::objectListeners`; threads through `CompileThreadHooks`; perf map entries for the stub object from its `JitObject`; crash reports step through the stub block's FDE and the resolver's frame record |
-| 14 | register the slab, the stub block and the resolver's range (`__eco_jit_resolver` to `__eco_jit_resolver_end`) with `JitCode` in `LazyEngine::start()` and remove them in `~LazyEngine()`; the resolver frame is never in a GC walk but must be steppable |
+| 06 | plug into `UnitScheduler` (a second `WorkKind`, lower priority; a state between `InProgress` and `Published` for held units; publication only on demand, while the mutator is parked, M34); split the scheduler's callback at `LazyEngine::makeUnit`'s second call (Design 12, M35s); read `currentLoweringReason()` rather than change `CompileThreadHooks` (M35h); raise `kDefaultJitThreadsCap` only by its measurement (M35f); add `eco_set_before_exit_hook` unless step 11 of 05 already did (M35g); re-check Design 10 item 6 (compile threads run while the mutator runs, so at a fork) and the `finishForExit` contract with speculative items in flight |
+| 07 | call `eco::jit::loadProgram` with `lateFailure` (flush before `_Exit`), `epochMonotonicNs = processEpoch()` and its own fatal handlers (which may read `currentLoweringFunction()`); `installStackMap` = `linked.stackMapsComplete()` on the mutator; call `markMainStarted` in its last hook before `main` and `finishForExit()` on every exit path; reach the `EcoJIT` as `linked.engine->jit()`; print `eco-run: lazy: off (platform)` and `pinned units` with `--verbose`; options `--eager`, `--jit-threads` (0..256); reuse `test/codegen/jit_lazy_late_failure.mlir` (M35b); print `pinned units` from `LinkedProgram::pinnedUnits` if it prints its own line; evaluate T-05, LZ-S and LZ-L, and contract 3.7's eco-run peak RSS on the compiler |
+| 10 | the legs of M35n (`ECO_JIT_UNIT_MAX_OPS=0` canonical); run `jit_lazy_late_failure.mlir` lazy and eager as the late-failure control |
+| 11 | implement Design 11's interface (`linkObject` with a `ResourceTracker` per link, removed on any failure including `addSection`'s, filling `ObjectRecord` from the graph, and the capacity check, `announceObject`, `defineAbsolute` mangled, ...) on JITLink with the same serialised one-object links; `linkObject` returns `JitObject` (11 assumed addresses; map them from `symbols`) |
+| 12 | add `jitInlineTls` to `ObjectLoweringOptions` and `--jit-inline-tls` to `eco-native-lower-check`; per unit through the object transform |
+| 13 | plug into `LazyEngineOptions::unitCache` between `buildUnitModule` and `lowerUnitModule` and after `linkAndPublish`; key per unit from `UnitRequest` (module name `eco-unit-<head>`) and `ECO_JIT_UNIT_MAX_OPS`; call `linkObject` and the listeners for a cached object; fill the unit log's `cache` column; no stub object to cache (it is bytes, M35j); relink after `LinkLeftNoTrace` (Design 9 step 6); key `objectLoweringOptionsFor` and `unitCodegenOptions` |
+| 14 | read the unit log of Design 18 (four files unchanged but for appended columns; ignore `objects.csv`) |
+| 15 | listeners through `EcoJITOptions::objectListeners`; threads through `CompileThreadHooks`; perf map entries for the stub object from its `JitObject`; crash reports step through the stub block's FDE and the resolver's frame record |
+| 08 | register the slab, the stub block and the resolver's range (`__eco_jit_resolver` to `__eco_jit_resolver_end`) with `JitCode` in `LazyEngine::start()` and remove them in `~LazyEngine()`; the resolver frame is never in a GC walk but must be steppable |

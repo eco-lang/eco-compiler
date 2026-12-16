@@ -3,42 +3,42 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 09: RuntimeDyld to JITLink, measured first
+# `eco run` JIT 11: RuntimeDyld to JITLink, measured first
 
 Part of the series indexed in `plans/eco-run-jit.md`. The round contract
 `CONTRACT-LAZY.md` (master, 2026-12-15) is authoritative where the index differs. Rulings applied:
-M1 (invariant CGEN_105 `JitLinkLayer`), M2 (07's stack map API), M3 (correctness never depends on
-placement), M8, M12, M19 (one code slab), M20/M27 (14's walk and bound A2), M21/M28 (JITLink on
+M1 (invariant CGEN_105 `JitLinkLayer`), M2 (04's stack map API), M3 (correctness never depends on
+placement), M8, M12, M19 (one code slab), M20/M27 (08's walk and bound A2), M21/M28 (JITLink on
 measurement; nothing dormant on NO-GO; the linker-neutral listener types land here), M22, M23
 (`ECO_JIT_LINKER`), M29 (edits to earlier plans' code are steps of this plan), M31 U2 and U4
 (Windows enabled and unverified; step 0 on the LLVM rebuilt without assertions, the mitigations
 only if the plain configuration fails), M32 and M33a-k (the lazy engine), M34 (order **01, 02,
-04, 07, 08, 15, 03, 14, 05, 06, 09, ...**; 08's contract changes accepted), M35d
-(`ECO_JIT_UNIT_MAX_OPS=0` is one function per unit), M35k (08 owns the object and listener
-interface; 09 implements it on JITLink), M35n (06's legs).
+03, 04, 05, 06, 07, 08, 09, 10, 11, ...**; 05's contract changes accepted), M35d
+(`ECO_JIT_UNIT_MAX_OPS=0` is one function per unit), M35k (05 owns the object and listener
+interface; 11 implements it on JITLink), M35n (10's legs).
 
-**Reconciliation round (2026-12-15).** Every name this plan once assumed of 08 (marked "A") is
-now 08's final name (`plans/eco-run-jit-08-lazy-engine.md`, Designs 9 and 11): `linkObject`
+**Reconciliation round (2026-12-15).** Every name this plan once assumed of 05 (marked "A") is
+now 05's final name (`plans/eco-run-jit-05-lazy-engine.md`, Designs 9 and 13): `linkObject`
 returns `Expected<JitObject>`, its callers hold `linkMutex_`, it checks the slab first, links
 under one `ResourceTracker` per object and removes it on failure, then adds the stack map section
 and calls the listeners itself, after the lookup (Design 1). `EcoJITTypes.h`, `JitObject` and
-`JitObjectListener::objectLinked` are 08's; this plan adds only `JITLinkerKind` to that file.
-There is no stub object to link: the stub block is bytes 08 writes into the slab, its symbols are
+`JitObjectListener::objectLinked` are 05's; this plan adds only `JITLinkerKind` to that file.
+There is no stub object to link: the stub block is bytes 05 writes into the slab, its symbols are
 absolute (`EcoJIT::defineAbsolute`), so the up-front links are the data unit, the start-up units
 and the pinned units (Designs 7 and 1, step 0's rule item 1, mitigation B). The allocation-action
 publication of the earlier text (stack map and events inside JITLink's finalisation) is replaced
-by a record plugin that fills 08's per-object record (Design 4); only the unwind registration
-stays an allocation action. 15 (speculative lowering) needs `linkObject` to take an object lowered
+by a record plugin that fills 05's per-object record (Design 4); only the unwind registration
+stays an allocation action. 06 (speculative lowering) needs `linkObject` to take an object lowered
 on another thread; it does (Design 8).
 
 **Changes in the lazy rewrite.** The workload is no longer a few large partition objects linked
-once before `main`. It is the lazy engine of 08: a stub block written as bytes (no link), a data
+once before `main`. It is the lazy engine of 05: a stub block written as bytes (no link), a data
 unit, the start-up and pinned units linked up front, then many small **unit** objects, each
 linked into the running session on its own, from a compile thread, while the mutator is parked
 in the resolver (M33d-f). Step 0 therefore measures per-unit link + load time, memory and stack
-under both linkers on 08's real unit plan, and the GO rule is re-based on per-unit totals, the
-tail of the per-unit time, the up-front links and slab memory. The JITLink layer implements 08's
-per-object link call (`EcoJIT::linkObject`, 08 Design 9) with the same serialised one-object
+under both linkers on 05's real unit plan, and the GO rule is re-based on per-unit totals, the
+tail of the per-unit time, the up-front links and slab memory. The JITLink layer implements 05's
+per-object link call (`EcoJIT::linkObject`, 05 Design 9) with the same serialised one-object
 links, the same capacity check and the same `ResourceTracker` per link. Julia's JITLink lessons are checked one by one
 (Current state, "Julia"). The old partition-count matrix, the `eco-native-lower-check` flags and
 the review disposition of the eager design are gone.
@@ -48,43 +48,43 @@ rule decides GO or NO-GO.
 
 | outcome | steps that run | what is in the product afterwards |
 |---|---|---|
-| either | step 0 (measurement; 0.6: the object transform and the event tests on 08's RuntimeDyld engine), step 8 (record), step 9 (commit text) | `EcoJITOptions::objectTransform` (`eco::jit::ObjectTransform`) on 08's engine; the suite `JitObjectEvents` over 08's listener feed; the non-shipped `eco-jit-link-bench`; 08's factored `prepareLoweringModule` (step 0.1) |
+| either | step 0 (measurement; 0.6: the object transform and the event tests on 05's RuntimeDyld engine), step 8 (record), step 9 (commit text) | `EcoJITOptions::objectTransform` (`eco::jit::ObjectTransform`) on 05's engine; the suite `JitObjectEvents` over 05's listener feed; the non-shipped `eco-jit-link-bench`; 05's factored `prepareLoweringModule` (step 0.1) |
 | GO | also steps 1-7 | JITLink behind `EcoJIT` |
-| NO-GO | nothing else | no JITLink code in `EcoJIT`, `EcoProgramLoader`, `eco-run`, `eco`, `ecoc`, `test` or `stress-test`; the series ships on RuntimeDyld (08's engine) and 10 is NO-GO |
+| NO-GO | nothing else | no JITLink code in `EcoJIT`, `EcoProgramLoader`, `eco-run`, `eco`, `ecoc`, `test` or `stress-test`; the series ships on RuntimeDyld (05's engine) and 12 is NO-GO |
 
 ## Goal
 
 On either outcome: the step 0 record (numbers and verdict) in this plan; the object transform
-`EcoJITOptions::objectTransform` (for 10); and tests that 08's linker-neutral object events
-(`JitObjectListener::objectLinked`, 08 Design 11) reach listeners once per object (the stub block
-through `announceObject`, the data unit, each unit) before any slot points into it, as 13's perf
+`EcoJITOptions::objectTransform` (for 12); and tests that 05's linker-neutral object events
+(`JitObjectListener::objectLinked`, 05 Design 11) reach listeners once per object (the stub block
+through `announceObject`, the data unit, each unit) before any slot points into it, as 15's perf
 map and crash-report code map need.
 
 With GO, in addition:
 
-- `EcoJIT` (08) links every object with **JITLink** (`llvm::orc::ObjectLinkingLayer`) on Linux
+- `EcoJIT` (05) links every object with **JITLink** (`llvm::orc::ObjectLinkingLayer`) on Linux
   (glibc and static musl) and, after a Mac run, on macOS arm64. Windows stays on RuntimeDyld.
-- It implements 08's `EcoJIT` interface (08 Design 11) with the same meaning: `linkObject` links
+- It implements 05's `EcoJIT` interface (05 Design 11) with the same meaning: `linkObject` links
   one object with one lookup under a `ResourceTracker` of its own, removed on failure; on success
   it returns the object's `JitObject` after the object is linked, relocated, its unwind data
   registered, its stack map section added and the listeners called; nothing is removed while the
-  guest runs. `defineAbsolute`, `announceObject`, `lookupAll`, `registerSymbols` and 04's checks
+  guest runs. `defineAbsolute`, `announceObject`, `lookupAll`, `registerSymbols` and 03's checks
   are linker-neutral and unchanged.
 - Every byte JITLink allocates (code, data, stack maps, JITLink's own stubs and GOT entries) comes
-  from 08's code slab (M19), through a `MemoryMapper` over `eco::jit::CodeSlab`.
-- M33f's publish order is 08's (Design 9): inside the lookup JITLink allocates, fixes up, makes
+  from 05's code slab (M19), through a `MemoryMapper` over `eco::jit::CodeSlab`.
+- M33f's publish order is 05's (Design 9): inside the lookup JITLink allocates, fixes up, makes
   the final protections and the instruction cache coherent (the memory mapper) and registers the
   unwind data (an allocation action); after the lookup `linkObject` adds the stack map section
-  (07's `addSection`, `Ownership::Borrow`) and calls the listeners; 08 then writes the slots.
+  (04's `addSection`, `Ownership::Borrow`) and calls the listeners; 05 then writes the slots.
 - A failing link reaches M33g (one `eco-run: ` line, status 125), never an assertion of ours or
   a hang.
-- `ECO_JIT_LINKER=rtdyld|jitlink` selects the linker (M23: part of 11's key). After the gates the
+- `ECO_JIT_LINKER=rtdyld|jitlink` selects the linker (M23: part of 13's key). After the gates the
   default becomes `jitlink` on Linux, and on macOS after the Mac step; the POSIX RuntimeDyld code
   is then deleted.
 
-Non-goals: TLS in JIT code (10); tiering (12) and speculative lowering (15); perf, jitdump,
-debugger and crash-map plugins (13; this plan gives the hooks and the gate test); Windows on
-JITLink; the GC walk's FDE cost (14).
+Non-goals: TLS in JIT code (12); tiering (14) and speculative lowering (06); perf, jitdump,
+debugger and crash-map plugins (15; this plan gives the hooks and the gate test); Windows on
+JITLink; the GC walk's FDE cost (08).
 
 ## Depends on / provides
 
@@ -96,47 +96,47 @@ differently is replaced here with the landed one, and nothing else of this plan 
 
 | from | interface | use here |
 |---|---|---|
-| contract 3.4, 08 Design 7 | public name `n` (the stub of function `n`, in 08's stub block), `__eco_body.n`, `__eco_slot.n`, `eco_jit_resolve`, `eco_main`, `__eco_init_globals`. The stub block is bytes `StubBlock::create` writes into the slab; `n` and `__eco_slot.n` are absolute symbols defined with `EcoJIT::defineAbsolute`, and the block reaches listeners through `EcoJIT::announceObject` as the `JitObject` `<eco stub object>` | Design 7; the anchors of each link are a unit's `__eco_body.` names |
-| contract 3.1, 3.3, M33h, M33i; 08 Design 2 | the up-front order: stub block (written, absolute symbols defined), data unit linked, then the units of `__eco_init_globals` and `eco_main` and the pinned units (08 Design 8) linked, in eager mode every unit; the static unit plan (`eco::buildUnitPlan`, `eco::UnitPlan`, `eco::kDefaultUnitMaxOps` = 4096 provisional, `ECO_JIT_UNIT_MAX_OPS`, 0 = one function per unit, M35d); `--eager`/`ECO_JIT_EAGER=1`; `--jit-threads`; `EcoRunner::Options::eager`, `ECO_RUNNER_FLAGS=--eager` (08 Design 16) | step 0's workload; step 2's legs |
+| contract 3.4, 05 Design 7 | public name `n` (the stub of function `n`, in 05's stub block), `__eco_body.n`, `__eco_slot.n`, `eco_jit_resolve`, `eco_main`, `__eco_init_globals`. The stub block is bytes `StubBlock::create` writes into the slab; `n` and `__eco_slot.n` are absolute symbols defined with `EcoJIT::defineAbsolute`, and the block reaches listeners through `EcoJIT::announceObject` as the `JitObject` `<eco stub object>` | Design 7; the anchors of each link are a unit's `__eco_body.` names |
+| contract 3.1, 3.3, M33h, M33i; 05 Design 2 | the up-front order: stub block (written, absolute symbols defined), data unit linked, then the units of `__eco_init_globals` and `eco_main` and the pinned units (05 Design 8) linked, in eager mode every unit; the static unit plan (`eco::buildUnitPlan`, `eco::UnitPlan`, `eco::kDefaultUnitMaxOps` = 4096 provisional, `ECO_JIT_UNIT_MAX_OPS`, 0 = one function per unit, M35d); `--eager`/`ECO_JIT_EAGER=1`; `--jit-threads`; `EcoRunner::Options::eager`, `ECO_RUNNER_FLAGS=--eager` (05 Design 16) | step 0's workload; step 2's legs |
 | contract 3.5, M33d, M33e, M33f, M33g | linking and publishing on a compile thread (or the loading thread before `main`) while the mutator is parked; the publish order; status 125 on a failure after the guest started | Designs 1, 8, 9 |
-| 08 Design 9 (M19) | `eco::jit::CodeSlab` (`runtime/src/jit/CodeSlab.{h,cpp}`: `create`, `mapper()` = a `SectionMemoryManager::MemoryMapper` over the slab, `range()`, `usedBytes()`, `sizeBytes()`, `freeBytes()`, `exhaustedMessage()`), `kDefaultCodeSlabBytes` (1536 MiB), `kMaxCodeSlabBytes` (2048 MiB), `ECO_RUN_CODE_SLAB_MB` | Design 3, the bench tool |
-| 08 Design 11 | `EcoJITOptions { codeSlabBytes, stackMap, std::vector<JitObjectListener *> objectListeners }`; `EcoJIT::create(const EcoJITOptions &)`, `~EcoJIT()` (removes the stack map sections with 07's `removeSections`, frees the slab), `defineAbsolute`, `announceObject`, `lookupAll`, `registerSymbols`, `expectExternalNames`, `checkUnitSymbols`, `initialize`, `echoSessionErrors`, `codeSlab()`, `codeSlabRange()`, `stackMapSectionCount()` | Design 2; linker-neutral, kept on both branches |
-| 08 Design 9 | `llvm::Expected<JitObject> EcoJIT::linkObject(std::unique_ptr<llvm::MemoryBuffer> object, llvm::ArrayRef<std::string> anchors)`: (1) the slab capacity check; (2) a new `ResourceTracker`, `addObject`, one lookup of `anchors` with `MatchAllSymbols`, the memory manager's per-object record checked, the tracker removed on any failure, the error text with 04's session errors; (3) 07's `addSection(bytes, size, Ownership::Borrow, loadBase, &error)` for the object's `.llvm_stackmaps`, from the record; (4) every `objectLinked` listener; (5) return the `JitObject`. **Callers hold the engine's `linkMutex_`** (one link at a time, one object per lookup, every mode). Steps 1-4 timed under `JIT link + load`, sub-phases `  JIT link (RuntimeDyld)` (step 2) and `  JIT publish` (steps 3-4) | the seam JITLink implements: only step 2 is linker-specific (Design 1) |
-| 08 Design 9 | `LazyEngine::linkAndPublish(unit, lowered)`, under `linkMutex_`: `linkObject`, then 04's per-unit check, the ledger, the initialisers (from `JitObject::initArray`), the unit log, one release store per slot, the tail work, `Published` plus `notify_all` | Design 1 (M33f's last two steps stay 08's) |
-| 08 Design 11 | `runtime/src/jit/EcoJITTypes.h` (LLVM-free): `eco::jit::JitSymbol{name, address, size, code}`, `JitObject{name, code, data, initArray, symbols}`, `JitObjectListener::objectLinked(const JitObject &)` (no removal event), `CompileThreadHooks` | Design 6; this plan adds `JITLinkerKind` to the file (step 1) |
-| 08 Designs 2, 5, 12 | the loader's steps 1-4 inside `eco::jit::loadProgram` (parse, `runEcoToLLVMPipeline` with `closedWorldPipelineOptions()`, `compactCalls` and the translation registration, `buildUnitPlan` and `buildSplitFacts`); `LazyEngine::create(context, frozen module, UnitPlan, ObjectLoweringOptions, unique_ptr<EcoJIT>, LazyEngineOptions)`, `LazyEngine::buildUnitModule(uint32_t)`, `buildDataUnitModule()`; `eco::lowerUnitModule(mlir::ModuleOp, const UnitRequest &) -> Expected<LoweredUnit>`; `StubBlock::create` | the bench tool's `emit` and `link` (step 0.1; `prepareLoweringModule` factored out of `loadProgram` there, M29) |
-| 08 | library `EcoProgramLoader` (`runtime/src/codegen/CMakeLists.txt`; `ecoc` links it, `EcoRunner` and 03's `EcoRunDriver` link it `PUBLIC`); `LoadOptions::engine` (`EcoJITOptions`); `EcoRunner::Options` | step 1 |
-| 08 Design 10 | compile threads have explicit 8 MiB stacks (`UnitScheduler`, 08 step 8) | Design 8, rule item 5 |
-| 08 | `test/codegen/jit_lazy_late_failure.mlir` (M35b: the late-failure fixture) | step 2 |
-| 07 | `SectionId addSection(const uint8_t *, size_t, Ownership, uint64_t loadBase = 0, std::string *error = nullptr)`, `removeSections`, `numSections`, `verifySections`, items 1-5 of its host contract (HEAP_100): a section is added after the link and before any code of it is reachable; borrowed bytes stay mapped until removal; a link that gives its memory back has added no section; no `parse` after `addSection`; `addSection` never waits for the mutator (its grace step waits only for a reader inside `lookup()`'s three instructions, `plans/eco-run-jit-07-multi-section-stackmap.md` host contract item 5 and "Publishing, grace period") | Designs 1, 4, 8 (verified against 07's text of this round) |
-| 04 | the empty process-symbols library, session-error capture (`appendSessionErrors`), `eco::registerRuntimeSymbols(EcoJIT &)`, `eco::jit::SymbolEntry`, `kArchiveSymbols`, `kLibcSymbols`, `kEngineSymbols` (`eco_jit_resolve`, 08's `JitEngineSymbols.cpp`) | unchanged on the JITLink branch; the bench tool defines the same table |
-| 14 | `Elm::StackUnwind::JitCode`: the slab, the stub block's code and the resolver are registered in `LazyEngine::start()` and removed in `~LazyEngine()`, independent of the linker; `ECO_GC_WALK_CHECK=1`; the `Stack walk (HEAP_101):` block; bound A2 | Design 2 (no per-object registration); steps 2-4 |
-| 15 | lowers units ahead on idle compile threads, never links ahead; a unit lowered ahead is linked by `linkObject` on its first call, possibly on another compile thread than the one that lowered it; links stay serialised and happen only before `main` or while the mutator is parked; `--speculate=off\|plan\|refs` | Design 8; step 2's legs |
+| 05 Design 9 (M19) | `eco::jit::CodeSlab` (`runtime/src/jit/CodeSlab.{h,cpp}`: `create`, `mapper()` = a `SectionMemoryManager::MemoryMapper` over the slab, `range()`, `usedBytes()`, `sizeBytes()`, `freeBytes()`, `exhaustedMessage()`), `kDefaultCodeSlabBytes` (1536 MiB), `kMaxCodeSlabBytes` (2048 MiB), `ECO_RUN_CODE_SLAB_MB` | Design 3, the bench tool |
+| 05 Design 11 | `EcoJITOptions { codeSlabBytes, stackMap, std::vector<JitObjectListener *> objectListeners }`; `EcoJIT::create(const EcoJITOptions &)`, `~EcoJIT()` (removes the stack map sections with 04's `removeSections`, frees the slab), `defineAbsolute`, `announceObject`, `lookupAll`, `registerSymbols`, `expectExternalNames`, `checkUnitSymbols`, `initialize`, `echoSessionErrors`, `codeSlab()`, `codeSlabRange()`, `stackMapSectionCount()` | Design 2; linker-neutral, kept on both branches |
+| 05 Design 9 | `llvm::Expected<JitObject> EcoJIT::linkObject(std::unique_ptr<llvm::MemoryBuffer> object, llvm::ArrayRef<std::string> anchors)`: (1) the slab capacity check; (2) a new `ResourceTracker`, `addObject`, one lookup of `anchors` with `MatchAllSymbols`, the memory manager's per-object record checked, the tracker removed on any failure, the error text with 03's session errors; (3) 04's `addSection(bytes, size, Ownership::Borrow, loadBase, &error)` for the object's `.llvm_stackmaps`, from the record; (4) every `objectLinked` listener; (5) return the `JitObject`. **Callers hold the engine's `linkMutex_`** (one link at a time, one object per lookup, every mode). Steps 1-4 timed under `JIT link + load`, sub-phases `  JIT link (RuntimeDyld)` (step 2) and `  JIT publish` (steps 3-4) | the seam JITLink implements: only step 2 is linker-specific (Design 1) |
+| 05 Design 9 | `LazyEngine::linkAndPublish(unit, lowered)`, under `linkMutex_`: `linkObject`, then 03's per-unit check, the ledger, the initialisers (from `JitObject::initArray`), the unit log, one release store per slot, the tail work, `Published` plus `notify_all` | Design 1 (M33f's last two steps stay 05's) |
+| 05 Design 11 | `runtime/src/jit/EcoJITTypes.h` (LLVM-free): `eco::jit::JitSymbol{name, address, size, code}`, `JitObject{name, code, data, initArray, symbols}`, `JitObjectListener::objectLinked(const JitObject &)` (no removal event), `CompileThreadHooks` | Design 6; this plan adds `JITLinkerKind` to the file (step 1) |
+| 05 Designs 2, 5, 12 | the loader's steps 1-4 inside `eco::jit::loadProgram` (parse, `runEcoToLLVMPipeline` with `closedWorldPipelineOptions()`, `compactCalls` and the translation registration, `buildUnitPlan` and `buildSplitFacts`); `LazyEngine::create(context, frozen module, UnitPlan, ObjectLoweringOptions, unique_ptr<EcoJIT>, LazyEngineOptions)`, `LazyEngine::buildUnitModule(uint32_t)`, `buildDataUnitModule()`; `eco::lowerUnitModule(mlir::ModuleOp, const UnitRequest &) -> Expected<LoweredUnit>`; `StubBlock::create` | the bench tool's `emit` and `link` (step 0.1; `prepareLoweringModule` factored out of `loadProgram` there, M29) |
+| 05 | library `EcoProgramLoader` (`runtime/src/codegen/CMakeLists.txt`; `ecoc` links it, `EcoRunner` and 07's `EcoRunDriver` link it `PUBLIC`); `LoadOptions::engine` (`EcoJITOptions`); `EcoRunner::Options` | step 1 |
+| 05 Design 10 | compile threads have explicit 8 MiB stacks (`UnitScheduler`, 05 step 8) | Design 8, rule item 5 |
+| 05 | `test/codegen/jit_lazy_late_failure.mlir` (M35b: the late-failure fixture) | step 2 |
+| 04 | `SectionId addSection(const uint8_t *, size_t, Ownership, uint64_t loadBase = 0, std::string *error = nullptr)`, `removeSections`, `numSections`, `verifySections`, items 1-5 of its host contract (HEAP_100): a section is added after the link and before any code of it is reachable; borrowed bytes stay mapped until removal; a link that gives its memory back has added no section; no `parse` after `addSection`; `addSection` never waits for the mutator (its grace step waits only for a reader inside `lookup()`'s three instructions, `plans/eco-run-jit-04-multi-section-stackmap.md` host contract item 5 and "Publishing, grace period") | Designs 1, 4, 8 (verified against 04's text of this round) |
+| 03 | the empty process-symbols library, session-error capture (`appendSessionErrors`), `eco::registerRuntimeSymbols(EcoJIT &)`, `eco::jit::SymbolEntry`, `kArchiveSymbols`, `kLibcSymbols`, `kEngineSymbols` (`eco_jit_resolve`, 05's `JitEngineSymbols.cpp`) | unchanged on the JITLink branch; the bench tool defines the same table |
+| 08 | `Elm::StackUnwind::JitCode`: the slab, the stub block's code and the resolver are registered in `LazyEngine::start()` and removed in `~LazyEngine()`, independent of the linker; `ECO_GC_WALK_CHECK=1`; the `Stack walk (HEAP_101):` block; bound A2 | Design 2 (no per-object registration); steps 2-4 |
+| 06 | lowers units ahead on idle compile threads, never links ahead; a unit lowered ahead is linked by `linkObject` on its first call, possibly on another compile thread than the one that lowered it; links stay serialised and happen only before `main` or while the mutator is parked; `--speculate=off\|plan\|refs` | Design 8; step 2's legs |
 | 01 | measure-once rules; `llvm-config --assertion-mode` and `nproc` in every row; the long probe's count of units lowered | step 0 |
-| 06 | `run-jit-run-e2e-quick`, `run-jit-run-e2e` and its legs (M35n: lazy, `--eager`, `ECO_JIT_UNIT_MAX_OPS=0` with `ECO_GC_WALK_CHECK=1`, `--speculate=off`, `--speculate=plan`, `ECO_JIT_EAGER=1 build/test/test`, the late-failure fixture lazy and eager), `ECO_RUN_EXTRA_FLAGS` | step 2 |
-| 03 | `eco-run` (`build/runtime/src/codegen/eco-run`, `runtime/src/jit/EcoRun.cmake`, driver `runtime/src/jit/EcoRunDriver.cpp` in `EcoRunDriver`), `--verbose`, `--report-lowering`, `test/eco-run/run-eco-run-tests.sh` (`run-eco-run-tests`), the static musl Docker smoke | steps 1-5 |
-| 13 | the `--verbose` line `eco-run: JIT code slab: <used> of <size> bytes, <k> stack map sections` (13 step 6, in `EcoRunDriver.cpp`); 13 lands after this plan | Design 10 (this plan's linker line is printed on its own) |
+| 10 | `run-jit-run-e2e-quick`, `run-jit-run-e2e` and its legs (M35n: lazy, `--eager`, `ECO_JIT_UNIT_MAX_OPS=0` with `ECO_GC_WALK_CHECK=1`, `--speculate=off`, `--speculate=plan`, `ECO_JIT_EAGER=1 build/test/test`, the late-failure fixture lazy and eager), `ECO_RUN_EXTRA_FLAGS` | step 2 |
+| 07 | `eco-run` (`build/runtime/src/codegen/eco-run`, `runtime/src/jit/EcoRun.cmake`, driver `runtime/src/jit/EcoRunDriver.cpp` in `EcoRunDriver`), `--verbose`, `--report-lowering`, `test/eco-run/run-eco-run-tests.sh` (`run-eco-run-tests`), the static musl Docker smoke | steps 1-5 |
+| 15 | the `--verbose` line `eco-run: JIT code slab: <used> of <size> bytes, <k> stack map sections` (15 step 6, in `EcoRunDriver.cpp`); 15 lands after this plan | Design 10 (this plan's linker line is printed on its own) |
 
 ### Provided to later sub-plans
 
 | name | kind | file | lands | for |
 |---|---|---|---|---|
-| `EcoJITOptions::objectTransform` (`eco::jit::ObjectTransform`), member `objectTransform_` | field, every linker | 08's `runtime/src/jit/EcoJIT.h` | step 0.6 | 10 |
-| `eco::jit::prepareLoweringModule` (new; 08's loader steps 1-4 factored out of `loadProgram`, which calls it) | function | 08's `runtime/src/jit/EcoProgramLoader.{h,cpp}` | step 0.1 | the bench tool; 11, 12 may reuse it |
-| `enum class eco::jit::JITLinkerKind { RuntimeDyld, JITLink }` | type | 08's `EcoJITTypes.h` | step 1 | 10, 11, 13 |
-| `EcoJITOptions::linker`, `EcoJITOptions::linkPlugins` (`eco::jit::LinkPluginFactory`) | fields | `EcoJIT.h` | step 1 | 10, 11, 13 |
-| `EcoJIT::linker()`, `EcoJIT::objectLinkingLayer()` (null on RuntimeDyld), `EcoJIT::lljit()` | methods | `EcoJIT.h` | step 1 | 10, 13 |
-| `selectJITLinker`, `parseJITLinker`, `defaultJITLinker` | functions | `runtime/src/jit/EcoJITLink.{h,cpp}` | step 1 | 10, 11, 13 |
-| `ECO_JIT_LINKER` = `rtdyld` or `jitlink` | environment (M23, 11's key) | read by `selectJITLinker` | step 1 | tests, gates |
+| `EcoJITOptions::objectTransform` (`eco::jit::ObjectTransform`), member `objectTransform_` | field, every linker | 05's `runtime/src/jit/EcoJIT.h` | step 0.6 | 12 |
+| `eco::jit::prepareLoweringModule` (new; 05's loader steps 1-4 factored out of `loadProgram`, which calls it) | function | 05's `runtime/src/jit/EcoProgramLoader.{h,cpp}` | step 0.1 | the bench tool; 13, 14 may reuse it |
+| `enum class eco::jit::JITLinkerKind { RuntimeDyld, JITLink }` | type | 05's `EcoJITTypes.h` | step 1 | 12, 13, 15 |
+| `EcoJITOptions::linker`, `EcoJITOptions::linkPlugins` (`eco::jit::LinkPluginFactory`) | fields | `EcoJIT.h` | step 1 | 12, 13, 15 |
+| `EcoJIT::linker()`, `EcoJIT::objectLinkingLayer()` (null on RuntimeDyld), `EcoJIT::lljit()` | methods | `EcoJIT.h` | step 1 | 12, 15 |
+| `selectJITLinker`, `parseJITLinker`, `defaultJITLinker` | functions | `runtime/src/jit/EcoJITLink.{h,cpp}` | step 1 | 12, 13, 15 |
+| `ECO_JIT_LINKER` = `rtdyld` or `jitlink` | environment (M23, 13's key) | read by `selectJITLinker` | step 1 | tests, gates |
 | `EcoRunner::Options::linker` | field | `runtime/src/codegen/EcoRunner.hpp` | step 1 | tests |
 | `eco-jit-link-bench` | CMake tool, `EXCLUDE_FROM_ALL`, not shipped | new `runtime/src/jit/eco_jit_link_bench.cpp` | step 0.1 | re-measuring with another LLVM |
 
-No CLI flag is added to `eco-run`. 13 lists `ECO_JIT_LINKER` in `eco-run --help` (GO). The
-listener types and `EcoJITOptions::objectListeners` are 08's (M35k), not provided here.
+No CLI flag is added to `eco-run`. 15 lists `ECO_JIT_LINKER` in `eco-run --help` (GO). The
+listener types and `EcoJITOptions::objectListeners` are 05's (M35k), not provided here.
 
 ## Current state (verified 2026-12-15)
 
-Line numbers of `runtime/` are of today's tree (before 02-08 and 14). LLVM sources are
+Line numbers of `runtime/` are of today's tree (before 02-05 and 07-10). LLVM sources are
 llvm-project@8d4fc8f1d17e64e1826346a0230a87b50ec371e4 (`/opt/llvm-mlir/include/llvm/Support/
 VCSRevision.h`), copied for this round into `/tmp/claude-1000/s/431616078055/scratchpad/
 jit-series/lazy/09/src/` (fetched) and `.../jit-series/09/src/` (earlier round).
@@ -164,8 +164,8 @@ jit-series/lazy/09/src/` (fetched) and `.../jit-series/09/src/` (earlier round).
   **before** the `JITEventListener`s (`:391-397`). Today's stack map listener is such a listener
   (`EcoJIT.cpp:403`): if two compile threads looked up at once and one linked the other's unit,
   the other could return from its lookup, and write slots, before the stack map section was
-  added. 08 therefore serialises links and adds the section itself after the lookup, from its
-  memory manager's record (08 Design 9); this plan does the same on JITLink (Designs 1, 4).
+  added. 05 therefore serialises links and adds the section itself after the lookup, from its
+  memory manager's record (05 Design 9); this plan does the same on JITLink (Designs 1, 4).
 - In `LinkGraphLinkingLayer`, allocation actions run inside the memory manager's finalisation,
   before `notifyEmitted` (`LinkGraphLinkingLayer.cpp:283-289`, `:315-331`), so under JITLink the
   unwind registration and the record plugin's `finalised` action precede the lookup's return.
@@ -179,7 +179,7 @@ jit-series/lazy/09/src/` (fetched) and `.../jit-series/09/src/` (earlier round).
 - `__register_frame(p)` decodes one FDE (`libunwind.cpp:358-374`; a CIE is rejected, "FDE is
   really a CIE"); `__unw_add_dynamic_eh_frame_section(start)` walks a section (`:382-402`);
   removal by group scans the cache (`UnwindCursor.hpp:229-241`); lookup of a dynamic FDE is a
-  linear scan (`UnwindCursor.hpp:181-194`; 14 takes the GC walk off it);
+  linear scan (`UnwindCursor.hpp:181-194`; 08 takes the GC walk off it);
   `__unw_add_find_dynamic_unwind_sections` exists only on Apple (`libunwind.cpp:474`).
 - LLVM's stock registrar `llvm_orc_registerEHFrameSectionAllocAction` calls `__register_frame`
   once with the section start, which registers nothing with LLVM libunwind (earlier-round
@@ -242,8 +242,8 @@ Read from `/work/julia` (`src/jitlayers.{h,cpp}`, `src/cgmemmgr.cpp`,
 | `6fa0e756d1`, `ddf1b02c88`, `88ee64f1db` | a packing JITLink memory manager hung at start on aarch64-darwin and was reverted; cause: `ic ivau` on a `PROT_NONE` alias while holding the allocator lock | yes, macOS | Design 3: no dual mapping, cache invalidation on the final readable address, no mapper lock held while protecting, invalidating or running actions; step 6 item 6 |
 | `cf40898d56`, `12860f4e24` | with a small code model JITLink fails a relocation when an allocation lands too far; fix: one reserved block smaller than the relocation reach | yes | M19's slab (Design 3); spike 2 `far` shows the failure outside it |
 | `4c1c821f77`, `987e0f531b` | an abandoned allocation hit an unchecked-`Error` assertion, or never released its reservation and wedged the JIT | checked | `MapperJITLinkMemoryManager` unlocks before calling back and abandons through `deinitialize` (above); spike 3 `failunit`: the error is returned, `deinitialize` runs once, later units still link. Design 9 |
-| `987e0f531b`, `8568afad4b` | `ELFDebugObjectPlugin` blocks the link thread until its own allocation finalises; deadlock with batched finalisation | yes, potentially | Design 3 finalises each allocation synchronously; debugger registration is gated (13's `ECO_RUN_DEBUGGER`) and tested with a timeout (`JitLink/debugPluginNoHang`); requirement on 13: not `ELFDebugObjectPlugin` (it also puts copies in the slab, against M24) |
-| `4acab830b6` | `GDBJITDebugInfoRegistrationPlugin::Create` did a blocking lookup and deadlocked on macOS | yes (13) | `linkPlugins` factories run once at engine creation, before any link (Design 2); requirement on 13 |
+| `987e0f531b`, `8568afad4b` | `ELFDebugObjectPlugin` blocks the link thread until its own allocation finalises; deadlock with batched finalisation | yes, potentially | Design 3 finalises each allocation synchronously; debugger registration is gated (15's `ECO_RUN_DEBUGGER`) and tested with a timeout (`JitLink/debugPluginNoHang`); requirement on 15: not `ELFDebugObjectPlugin` (it also puts copies in the slab, against M24) |
+| `4acab830b6` | `GDBJITDebugInfoRegistrationPlugin::Create` did a blocking lookup and deadlocked on macOS | yes (15) | `linkPlugins` factories run once at engine creation, before any link (Design 2); requirement on 15 |
 | `273b0d0534` | two `EHFrameRegistrationPlugin`s registered every FDE twice | yes | `setUpInactivePlatform` adds none (`LLJIT.cpp:1290-1295`); test `JitLink/oneEhRegistrationPerObject` |
 | `ec97bd9cff` | JITLink everywhere after the memory manager landed | context | Julia also moved because RuntimeDyld is being removed upstream |
 
@@ -290,7 +290,7 @@ Also measured:
   48.9 ms; 4,000: 23 ms against 786 ms; 16,000: 107 ms against 17,278 ms (12,599 ms with local
   slots). `perf`: 85 % in `addDefinedSymbol`'s duplicate-name assertion. Quadratic under
   assertions; a compiler-sized stub object (about 70,000 functions, M20) would take minutes.
-  (08 has since dropped the stub object: its stub block is bytes with absolute symbols and is
+  (05 has since dropped the stub object: its stub block is bytes with absolute symbols and is
   never linked, so this cost is gone. The same assertion applies to the data unit, one defined
   symbol per global; rule item 1 and mitigation B are about the data unit now.)
 - **Unused declarations.** With units keeping every declaration of the program (1,135 undefined
@@ -309,54 +309,54 @@ Also measured:
 - Code generation of the same units took 0.39 s (-O0) and 1.41 s (-O2) for 50 objects at K = 8,
   about 8 ms and 28 ms per unit: link time is under 2 % of a unit's lowering.
 
-What the spike does not settle: the numbers without assertions (step 0), 08's real units and
+What the spike does not settle: the numbers without assertions (step 0), 05's real units and
 cap, the compiler's size, concurrent compile threads, macOS.
 
 ## Design
 
 ### 1. The linker's job in the lazy engine
 
-08's engine writes the stub block itself (no link) and links three kinds of object, each with
-one call of `EcoJIT::linkObject(object, anchors)` (08 Design 9) under the engine's `linkMutex_`,
-which the caller holds: the data unit before any other object (08 Design 2 step 7), the units of
+05's engine writes the stub block itself (no link) and links three kinds of object, each with
+one call of `EcoJIT::linkObject(object, anchors)` (05 Design 9) under the engine's `linkMutex_`,
+which the caller holds: the data unit before any other object (05 Design 2 step 7), the units of
 `__eco_init_globals` and `eco_main` and the pinned units before `main`, and every other unit on
 the first call to one of its members (contract 3.2), or before `main` under `--eager`. Each call
-adds one object and looks up its anchors (the data unit: 08's choice, a global it defines; a
+adds one object and looks up its anchors (the data unit: 05's choice, a global it defines; a
 unit: the `__eco_body.` names of its members). Nothing is ever removed while the guest runs;
 `~EcoJIT` removes the stack map sections and frees everything at engine teardown (tests,
 `EcoRunner`, `ecoc`).
 
-`linkObject`'s five steps (08 Design 9) on JITLink. Only step 2 is linker-specific; steps 1 and
-3-5 are 08's code, shared by both branches.
+`linkObject`'s five steps (05 Design 9) on JITLink. Only step 2 is linker-specific; steps 1 and
+3-5 are 05's code, shared by both branches.
 
 | `linkObject` step | under JITLink | where |
 |---|---|---|
-| 1. slab capacity check | 08's check, unchanged (a fast refusal; under JITLink an exhausted slab also fails cleanly in the mapper's `reserve`, no `report_fatal_error`) | 08; Design 3 |
-| 2. one `ResourceTracker`, `addObjectFile(tracker, object)`, one lookup of the anchors (`MatchAllSymbols`) | inside the lookup: `MapperJITLinkMemoryManager` reserves from the slab; fixups applied; the mapper makes the final protections and the instruction cache coherent, then runs the unwind-registration action (Design 5); `LinkRecordPlugin` fills the per-object record (Design 4). On any failure: `tracker->remove()`, the error with 04's session errors | Designs 3-5, 9 |
-| 3. 07's `addSection(..., Ownership::Borrow, 0, &error)` for `.llvm_stackmaps`, from the record | 08's code | 07, 08 |
-| 4. `objectLinked` on every listener, with the `JitObject` built from the record | 08's code | 08 Design 11 |
-| 5. return the `JitObject` | 08's code | 08 |
+| 1. slab capacity check | 05's check, unchanged (a fast refusal; under JITLink an exhausted slab also fails cleanly in the mapper's `reserve`, no `report_fatal_error`) | 05; Design 3 |
+| 2. one `ResourceTracker`, `addObjectFile(tracker, object)`, one lookup of the anchors (`MatchAllSymbols`) | inside the lookup: `MapperJITLinkMemoryManager` reserves from the slab; fixups applied; the mapper makes the final protections and the instruction cache coherent, then runs the unwind-registration action (Design 5); `LinkRecordPlugin` fills the per-object record (Design 4). On any failure: `tracker->remove()`, the error with 03's session errors | Designs 3-5, 9 |
+| 3. 04's `addSection(..., Ownership::Borrow, 0, &error)` for `.llvm_stackmaps`, from the record | 05's code | 04, 05 |
+| 4. `objectLinked` on every listener, with the `JitObject` built from the record | 05's code | 05 Design 11 |
+| 5. return the `JitObject` | 05's code | 05 |
 
-Then `linkAndPublish` (08) runs the per-unit checks, the initialisers, the unit log, one release
+Then `linkAndPublish` (05) runs the per-unit checks, the initialisers, the unit log, one release
 store per slot and the mutator's release (M33f's last steps).
 
-M33f's order as 08 states it: linked and relocated, unwind data registered and the instruction
-cache coherent (all in step 2), stack map section added (3), tooling events (4), slots (08), the
-mutator released (08). On JITLink the cache is made coherent before the unwind registration;
-nothing can reach the object before the slots, so neither order is observable (07's contract
+M33f's order as 05 states it: linked and relocated, unwind data registered and the instruction
+cache coherent (all in step 2), stack map section added (3), tooling events (4), slots (05), the
+mutator released (05). On JITLink the cache is made coherent before the unwind registration;
+nothing can reach the object before the slots, so neither order is observable (04's contract
 change 4, this plan's contract change 1). Any failure in steps 1-3 leaves no section and no event:
-the tracker's removal runs the unwind pair's deallocation and gives the memory back, which 07's
+the tracker's removal runs the unwind pair's deallocation and gives the memory back, which 04's
 item 3 allows because no section was added (Design 9).
 
 ### 2. Engine construction (step 1, GO only)
 
 `EcoJIT::create(const EcoJITOptions &options)` selects the linker first
 (`selectJITLinker(options.linker)`, Design 10) and returns its error. The slab does not depend on
-the linker, and `JitCode` is not the engine's business (14 registers in `LazyEngine::start()`). For
-`RuntimeDyld`, 08's engine as it is; `create` fails if `linkPlugins` is not empty. For `JITLink`:
+the linker, and `JitCode` is not the engine's business (08 registers in `LazyEngine::start()`). For
+`RuntimeDyld`, 05's engine as it is; `create` fails if `linkPlugins` is not empty. For `JITLink`:
 
 ```cpp
-// EcoJIT::create, JITLink branch (slab_ exists, as 08 makes it)
+// EcoJIT::create, JITLink branch (slab_ exists, as 05 makes it)
 llvm::orc::LLJITBuilder builder;
 builder
     .setMemoryManagerCreator(
@@ -375,8 +375,8 @@ builder
             return std::unique_ptr<llvm::orc::ObjectLayer>(std::move(layer));
         })
     .setPlatformSetUp(llvm::orc::setUpInactivePlatform)
-    .setProcessSymbolsJITDylibSetup(/* 04's empty library, the same lambda as 08's branch */);
-auto jit = builder.create();            // then 04's session-error reporter, as 08 installs it
+    .setProcessSymbolsJITDylibSetup(/* 03's empty library, the same lambda as 05's branch */);
+auto jit = builder.create();            // then 03's session-error reporter, as 05 installs it
 if (!jit)
     return jit.takeError();
 engine->jit_ = std::move(*jit);
@@ -392,18 +392,18 @@ for (const eco::jit::LinkPluginFactory &f : options.linkPlugins) {   // before a
 - No `ExecutionSession`, EPC or thread count is set: the dispatcher is `InPlaceTaskDispatcher`
   (`LLJIT.cpp:754-768`). Every link runs on the thread inside `linkObject` (Design 8).
 - `setUpInactivePlatform`: no stock EH plugin (it would register nothing with LLVM libunwind and
-  register twice with ours, Julia `273b0d0534`), no initializers (08 runs a unit's initialisers
+  register twice with ours, Julia `273b0d0534`), no initializers (05 runs a unit's initialisers
   from `JitObject::initArray` in `linkAndPublish`; 02's `runProgram` calls `__eco_init_globals`).
 - `addEcoLinkPlugins` adds, in this order: `LinkRecordPlugin` (Design 4), the unwind plugin
   (Design 5). `linkPlugins` come after them. The only finalize allocation action of eco's is the
   unwind pair.
 - `linkPlugins` factories run here, once, before the first link. A factory may do lookups
-  (13's GDB plugin does, Julia `4acab830b6`); a plugin's passes must not.
+  (15's GDB plugin does, Julia `4acab830b6`); a plugin's passes must not.
 - `defineAbsolute`, `lookupAll`, `registerSymbols`, `expectExternalNames`, `checkUnitSymbols`,
   `initialize`, `echoSessionErrors` and `announceObject` are ORC session or engine code and do
   not depend on the object layer: unchanged.
 
-**`linkObject` on JITLink.** 08's body with step 2 replaced; 08's caller holds `linkMutex_`, so
+**`linkObject` on JITLink.** 05's body with step 2 replaced; 05's caller holds `linkMutex_`, so
 `linkObject` takes no lock of its own:
 
 ```cpp
@@ -415,15 +415,15 @@ EcoJIT::linkObject(std::unique_ptr<llvm::MemoryBuffer> object,
         if (!t) return t.takeError();
         object = std::move(*t);
     }
-    // 08's step 1: the capacity check, unchanged.
+    // 05's step 1: the capacity check, unchanged.
     // Step 2, JITLink branch:
     linkRecord_.begin(object->getBufferIdentifier());        // Design 4; one link at a time
     auto &jd = jit_->getMainJITDylib();
     llvm::orc::ResourceTrackerSP tracker = jd.createResourceTracker();
     auto fail = [&](llvm::Error err) -> llvm::Error {
         std::string text = llvm::toString(std::move(err));
-        appendSessionErrors(text);                           // 04's capture, as 08 does
-        if (auto rerr = tracker->remove())                   // 08 R08L-7: relinkable
+        appendSessionErrors(text);                           // 03's capture, as 05 does
+        if (auto rerr = tracker->remove())                   // 05 R08L-7: relinkable
             text += "; " + llvm::toString(std::move(rerr));
         linkRecord_.clear();
         return llvm::createStringError(llvm::inconvertibleErrorCode(), text);
@@ -441,23 +441,23 @@ EcoJIT::linkObject(std::unique_ptr<llvm::MemoryBuffer> object,
         return fail(r.takeError());
     if (llvm::Error err = linkRecord_.checkComplete())       // one graph, finalised
         return fail(std::move(err));
-    // 08's steps 3-5 from here, unchanged, reading linkRecord_ where the RuntimeDyld branch reads
+    // 05's steps 3-5 from here, unchanged, reading linkRecord_ where the RuntimeDyld branch reads
     // EcoSectionMemoryManager's record; a failing addSection also goes through fail().
 }
 ```
 
-The record's shape is 08's (each allocated section's name, address and size; the defined
-symbols; whether unwind registration and finalisation ran). If 08's record is a member of
+The record's shape is 05's (each allocated section's name, address and size; the defined
+symbols; whether unwind registration and finalisation ran). If 05's record is a member of
 `EcoSectionMemoryManager`, step 1 moves its type into `EcoJIT.cpp` so that both branches fill the
 same type (M29); the RuntimeDyld branch is otherwise not edited.
 
 Private members added to `EcoJIT` (declared after `slab_`, before `jit_`, so they outlive it):
 step 0.6: `ObjectTransform objectTransform_`; step 1: `JITLinkerKind linker_`,
 `llvm::orc::ObjectLinkingLayer *objectLayer_ = nullptr`, `LinkRecord linkRecord_` (Design 4).
-`~EcoJIT` is 08's, in this order on both linkers: 07's `removeSections` of every section this
-engine added (the bytes are borrowed from slab memory, 07 item 2), then `jit_.reset()` (under
+`~EcoJIT` is 05's, in this order on both linkers: 04's `removeSections` of every section this
+engine added (the bytes are borrowed from slab memory, 04 item 2), then `jit_.reset()` (under
 JITLink this runs the unwind pairs' deallocation and releases every reservation through
-`SlabJITLinkMapper::release`), then the slab. `stackMapSectionCount()` is 08's.
+`SlabJITLinkMapper::release`), then the slab. `stackMapSectionCount()` is 05's.
 
 ### 3. The memory manager on the code slab (M19)
 
@@ -467,7 +467,7 @@ the measured code is the shipped code.
 
 ```cpp
 // A MemoryMapper that takes every reservation from the engine's code slab
-// (plans/eco-run-jit-09-jitlink.md, Design 3; M19). In process: working memory is target memory.
+// (plans/eco-run-jit-11-jitlink.md, Design 3; M19). In process: working memory is target memory.
 class SlabJITLinkMapper final : public llvm::orc::MemoryMapper {
 public:
     explicit SlabJITLinkMapper(CodeSlab &slab);
@@ -519,27 +519,27 @@ Properties:
   plugin that waits for its own allocation (`ELFDebugObjectPlugin`) cannot deadlock against
   another graph (Julia `987e0f531b`). No dual mapping: no alias to invalidate (Julia
   `88ee64f1db`). No lock of ours is held while protecting, invalidating or running actions
-  (actions call 07, libunwind and 13's listeners).
+  (actions call 04, libunwind and 15's listeners).
 - **W^X.** RW while JITLink writes; final protections before the actions run; never writable
-  and executable. macOS arm64: RW then RX by `mprotect` without `MAP_JIT`, as 08's slab does;
+  and executable. macOS arm64: RW then RX by `mprotect` without `MAP_JIT`, as 05's slab does;
   step 6 checks it.
-- **Out of space.** `reserve` fails with 08's message; the link fails; Design 9.
+- **Out of space.** `reserve` fails with 05's message; the link fails; Design 9.
 - **Failed links.** A link that fails inside JITLink after `reserve` and before finalisation
   reaches `deinitialize` with a base that was never initialised
   (`MapperJITLinkMemoryManager.cpp:45-47`); nothing runs, the range stays RW inside the slab and
   is not reused. A link that finalised and then fails in `linkObject` (an incomplete record,
-  07 refusing the section) is undone by `tracker->remove()`: the allocation's `deallocate`
+  04 refusing the section) is undone by `tracker->remove()`: the allocation's `deallocate`
   (`:146`) runs the unwind pair's deallocation through `deinitialize` and returns the range to
   the manager's free list (`:177`), where a later object may reuse it. That is safe: no section
-  was added (07 item 3), no listener was called, no slot points into it. After a demand failure
-  the process ends anyway (M33g); after a cached or speculative retry (11, 15) the same unit can
-  be linked again (no `duplicate definition`, 08's `JitObjects` relink test).
+  was added (04 item 3), no listener was called, no slot points into it. After a demand failure
+  the process ends anyway (M33g); after a cached or speculative retry (13, 06) the same unit can
+  be linked again (no `duplicate definition`, 05's `JitObjects` relink test).
 
 ### 4. The per-object record and the stack map section (M2)
 
-On RuntimeDyld 08's `EcoSectionMemoryManager` records, for its one object, every allocated
+On RuntimeDyld 05's `EcoSectionMemoryManager` records, for its one object, every allocated
 section and whether unwind registration and finalisation ran; `linkObject`'s steps 3-4 read that
-record after the lookup (08 Design 9). On JITLink a plugin fills the same record. Links are
+record after the lookup (05 Design 9). On JITLink a plugin fills the same record. Links are
 serialised (the caller holds `linkMutex_`), so the engine has one record, for the link in
 progress.
 
@@ -547,7 +547,7 @@ progress.
 // runtime/src/jit/EcoJITLink.h (step 0.1; the bench tool and, after step 1, EcoJIT)
 namespace eco::jit {
 // What one JITLink link produced, read by EcoJIT::linkObject after its lookup returns
-// (plans/eco-run-jit-09-jitlink.md, Design 4). Written by LinkRecordPlugin on the linking thread.
+// (plans/eco-run-jit-11-jitlink.md, Design 4). Written by LinkRecordPlugin on the linking thread.
 class LinkRecord {
 public:
     void begin(llvm::StringRef objectName);  // before addObjectFile; clears the previous link's
@@ -555,8 +555,8 @@ public:
     // "a link materialised <n> objects (<names>)" if graphs != 1; "<name> was not finalised"
     // if no finalisation was seen.
     llvm::Error checkComplete() const;
-    // 08's per-object record type (08 Design 9 names no type; `ObjectRecord` stands for the type
-    // 08 lands, recorded at step 0), filled from the graph.
+    // 05's per-object record type (05 Design 9 names no type; `ObjectRecord` stands for the type
+    // 05 lands, recorded at step 0), filled from the graph.
     const ObjectRecord &record() const;
     // Called by the plugin:
     void graphStarted(llvm::StringRef graphName);
@@ -595,14 +595,14 @@ private:
 5. `notifyFailed`: nothing (`linkObject`'s `fail` clears the record); `notifyRemovingResources`,
    `notifyTransferringResources`: nothing.
 
-Then `linkObject`'s step 3 (08's code) calls 07's `addSection(bytes, size, Ownership::Borrow, 0,
+Then `linkObject`'s step 3 (05's code) calls 04's `addSection(bytes, size, Ownership::Borrow, 0,
 &error)` with the `.llvm_stackmaps` range of the record: no section, no call (the data unit has
-none). 07's contract: item 1, added after the link and before any slot store (Design 1); item 2,
+none). 04's contract: item 1, added after the link and before any slot store (Design 1); item 2,
 the borrowed bytes stay in slab memory until `~EcoJIT`'s `removeSections`, which runs before
 `jit_.reset()` releases the reservations (Design 2); item 3, a failed link gives its memory back
 only before `addSection` succeeded, and a unit that fails later (ledger, initialiser) keeps its
-section and its memory until teardown; item 4, no `parse` after `addSection` (step 2 greps). If 07
-rejects the bytes, `linkObject` fails with 07's text, the tracker is removed and no listener is
+section and its memory until teardown; item 4, no `parse` after `addSection` (step 2 greps). If 04
+rejects the bytes, `linkObject` fails with 04's text, the tracker is removed and no listener is
 called (Design 9). `loadBase` is 0.
 
 ### 5. Unwind registration
@@ -662,43 +662,43 @@ eco_jit_deregister_eh_frame_section(const char *, size_t);
 fails with `"this macOS has no __unw_add_find_dynamic_unwind_sections; the JIT needs it"`.
 Fallback (only if step 6 fails): the stock `EHFrameRegistrationPlugin` with eco actions
 registering per FDE with the system `__register_frame`, keeping `EmitDwarfUnwind = Always`;
-acceptable only with 14's frame-pointer walk on arm64.
+acceptable only with 08's frame-pointer walk on arm64.
 
 **Windows:** not reached (Design 10).
 
-**Why register at all.** 14's GC walk never asks libunwind for a JIT FDE. The public libunwind
-still needs them for C++ exceptions through compiled frames (`BytesDecodeFailure`) and for 14's
+**Why register at all.** 08's GC walk never asks libunwind for a JIT FDE. The public libunwind
+still needs them for C++ exceptions through compiled frames (`BytesDecodeFailure`) and for 08's
 check mode (`ECO_GC_WALK_CHECK=1`). Lookups stay linear in the number of registered FDEs; units
 add FDEs one link at a time, which does not change the lookup's cost per FDE.
 
-### 6. Object events and the object transform (10, 11, 13; M28, M35k)
+### 6. Object events and the object transform (12, 13, 15; M28, M35k)
 
-The listener interface is 08's (Design 11, `runtime/src/jit/EcoJITTypes.h`):
+The listener interface is 05's (Design 11, `runtime/src/jit/EcoJITTypes.h`):
 `JitObjectListener::objectLinked(const JitObject &)`, called once per object on the linking
 thread before any slot points into it, with no removal event; `EcoJITOptions::objectListeners` is
-a `std::vector<JitObjectListener *>`. 08 calls the listeners itself, in `linkObject` step 4 and in
+a `std::vector<JitObjectListener *>`. 05 calls the listeners itself, in `linkObject` step 4 and in
 `announceObject` (the stub block), so they are linker-neutral: on JITLink the `JitObject` comes from
 `LinkRecord` (Design 4) and the call is the same code. This plan adds no event type, no plugin and
 no RuntimeDyld listener for events.
 
-Step 0.6 (either outcome) adds the object transform to 08's `EcoJIT.h`:
+Step 0.6 (either outcome) adds the object transform to 05's `EcoJIT.h`:
 
 ```cpp
 namespace eco::jit {
-// Applied by EcoJIT::linkObject to every object before 08's capacity check, on every linker
-// (plans/eco-run-jit-09-jitlink.md, Design 6). Same type as
+// Applied by EcoJIT::linkObject to every object before 05's capacity check, on every linker
+// (plans/eco-run-jit-11-jitlink.md, Design 6). Same type as
 // llvm::orc::ObjectTransformLayer::TransformFunction.
 using ObjectTransform = std::function<llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>(
     std::unique_ptr<llvm::MemoryBuffer>)>;
 }
-// in EcoJITOptions, after 08's fields:
+// in EcoJITOptions, after 05's fields:
     eco::jit::ObjectTransform objectTransform;       // null: objects used as given
 ```
 
 Step 1 (GO):
 
 ```cpp
-// 08's EcoJITTypes.h
+// 05's EcoJITTypes.h
 enum class JITLinkerKind { RuntimeDyld, JITLink };
 // EcoJIT.h
 namespace eco::jit {
@@ -716,16 +716,16 @@ llvm::orc::ObjectLinkingLayer *objectLinkingLayer();   // null on RuntimeDyld
 llvm::orc::LLJIT &lljit();
 ```
 
-- **`objectTransform`** is applied first in `linkObject`, so 08's capacity check and the link see
+- **`objectTransform`** is applied first in `linkObject`, so 05's capacity check and the link see
   the transformed object. It exists because JITLink fails graph building on an unknown relocation
-  before any plugin runs; 10 composes its TLS rewrite into `objectTransform_` (10, Design).
-- **`linkPlugins`** (13, GO): the factory gets `LLJIT &` (session, EPC, `JITDylib`s) and the layer.
+  before any plugin runs; 12 composes its TLS rewrite into `objectTransform_` (12, Design).
+- **`linkPlugins`** (15, GO): the factory gets `LLJIT &` (session, EPC, `JITDylib`s) and the layer.
   On RuntimeDyld `create` returns `"EcoJITOptions::linkPlugins needs the JITLink linker; this
   engine uses RuntimeDyld"`.
 
 ### 7. The stub block and cross-unit references under JITLink
 
-08 writes the stub block into the slab itself (08 Design 7) and defines `n` and `__eco_slot.n` for
+05 writes the stub block into the slab itself (05 Design 7) and defines `n` and `__eco_slot.n` for
 every function with one `EcoJIT::defineAbsolute` call (ORC absolute symbols, hidden in no graph).
 No object defines them, so no link of the stub block exists on either linker; its cost is the
 same ORC session work on both (bench: `stubs_ms`, information only).
@@ -736,9 +736,9 @@ same ORC session work on both (bench: `stubs_ms`, information only).
 | unit -> `n` as a value (closure constant) | `PC32`/`GOTPCRELX` against absolute `n` | `Delta32` to the absolute address, or a GOT entry | slab |
 | unit -> hidden data in the data unit | `PC32` (hidden = `dso_local`) -> `Delta32` (`ELF_x86_64.cpp:162`) | no stub | slab (M19); out of the slab it fails (spike 2 `far`) |
 | unit -> `__eco_body.m` of its own member | inside the graph | none | same object |
-| unit -> host (runtime, kernels, libc) | `PLT32` / `GOTPCRELX` against a name in 04's absolute symbols | stub and GOT entry in the unit's reservation | 64-bit through the GOT |
+| unit -> host (runtime, kernels, libc) | `PLT32` / `GOTPCRELX` against a name in 03's absolute symbols | stub and GOT entry in the unit's reservation | 64-bit through the GOT |
 | data unit -> `n` (closures, descriptors) | `R_X86_64_64` (or `PC32`) to absolute `n` | none | slab |
-| stub `n` -> its slot, lazy entry -> resolver, slot initial values | bytes 08 writes (Design 7 of 08) | not linked | n/a |
+| stub `n` -> its slot, lazy entry -> resolver, slot initial values | bytes 05 writes (Design 7 of 05) | not linked | n/a |
 
 - The data unit is linked first, with its own lookup (Design 1), after the stub block's symbols
   are defined; so every unit link resolves only symbols that are already defined or emitted and
@@ -757,58 +757,58 @@ same ORC session work on both (bench: `stubs_ms`, information only).
 
 ### 8. Threading and stack
 
-- **One link at a time.** 08's callers of `linkObject` (`linkAndPublish`, the data unit's link,
-  11's cached objects) hold the engine's `linkMutex_` across the whole call (08 Design 9);
+- **One link at a time.** 05's callers of `linkObject` (`linkAndPublish`, the data unit's link,
+  13's cached objects) hold the engine's `linkMutex_` across the whole call (05 Design 9);
   `linkObject` takes no lock of its own. Reasons, on both linkers: (a) with
   `InPlaceTaskDispatcher` a thread inside a lookup may run another thread's materialisation
   (`Core.cpp:2050-2072`), so stack use and the moment of return would depend on the other thread;
-  (b) on RuntimeDyld the listeners run after `notifyEmitted` (Current state), which is why 08 reads
+  (b) on RuntimeDyld the listeners run after `notifyEmitted` (Current state), which is why 05 reads
   its own record instead; (c) the engine's one `LinkRecord` (Design 4) belongs to the link in
   progress. The cost: links are 0.03-3 ms per unit against 8-30 ms of lowering per unit (spike 3),
   and lowering stays parallel on the compile threads. Step 0's start-up numbers include it.
 - **Where links run.** On the thread that called `linkObject`: a compile thread, or the loading
-  thread before `loadProgram` returns (the data unit; 08 Design 2); never on the mutator once the
+  thread before `loadProgram` returns (the data unit; 05 Design 2); never on the mutator once the
   guest runs (M33d) and never on an ORC-owned thread. The unwind action, `addSection`, libunwind
-  and 13's listeners run there. None of them allocates on the Elm heap or waits for the mutator:
-  07's `addSection` takes 07's writer lock (a plain leaf lock, M35) and its grace step waits only
-  for a reader inside `lookup()`'s three instructions (07, host contract item 5; the parked mutator
+  and 15's listeners run there. None of them allocates on the Elm heap or waits for the mutator:
+  04's `addSection` takes 04's writer lock (a plain leaf lock, M35) and its grace step waits only
+  for a reader inside `lookup()`'s three instructions (04, host contract item 5; the parked mutator
   is not in one, M33e).
-- **Objects lowered elsewhere (15).** `linkObject` takes the object as a
+- **Objects lowered elsewhere (06).** `linkObject` takes the object as a
   `std::unique_ptr<llvm::MemoryBuffer>`: the bytes and their ownership move with it, and nothing
   of the lowering (`LLVMContext`, `TargetMachine`) is referenced by the link. So an object lowered
-  ahead by one compile thread (15) and linked on its first call by another, or by the same thread
-  later, links exactly as one lowered just now; JITLink builds its graph from the bytes. 15 links
+  ahead by one compile thread (06) and linked on its first call by another, or by the same thread
+  later, links exactly as one lowered just now; JITLink builds its graph from the bytes. 06 links
   only before `main` or while the mutator is parked, one link at a time under `linkMutex_`, so
   nothing in this design changes. `JitObjectEvents/linkOnOtherThread` (Tests) checks it on both
   linkers.
 - **Stack.** A link's stack high-water mark is about 19 KiB under JITLink (spike 3). Julia's
   overflow came from many objects in one lookup; the engine never does that: one object per
   `linkObject`, also in `--eager` and at start-up (the data unit, the init and main units and each
-  pinned unit are separate calls). 08's compile threads have explicit 8 MiB stacks (08 Design 12
+  pinned unit are separate calls). 05's compile threads have explicit 8 MiB stacks (05 Design 12
   and step 8: musl's default thread stack is small); the loading thread is the host's main
   thread. Rule item 5 keeps the link's share under 256 KiB.
-- **Locks.** `linkMutex_` (08's, held by the caller); `MapperJITLinkMemoryManager`'s mutex (held
-  only while choosing a range, `:124` to `:78`/`:113`); `SlabJITLinkMapper::mu_` (maps only); 08's
-  slab; 07's writer lock; libunwind's own lock. No callback calls back into ORC.
+- **Locks.** `linkMutex_` (05's, held by the caller); `MapperJITLinkMemoryManager`'s mutex (held
+  only while choosing a range, `:124` to `:78`/`:113`); `SlabJITLinkMapper::mu_` (maps only); 05's
+  slab; 04's writer lock; libunwind's own lock. No callback calls back into ORC.
 
 ### 9. Failures (M33g)
 
 | failure | how JITLink reports it | what the engine does |
 |---|---|---|
-| slab full (08's capacity check) | 08's check refuses before any ORC call, with `exhaustedMessage()` | `linkObject` returns it; 08 prints `eco-run: <function>: <text>` and exits 125 when the guest started (M33g; 03's message format), or fails the load before `main` |
+| slab full (05's capacity check) | 05's check refuses before any ORC call, with `exhaustedMessage()` | `linkObject` returns it; 05 prints `eco-run: <function>: <text>` and exits 125 when the guest started (M33g; 07's message format), or fails the load before `main` |
 | slab full (the check's bound was too low) | `reserve` fails with `exhaustedMessage()` | the tracker is removed; same report; the text names `ECO_RUN_CODE_SLAB_MB` |
 | missing symbol (a unit names something no object and no host table defines) | lookup error `Failed to materialize symbols: ...` plus session error `Symbols not found: [ ... ]` (spike 3) | the tracker is removed; `linkObject` returns the text with the session errors; same report |
 | relocation out of range, unsupported relocation | session error naming the graph and relocation | same |
-| more than one graph in one link, or no finalisation seen | `LinkRecord::checkComplete` | same (a bug of the unit plan or of 08's link order) |
-| 07 rejects the stack map section | `addSection` returns 0 with 07's text (`linkObject` step 3) | the tracker is removed (the unwind pair is undone, the range returns to the free list); `stack map section of <object>: <07's text>`; no listener called |
+| more than one graph in one link, or no finalisation seen | `LinkRecord::checkComplete` | same (a bug of the unit plan or of 05's link order) |
+| 04 rejects the stack map section | `addSection` returns 0 with 04's text (`linkObject` step 3) | the tracker is removed (the unwind pair is undone, the range returns to the free list); `stack map section of <object>: <04's text>`; no listener called |
 | a `linkPlugins` plugin fails | its error; earlier actions undone by deallocation | the tracker is removed; same report |
-| assertion inside LLVM | `SIGABRT` (M33g: allowed) | the ready file tells it apart (06) |
+| assertion inside LLVM | `SIGABRT` (M33g: allowed) | the ready file tells it apart (10) |
 
 Every row ends with the tracker removed, so the object's symbols are no longer defined and the
-unit could be linked again (08 R08L-7; 11's retry, 15's demand retry after a speculative failure).
+unit could be linked again (05 R08L-7; 13's retry, 06's demand retry after a speculative failure).
 Nothing waits for an abandoned or removed allocation, so the error returns promptly (spike 3).
 Tests run each row with a timeout (`JitLink/failuresReturn`, `eco-run` negative tests in step 2),
-and 08's late-failure fixture `test/codegen/jit_lazy_late_failure.mlir` ends with status 125 and
+and 05's late-failure fixture `test/codegen/jit_lazy_late_failure.mlir` ends with status 125 and
 one `eco-run: ` line under JITLink (step 2).
 
 ### 10. Selecting the linker (M23; step 1, GO only)
@@ -827,7 +827,7 @@ llvm::Expected<JITLinkerKind> selectJITLinker(std::optional<JITLinkerKind> reque
 ```
 
 `eco-run --verbose` prints `eco-run: JIT linker: jitlink` (or `rtdyld`) once the program is loaded.
-13 (which lands later) adds `eco-run: JIT code slab: ...` to the same block (13, step 6).
+15 (which lands later) adds `eco-run: JIT code slab: ...` to the same block (15, step 6).
 
 ### 11. Platform summary
 
@@ -835,7 +835,7 @@ llvm::Expected<JITLinkerKind> selectJITLinker(std::optional<JITLinkerKind> reque
 |---|---|---|---|---|
 | Linux glibc | JITLink (step 5) | lazy | eco actions, `__unw_add_dynamic_eh_frame_section` | spikes, step 2 |
 | Linux static musl | JITLink (step 5) | lazy | same, Alpine LLVM's `libunwind.a` | step 4 (user, Docker) |
-| macOS arm64 | JITLink after step 6 | eager until 08's Mac step | `UnwindInfoRegistrationPlugin` | step 6 (needs a Mac) |
+| macOS arm64 | JITLink after step 6 | eager until 05's Mac step | `UnwindInfoRegistrationPlugin` | step 6 (needs a Mac) |
 | Windows x86-64 | RuntimeDyld | eager | as today | `jitlink` refused; unverified (M31 U2) |
 
 ## Implementation steps
@@ -847,30 +847,30 @@ user's go. `B=/work/build`, `C=$B/runtime/src/codegen`.
 
 ### Step 0: measure first (M21, M28, M31 U4), then the object transform
 
-Prerequisites: 01 (with its LLVM pre-step), 02, 04, 07, 08, 15, 03, 14, 05 and 06 landed (M34).
+Prerequisites: 01 (with its LLVM pre-step), 02, 03, 04, 05, 06, 07, 08, 09 and 10 landed (M34).
 Before writing code, confirm the names of "Depends on" in the landed code (`grep -n` of each into
-`/tmp/eco-jit-09/s0-names.txt`; 08's per-object record type, the pinned flag of `UnitPlan`, the
-data unit's anchor, 03's names in `EcoRunDriver.cpp`); a name that landed differently replaces the
+`/tmp/eco-jit-09/s0-names.txt`; 05's per-object record type, the pinned flag of `UnitPlan`, the
+data unit's anchor, 07's names in `EcoRunDriver.cpp`); a name that landed differently replaces the
 one in this plan. Sub-steps 0.1-0.5 add nothing to a shipped binary except `prepareLoweringModule` (a
-refactor of 08's loader); 0.6 lands on either outcome.
+refactor of 05's loader); 0.6 lands on either outcome.
 
 **0.1 The bench tool.** Files: new `runtime/src/jit/EcoJITLink.h`, `EcoJITLink.cpp` (Designs 3-5:
 `SlabJITLinkMapper`, `makeSlabJITLinkMemoryManager`, `LinkRecord`, `LinkRecordPlugin`, the eh-frame
 functions, and `addEcoLinkPlugins(ExecutionSession &, ObjectLinkingLayer &, LinkRecord &)`, which
 adds `LinkRecordPlugin` then the unwind plugin), new `runtime/src/jit/eco_jit_link_bench.cpp`,
-08's `runtime/src/jit/EcoProgramLoader.{h,cpp}` (`prepareLoweringModule`, below; M29),
+05's `runtime/src/jit/EcoProgramLoader.{h,cpp}` (`prepareLoweringModule`, below; M29),
 `runtime/src/codegen/CMakeLists.txt`.
 
-`prepareLoweringModule` (new): 08's `loadProgram` steps 1-4 (parse and verify, the closed-world
+`prepareLoweringModule` (new): 05's `loadProgram` steps 1-4 (parse and verify, the closed-world
 pipeline, `compactCalls` and the translation registration, `buildUnitPlan` and
 `buildSplitFacts`) moved into one function of `EcoProgramLoader.cpp` that `loadProgram` calls
 first; it returns what `LazyEngine::create` takes (the `MLIRContext`, the frozen module, the
-`UnitPlan`, the `ObjectLoweringOptions`). No behaviour of `loadProgram` changes; 08's tests and
-the unit log's `plan_hash` show it (0.7). If 08 landed such a function already, use it.
+`UnitPlan`, the `ObjectLoweringOptions`). No behaviour of `loadProgram` changes; 05's tests and
+the unit log's `plan_hash` show it (0.7). If 05 landed such a function already, use it.
 
 File comment of the tool: "eco-jit-link-bench: lowers a program's objects as the lazy engine does
 and links them one by one under one linker, printing time, memory and stack per link
-(plans/eco-run-jit-09-jitlink.md, step 0). A measuring tool; not shipped." Two subcommands:
+(plans/eco-run-jit-11-jitlink.md, step 0). A measuring tool; not shipped." Two subcommands:
 
 ```
 eco-jit-link-bench emit -O<0|2> [--unit-max-ops=<n>] [--split-data=<n>]
@@ -880,30 +880,30 @@ eco-jit-link-bench link --linker=rtdyld|jitlink [--stack-kib=<n>] [--one-lookup]
 ```
 
 - `emit`: `prepareLoweringModule` on `<in.mlir>` (closed world, as `eco-run`), with `--unit-max-ops`
-  passed as 08's unit cap (default: `kDefaultUnitMaxOps`); `LazyEngine::create` with an `EcoJIT`
+  passed as 05's unit cap (default: `kDefaultUnitMaxOps`); `LazyEngine::create` with an `EcoJIT`
   that links nothing (`start()` is never called, so no stub block is written and nothing is
   linked); then `buildDataUnitModule()` and, for every unit of the plan, `buildUnitModule(u)`, each
-  lowered with `eco::lowerUnitModule` at the level, on `--threads` threads (default 8, as 08's
+  lowered with `eco::lowerUnitModule` at the level, on `--threads` threads (default 8, as 05's
   `kDefaultJitThreadsCap`). Writes `<out-dir>/NNNNNN-<kind>.o` (`kind` = `data`, `init`, `main`,
-  `pinned`, `unit`) in 08's link order: the data unit(s), the init unit, the main unit, the pinned
+  `pinned`, `unit`) in 05's link order: the data unit(s), the init unit, the main unit, the pinned
   units, then every other unit in plan order; `functions.txt`, the plan's public function names in
   stub order (what the stub block defines); and `manifest.tsv` with one line per object: file,
   kind, member functions, ops, defined non-local symbols, undefined symbols, anchors
-  (comma-separated: the members' `__eco_body.` names; for the data unit 08's anchor). The pinned
-  kind comes from the unit plan (08 Design 8). `--split-data=<n>` and `--function-sections=0` are
-  the mitigations of 0.3; they need two parameters on 08's code (an edit, M29):
+  (comma-separated: the members' `__eco_body.` names; for the data unit 05's anchor). The pinned
+  kind comes from the unit plan (05 Design 8). `--split-data=<n>` and `--function-sections=0` are
+  the mitigations of 0.3; they need two parameters on 05's code (an edit, M29):
   `buildDataUnitModule` gains a slice (`unsigned maxGlobalsPerObject = 0, unsigned part = 0`; 0:
   every global in one module; else the `part`-th run of at most `n` globals in module order, each
   slice declaring what it references in the others, hidden, so references between slices reach
   through the slab as between units), and `ObjectLoweringOptions` gains `bool functionSections =
   true` (passed to `createEcoTargetMachine`'s options, `EcoBackend.cpp:973`).
 - `link`: reads the manifest, `functions.txt` and the objects; creates the engine under the
-  linker: `rtdyld` is 08's `EcoJIT` with `EcoJITOptions{.stackMap = &privateMap}` and
+  linker: `rtdyld` is 05's `EcoJIT` with `EcoJITOptions{.stackMap = &privateMap}` and
   `eco::registerRuntimeSymbols`; `jitlink` is the tool's own engine built from `EcoJITLink.h`
   exactly as Design 2 builds `EcoJIT`'s branch (slab from `CodeSlab::create(kDefaultCodeSlabBytes)`,
-  inactive platform, 04's empty process library, one `define(absoluteSymbols(...))` of every
+  inactive platform, 03's empty process library, one `define(absoluteSymbols(...))` of every
   `kArchiveSymbols`, `kLibcSymbols` and `kEngineSymbols` entry), and a copy of Design 2's
-  `linkObject` (steps 1-3 of 08: capacity check, tracker, lookup, record, `addSection` into the
+  `linkObject` (steps 1-3 of 05: capacity check, tracker, lookup, record, `addSection` into the
   private map; no listeners). On both, first the stub block: `StubBlock::create` in the slab for
   the functions of `functions.txt` and one `defineAbsolute` (or, on the tool's engine,
   `define(absoluteSymbols(...))`) of `n` and `__eco_slot.n` for each, timed as `stubs_ms`. Then
@@ -930,11 +930,11 @@ eco-jit-link-bench link --linker=rtdyld|jitlink [--stack-kib=<n>] [--one-lookup]
   (one line; wrapped here). `assertions` is the LLVM build's `LLVM_ENABLE_ASSERTIONS`
   (`/opt/llvm-mlir/lib/cmake/llvm/LLVMConfig.cmake:184` today: `ON`), passed in by CMake as
   `ECO_LLVM_ASSERTIONS` (below). `--per-object` writes `file kind ms` lines.
-- CMake, in `runtime/src/codegen/CMakeLists.txt` after 08's `EcoProgramLoader` block:
+- CMake, in `runtime/src/codegen/CMakeLists.txt` after 05's `EcoProgramLoader` block:
 
   ```cmake
   # eco-jit-link-bench: lowers a program as the lazy engine does and links its objects one by
-  # one under one linker (plans/eco-run-jit-09-jitlink.md, step 0). Not shipped, not in ALL.
+  # one under one linker (plans/eco-run-jit-11-jitlink.md, step 0). Not shipped, not in ALL.
   add_llvm_executable(eco-jit-link-bench
       ${CMAKE_SOURCE_DIR}/runtime/src/jit/eco_jit_link_bench.cpp
       ${CMAKE_SOURCE_DIR}/runtime/src/jit/EcoJITLink.cpp
@@ -961,11 +961,11 @@ X=$C/eco-jit-link-bench; WS=$B/test/eco-system/eco-stuff/mlir/WebSocketSmokeTest
   && $X link --linker=jitlink --one-lookup --tag=ws-one ws; echo "rc=$?"; } 2>&1 | tee s0-1.txt
 nm -C $C/eco-run $B/test/test $B/test/stress-test $C/ecoc 2>/dev/null \
   | grep -c 'SlabJITLinkMapper\|LinkRecordPlugin' | tee s0-1-absent.txt
-$B/test/test --filter JitLazy 2>&1 | tee s0-1-jitlazy.txt       # prepareLoweringModule: 08's suite passes
+$B/test/test --filter JitLazy 2>&1 | tee s0-1-jitlazy.txt       # prepareLoweringModule: 05's suite passes
 ```
 
 Expected: three `link` lines with equal `objects` and `stackmaps`; JITLink `eh_perfde=0`;
-`rc=0`; `s0-1-absent.txt` holds `0`; `s0-1-jitlazy.txt` has 08's totals.
+`rc=0`; `s0-1-absent.txt` holds `0`; `s0-1-jitlazy.txt` has 05's totals.
 
 **0.2 Inputs.** The compiler MLIR, preferably `$B/compiler/build-kernel/bin/eco-compiler-boot.mlir`
 (bootstrap Stage 7a, `compiler/CMakeLists.txt:635-660`), else `.../bin/eco-compiler.mlir`
@@ -976,7 +976,7 @@ Without either, 0.3-0.4 are `not evaluated` (M12), 0.6-0.7 still run, and the pl
 (6,653 `func.func` in `/work/stats-native-perf/P12b/bench.mlir`).
 
 **0.3 The measurement.** Alone on the machine (1-minute load below 1.0), each cell once. `M=<input>`.
-Configuration A is 08's objects as they are. On the non-asserting LLVM (M31 U4) only A is measured
+Configuration A is 05's objects as they are. On the non-asserting LLVM (M31 U4) only A is measured
 first; B-D only if the rule fails with A. On an asserting LLVM all four are measured in one pass
 and the record says `assertions: ON`.
 
@@ -1003,7 +1003,7 @@ measure() { for O in 0 2; do for cfg in "$@"; do
 done; done; }
 if [ "$AM" = OFF ]; then measure A; else measure A B C D; fi 2>&1 | tee s0-link.txt
 # information, not in the rule: unit-size sensitivity, at -O0, configuration A.
-DEF=<kDefaultUnitMaxOps as landed (4096 provisional; 08 step 13.4 fixes it), written in literally>
+DEF=<kDefaultUnitMaxOps as landed (4096 provisional; 05 step 13.4 fixes it), written in literally>
 for cap in 0 $((4 * DEF)); do d=obj/cap$cap; rm -rf $d
   $X emit -O0 --unit-max-ops=$cap $M $d
   for k in rtdyld jitlink; do $X link --linker=$k --tag=cap$cap $d; done; rm -rf $d
@@ -1091,7 +1091,7 @@ sys.exit(1)
 `python3 s0-rule.py s0-link.txt 2>&1 | tee s0-rule.txt`.
 
 **0.5 The record and the decision.** Write into this plan, section "Step 0 record" (new, before
-"Tests"): `s0-meta.txt`; the input and how it was built; 08's unit cap and the plan's unit count
+"Tests"): `s0-meta.txt`; the input and how it was built; 05's unit cap and the plan's unit count
 and size distribution (from the manifest: members and ops per unit, quartiles); every row of
 `s0-link.txt` and `s0-info.txt`; the `emit` times and peaks; the rule's output; and, for
 information, the compiler-sized run's link total under each linker, estimated as the units
@@ -1100,23 +1100,23 @@ lowered in 01's long probe times `unit_mean_ms`. Then:
 - **GO with A:** 0.6 and 0.7, then step 1.
 - **GO with B, C or D:** the same; step 1 item 6 makes that configuration the JITLink default.
 - **NO-GO:** 0.6 and 0.7, then step 8's NO-GO part and step 9; steps 1-7 are skipped. The record
-  states the numbers, that the series ships on RuntimeDyld, that 10 is NO-GO, the assertion mode,
+  states the numbers, that the series ships on RuntimeDyld, that 12 is NO-GO, the assertion mode,
   and with `ON` that the decision is re-measured on the rebuilt LLVM before it stands.
   `EcoJITLink.{h,cpp}` stay sources of the bench tool only (0.1's `nm` check).
 
 **0.6 The object transform and the event tests** (product; either outcome; M28, M35k). Files:
-08's `runtime/src/jit/EcoJIT.{h,cpp}`; new `test/jit/JitObjectEventsTest.cpp`;
-`test/CMakeLists.txt` (and `test/main.cpp` if 08's `test/jit/` suites register there).
+05's `runtime/src/jit/EcoJIT.{h,cpp}`; new `test/jit/JitObjectEventsTest.cpp`;
+`test/CMakeLists.txt` (and `test/main.cpp` if 05's `test/jit/` suites register there).
 
 1. `EcoJIT.h`: `#include <functional>`; `ObjectTransform` and `EcoJITOptions::objectTransform`
    (Design 6); private `objectTransform_` after `slab_`. The comment on `linkObject` gains:
    "Applies options.objectTransform first, on every linker."
 2. `EcoJIT.cpp`: `create` stores the transform; `linkObject` applies it as its first statements
-   (Design 2's code), before 08's capacity check.
-3. Verify (`grep -n` into `s0-6-verify.txt`) that 08's callers of `linkObject` hold `linkMutex_`
+   (Design 2's code), before 05's capacity check.
+3. Verify (`grep -n` into `s0-6-verify.txt`) that 05's callers of `linkObject` hold `linkMutex_`
    and that `linkObject` calls the listeners after `addSection`; if either is missing, it is an
-   08 bug: report it to the master, do not add a second lock.
-4. Suite `JitObjectEvents` (rows "0.6" in Tests), registered as 08's `test/jit/` suites are;
+   05 bug: report it to the master, do not add a second lock.
+4. Suite `JitObjectEvents` (rows "0.6" in Tests), registered as 05's `test/jit/` suites are;
    source added to `test` in `test/CMakeLists.txt`; `cmake --preset build`.
 
 Check:
@@ -1137,53 +1137,53 @@ cmake --build $B --target run-eco-run-tests 2>&1 | tee s0-eco-run.txt
 cmake --build $B --target run-jit-run-e2e-quick 2>&1 | tee s0-quick.txt
 ```
 
-Expected: each log's own totals equal 08's recorded totals; `grep -c FAIL` is 0 (read the totals,
+Expected: each log's own totals equal 05's recorded totals; `grep -c FAIL` is 0 (read the totals,
 not only the exit status).
 
 ### Step 1 (GO): JITLink behind `EcoJIT`, the switch, the report names
 
-Files: `EcoJITTypes.h`, `EcoJITLink.{h,cpp}`, `EcoJIT.{h,cpp}`, 08's program loader source and
-`runtime/src/codegen/CMakeLists.txt`, `runtime/src/codegen/EcoRunner.{hpp,cpp}`, 03's
+Files: `EcoJITTypes.h`, `EcoJITLink.{h,cpp}`, `EcoJIT.{h,cpp}`, 05's program loader source and
+`runtime/src/codegen/CMakeLists.txt`, `runtime/src/codegen/EcoRunner.{hpp,cpp}`, 07's
 `runtime/src/jit/EcoRunDriver.cpp`, new `test/jit/JitLinkTest.cpp`,
 `test/jit/JitObjectEventsTest.cpp`, `test/CMakeLists.txt` (and `test/main.cpp` as in 0.6).
 
-1. **Verify first** (`grep -n` into `s1-verify.txt`): 14's `JitCode::add` of the slab, the stub
+1. **Verify first** (`grep -n` into `s1-verify.txt`): 08's `JitCode::add` of the slab, the stub
    block's code and the resolver in `LazyEngine::start()` and their removal in `~LazyEngine()`
-   (not in `EcoJIT`, so nothing of it depends on the linker); 08's callers of `linkObject` hold
-   `linkMutex_`; `~EcoJIT` calls `removeSections` before it destroys the LLJIT; 07's `addSection`
-   waits for nothing but `lookup()` readers (07, host contract item 5). A missing item is an 08 or
-   14 bug: reported to the master, not patched here.
-2. `EcoJITTypes.h` (08's): `JITLinkerKind`.
+   (not in `EcoJIT`, so nothing of it depends on the linker); 05's callers of `linkObject` hold
+   `linkMutex_`; `~EcoJIT` calls `removeSections` before it destroys the LLJIT; 04's `addSection`
+   waits for nothing but `lookup()` readers (04, host contract item 5). A missing item is an 05 or
+   08 bug: reported to the master, not patched here.
+2. `EcoJITTypes.h` (05's): `JITLinkerKind`.
 3. `EcoJITLink.{h,cpp}`: `defaultJITLinker` (RuntimeDyld until step 5), `parseJITLinker`,
    `selectJITLinker` (Design 10). `LinkRecord`, `LinkRecordPlugin` and `addEcoLinkPlugins` are
    0.1's, unchanged.
 4. `EcoJIT.{h,cpp}`: Design 6's step-1 declarations; Design 2's members, `create` branch and
-   `linkObject` step 2; `linker()`, `objectLinkingLayer()`, `lljit()`; 08's record type made
+   `linkObject` step 2; `linker()`, `objectLinkingLayer()`, `lljit()`; 05's record type made
    visible to `EcoJITLink.h` if it was private to `EcoSectionMemoryManager`; `~EcoJIT`'s order as
    Design 2 states. File comments: the engine links with RuntimeDyld or JITLink
    (`ECO_JIT_LINKER`), inside one code slab, one object per link, the caller holding the link
    lock.
-5. CMake: `EcoJITLink.cpp` into 08's `EcoProgramLoader` sources; `eco::llvm_libunwind` into its
+5. CMake: `EcoJITLink.cpp` into 05's `EcoProgramLoader` sources; `eco::llvm_libunwind` into its
    `target_link_libraries`; delete `EcoJITLink.cpp` from the bench target (the library brings
    it). The bench's `rtdyld` side sets `.linker = RuntimeDyld` explicitly.
-6. 08's program loader: select the linker once (`selectJITLinker(options.engine.linker)`, error ->
-   08's lowering error) and pass it to `EcoJIT::create`; the sub-phase that times links becomes
+6. 05's program loader: select the linker once (`selectJITLinker(options.engine.linker)`, error ->
+   05's lowering error) and pass it to `EcoJIT::create`; the sub-phase that times links becomes
    `  JIT link (JITLink)` or `  JIT link (RuntimeDyld)` (inside M12's `JIT link + load`). Only if
    step 0 chose B, C or D: under JITLink, the data unit is linked as slices of 2000 or 1000
    globals (`buildDataUnitModule` with 0.1's slice parameters, each slice one `linkObject`, all
    before any other unit) and (C, D) `ObjectLoweringOptions::functionSections = false`; these
-   change objects, so 11's key covers them through 08's lowering options.
+   change objects, so 13's key covers them through 05's lowering options.
 7. `EcoRunner.hpp`: `#include "EcoJITTypes.h"`; last field of `Options`:
    `std::optional<eco::jit::JITLinkerKind> linker;   // empty: ECO_JIT_LINKER, else default`;
    `EcoRunner.cpp` passes it into the engine options. If `Options` still declares `Options() =
    default;` (today `EcoRunner.hpp:113`), delete that line so designated initializers work.
-8. 03's `EcoRunDriver.cpp`: right after `loadProgram` returns the `LinkedProgram linked`, in its
+8. 07's `EcoRunDriver.cpp`: right after `loadProgram` returns the `LinkedProgram linked`, in its
    `--verbose` output, `if (o.verbose) llvm::errs() << "eco-run: JIT linker: " <<
    (linked.engine->jit().linker() == eco::jit::JITLinkerKind::JITLink ? "jitlink" : "rtdyld") <<
-   "\n";` (the variable names are 03's; step 0 records them). The slab line is 13's (step 6), not
+   "\n";` (the variable names are 07's; step 0 records them). The slab line is 15's (step 6), not
    this plan's.
 9. Tests: suite `JitLink` (rows "1" in Tests), registered like `JitObjectEvents`; the 0.6 rows run
-   once per linker. POSIX only (Windows prints `skipped (Windows)`). 08's `JitObjects`,
+   once per linker. POSIX only (Windows prints `skipped (Windows)`). 05's `JitObjects`,
    `JitStub` and `JitLazy` suites run under `ECO_JIT_LINKER=jitlink` inside step 2's
    `build/test/test` run.
 
@@ -1201,7 +1201,7 @@ $B/test/stress-test 2>&1 | tee s1-stress.txt
 ```
 
 Expected: the suites pass; `s1-bogus.txt` has `ECO_JIT_LINKER is 'bogus'; expected 'rtdyld' or
-'jitlink'` and `rc=125` (a failure before `main`, SYS_009); the last two logs have 08's totals.
+'jitlink'` and `rc=125` (a failure before `main`, SYS_009); the last two logs have 05's totals.
 
 ### Step 2 (GO): the Linux gates under JITLink
 
@@ -1215,7 +1215,7 @@ $B/test/stress-test 2>&1 | tee s2-stress.txt
 ECO_HEAP_CONFIG=/work/test/support/heap-tiny-nursery.json $B/test/stress-test 2>&1 | tee s2-tiny.txt
 ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 $B/test/test --filter elm 2>&1 | tee s2-smallest.txt   # one function per unit (M35d, M35n)
 for m in "" --eager; do { $C/eco-run $m /work/test/codegen/jit_lazy_late_failure.mlir; echo "rc=$?"; } \
-  2>&1 | tee s2-late${m:+-eager}.txt; done                              # 08's late-failure fixture (M35b)
+  2>&1 | tee s2-late${m:+-eager}.txt; done                              # 05's late-failure fixture (M35b)
 cmake --build $B --target run-eco-run-tests 2>&1 | tee s2-eco-run.txt
 cmake --build $B --target run-jit-run-e2e-quick 2>&1 | tee s2-quick.txt
 ECO_GC_WALK_CHECK=1 $B/test/test --filter elm-bytes/ 2>&1 | tee s2-walkcheck.txt
@@ -1226,17 +1226,17 @@ unset ECO_JIT_LINKER
 ```
 
 On the user's go (Gate B2): `ECO_JIT_LINKER=jitlink cmake --build $B --target run-jit-run-e2e`
-with 06's legs (M35n: lazy, `--eager`, `ECO_JIT_UNIT_MAX_OPS=0` with `ECO_GC_WALK_CHECK=1`,
+with 10's legs (M35n: lazy, `--eager`, `ECO_JIT_UNIT_MAX_OPS=0` with `ECO_GC_WALK_CHECK=1`,
 `--speculate=off`, `--speculate=plan`, `ECO_JIT_EAGER=1 build/test/test`, the late-failure fixture
 lazy and eager), each once, teed to `s2-parity-<leg>.txt`.
 
-Expected: every log's totals equal the same suite's totals on RuntimeDyld (08's record); the two
-`s2-late*.txt` end with `rc=125` and hold exactly one line starting `eco-run: ` (as 08's fixture
+Expected: every log's totals equal the same suite's totals on RuntimeDyld (05's record); the two
+`s2-late*.txt` end with `rc=125` and hold exactly one line starting `eco-run: ` (as 05's fixture
 expects on RuntimeDyld);
 `s2-walkcheck-count.txt` holds `0`; `s2-noparse.txt` is empty. A failure becomes a failing test
 first (project rule), then a fix; rerun only that filter.
 
-### Step 3 (GO): the compiler-sized run (14's A2, lazy totals)
+### Step 3 (GO): the compiler-sized run (08's A2, lazy totals)
 
 Needs the bootstrap outputs (`$B/compiler/build-kernel/bin/eco`, `eco-compiler-boot.mlir`; on the
 user's go); otherwise `not evaluated` and the plan stays `partial`. In `/work/examples/benchmarks`,
@@ -1261,14 +1261,14 @@ for f in jitlink aot; do grep -A6 'Stack walk (HEAP_101):' /tmp/eco-jit-09/s3-$f
 at most 1.25x the native executable's; `public unwinder lookups: 0 (failed 0)`). Record also: the
 lowering reports' `JIT link + load` rows and lazy totals (units lowered, pauses) under both
 linkers (`s3-*.err`), the two `Maximum resident set size` values, and the assertion mode. A2
-failing goes to the master with the numbers (14's fallback).
+failing goes to the master with the numbers (08's fallback).
 
 ### Step 4 (GO): static musl (the user runs the Docker build)
 
-File: `docker/static-build.Dockerfile`, after 03's `eco-run` smoke block:
+File: `docker/static-build.Dockerfile`, after 07's `eco-run` smoke block:
 
 ```dockerfile
-# eco-run on JITLink in the static musl build (plans/eco-run-jit-09-jitlink.md, step 4): lazy units
+# eco-run on JITLink in the static musl build (plans/eco-run-jit-11-jitlink.md, step 4): lazy units
 # link on compile threads; the eh-frame registration reaches the libunwind that C++ exceptions and
 # 14's check walk use.
 RUN cd /tmp/eco-smoke && cp -r /eco/test/elm-bytes elmbytes && cd elmbytes \
@@ -1283,7 +1283,7 @@ RUN cd /tmp/eco-smoke && cp -r /eco/test/elm-bytes elmbytes && cd elmbytes \
 
 Check (user): the build prints `OK: static musl eco-run on JITLink`. **UNVERIFIED** here: that the
 release links one libunwind copy; that the three programs collect at least once (else add a tiny
-nursery `ECO_HEAP_CONFIG` in the image); that 08's compile threads on musl have their explicit
+nursery `ECO_HEAP_CONFIG` in the image); that 05's compile threads on musl have their explicit
 stack (a link or lowering crash on a 128 KiB stack would show here).
 
 ### Step 5 (GO): JITLink becomes the Linux default
@@ -1292,12 +1292,12 @@ Precondition: steps 2 and 3 passed (or step 3 `not evaluated`, plan `partial`), 
 recorded as owed. `defaultJITLinker()` returns `JITLink` on Linux; `JitLink/linkerSelection`
 expects it. Gates: step 2's list without the `export`; `full` and `bootstrap` on the user's go.
 Check also `{ $C/eco-run --verbose /work/test/eco-run/mlir/exit_code.mlir; echo "rc=$?"; } 2>&1 |
-tee s5-verbose.txt`: `eco-run: JIT linker: jitlink` and 03's fixture status.
+tee s5-verbose.txt`: `eco-run: JIT linker: jitlink` and 07's fixture status.
 
 ### Step 6 (GO; needs a Mac): macOS arm64
 
 On a Mac (or the runner of `.github/workflows/mac-aot.yml`), with the tree at step 5, in eager mode
-until 08's Mac step passes (M33c), then again in lazy mode:
+until 05's Mac step passes (M33c), then again in lazy mode:
 
 1. `JitLink/appleUnwindApi` passes and `EcoJIT::create({.linker = JITLink})` succeeds.
 2. No "cannot encode delta" or "dso base" error from compact unwind on the JIT E2E suite.
@@ -1327,14 +1327,14 @@ done; `grep -rn "ECO_JIT_LINKER=rtdyld" /work/test /work/.github /work/docker /w
 /work/local-dev` empty except `JitLink/linkerSelection`.
 
 Then: in `EcoJIT.cpp` delete the Apple FDE-shift code (today `:56-134`), the POSIX
-`EcoSectionMemoryManager` (`:136-203`, with 08's per-object record in it, after the record type
-moved out in step 1), the `__register_frame` declarations (`:36-41`), 08's POSIX RuntimeDyld
-layer creator and its capacity bound's RuntimeDyld stub term if 08 keeps one per linker; keep
+`EcoSectionMemoryManager` (`:136-203`, with 05's per-object record in it, after the record type
+moved out in step 1), the `__register_frame` declarations (`:36-41`), 05's POSIX RuntimeDyld
+layer creator and its capacity bound's RuntimeDyld stub term if 05 keeps one per linker; keep
 them under `#if defined(_WIN32)`. `selectJITLinker`: `rtdyld` on POSIX becomes `"ECO_JIT_LINKER=rtdyld was
-removed on this platform"`. 08's flavour no longer sets `dwarfUnwindAlways` for the JIT (unless
-step 6 fell back); CGEN_103 loses that clause; 11's key changes with the objects.
+removed on this platform"`. 05's flavour no longer sets `dwarfUnwindAlways` for the JIT (unless
+step 6 fell back); CGEN_103 loses that clause; 13's key changes with the objects.
 `plans/jit-eh-frame-section-registration.md`: front matter `status: superseded`,
-`superseded_by: "plans/eco-run-jit-09-jitlink.md"`, `updated`. Check: step 2's list without the
+`superseded_by: "plans/eco-run-jit-11-jitlink.md"`, `updated`. Check: step 2's list without the
 variable; Mac CI; the Windows CI build (recorded, not blocking).
 
 ### Step 8: record, documentation and invariants (both outcomes)
@@ -1346,7 +1346,7 @@ variable; Mac CI; the Windows CI build (recorded, not blocking).
    <ON|OFF>)"`, plus with `ON` `; re-measure with eco-jit-link-bench on the LLVM rebuilt without
    assertions (M31 U4)`. For `not evaluated`: `remaining: "step 0's measurement (needs the
    compiler MLIR, built on the user's go), then steps 1-7 if GO"`.
-2. The index, Part 4, row 09: the outcome sentence with the numbers.
+2. The index, Part 4, row 11: the outcome sentence with the numbers.
 3. `EcoJIT.h`'s file comment: one sentence on the object transform (step 0.6). No invariant row.
 
 **On GO:**
@@ -1361,7 +1361,7 @@ variable; Mac CI; the Windows CI build (recorded, not blocking).
 3. `design_docs/theory/`: where a file describes how the JIT registers stack maps or unwind data
    (`grep -rln "RuntimeDyld\|JIT" /work/design_docs/theory /work/THEORY.md`), add the JITLink path.
 4. Front matter: `status: done`, or `partial` with `remaining`; `updated`.
-5. The index, Part 4, row 09: `Outcome <date>: GO with configuration <A-D> (...)`.
+5. The index, Part 4, row 11: `Outcome <date>: GO with configuration <A-D> (...)`.
 
 ### Step 9: commit message (both outcomes)
 
@@ -1375,9 +1375,9 @@ uncommitted work, append after a `---` line and tell the user.
 
 ## Tests
 
-Two suites, beside 08's in `test/jit/`: `JitObjectEvents` (`test/jit/JitObjectEventsTest.cpp`,
+Two suites, beside 05's in `test/jit/`: `JitObjectEvents` (`test/jit/JitObjectEventsTest.cpp`,
 step 0.6, either outcome) and `JitLink` (`test/jit/JitLinkTest.cpp`, step 1, GO). Programs are lowered
-through 08's engine on small MLIR texts (08's test helpers; a GC module with n functions, a data
+through 05's engine on small MLIR texts (05's test helpers; a GC module with n functions, a data
 module crossing units), unless the row says otherwise. Run: `build/test/test --filter
 JitObjectEvents` or `--filter JitLink`, one binary at a time; target `test`.
 
@@ -1385,9 +1385,9 @@ JitObjectEvents` or `--filter JitLink`, one binary at a time; target `test`.
 |---|---|---|
 | `JitObjectEvents/eventsPerObject` | 0.6 (step 1: each linker) | an engine with a recording `JitObjectListener` and a private map runs a GC module of 300 functions with `ECO_JIT_UNIT_MAX_OPS=0`, lazily: one `objectLinked` for `<eco stub object>` (through `announceObject`, before any other), one for the data unit, one per unit linked (start-up, pinned and lowered units), each object name once; `eco_main`'s body address in the events equals `lookupAll`'s; every range and symbol address inside `codeSlabRange()`; a unit with an initialiser has a non-empty `initArray` |
 | `JitObjectEvents/beforeLinkReturns` | 0.6 (step 1: each linker) | the same module with two compile threads (`EcoRunner` with the engine's thread count 2) and `--eager` off. The listener takes the slot addresses from the stub object's event (`__eco_slot.` symbols) and, in each unit's `objectLinked`, for each member `n`: loads `__eco_slot.n` with acquire and records whether it already holds `__eco_body.n`'s address (must be never: events precede the slot stores, M33f), and whether the unit's first stack map record is found by `map.lookup()` (must be always: the section is added before the events). No hook in the engine |
-| `JitObjectEvents/linkOnOtherThread` | 0.6 (step 1: each linker) | a unit lowered with `lowerUnitModule` on one thread is linked by `linkAndPublish` on another (the test holds the object between them, as 15 does), under `linkMutex_`: the program's result is right, the event arrives on the linking thread, and the unit's stack map record is found |
+| `JitObjectEvents/linkOnOtherThread` | 0.6 (step 1: each linker) | a unit lowered with `lowerUnitModule` on one thread is linked by `linkAndPublish` on another (the test holds the object between them, as 06 does), under `linkMutex_`: the program's result is right, the event arrives on the linking thread, and the unit's stack map record is found |
 | `JitObjectEvents/objectTransform` | 0.6 (step 1: each linker) | a counting pass-through transform is called once per linked object (data unit, units; never for the stub block, which is not linked); a transform returning `injected transform error` makes the run fail with that text |
-| `JitObjectEvents/noListeners` | 0.6 | an engine without listeners and without a transform links and runs the GC module (08's path unchanged) |
+| `JitObjectEvents/noListeners` | 0.6 | an engine without listeners and without a transform links and runs the GC module (05's path unchanged) |
 | `JitLink/slabPlacement` | 1 | every symbol and stack map section of every object lies inside `codeSlabRange()`; per object, its span is below its object file's section total plus 4 pages |
 | `JitLink/slabMapperUnit` | 1 | `SlabJITLinkMapper` on a 4 MiB slab: two reserves adjacent and page-aligned, `reservationCount() == 2`; an oversize reserve fails with `JIT code slab full`; `initialize` runs a finalize action once, `deinitialize` its deallocation once; `deinitialize` of a never-initialised base increments `abandonedCount()` and runs nothing |
 | `JitLink/crossObjectHiddenData` | 1 | the data module through `EcoRunner` with `.linker = JITLink`: the expected return value; at least one unit has an `R_X86_64_PC32` to a data-unit symbol (else "module does not exercise cross-object PC32"); negative control (x86-64 Linux): the same objects in a bare session whose mapper places each reservation 3 GiB above the last fail with `out of range of Delta32` |
@@ -1395,9 +1395,9 @@ JitObjectEvents` or `--filter JitLink`, one binary at a time; target `test`.
 | `JitLink/stubCallsRelaxed` | 1 | a unit calling another function `n` (an absolute symbol of the stub block) links, runs, and its call reaches `n`: the disassembled call target (`llvm::MCDisassembler` over the unit's code range) is `n`'s address (relaxed) or a stub of the unit's graph that jumps to it; both pass, the record says which (Design 7, UNVERIFIED item) |
 | `JitLink/stackPerLink` | 1 | a unit link run on a thread with a 256 KiB stack succeeds (Design 8) |
 | `JitLink/stackMapFromRecord` | 1 | private map: `map.numSections() == engine.stackMapSectionCount()` after a lazy run; each section's first record is found by `map.lookup()` and its bytes lie inside the slab; `.init_array` of a unit with an initialiser survives pruning (its range is in the `JitObject`); after destruction `map.numSections() == 0` |
-| `JitLink/publishOrder` | 1 | a `linkPlugins` plugin whose finalize action (pushed after eco's) records `map.numSections()` and `ehFrameRegistrationCounts()`, and a listener records the same in `objectLinked`: in the action the unit's eh-frame is registered and its stack map section is not yet added; in `objectLinked` both are; the order seen is unwind, stack map, events (08 Design 9) |
+| `JitLink/publishOrder` | 1 | a `linkPlugins` plugin whose finalize action (pushed after eco's) records `map.numSections()` and `ehFrameRegistrationCounts()`, and a listener records the same in `objectLinked`: in the action the unit's eh-frame is registered and its stack map section is not yet added; in `objectLinked` both are; the order seen is unwind, stack map, events (05 Design 9) |
 | `JitLink/failedLinkLeavesNoSection` | 1 | a plugin failing `notifyEmitted` for one unit: the link fails with the injected text (Design 9); that unit's stack map section is not in the map, no event was sent for it, `map.numSections() == engine.stackMapSectionCount()`; the same object linked again with the plugin disarmed succeeds (tracker removed, no `duplicate definition`) |
-| `JitLink/badStackMapFailsLink` | 1 | an IR unit with a `.llvm_stackmaps` global whose first byte is 2: `linkObject` fails with `stack map section of` and 07's message; no section added; no event; `ehFrameRegistrationCounts().deregistered` grew by one (the tracker's removal undid the unwind pair) |
+| `JitLink/badStackMapFailsLink` | 1 | an IR unit with a `.llvm_stackmaps` global whose first byte is 2: `linkObject` fails with `stack map section of` and 04's message; no section added; no event; `ehFrameRegistrationCounts().deregistered` grew by one (the tracker's removal undid the unwind pair) |
 | `JitLink/failuresReturn` | 1 | each failure of Design 9 (missing symbol, slab full with `codeSlabBytes = 1 << 20` and `ECO_JIT_UNIT_MAX_OPS=0`, bad stack map) returns an error from `linkObject` within 10 s (a watchdog thread fails the test instead of hanging); the missing-symbol text contains `Symbols not found`; the slab text contains `ECO_RUN_CODE_SLAB_MB` |
 | `JitLink/ehFrameClassify` | 1 | hand-built arrays: one CIE + three FDEs + terminator is `Section`; two CIE groups interleaved is `PerFDE`; no terminator or a record past the end is `PerFDE` |
 | `JitLink/ehFrameRegisterLookup` | 1 | Linux: after `registerEHFrameSection`, `unw_get_proc_info` at each FDE's `pc_begin + 1` returns that start; after deregistration an error |
@@ -1406,38 +1406,38 @@ JitObjectEvents` or `--filter JitLink`, one binary at a time; target `test`.
 | `JitLink/exceptionCrossesJit` | 1 | IR `jit_outer` (`uwtable`) calls a host function that throws `std::runtime_error("x")`; caught in the test |
 | `JitLink/teardownDeregisters` | 1 | after destroying the engine, `unw_get_proc_info` at the old `jit_outer + 1` fails |
 | `JitLink/linkPluginsNeedJITLink` | 1 | a factory is called once, before the first link, with a non-null layer; under RuntimeDyld `create` fails with `linkPlugins needs the JITLink linker` |
-| `JitLink/debugPluginNoHang` | 1 | Linux: `linkPlugins` with `llvm::orc::ELFDebugObjectPlugin` (the plugin that blocks on its own allocation); a lazy run of the GC module finishes within 30 s under a watchdog. It documents that the synchronous mapper does not deadlock; 13 does not ship this plugin (requirement) |
+| `JitLink/debugPluginNoHang` | 1 | Linux: `linkPlugins` with `llvm::orc::ELFDebugObjectPlugin` (the plugin that blocks on its own allocation); a lazy run of the GC module finishes within 30 s under a watchdog. It documents that the synchronous mapper does not deadlock; 15 does not ship this plugin (requirement) |
 | `JitLink/linkerSelection` | 1 | `parseJITLinker("rtdyld")`, `("jitlink")`; `("x")` fails naming `ECO_JIT_LINKER`; `selectJITLinker(JITLink)` is an error on Windows; `defaultJITLinker()` matches the platform default of steps 5-7 |
 | `JitLink/appleUnwindApi` | 6 | macOS: `__unw_add_find_dynamic_unwind_sections` found by `dlsym` |
 | `JitLink/farCallThroughStub` | 6 | macOS (runs on Linux too): two units forced more than 128 MiB apart in the slab (a test-only filler reservation), one calls the other: the program returns the expected value |
 
-Kept green (step 0 on RuntimeDyld; from step 2 on both linkers until step 7): 08's suites
-(`JitObjects`, `JitStub`, `JitLazy`, `UnitScheduler`, ...), 14's suites, the codegen suites, the JIT E2E suites (lazy and `--eager`), `build/test/stress-test` and its
-tiny-nursery run, `run-eco-run-tests`, `run-jit-run-e2e-quick`, `run-jit-run-e2e` with 06's legs
+Kept green (step 0 on RuntimeDyld; from step 2 on both linkers until step 7): 05's suites
+(`JitObjects`, `JitStub`, `JitLazy`, `UnitScheduler`, ...), 08's suites, the codegen suites, the JIT E2E suites (lazy and `--eager`), `build/test/stress-test` and its
+tiny-nursery run, `run-eco-run-tests`, `run-jit-run-e2e-quick`, `run-jit-run-e2e` with 10's legs
 (on the user's go).
 
 ## Acceptance criteria
 
 Either outcome:
 
-- [ ] Step 0 record in this plan: assertion mode, `nproc`, input, 08's cap and unit statistics,
+- [ ] Step 0 record in this plan: assertion mode, `nproc`, input, 05's cap and unit statistics,
       every row, the rule's verdict (`GO with configuration <X>`, `NO-GO` or `not evaluated`).
 - [ ] `eco-jit-link-bench emit` and `link` work as 0.1 states; `s0-1-absent.txt` holds `0`.
 - [ ] `build/test/test --filter JitObjectEvents` passes; `s0-1-jitlazy.txt` and 0.7's logs have
-      08's totals and no `FAIL` (`prepareLoweringModule` changed nothing).
+      05's totals and no `FAIL` (`prepareLoweringModule` changed nothing).
 - [ ] Step 8 front matter and index row; `/work/commit.txt` without attribution trailers.
 
 GO only:
 
 - [ ] `--filter JitLink` and `--filter JitObjectEvents` (both linkers) pass on Linux, and on macOS
-      after step 6; the bogus-linker check fails as stated; `s1-verify.txt` shows 14's
+      after step 6; the bogus-linker check fails as stated; `s1-verify.txt` shows 08's
       `JitCode` registration in `LazyEngine`, the callers holding `linkMutex_` and
       `removeSections` before the LLJIT's destruction.
 - [ ] Step 2: under `ECO_JIT_LINKER=jitlink`, `build/test/test` (lazy and `ECO_JIT_EAGER=1`),
       the `ECO_JIT_UNIT_MAX_OPS=0` leg with `ECO_GC_WALK_CHECK=1`, `stress-test` (both heaps),
       `run-eco-run-tests`, `run-jit-run-e2e-quick` have RuntimeDyld's totals; the late-failure
       fixture ends with status 125 and one `eco-run: ` line, lazy and eager;
-      `s2-walkcheck-count.txt` is `0`; the no-`parse` grep is empty. On the user's go: `run-jit-run-e2e` with 06's legs, and `full`.
+      `s2-walkcheck-count.txt` is `0`; the no-`parse` grep is empty. On the user's go: `run-jit-run-e2e` with 10's legs, and `full`.
 - [ ] Step 3 PASS, or `not evaluated` without a bootstrap and the plan `partial`.
 - [ ] Step 4's line printed by the user, or owed.
 - [ ] Linux default JITLink (step 5); Apple default after step 6, or owed.
@@ -1447,16 +1447,16 @@ GO only:
 ## Invariants and documentation
 
 Constraining rows: HEAP_020 (roots from LLVM stack maps); HEAP_098; HEAP_100
-`StackMapSections` (07's host contract items 1-5: Design 4); HEAP_101 `JitFrameWalk` (14);
-HEAP_102 `JitLazyResolve` (08: M33d-f; Designs 1 and 8 keep its order); CGEN_073 (frame
-pointers); CGEN_102 `JitSymbolResolution` (04); CGEN_103 `ObjectFlavour` (08; step 7 drops its
-`dwarfUnwindAlways` clause); CGEN_106 `JitLazyUnits` (08: the data unit linked first, the stub
+`StackMapSections` (04's host contract items 1-5: Design 4); HEAP_101 `JitFrameWalk` (08);
+HEAP_102 `JitLazyResolve` (05: M33d-f; Designs 1 and 8 keep its order); CGEN_073 (frame
+pointers); CGEN_102 `JitSymbolResolution` (03); CGEN_103 `ObjectFlavour` (05; step 7 drops its
+`dwarfUnwindAlways` clause); CGEN_106 `JitLazyUnits` (05: the data unit linked first, the stub
 block's absolute symbols, Design 7); REP_* unchanged.
 
 Row to add on GO only (M1; six fields, no `;` inside a field):
 
 ```
-CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-run-jit-09-jitlink.md). When EcoJIT links with JITLink (ECO_JIT_LINKER, the default on Linux and, after a Mac run, on macOS) it implements the lazy engine's linkObject unchanged but for the link itself: each object (the data unit, a start-up, pinned or lazy unit, never the stub block, which is bytes with absolute symbols) is linked by one EcoJIT linkObject call made while the caller holds the engine's link lock, under a ResourceTracker of its own, with one lookup of its anchors on the calling thread (InPlaceTaskDispatcher), never a batch of objects in one lookup, so a link's stack use is bounded and no other thread's unit is linked inside it, and a link materialises exactly one graph. Every allocation comes from the engine's one code slab (SlabJITLinkMapper over eco::jit::CodeSlab under MapperJITLinkMemoryManager with page granularity: one reservation per object with its stubs and GOT), so PC32 references from units to the data unit and calls to stubs reach, and each allocation is finalised alone and synchronously. Inside the lookup the mapper makes final protections and the instruction cache coherent and then runs eco's eh-frame registration action (Linux: eco_jit_register_eh_frame_section calling LLVM libunwind __unw_add_dynamic_eh_frame_section or per FDE, never LLVM's stock registrar), and LinkRecordPlugin records the object's sections, symbols and .init_array range (keeping .llvm_stackmaps and .init_array alive through pruning). After the lookup returns linkObject adds the stack map section to Elm::StackMap (borrowed slab bytes) and then calls the JitObjectListener objectLinked listeners, all before the lazy engine writes any slot of the unit (M33f). Any failure before the section is added removes the tracker, which undoes the eh-frame registration and gives the memory back with no section and no event. EcoJIT teardown removes every stack map section before it destroys the JIT and its reservations. The engine uses the inactive platform (no stock eh-frame plugin, no initializers: the lazy engine runs .init_array itself);runtime/src/jit/EcoJITLink.cpp, runtime/src/jit/EcoJIT.cpp, test/jit/JitLinkTest.cpp
+CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-run-jit-11-jitlink.md). When EcoJIT links with JITLink (ECO_JIT_LINKER, the default on Linux and, after a Mac run, on macOS) it implements the lazy engine's linkObject unchanged but for the link itself: each object (the data unit, a start-up, pinned or lazy unit, never the stub block, which is bytes with absolute symbols) is linked by one EcoJIT linkObject call made while the caller holds the engine's link lock, under a ResourceTracker of its own, with one lookup of its anchors on the calling thread (InPlaceTaskDispatcher), never a batch of objects in one lookup, so a link's stack use is bounded and no other thread's unit is linked inside it, and a link materialises exactly one graph. Every allocation comes from the engine's one code slab (SlabJITLinkMapper over eco::jit::CodeSlab under MapperJITLinkMemoryManager with page granularity: one reservation per object with its stubs and GOT), so PC32 references from units to the data unit and calls to stubs reach, and each allocation is finalised alone and synchronously. Inside the lookup the mapper makes final protections and the instruction cache coherent and then runs eco's eh-frame registration action (Linux: eco_jit_register_eh_frame_section calling LLVM libunwind __unw_add_dynamic_eh_frame_section or per FDE, never LLVM's stock registrar), and LinkRecordPlugin records the object's sections, symbols and .init_array range (keeping .llvm_stackmaps and .init_array alive through pruning). After the lookup returns linkObject adds the stack map section to Elm::StackMap (borrowed slab bytes) and then calls the JitObjectListener objectLinked listeners, all before the lazy engine writes any slot of the unit (M33f). Any failure before the section is added removes the tracker, which undoes the eh-frame registration and gives the memory back with no section and no event. EcoJIT teardown removes every stack map section before it destroys the JIT and its reservations. The engine uses the inactive platform (no stock eh-frame plugin, no initializers: the lazy engine runs .init_array itself);runtime/src/jit/EcoJITLink.cpp, runtime/src/jit/EcoJIT.cpp, test/jit/JitLinkTest.cpp
 ```
 
 ## Risks and fallbacks
@@ -1466,13 +1466,13 @@ CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-r
 | The LLVM rebuild of M31 U4 has not happened | `assertions=ON` in step 0's rows; the data unit's link quadratic in its globals (spike 3) | measure all of A-D (0.3); a NO-GO on `ON` is re-measured on the rebuilt LLVM before it stands |
 | Page-granular reservations waste slab with tiny units | rule item 4; `slab_bytes` per unit in the record | spike 3 shows JITLink below RuntimeDyld per object; if not, a packing mapper is a later plan (Julia's history says it is hard: `6fa0e756d1`-`987e0f531b`) |
 | A batch of objects in one lookup (a future change to `--eager` or the cache) | stack overflow on a compile thread; `JitLink/oneGraphPerLink` fails | keep one object per `linkObject` (CGEN_105) |
-| 08's compile threads lose their explicit 8 MiB stack (a later change) | step 4 crashes in lowering or linking | restore it (08 Design 12; report to the master) |
-| JITLink handles a call to an absolute symbol differently from one to a defined symbol (Design 7 UNVERIFIED) | step 0.1's first unit link fails, or `JitLink/stubCallsRelaxed` shows a stub per call | a stub per call is correct and costs one jump (measured in step 0's numbers); a link failure goes to the master: 08 would define the stubs in a small linked object again (the old stub object, split) |
-| `ELFDebugObjectPlugin` or a batching mapper added later | a hang at the first link with the debugger gate on | `JitLink/debugPluginNoHang`; 13 uses Julia's direct registration |
+| 05's compile threads lose their explicit 8 MiB stack (a later change) | step 4 crashes in lowering or linking | restore it (05 Design 12; report to the master) |
+| JITLink handles a call to an absolute symbol differently from one to a defined symbol (Design 7 UNVERIFIED) | step 0.1's first unit link fails, or `JitLink/stubCallsRelaxed` shows a stub per call | a stub per call is correct and costs one jump (measured in step 0's numbers); a link failure goes to the master: 05 would define the stubs in a small linked object again (the old stub object, split) |
+| `ELFDebugObjectPlugin` or a batching mapper added later | a hang at the first link with the debugger gate on | `JitLink/debugPluginNoHang`; 15 uses Julia's direct registration |
 | `UnwindInfoRegistrationPlugin` fails on the Mac | step 6 items 1, 2, 4 | Design 5's fallback |
-| JITLink rejects a relocation in some program | link error, M33g status 125 naming it | the parity gate finds it; change 08's flavour or patch eco's LLVM |
-| Hardened Runtime on macOS | `mprotect` to RX fails | `MAP_JIT` in 08's slab, `pthread_jit_write_protect_np` around writes, the `allow-jit` entitlement |
-| Two libunwind copies in the musl image | step 4 fails | link only LLVM's `libunwind.a` (13) |
+| JITLink rejects a relocation in some program | link error, M33g status 125 naming it | the parity gate finds it; change 05's flavour or patch eco's LLVM |
+| Hardened Runtime on macOS | `mprotect` to RX fails | `MAP_JIT` in 05's slab, `pthread_jit_write_protect_np` around writes, the `allow-jit` entitlement |
+| Two libunwind copies in the musl image | step 4 fails | link only LLVM's `libunwind.a` (15) |
 | The bench's JITLink engine differs from `EcoJIT`'s | step 3's `JIT link (JITLink)` sub-phase far from step 0's per-unit numbers | both use the same `EcoJITLink.cpp`; a difference above 1.5x goes to the master before step 5 |
 | No bootstrap | 0.2 | step 0 `not evaluated`; 0.6 lands; the plan stays `partial` |
 
@@ -1480,28 +1480,28 @@ CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-r
 
 1. **M33f's order on JITLink.** Under JITLink the instruction cache is made coherent by the memory
    mapper together with the final protections, before the unwind registration, and both precede
-   the stack map section (08 Design 9 already adds the section after the lookup). The contract's
+   the stack map section (05 Design 9 already adds the section after the lookup). The contract's
    requirement "coherent before the slots are written" holds; nothing can reach the code before
-   the slots, so the order inside the link is not observable. 07's contract change 4 asks the index
+   the slots, so the order inside the link is not observable. 04's contract change 4 asks the index
    to list the stack map and the unwind data as unordered; this plan asks the same for the cache.
 2. **Links are serialised** and **one object per lookup, also in `--eager`**: accepted in M34 and
-   written into 08 (Design 9: callers hold `linkMutex_`). No change left.
+   written into 05 (Design 9: callers hold `linkMutex_`). No change left.
 3. **A failed link leaves nothing behind**: under JITLink a failure after finalisation gives the
-   range back to the slab's free list through `ResourceTracker::remove()`; 07's item 3 allows it
+   range back to the slab's free list through `ResourceTracker::remove()`; 04's item 3 allows it
    because no section was added. No contract text changes; stated here because the earlier text of
    this plan said failed ranges were never reused.
 
 Requirements on plans that land after this one (M29):
 
-- **10:** uses `EcoJITOptions::linker`, `EcoJIT::linker()`, `selectJITLinker`, `ECO_JIT_LINKER`,
+- **12:** uses `EcoJITOptions::linker`, `EcoJIT::linker()`, `selectJITLinker`, `ECO_JIT_LINKER`,
   and composes its TLS rewrite into `objectTransform_` (step 0.6); exists only on GO.
-- **11:** keys `ECO_JIT_LINKER` and the linker `selectJITLinker` returns (`rtdyld` on NO-GO);
-  with configuration B-D, the data-unit slices and `functionSections` reach its key through 08's
+- **13:** keys `ECO_JIT_LINKER` and the linker `selectJITLinker` returns (`rtdyld` on NO-GO);
+  with configuration B-D, the data-unit slices and `functionSections` reach its key through 05's
   lowering options; a cached unit is linked by the same `linkObject` call, one object per call,
   under `linkMutex_`; warm-hit numbers state the assertion mode.
-- **12:** any re-lowering of a unit on the same slots links through `linkObject` (one object, the
+- **14:** any re-lowering of a unit on the same slots links through `linkObject` (one object, the
   link lock, the same record and section); no reservation of its own.
-- **13:** perf map and crash-report code map through 08's `objectListeners` (`objectLinked`,
+- **15:** perf map and crash-report code map through 05's `objectListeners` (`objectLinked`,
   both outcomes, both linkers; no removal event); jitdump and debugger registration through
   `linkPlugins` under JITLink only (GO; ask `selectJITLinker` first); debugger registration
   behind its gate (`ECO_RUN_DEBUGGER`), off by default, and **not** through
@@ -1510,12 +1510,12 @@ Requirements on plans that land after this one (M29):
   patched copy outside the slab with `llvm_orc_registerJITLoaderGDBAllocAction`, as Julia
   `8568afad4b` does; plugin factories do their lookups at creation, never inside a link (Julia
   `4acab830b6`); `eco-run --help` lists `ECO_JIT_LINKER` (GO); the musl bundle links one
-  libunwind; its `eco-run: JIT code slab: ...` line (13 step 6) goes beside this plan's
+  libunwind; its `eco-run: JIT code slab: ...` line (15 step 6) goes beside this plan's
   `eco-run: JIT linker: ...` line.
-- **15** (lands before this plan): nothing beyond its own text; `linkObject` accepts an object
+- **06** (lands before this plan): nothing beyond its own text; `linkObject` accepts an object
   lowered on another thread (Design 8, test `JitObjectEvents/linkOnOtherThread`).
 
 ## Open questions for the master
 
-None. (Closed: 08's names, M35k, mapped in "Depends on"; serialised links, one object per lookup
-and the compile threads' 8 MiB stacks are 08's text, Designs 9 and 12.)
+None. (Closed: 05's names, M35k, mapped in "Depends on"; serialised links, one object per lookup
+and the compile threads' 8 MiB stacks are 05's text, Designs 9 and 14.)

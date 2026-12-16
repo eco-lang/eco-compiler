@@ -3,18 +3,18 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 04: a generated symbol table, no `dlsym`
+# `eco run` JIT 03: a generated symbol table, no `dlsym`
 
 Part of the series indexed in `plans/eco-run-jit.md`.
 
-> **Order: this plan is implemented BEFORE sub-plan 03, although its number is higher**
+> **Order: this plan is implemented BEFORE sub-plan 07, although its number is higher**
 > (master ruling M16). It depends on nothing in the series. Everything here is built and proven
 > on the JIT hosts that exist today: `ecoc`, `test` and `stress-test`. What needs the `eco-run`
-> target is written out in "Appendix A: handed to sub-plan 03"; 03 has adopted it and it is not a
+> target is written out in "Appendix A: handed to sub-plan 07"; 07 has adopted it and it is not a
 > step of this plan.
 >
-> **Sub-plan 02 lands before this plan** (implementation order, M34: 01, 02, 04, 07, 08, 15, 03,
-> 14, 05, 06, ...). 02 rewrites
+> **Sub-plan 02 lands before this plan** (implementation order, M34: 01, 02, 03, 04, 05, 06, 07,
+> 08, 09, 10, ...). 02 rewrites
 > the start sequences of `runtime/src/codegen/EcoRunner.cpp` (02 step 3) and
 > `runtime/src/codegen/ecoc.cpp` (02 step 4) onto `eco::runProgram`, and adds
 > `runtime/src/platform/ProgramStart.cpp` to the source lists of `ecoc`, `EcoRunner` and
@@ -22,8 +22,8 @@ Part of the series indexed in `plans/eco-run-jit.md`.
 > in, and located by quoted text, not by line number. Line numbers in "Current state" are those of
 > the tree before 02.
 >
-> **Sub-plans 07 and 08 land after this plan.** 08 replaces `EcoJIT`'s IR path by the lazy
-> engine; it carries this plan's rules onto that engine ("Under the lazy engine (08)" in Design).
+> **Sub-plans 04 and 05 land after this plan.** 05 replaces `EcoJIT`'s IR path by the lazy
+> engine; it carries this plan's rules onto that engine ("Under the lazy engine (05)" in Design).
 
 **Changes in the lazy rewrite (2026-12-15).** The series now lowers lazily (M32; contract M33):
 the whole-program MLIR pipeline runs up front, but each unit's LLVM work, code generation and
@@ -33,19 +33,19 @@ declaration of the **up-front module**, the LLVM-dialect module after the pipeli
 function `eco::externalDeclarationNames`, so a missing kernel is still reported before `main`
 although most code is lowered later; the eager engine of today checks the union of that set and
 the final LLVM module's set, so the whole JIT corpus proves the new function from this plan on.
-(2) `eco_jit_resolve` and the other symbols of 08's resolver must be in the table; they live in
+(2) `eco_jit_resolve` and the other symbols of 05's resolver must be in the table; they live in
 the engine, which the generator does not read, so this plan creates a third, hand-written group of
 the table, `kEngineSymbols`, as a mechanism with an empty list (new file
-`runtime/src/jit/JitEngineSymbols.cpp`), and 08 fills it (M35e). (3) LLVM libcalls now appear per unit, at a link after the
+`runtime/src/jit/JitEngineSymbols.cpp`), and 05 fills it (M35e). (3) LLVM libcalls now appear per unit, at a link after the
 guest started; the build-time probe stays and is what keeps such a link from failing on a
 libcall. Everything else (the generator, the selection rule, the linking rules, the probe and
 guard, the tests T1-T4) is unchanged.
 
-**Reconciliation (2026-12-15).** Names follow 08's final text. The up-front check is 08's
+**Reconciliation (2026-12-15).** Names follow 05's final text. The up-front check is 05's
 `EcoJIT::expectExternalNames(eco::externalDeclarationNames(module))`, made in `loadProgram`
-before the stub block is written (08 Design 2 step 5). The per-unit check stays: 08's
+before the stub block is written (05 Design 2 step 5). The per-unit check stays: 05's
 `EcoJIT::checkUnitSymbols` over `LoweredUnit::externalNames`, which `lowerUnitModule` collects
-with this plan's `eco::collectExternalNames`, before each link (08 Design 5). So that 08 can call
+with this plan's `eco::collectExternalNames`, before each link (05 Design 5). So that 05 can call
 them, this plan (a) moves `collectExternalNames` out of `EcoJIT.cpp` into a header-only
 `runtime/src/jit/JitExternalNames.h`, (b) factors the table comparison of `registerSymbols` into
 the private `EcoJIT::missingTableNames`, keeping the table's mangled names in `tableNames_`, so
@@ -53,7 +53,7 @@ that `registerSymbols`, `expectExternalNames` and `checkUnitSymbols` give the sa
 (`Symbols not found in the JIT symbol table: [ a b ]`, with the session errors appended), and (c)
 lets `appendSessionErrors` start at a mark (`sessionErrorCount()`), so a link's error carries the
 session errors of that link only. `kEngineSymbols` is created here with an empty list and filled
-by 08 with `eco_jit_resolve` and `__eco_jit_resolver` (M35e). 03 does not echo session errors
+by 05 with `eco_jit_resolve` and `__eco_jit_resolver` (M35e). 07 does not echo session errors
 (open question 3, settled as (a)).
 
 ## Goal
@@ -65,20 +65,20 @@ When this plan is done:
   short hand-written list of the libc/libm functions LLVM's code generator calls on its own.
 - `EcoJIT` never searches the process (`dlopen(NULL)` / `dlsym`). glibc dev builds, a static musl
   build, macOS and Windows resolve the same names the same way.
-- Every JIT host (`ecoc`, `test`, `stress-test`; `eco-run` from 03 on) links the table, and through
+- Every JIT host (`ecoc`, `test`, `stress-test`; `eco-run` from 07 on) links the table, and through
   it every runtime and kernel archive member a guest can call, with no `--whole-archive` and no
   exported symbols.
 - A missing name is reported **by name** on every path: before any code runs (a check of the
   module's external declarations, which reads the LLVM-dialect module as well as the final LLVM
-  module, so that 08's lazy engine can make the same check before `main` without lowering
+  module, so that 05's lazy engine can make the same check before `main` without lowering
   anything), in lookup errors, in `EcoJIT::initialize()` errors (now public and returning
   `llvm::Error`), and on stderr for failures after the guest has started.
 - Libcall coverage is checked mechanically: a build-time probe over triples, CPUs and optimisation
   levels, and a guard that the probe covers every LLVM intrinsic the lowering creates.
 
 Non-goals: the `eco-run` target, its link line, its malloc (M17), its size, the static musl
-Docker check and its tests (all 03, see "Appendix A: handed to sub-plan 03"); bundling `eco-run`
-(13); JIT'd TLS (10). `eco` itself is unchanged: it gains no JIT and no table (D1).
+Docker check and its tests (all 07, see "Appendix A: handed to sub-plan 07"); bundling `eco-run`
+(15); JIT'd TLS (12). `eco` itself is unchanged: it gains no JIT and no table (D1).
 
 Terms used below:
 
@@ -88,14 +88,14 @@ Terms used below:
 - **libcall**: a libc or libm function that LLVM's code generator emits a call to by itself (for an
   intrinsic such as `llvm.memcpy` or `llvm.sin`), not one the eco lowering names.
 - **JIT host**: a binary that runs `EcoJIT`: `ecoc`, and the test binaries that link `EcoRunner`
-  (`test`, `stress-test`); later `eco-run` (03).
+  (`test`, `stress-test`); later `eco-run` (07).
 
 ## Depends on / provides
 
 Depends on: no interface of the series. It is implemented after 02 and edits two files in the
 shape 02 leaves them: `EcoRunner.cpp` (02 step 3: `registerKernelRootsForRunner`, the hooks, the
 `main` lookup that 02 consumes) and `ecoc.cpp` (02 step 4: `registerKernelRootsForEcoc`). Nothing
-here needs 01 or 03.
+here needs 01 or 07.
 
 Provides:
 
@@ -103,39 +103,39 @@ Provides:
 |---|---|---|
 | `eco::registerRuntimeSymbols(eco::EcoJIT &)` | `runtime/src/codegen/RuntimeSymbols.{h,cpp}` | name and signature unchanged (3.5); the table behind it is generated; it now fails, naming them, if the module calls names the table lacks |
 | `eco::runtimeSymbolNames()` | same | unchanged signature; no longer builds an ORC session |
-| `eco::jit::SymbolEntry`, `kArchiveSymbols`, `kArchiveSymbolCount`, `kLibcSymbols`, `kLibcSymbolCount` | `runtime/src/codegen/JitSymbolTable.h` (new) | plain C++, no LLVM types; name and address of every entry, usable by any host that links `EcoJitSymbols` (for example 13's crash-report runtime index) |
+| `eco::jit::SymbolEntry`, `kArchiveSymbols`, `kArchiveSymbolCount`, `kLibcSymbols`, `kLibcSymbolCount` | `runtime/src/codegen/JitSymbolTable.h` (new) | plain C++, no LLVM types; name and address of every entry, usable by any host that links `EcoJitSymbols` (for example 15's crash-report runtime index) |
 | CMake static library `EcoJitSymbols` | `runtime/src/jit/symbols/CMakeLists.txt` (new) | **the only thing a JIT host links for symbols**: `target_link_libraries(<host> PRIVATE EcoJitSymbols)` (or PUBLIC on a library such as `EcoRunner`); it brings every kernel archive |
 | generator script | `cmake/EcoGenJitSymbols.cmake` (new) | `cmake -P`, runs `llvm-nm` |
 | libcall list | `runtime/src/codegen/JitLibcSymbols.cpp` (new) | hand-written, checked by the probe |
 | libcall probe | `eco-jit-libcall-probe` (new executable, `runtime/src/jit/symbols/LibcallProbe.cpp`) | runs at build time before `EcoJitSymbols` |
-| `EcoJIT::initialize() -> llvm::Error` | `runtime/src/jit/EcoJIT.{h,cpp}` | **public**; moved here from 03 (M16); the error names missing symbols |
+| `EcoJIT::initialize() -> llvm::Error` | `runtime/src/jit/EcoJIT.{h,cpp}` | **public**; moved here from 07 (M16); the error names missing symbols |
 | `EcoJIT::echoSessionErrors(std::string prefix, llvm::raw_ostream &os = llvm::errs())` | same | from the call on, each ORC session error is also written to `os` at once |
-| `std::vector<std::string> eco::externalDeclarationNames(mlir::Operation *llvmDialectModule)` | `runtime/src/jit/EcoJIT.{h,cpp}` (new function) | the names the up-front module uses but does not define (Design, "The pre-check"); 08 checks them before `main` with `EcoJIT::expectExternalNames` |
-| `inline std::vector<std::string> eco::collectExternalNames(const llvm::Module &)` | `runtime/src/jit/JitExternalNames.h` (new, header-only, LLVM IR only) | the names a final LLVM module uses from outside; `EcoJIT::create` uses it today, 08's `lowerUnitModule` per unit (`LoweredUnit::externalNames`); header-only so the lowering library needs no link dependency on `EcoJIT.cpp` |
-| `eco::jit::kEngineSymbols`, `kEngineSymbolCount` | declared in `JitSymbolTable.h`, defined in `runtime/src/jit/JitEngineSymbols.cpp` (new; an empty group, count 0) | the third group (M35e); 08 fills it (`eco_jit_resolve`, `__eco_jit_resolver`); compiled beside `RuntimeSymbols.cpp`, not into `EcoJitSymbols` |
-| private `EcoJIT::missingTableNames`, `tableNames_`, `appendSessionErrors(std::string &, size_t from = 0)`, `sessionErrorCount()` | `runtime/src/jit/EcoJIT.{h,cpp}` | the one table comparison and the session-error text that 08's `expectExternalNames`, `checkUnitSymbols` and `linkObject` reuse |
+| `std::vector<std::string> eco::externalDeclarationNames(mlir::Operation *llvmDialectModule)` | `runtime/src/jit/EcoJIT.{h,cpp}` (new function) | the names the up-front module uses but does not define (Design, "The pre-check"); 05 checks them before `main` with `EcoJIT::expectExternalNames` |
+| `inline std::vector<std::string> eco::collectExternalNames(const llvm::Module &)` | `runtime/src/jit/JitExternalNames.h` (new, header-only, LLVM IR only) | the names a final LLVM module uses from outside; `EcoJIT::create` uses it today, 05's `lowerUnitModule` per unit (`LoweredUnit::externalNames`); header-only so the lowering library needs no link dependency on `EcoJIT.cpp` |
+| `eco::jit::kEngineSymbols`, `kEngineSymbolCount` | declared in `JitSymbolTable.h`, defined in `runtime/src/jit/JitEngineSymbols.cpp` (new; an empty group, count 0) | the third group (M35e); 05 fills it (`eco_jit_resolve`, `__eco_jit_resolver`); compiled beside `RuntimeSymbols.cpp`, not into `EcoJitSymbols` |
+| private `EcoJIT::missingTableNames`, `tableNames_`, `appendSessionErrors(std::string &, size_t from = 0)`, `sessionErrorCount()` | `runtime/src/jit/EcoJIT.{h,cpp}` | the one table comparison and the session-error text that 05's `expectExternalNames`, `checkUnitSymbols` and `linkObject` reuse |
 | lookup and initialize errors carry ORC's session errors | same | `"<ORC message>; JIT session error: Symbols not found: [ x ]"` |
 | CMake target `check-jit-symbols` | `runtime/src/jit/symbols/CMakeLists.txt` (new) | the weak-shadow check on every built JIT host, and the probe-coverage guard; run by `check` and `full` |
 
 Requirements this plan places on other sub-plans:
 
-- **03**: adopt "Appendix A: handed to sub-plan 03" (03 has done so): `eco-run` links
+- **07**: adopt "Appendix A: handed to sub-plan 07" (07 has done so): `eco-run` links
   `EcoJitSymbols` and `EcoRuntimeStatic` plainly, no whole-archive of kernels, no `ENABLE_EXPORTS`,
   no `dlsym`, static musl from the start; adds `eco-run` to `check-jit-symbols`; owns the size
   measurement and the Docker musl check. Appendix A also has `eco-run` call
   `echoSessionErrors("eco-run: ")` just before the guest's `main`; under the lazy engine this
   plan recommends dropping that call (open question 3).
-- **05**: 05 makes `EcoKernel_NativeDriver` call `eco_native_run_jit`. The table pulls
+- **09**: 09 makes `EcoKernel_NativeDriver` call `eco_native_run_jit`. The table pulls
   `EcoKernel_NativeDriver` into `ecoc`, `test` and `stress-test`, which satisfy its
   `eco_native_*` references only through `runtime/src/codegen/eco_native_stub.cpp` (today the two
-  weak stand-ins `eco_native_lower_and_link` and `eco_native_lower_and_link_bytes`). 05 must
-  therefore add to that same file a weak `eco_native_run_jit` with 05's signature (index 3.5)
-  that returns -1. 05 step 4 item 2 already does so (it returns -1 without reading its
-  arguments; the kernel supplies the message). Without it every JIT host fails to link once 05
+  weak stand-ins `eco_native_lower_and_link` and `eco_native_lower_and_link_bytes`). 09 must
+  therefore add to that same file a weak `eco_native_run_jit` with 09's signature (index 3.5)
+  that returns -1. 09 step 4 item 2 already does so (it returns -1 without reading its
+  arguments; the kernel supplies the message). Without it every JIT host fails to link once 09
   lands. (`EcoEntryStatic` and `EcoEmbedStatic`
-  compile the same file, so they gain it too, as 05 intends.)
-- **08** (the lazy engine, replaces `EcoJIT`'s IR path) and **09** (JITLink): the rules of
-  "Under the lazy engine (08)" in Design, in short: no process search in whatever ORC structure
+  compile the same file, so they gain it too, as 09 intends.)
+- **05** (the lazy engine, replaces `EcoJIT`'s IR path) and **11** (JITLink): the rules of
+  "Under the lazy engine (05)" in Design, in short: no process search in whatever ORC structure
   the engine uses; the table defined before the first link; the session-error capture; the
   **up-front pre-check** `EcoJIT::expectExternalNames(eco::externalDeclarationNames(module))` on
   the post-pipeline module before the stub block is written and anything is linked, so a missing
@@ -143,11 +143,11 @@ Requirements this plan places on other sub-plans:
   unit's final LLVM module (`eco::collectExternalNames`) before it is linked (a failure there is
   M33g); both through `missingTableNames` and `appendSessionErrors`; and the resolver's symbols
   (`eco_jit_resolve`, `__eco_jit_resolver`) filled into this plan's empty group `kEngineSymbols`
-  in `runtime/src/jit/JitEngineSymbols.cpp`, which 08's step 3 moves with `RuntimeSymbols.cpp`
+  in `runtime/src/jit/JitEngineSymbols.cpp`, which 05's step 3 moves with `RuntimeSymbols.cpp`
   into its `EcoProgramLoader` library.
-- **10**: thread-local symbols are never in the table (see "Selection rule"). The pre-check skips
-  thread-local declarations; resolving them is 10's.
-- **12**: none. 12 builds no product code (M33, measurement and design only).
+- **12**: thread-local symbols are never in the table (see "Selection rule"). The pre-check skips
+  thread-local declarations; resolving them is 12's.
+- **14**: none. 14 builds no product code (M33, measurement and design only).
 
 ## Current state (verified 2026-12-14, re-checked 2026-12-15)
 
@@ -324,7 +324,7 @@ A name goes into the generated table if and only if `llvm-nm --format=sysv --def
 --extern-only` lists it in one of the runtime or kernel archives, with a JIT prefix (after
 stripping one leading `_` on Mach-O), with class `T` or `W` (function) or `D`, `B`, `R`, `V`, `S`
 (data), and it is not thread-local. **Thread-local symbols are never in the table** (excluded by
-the ELF type column `TLS`, by a TLS section name, and by the name rule `eco_tl_*`); sub-plan 10
+the ELF type column `TLS`, by a TLS section name, and by the name rule `eco_tl_*`); sub-plan 12
 relies on this. Weak definitions are included: today they are the 115 embedding-API functions,
 which no lowering emits and which resolve to whichever definition the host links.
 
@@ -362,11 +362,11 @@ for some other name (the reviewer's lld spike: "strong member" when fetched thro
 2. `check-jit-symbols` enforces rule 1 on every built JIT host (step 2): any JIT-prefixed name
    that is weak in the host binary and strong in the archives fails the check, naming host and
    symbol. A shadowed name shows as `W` in the binary; a strong definition that won shows as `T`.
-3. `eco_native_lower_and_link{,_bytes}` (and 05's `eco_native_run_jit`) are the deliberate
+3. `eco_native_lower_and_link{,_bytes}` (and 09's `eco_native_run_jit`) are the deliberate
    exception: their strong definitions are in `EcoNativeDriverStatic`, which is not a table
    archive, and the weak stand-ins in `eco_native_stub.cpp` are what `ecoc`, `test` and
    `stress-test` are meant to use. `eco-run` handles them as `eco` does ("Appendix A: handed to
-   sub-plan 03").
+   sub-plan 07").
 
 The dev and release linkers are lld (`CMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld` in `/work/build`, the
 `release` preset), ld64 and lld-link; none needs archive groups, and no preset links JIT hosts
@@ -375,7 +375,7 @@ with GNU ld. There is no `--start-group` branch (R04-11: `ECO_LINK_WITH_BFD`,
 
 `EcoJitSymbols` does not link `EcoRuntimeStatic`: `ecoc` and `EcoRunner` compile the runtime
 sources themselves (`runtime/src/codegen/CMakeLists.txt:405-456`, `520-571`), and `eco-run` will
-link `EcoRuntimeStatic` directly (03). The runtime names are read from `EcoRuntimeStatic` and
+link `EcoRuntimeStatic` directly (07). The runtime names are read from `EcoRuntimeStatic` and
 resolve against whichever copy the host has; the two copies export the same JIT-prefixed names
 (231 strong, 346 with the weak ones) in `/work/build`.
 
@@ -391,7 +391,7 @@ resolve against whichever copy the host has; the two copies export the same JIT-
 ### Error reporting: every path names the symbol
 
 **Session-error capture.** `EcoJIT::create` installs an ORC session error reporter. ORC may call it
-from any thread that materializes (today the looking-up thread; under 08, the engine's compile
+from any thread that materializes (today the looking-up thread; under 05, the engine's compile
 threads, while the mutator is parked in the resolver), so it takes a mutex. For each error it:
 
 1. appends `"JIT session error: " + toString(err)` to `sessionErrors_` (the text ORC's default
@@ -408,12 +408,12 @@ the vector outlive every report.
 
 **Where the messages surface:**
 
-| path | error text | `ecoc` prints, status | `EcoRunner` (test, stress-test) | `eco-run` (03) |
+| path | error text | `ecoc` prints, status | `EcoRunner` (test, stress-test) | `eco-run` (07) |
 |---|---|---|---|---|
-| pre-check in `registerRuntimeSymbols` (before any code is compiled) | `Symbols not found in the JIT symbol table: [ a b ]` | `Failed to register runtime symbols: <text>`, 1 (`ecoc.cpp:417-421`, unchanged by 02 and 04) | `errorMessage = "Failed to register runtime symbols: <text>"` (`EcoRunner.cpp:243-246`, unchanged by 02 and 04); the harness prints `JIT execution failed: <errorMessage>` (`test/ElmE2ETestBase.hpp:1110`) | `eco-run: Failed to register runtime symbols: <text>`, 125 |
+| pre-check in `registerRuntimeSymbols` (before any code is compiled) | `Symbols not found in the JIT symbol table: [ a b ]` | `Failed to register runtime symbols: <text>`, 1 (`ecoc.cpp:417-421`, unchanged by 02 and 03) | `errorMessage = "Failed to register runtime symbols: <text>"` (`EcoRunner.cpp:243-246`, unchanged by 02 and 03); the harness prints `JIT execution failed: <errorMessage>` (`test/ElmE2ETestBase.hpp:1110`) | `eco-run: Failed to register runtime symbols: <text>`, 125 |
 | `lookup` (any name) | `<ORC message>; JIT session error: Symbols not found: [ a ]` (each captured message appended after `"; "`) | main: `Failed to look up main: <text>`, 1 (02 step 4 keeps it) | main: **new** (step 4) `errorMessage = "Failed to look up main: <text>"`, return before `runProgram` (02 step 3 consumes it) | `eco-run: <text>`, 125 |
-| `initialize()` (now public, returns `Error`) | `<ORC message>; <captured messages>` | through `invokePacked` in 02's `callMain`: `JIT invocation failed: <text>`, 1 (02 step 4) | through `invokePacked` in 02's `callMain`: `errorMessage = "JIT invocation failed: <text>"` (02 step 3) | 03 calls `initialize()` itself before the guest's `main`: `eco-run: <text>`, 125 |
-| after the guest has started: a unit lowered lazily fails its per-unit check, its code generation or its link (08) | the engine's error for that unit, with the session errors captured during its link appended (`appendSessionErrors` from the link's mark) | until 08: not applicable; from 08: `eco-run: cannot lower or link <function>: <text>` on stderr, one line, stdio flushed, `_Exit(125)` (08 Design 14, default `fatalPrefix`) | the same with the prefix `EcoRunner: ` | `eco-run: cannot lower or link <function>: <text>`, one line, exit 125 (M33g; 03's `lateFailure`, which also rewrites the ready file to `failed\n`, M35c); `eco-run` does not turn the echo on (open question 3) |
+| `initialize()` (now public, returns `Error`) | `<ORC message>; <captured messages>` | through `invokePacked` in 02's `callMain`: `JIT invocation failed: <text>`, 1 (02 step 4) | through `invokePacked` in 02's `callMain`: `errorMessage = "JIT invocation failed: <text>"` (02 step 3) | 07 calls `initialize()` itself before the guest's `main`: `eco-run: <text>`, 125 |
+| after the guest has started: a unit lowered lazily fails its per-unit check, its code generation or its link (05) | the engine's error for that unit, with the session errors captured during its link appended (`appendSessionErrors` from the link's mark) | until 05: not applicable; from 05: `eco-run: cannot lower or link <function>: <text>` on stderr, one line, stdio flushed, `_Exit(125)` (05 Design 14, default `fatalPrefix`) | the same with the prefix `EcoRunner: ` | `eco-run: cannot lower or link <function>: <text>`, one line, exit 125 (M33g; 07's `lateFailure`, which also rewrites the ready file to `failed\n`, M35c); `eco-run` does not turn the echo on (open question 3) |
 
 ### The pre-check (M18 (a))
 
@@ -422,7 +422,7 @@ union:
 
 1. **The up-front module**, before translation: `eco::externalDeclarationNames(op)` on the
    LLVM-dialect module `create` is given, which is the module after the whole MLIR pipeline (the
-   module 08 keeps alive for the run and lowers units from). It returns every `llvm.func` without
+   module 05 keeps alive for the run and lowers units from). It returns every `llvm.func` without
    a body and every `llvm.mlir.global` without an initializer (no `value` attribute and no
    initializer region) that at least one operation of the module references (one
    `mlir::SymbolTable::getSymbolUses` over the module's region), except names starting `llvm.`
@@ -430,12 +430,12 @@ union:
    `eco::markers::isMarkerName`, `runtime/src/codegen/Passes/EcoMarkerFacts.h:150`; they are
    declared at MLIR level, for example `__eco_alloc_inline`, `Passes/EcoToLLVMRuntime.cpp:623`),
    `extern_weak` declarations and thread-local globals (`tls_mode` other than `NotThreadLocal`,
-   10's). If `getSymbolUses` returns no range (an unknown operation that may be a symbol table),
+   12's). If `getSymbolUses` returns no range (an unknown operation that may be a symbol table),
    every declaration counts as used. This set does not depend on lowering, so the lazy engine can
    check it before `main` although most units are lowered later.
 2. **The final LLVM module**, after the transformer (the backend) and before `addIRModule`: every
    function or global that is a declaration, has at least one use, and is neither an LLVM
-   intrinsic, nor `extern_weak` (may stay null), nor thread-local (10's). This set adds the
+   intrinsic, nor `extern_weak` (may stay null), nor thread-local (12's). This set adds the
    names the eco backend inserts into LLVM IR itself (`getOrInsertFunction` in `EcoBackend.cpp`,
    for example `eco_list_scratch_state` at `:3417` and `eco_call_census_register` at `:389`),
    which the MLIR module does not declare. All of them are archive symbols, so the generated
@@ -470,7 +470,7 @@ AArch64 or COFF target in `/opt/llvm-mlir`).
 `JitLibcSymbols.cpp` defines `_GNU_SOURCE` itself before any include (R04-15: `EcoJitSymbols` gets
 no `LLVM_DEFINITIONS`; clang++ predefines `_GNU_SOURCE` for C++ on Linux anyway, but the file
 should not rely on that). musl's headers could not be checked here (no musl sysroot in the
-container); 03's Docker build is the first musl compile of this file.
+container); 07's Docker build is the first musl compile of this file.
 
 Two mechanical checks:
 
@@ -494,7 +494,7 @@ Two mechanical checks:
 
 T2 (step 3) still runs the libcalls through the real JIT on the host CPU.
 
-**Libcalls under the lazy engine.** Each unit is code-generated on its own (08), so the libcalls
+**Libcalls under the lazy engine.** Each unit is code-generated on its own (05), so the libcalls
 appear per unit, in the unit's object, and resolve at that unit's link, which is usually after
 the guest started. Which libcalls a unit needs depends on the intrinsics it contains, its
 triple, CPU and level, not on how the program is cut into units, so the probe's matrix (every
@@ -522,9 +522,9 @@ extern const std::size_t kArchiveSymbolCount;
 // The libcalls LLVM's code generator may emit (JitLibcSymbols.cpp).
 extern const SymbolEntry kLibcSymbols[];
 extern const std::size_t kLibcSymbolCount;
-// The lazy engine's own symbols (plans/eco-run-jit-08-lazy-engine.md): eco_jit_resolve and the
+// The lazy engine's own symbols (plans/eco-run-jit-05-lazy-engine.md): eco_jit_resolve and the
 // resolver entry __eco_jit_resolver. Defined in runtime/src/jit/JitEngineSymbols.cpp, compiled
-// beside RuntimeSymbols.cpp into every JIT host, not into EcoJitSymbols. Empty until 08 fills it.
+// beside RuntimeSymbols.cpp into every JIT host, not into EcoJitSymbols. Empty until 05 fills it.
 extern const SymbolEntry kEngineSymbols[];
 extern const std::size_t kEngineSymbolCount;
 } // namespace eco::jit
@@ -533,12 +533,12 @@ extern const std::size_t kEngineSymbolCount;
 ```cpp
 // runtime/src/jit/JitEngineSymbols.cpp (new)
 // The third group of the JIT symbol table: names the lazy engine itself defines and JIT code
-// may reach (plans/eco-run-jit-04-symbol-table.md, "Under the lazy engine (08)"). Created empty
-// by sub-plan 04; sub-plan 08 lists eco_jit_resolve and __eco_jit_resolver here (M35e).
+// may reach (plans/eco-run-jit-03-symbol-table.md, "Under the lazy engine (05)"). Created empty
+// by sub-plan 03; sub-plan 05 lists eco_jit_resolve and __eco_jit_resolver here (M35e).
 #include "../codegen/JitSymbolTable.h"
 
 namespace eco::jit {
-// C++ has no zero-length arrays: one unused slot until the group has entries. 08 replaces the
+// C++ has no zero-length arrays: one unused slot until the group has entries. 05 replaces the
 // definition with its entries and the count with std::size(kEngineSymbols).
 const SymbolEntry kEngineSymbols[1] = {{nullptr, nullptr}};
 const std::size_t kEngineSymbolCount = 0;
@@ -558,7 +558,7 @@ The definitions get external linkage from the `extern` declarations the file inc
 namespace eco {
 namespace {
 // Calls `f` on every entry of the generated archive table, then of the libcall list, then of
-// the lazy engine's own group (empty until sub-plan 08).
+// the lazy engine's own group (empty until sub-plan 05).
 template <typename F> void forEachEntry(F &&f) {
     for (std::size_t i = 0; i < jit::kArchiveSymbolCount; ++i) f(jit::kArchiveSymbols[i]);
     for (std::size_t i = 0; i < jit::kLibcSymbolCount; ++i) f(jit::kLibcSymbols[i]);
@@ -586,26 +586,26 @@ std::vector<std::string> runtimeSymbolNames() {
 ```
 
 `RuntimeSymbols.h` keeps both declarations. Users afterwards: `ecoc.cpp:417`, `EcoRunner.cpp:243`,
-`eco-run` (03), `RuntimeSymbolMapTest.cpp`; none changes its call.
+`eco-run` (07), `RuntimeSymbolMapTest.cpp`; none changes its call.
 
-### Under the lazy engine (08)
+### Under the lazy engine (05)
 
-08 lands after this plan and replaces `EcoJIT`'s IR path by the lazy engine (contract section 3
-of the lazy round). This plan's rules carry over as follows; each is a requirement on 08 (and on
-09 where it swaps the linker), named with 08's final interface (08 Design 2, 5, 8, 9, 11).
+05 lands after this plan and replaces `EcoJIT`'s IR path by the lazy engine (contract section 3
+of the lazy round). This plan's rules carry over as follows; each is a requirement on 05 (and on
+11 where it swaps the linker), named with 05's final interface (05 Design 2, 5, 8, 9, 11).
 
-1. **No process search.** Whatever ORC structure 08 uses (LLJIT or its own session), no
+1. **No process search.** Whatever ORC structure 05 uses (LLJIT or its own session), no
    `DynamicLibrarySearchGenerator`, and LLJIT's process-symbols library, if LLJIT is used, is the
    empty bare JITDylib of step 4. Every name a unit or the data unit needs from the host comes
-   from the table, defined by `registerRuntimeSymbols` before the first link (08 Design 2 step 5).
+   from the table, defined by `registerRuntimeSymbols` before the first link (05 Design 2 step 5).
    The stub block is bytes and references nothing by name.
 2. **The up-front pre-check.** In `loadProgram`, after the MLIR pipeline and before the stub
-   block is written or anything is linked (08 Design 2 step 5), 08 calls
+   block is written or anything is linked (05 Design 2 step 5), 05 calls
    `EcoJIT::expectExternalNames(eco::externalDeclarationNames(module))` on the post-pipeline
-   LLVM-dialect module. `expectExternalNames` (08's member, Design 11) compares the names with
+   LLVM-dialect module. `expectExternalNames` (05's member, Design 11) compares the names with
    the table through this plan's `missingTableNames` and fails with this plan's text, `Symbols
    not found in the JIT symbol table: [ a b ]`. Nothing is linked, and `loadProgram` returns the
-   error as `LoweringError{LoweringStage::Symbols, text}`; the hosts map it as 08 Design 14 says:
+   error as `LoweringError{LoweringStage::Symbols, text}`; the hosts map it as 05 Design 14 says:
    `EcoRunner` sets `errorMessage = "Failed to create execution engine: <text>"`, `ecoc` prints
    the same and returns 1, `eco-run` prints `eco-run: <text>` and exits 125 (SYS_009). This is
    what keeps a missing kernel a failure before `main` although its caller may be lowered an hour
@@ -613,23 +613,23 @@ of the lazy round). This plan's rules carry over as follows; each is a requireme
    the names into `externalNames_` and `registerSymbols` checks them, as `create` does today.
 3. **The per-unit check.** `lowerUnitModule` collects `LoweredUnit::externalNames` with this
    plan's `eco::collectExternalNames` (`JitExternalNames.h`) on the unit's final LLVM module,
-   after the renaming (08 Design 5 step 4). Before the unit's object is linked, the engine drops
+   after the renaming (05 Design 5 step 4). Before the unit's object is linked, the engine drops
    the names the program itself defines (the program index's public names and the data unit's
-   globals) and calls `EcoJIT::checkUnitSymbols` (08's member) on the rest, which compares them
+   globals) and calls `EcoJIT::checkUnitSymbols` (05's member) on the rest, which compares them
    with the table through `missingTableNames`. A miss is a backend bug (a name the backend inserts
-   outside the table, or a marker left unexpanded): the unit is not linked and fails (M33g, 08
+   outside the table, or a marker left unexpanded): the unit is not linked and fails (M33g, 05
    Design 14), and the one line names the requesting function and the missing names. Libcalls do
    not appear here (they are in the object, not the IR); the probe covers them, and a libcall
    missing at link time fails the link, which ORC reports by name through the session-error
    capture.
 4. **The engine's own symbols.** `eco_jit_resolve` (C ABI, contract 3.4) and the resolver entry
-   `__eco_jit_resolver` (assembly, 08 Design 8) are defined in the engine's sources, which are not
+   `__eco_jit_resolver` (assembly, 05 Design 8) are defined in the engine's sources, which are not
    among the archives the generator reads. They go into the third group `kEngineSymbols`, which
    this plan creates with an empty list in `runtime/src/jit/JitEngineSymbols.cpp` (Design, "What
-   `RuntimeSymbols` looks like afterwards"; step 2) and which 08 fills (M35e; 08 step 9):
+   `RuntimeSymbols` looks like afterwards"; step 2) and which 05 fills (M35e; 05 step 9):
 
    ```cpp
-   // runtime/src/jit/JitEngineSymbols.cpp, as 08 leaves it
+   // runtime/src/jit/JitEngineSymbols.cpp, as 05 leaves it
    #include "../codegen/JitSymbolTable.h"
    #include <iterator>
    extern "C" void *eco_jit_resolve(uint32_t);
@@ -644,13 +644,13 @@ of the lazy round). This plan's rules carry over as follows; each is a requireme
    ```
 
    No object references either name (the lazy entries reach the resolver through the stub
-   block's resolver cell, 08 Design 7), so the group exists so that the table names every entry
-   point JIT code reaches, for tools such as 13's crash-report code map. `__eco_jit_resolver`
+   block's resolver cell, 05 Design 7), so the group exists so that the table names every entry
+   point JIT code reaches, for tools such as 15's crash-report code map. `__eco_jit_resolver`
    starts with `__eco_`, the marker prefix; that is harmless, because the pre-checks leave
    `__eco_` names out and no module declares it. A name must not be in two groups (T1 checks
    that no name of `runtimeSymbolNames()` occurs twice). `forEachEntry` walks the group last, so
    `registerRuntimeSymbols` defines it and `runtimeSymbolNames` lists it.
-5. **Session errors.** The capture of step 4 stays, with its mutex: under 08 the reporter runs on
+5. **Session errors.** The capture of step 4 stays, with its mutex: under 05 the reporter runs on
    compile threads. `EcoJIT::linkObject` takes `sessionErrorCount()` before its lookup and, on a
    failure, appends the messages from that mark (`appendSessionErrors(text, mark)`), so the M33g
    line of a failed unit carries what ORC reported for that link and not older messages; `eco-run`
@@ -661,7 +661,7 @@ of the lazy round). This plan's rules carry over as follows; each is a requireme
 | platform | table | process search | kernels |
 |---|---|---|---|
 | Linux glibc (dev) | generated, ELF | none | plain, lld |
-| Linux static musl (release) | same | none (was: musl's failing `dlopen` stub) | plain, lld, `-static` (03 links `eco-run`) |
+| Linux static musl (release) | same | none (was: musl's failing `dlopen` stub) | plain, lld, `-static` (07 links `eco-run`) |
 | macOS arm64 | generated, leading `_` stripped | none | plain, ld64 (**UNVERIFIED**) |
 | Windows | generated without `EcoKernel_NativeDriver` | none | plain, lld-link (**UNVERIFIED**) |
 
@@ -702,7 +702,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
 
    ```cmake
    # llvm-nm of the LLVM tree, for the JIT symbol table, and MLIR's list of LLVM intrinsic ops, for
-   # the libcall-probe guard (plans/eco-run-jit-04-symbol-table.md). Both cached, so
+   # the libcall-probe guard (plans/eco-run-jit-03-symbol-table.md). Both cached, so
    # runtime/src/jit/symbols sees them.
    find_program(ECO_LLVM_NM NAMES llvm-nm HINTS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
    if(NOT ECO_LLVM_NM)
@@ -717,8 +717,8 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
    ```cmake
    # Writes the JIT symbol table: every defined, global, non-TLS symbol of the given static
    # archives whose name has a JIT prefix, as a C++ array of {name, address}, and the strong ones
-   # (not weak) one per line for the weak-shadow check (plans/eco-run-jit-04-symbol-table.md).
-   # Thread-local symbols are never written: sub-plan 10 relies on it.
+   # (not weak) one per line for the weak-shadow check (plans/eco-run-jit-03-symbol-table.md).
+   # Thread-local symbols are never written: sub-plan 12 relies on it.
    #
    #   cmake -DNM=<llvm-nm> -DARCHIVE_LIST=<file, one archive path per line> -DOUT=<.cpp>
    #         -DSTRONG_OUT=<.txt> -DOBJECT_FORMAT=<ELF|MACHO|COFF> -P EcoGenJitSymbols.cmake
@@ -832,7 +832,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
 
    ```cpp
    // The libc and libm functions LLVM's code generator may call on its own from JIT code, for an
-   // intrinsic such as llvm.sin or llvm.memcpy (plans/eco-run-jit-04-symbol-table.md, "Libcalls").
+   // intrinsic such as llvm.sin or llvm.memcpy (plans/eco-run-jit-03-symbol-table.md, "Libcalls").
    // Not generated: they are LLVM's choice, not eco's, and taking their addresses needs the real
    // prototypes. eco-jit-libcall-probe checks at build time that this list covers what LLVM emits.
    #if !defined(_GNU_SOURCE) && !defined(_WIN32)
@@ -984,7 +984,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
    final-pass build):
 
    ```cmake
-   # The JIT libcall probe (plans/eco-run-jit-04-symbol-table.md, M18 (b)): compiles a module that
+   # The JIT libcall probe (plans/eco-run-jit-03-symbol-table.md, M18 (b)): compiles a module that
    # uses every intrinsic the lowering creates, for every triple, CPU and level a JIT host may use,
    # and fails if an emitted call is missing from JitLibcSymbols.cpp. Run at build time by
    # runtime/src/jit/symbols before EcoJitSymbols.
@@ -1001,7 +1001,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
 7. `runtime/src/jit/symbols/CMakeLists.txt`:
 
    ```cmake
-   # The JIT symbol table (plans/eco-run-jit-04-symbol-table.md): every runtime and kernel archive
+   # The JIT symbol table (plans/eco-run-jit-03-symbol-table.md): every runtime and kernel archive
    # symbol JIT code may call, generated from the archives, plus the libcall list. Added after the
    # kernel directories so every kernel target exists here. A JIT host links EcoJitSymbols and
    # nothing else for symbols.
@@ -1088,7 +1088,7 @@ Files (all new unless marked): `cmake/EcoGenJitSymbols.cmake`, `runtime/src/code
 
    ```cmake
        # The JIT symbol table, generated from the archives above
-       # (plans/eco-run-jit-04-symbol-table.md).
+       # (plans/eco-run-jit-03-symbol-table.md).
        if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
            add_subdirectory(runtime/src/jit/symbols)
        endif()
@@ -1131,7 +1131,7 @@ top-level `CMakeLists.txt`.
      pre-check)."
    - the comment of `runtimeSymbolNames`: "every name `registerRuntimeSymbols` defines,
      unmangled: the generated archive table, then the libcall list, then the lazy engine's own
-     group (`kEngineSymbols`, empty until sub-plan 08)".
+     group (`kEngineSymbols`, empty until sub-plan 05)".
 
    Add `kEngineSymbols` / `kEngineSymbolCount` to `JitSymbolTable.h` and create
    `runtime/src/jit/JitEngineSymbols.cpp` with the empty group, both as in "Design", "What
@@ -1140,7 +1140,7 @@ top-level `CMakeLists.txt`.
    have it: `add_llvm_executable(ecoc` (`:410`) and `add_mlir_library(EcoRunner` (`:525`)
    (verified 2026-12-15: those are the only two). Every target that compiles
    `RuntimeSymbols.cpp` must compile `JitEngineSymbols.cpp` too, since `forEachEntry` references
-   the group; 08's step 3 moves both into its `EcoProgramLoader` library together.
+   the group; 05's step 3 moves both into its `EcoProgramLoader` library together.
 2. `ecoc`:
    - `target_link_libraries(ecoc PRIVATE ...)` (`runtime/src/codegen/CMakeLists.txt:477`) gains
      `EcoJitSymbols`.
@@ -1155,7 +1155,7 @@ top-level `CMakeLists.txt`.
 
      ```cpp
      // Registers the eco/kernel GC roots (MVar, then the Order hook). Defined in EcoKernel_MVar,
-     // which the JIT symbol table links in (plans/eco-run-jit-04-symbol-table.md).
+     // which the JIT symbol table links in (plans/eco-run-jit-03-symbol-table.md).
      extern "C" void Eco_Kernel_register_all_gc_roots();
      ```
 
@@ -1180,7 +1180,7 @@ top-level `CMakeLists.txt`.
    ```cmake
    # Fails if a JIT host has a weak definition of a name that a runtime or kernel archive defines
    # strongly: the table's reference is then satisfied by the weak stand-in and the linker never
-   # fetches the archive member for it (plans/eco-run-jit-04-symbol-table.md, "Linking").
+   # fetches the archive member for it (plans/eco-run-jit-03-symbol-table.md, "Linking").
    #
    #   cmake -DNM=<llvm-nm> -DSTRONG=<jit-symbols-strong.txt> -DHOSTS=<path|path|...>
    #         -DOBJECT_FORMAT=<ELF|MACHO|COFF> -P CheckJitWeakShadow.cmake
@@ -1228,7 +1228,7 @@ top-level `CMakeLists.txt`.
    ```sh
    #!/bin/sh
    # Every LLVM intrinsic op the lowering creates is covered by the JIT libcall probe
-   # (runtime/src/jit/symbols/LibcallProbe.cpp; plans/eco-run-jit-04-symbol-table.md, M18 (b)).
+   # (runtime/src/jit/symbols/LibcallProbe.cpp; plans/eco-run-jit-03-symbol-table.md, M18 (b)).
    #
    # The intrinsic ops are the classes of MLIR's LLVMIntrinsicOps.h.inc; the ops the lowering creates
    # are the `LLVM::<Name>Op` references under runtime/src/codegen. Each one in both sets needs a line
@@ -1269,7 +1269,7 @@ top-level `CMakeLists.txt`.
 7. `runtime/src/jit/symbols/CMakeLists.txt`, at the end:
 
    ```cmake
-   # Checks over the built JIT hosts and the probe (plans/eco-run-jit-04-symbol-table.md): no weak
+   # Checks over the built JIT hosts and the probe (plans/eco-run-jit-03-symbol-table.md): no weak
    # definition in a host shadows an archive symbol, and the probe covers every intrinsic the
    # lowering creates. Builds nothing itself; run by `check` and `full` after `test` is built.
    set(_hosts "")
@@ -1290,14 +1290,14 @@ top-level `CMakeLists.txt`.
        VERBATIM)
    ```
 
-   03 adds `eco-run` to the `foreach` list.
+   07 adds `eco-run` to the `foreach` list.
 8. Top-level `CMakeLists.txt`: in `add_custom_target(check` (line 1690), right after its
    `COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target test` (line 1728), and in
    `add_custom_target(full` (line 1814), right after its `COMMAND ${CMAKE_COMMAND} --build
    ${CMAKE_BINARY_DIR} --target test eco-system-core-test eco-system-examples` (line 1853), add
 
    ```cmake
-       # The JIT hosts' symbols and the libcall probe's coverage (plans/eco-run-jit-04-symbol-table.md).
+       # The JIT hosts' symbols and the libcall probe's coverage (plans/eco-run-jit-03-symbol-table.md).
        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target check-jit-symbols
    ```
 
@@ -1353,7 +1353,7 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
 1. Builder (`EcoJIT.cpp:423-427`) gains:
 
    ```cpp
-   // No process search (plans/eco-run-jit-04-symbol-table.md): LLJIT's native platform needs a
+   // No process search (plans/eco-run-jit-03-symbol-table.md): LLJIT's native platform needs a
    // "process symbols" library, so it gets an empty one; registerRuntimeSymbols defines every name
    // JIT code may call in the main library.
    .setProcessSymbolsJITDylibSetup([](LLJIT &J) -> Expected<JITDylibSP> {
@@ -1390,9 +1390,9 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
    // a body and each llvm.mlir.global without an initializer that an operation of the module
    // references, except LLVM intrinsics ("llvm." names), the backend's markers ("__eco_" names,
    // expanded before code generation), extern_weak declarations and thread-local globals
-   // (sub-plan 10). Sorted, each name once. The JIT symbol table must define every one: this
-   // engine checks them in `registerSymbols`; the lazy engine (sub-plan 08) checks them before
-   // `main`, although it lowers most code later (plans/eco-run-jit-04-symbol-table.md).
+   // (sub-plan 12). Sorted, each name once. The JIT symbol table must define every one: this
+   // engine checks them in `registerSymbols`; the lazy engine (sub-plan 05) checks them before
+   // `main`, although it lowers most code later (plans/eco-run-jit-03-symbol-table.md).
    std::vector<std::string> externalDeclarationNames(mlir::Operation *module);
    ```
 
@@ -1411,7 +1411,7 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
    // The names the module uses but does not define (see `create`), checked by `registerSymbols`.
    std::vector<std::string> externalNames_;
    // The mangled names registerSymbols defined (the whole table), for checks made after it:
-   // the lazy engine's expectExternalNames and checkUnitSymbols (sub-plan 08).
+   // the lazy engine's expectExternalNames and checkUnitSymbols (sub-plan 05).
    llvm::DenseSet<llvm::orc::SymbolStringPtr> tableNames_;
 
    // Appends "; <message>" for each recorded session error, from the `from`-th on, to `text`.
@@ -1433,21 +1433,21 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
    external names); `lookup` (the error includes the session errors); `invokePacked` (a failure
    of the initializers is returned); `registerSymbols` (main library; fails, naming them, if the
    module uses names the map lacks; duplicate definition is an error).
-4. `runtime/src/jit/JitExternalNames.h` (new, header-only, so that sub-plan 08's unit lowering,
+4. `runtime/src/jit/JitExternalNames.h` (new, header-only, so that sub-plan 05's unit lowering,
    which lives in a library that does not link `EcoJIT.cpp`, can call it), included by
    `EcoJIT.cpp`:
 
    ```cpp
    #pragma once
    // The names a final LLVM module calls or reads from outside, for the JIT symbol table's checks
-   // (plans/eco-run-jit-04-symbol-table.md, "The pre-check").
+   // (plans/eco-run-jit-03-symbol-table.md, "The pre-check").
    #include "llvm/IR/Module.h"
    #include <string>
    #include <vector>
 
    namespace eco {
    // The names `module` uses but does not define, other than LLVM intrinsics, extern_weak
-   // declarations (which may stay null) and thread-locals (sub-plan 10): what the JIT must
+   // declarations (which may stay null) and thread-locals (sub-plan 12): what the JIT must
    // resolve from outside the module. In module order; a name may repeat only if the module
    // declares it twice, which LLVM does not allow.
    inline std::vector<std::string> collectExternalNames(const llvm::Module &module) {
@@ -1589,7 +1589,7 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
        MangleAndInterner mangle(mainJD.getExecutionSession(), jit_->getDataLayout());
        SymbolMap map = symbolMap(mangle);
        // Every name the module uses from outside must be in the map, so a missing one is named
-       // before any code is compiled (plans/eco-run-jit-04-symbol-table.md, the pre-check).
+       // before any code is compiled (plans/eco-run-jit-03-symbol-table.md, the pre-check).
        std::string missing = missingTableNames(externalNames_, &map);
        if (!missing.empty())
            return makeStringError("Symbols not found in the JIT symbol table: [" + missing + " ]");
@@ -1612,7 +1612,7 @@ Files: `runtime/src/jit/EcoJIT.{h,cpp}`, new `runtime/src/jit/JitExternalNames.h
    ```
 
    The message text `Symbols not found in the JIT symbol table: [ a b ]` is the one every table
-   check gives; sub-plan 08's `expectExternalNames` and `checkUnitSymbols` build it from
+   check gives; sub-plan 05's `expectExternalNames` and `checkUnitSymbols` build it from
    `missingTableNames` the same way.
 
 5. `EcoRunner.cpp`, in `executeJIT` as 02 step 3 leaves it: a failed `main` lookup is no longer
@@ -1687,7 +1687,7 @@ them); locate each block by the quoted text.
   .../eco_native_stub.cpp)` in the APPLE and else branches. In the `stress-test` block (lines
   389-407) remove `EcoKernel_MVar` and `EcoKernel_Hash` the same way.
 - Rewrite the comment at lines 265-275: `EcoRunner` is whole-archived for the Scheduler ordering;
-  every kernel comes in through `EcoRunner` -> `EcoJitSymbols` (plans/eco-run-jit-04-symbol-table.md);
+  every kernel comes in through `EcoRunner` -> `EcoJitSymbols` (plans/eco-run-jit-03-symbol-table.md);
   `eco_native_stub.cpp` satisfies `EcoKernel_NativeDriver`'s `eco_native_*` references.
 - Note in the same comment: without `ENABLE_EXPORTS` the `dladdr` labels of diagnostics
   (`RootSet.cpp:123-140`, `P1Census.cpp:267-275`, `NurserySpace.cpp:2243-2246`,
@@ -1728,12 +1728,12 @@ Check: `grep -c ';JitSymbolResolution;' design_docs/invariants.csv` is 1, and
 When steps 0-6 are done and their checks pass:
 
 - This plan's front matter: `status: done`, `updated: <date of landing>`.
-- `plans/eco-run-jit.md`, Part 4 table, row `04`: append to its scope cell
+- `plans/eco-run-jit.md`, Part 4 table, row `03`: append to its scope cell
   `Done <date>: <N> archive symbols and <M> libcalls in the table; no process search.` (N from
   the step 1 log, M = `kLibcSymbolCount` on Linux, 31). If the work stops part-way, set
   `status: partial` with `remaining:` naming the steps not done, and say the same in the row.
 
-Check: `head -5 plans/eco-run-jit-04-symbol-table.md` shows `status: done`; `grep -n '^| 04 '
+Check: `head -5 plans/eco-run-jit-03-symbol-table.md` shows `status: done`; `grep -n '^| 03 '
 plans/eco-run-jit.md` shows the `Done` text.
 
 ### Step 8. Commit message
@@ -1861,14 +1861,14 @@ void testTableCoversEveryJitPrefixGroup() {
 ```
 
 The eco/system names were taken from `nm` of the archives in `/work/build` on 2026-12-14; if a
-kernel renames one, pick another from the same archive. 08 adds `eco_jit_resolve` and
-`__eco_jit_resolver` to the list of required names when it fills `kEngineSymbols` (08 step 9). Completeness itself is proven by the
+kernel renames one, pick another from the same archive. 05 adds `eco_jit_resolve` and
+`__eco_jit_resolver` to the list of required names when it fills `kEngineSymbols` (05 step 9). Completeness itself is proven by the
 pre-check over the E2E corpus (step 4) and by the probe, not by this list.
 
 ### T2. Libcalls resolve from the table only
 
 ```cpp
-// LLVM's own libcalls (plans/eco-run-jit-04-symbol-table.md, "Libcalls") resolve with no process
+// LLVM's own libcalls (plans/eco-run-jit-03-symbol-table.md, "Libcalls") resolve with no process
 // search, at codegen O0 and O3, on the host CPU.
 static const char *kLibcallProbe = R"mlir(
 module {
@@ -1947,16 +1947,16 @@ module {
   the same module fails with `Failed to materialize symbols: { (main, { eco_jit_probe_ctor,
   __orc_init_func.m, $.m.__inits.0 }) }`, and the session reporter has already received
   `Symbols not found: [ eco_jit_probe_missing_in_ctor ]` when `initialize` returns, so the
-  appended text contains the name. (When 08 deletes `EcoJIT`'s IR path, T3a-T3c and T3d go
-  with `makeEngine`'s IR `create`; 08's `JitObjects` test, case "relink", checks that a link
+  appended text contains the name. (When 05 deletes `EcoJIT`'s IR path, T3a-T3c and T3d go
+  with `makeEngine`'s IR `create`; 05's `JitObjects` test, case "relink", checks that a link
   failure's text contains the missing name, and T3e's second half becomes
-  `expectExternalNames(externalDeclarationNames(module))` failing with the same two names, 08's
+  `expectExternalNames(externalDeclarationNames(module))` failing with the same two names, 05's
   step 7.)
 - **T3d** `testSessionErrorEcho` (step 4): the T3b module, no `registerRuntimeSymbols`;
   `std::string echoed; llvm::raw_string_ostream os(echoed);` declared before the engine (so it
   outlives it); `engine->echoSessionErrors("probe: ", os);` then the lookup fails; `echoed` must
   start with `probe: JIT session error: ` and contain `eco_jit_probe_missing`.
-- **T3e** `testExternalDeclarationNames` (step 4; the collector 08 uses before `main`): parse,
+- **T3e** `testExternalDeclarationNames` (step 4; the collector 05 uses before `main`): parse,
   in an `mlir::MLIRContext` set up as in `makeEngine` (LLVM dialect loaded, then
   `mlir::parseSourceString<mlir::ModuleOp>`), the module
 
@@ -2033,7 +2033,7 @@ and 2.
 - [ ] `check-jit-symbols` passes (0 shadowed on each built host; 16 intrinsic ops probed) and is
       run by `check` and `full`.
 - [ ] The `JitSymbolResolution` row is in `design_docs/invariants.csv` with 6 fields.
-- [ ] This plan's front matter says `status: done`, the index row 04 says `Done <date>`, and
+- [ ] This plan's front matter says `status: done`, the index row 03 says `Done <date>`, and
       `/work/commit.txt` holds the step 8 message with no attribution trailer.
 
 ## Invariants and documentation
@@ -2048,7 +2048,7 @@ acceptance greps the row name `;JitSymbolResolution;`). Six `;`-separated fields
 inside a field:
 
 ```
-CGEN_102;MLIR_Codegen;JitSymbolResolution;enforced;JIT CODE RESOLVES ONLY AGAINST THE GENERATED SYMBOL TABLE (added via plans/eco-run-jit-04-symbol-table.md). Every external name JIT-compiled eco code calls is defined by eco::registerRuntimeSymbols from these lists: every defined global non-TLS symbol (strong or weak) with prefix eco_ / elm_ / Elm_Kernel_ / Eco_Kernel_ / Eco_System_ / Eco_Runtime_ of the runtime and kernel archives (generated at build time by cmake/EcoGenJitSymbols.cmake with llvm-nm), the libcalls LLVM's code generator emits (runtime/src/codegen/JitLibcSymbols.cpp), and the lazy engine's own entry points (kEngineSymbols in runtime/src/jit/JitEngineSymbols.cpp, a group created empty and filled by plans/eco-run-jit-08-lazy-engine.md with eco_jit_resolve and __eco_jit_resolver). No name is in two groups. Thread-local symbols are never in the table. EcoJIT never searches the process: no DynamicLibrarySearchGenerator and LLJIT's process-symbols JITDylib is an empty bare library. A JIT host links the table (CMake EcoJitSymbols) and no kernel whole and exports nothing. It defines no runtime or kernel name weakly that an archive defines strongly. A new runtime or kernel export needs a JIT prefix and nothing else. A new libcall needs a JitLibcSymbols.cpp entry and a new intrinsic in the lowering a probe line in runtime/src/jit/symbols/LibcallProbe.cpp. A missing name is named before the guest's main runs: the external declarations of the LLVM-dialect module after the MLIR pipeline (eco::externalDeclarationNames, which leaves out llvm. intrinsics, __eco_ markers, extern_weak and thread-locals) are checked against the table before anything is linked (EcoJIT::expectExternalNames in the lazy engine's loadProgram), so a missing kernel stops the run before main although the lazy engine lowers most code later. Each lazily lowered unit's final LLVM module (eco::collectExternalNames, less the names the program defines) is checked again before it is linked (EcoJIT::checkUnitSymbols, a miss there is a backend bug and ends the run with status 125, HEAP_102). Every table check uses one comparison (EcoJIT::missingTableNames) and one text (Symbols not found in the JIT symbol table). Libcalls appear per unit and are covered by the build-time probe, so a unit's link never lacks one. Every lookup and initialize error names the missing symbols (EcoJIT keeps ORC's session errors and can echo them to stderr).;runtime/src/codegen/RuntimeSymbols.cpp, cmake/EcoGenJitSymbols.cmake, runtime/src/codegen/JitLibcSymbols.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/JitExternalNames.h, runtime/src/jit/JitEngineSymbols.cpp, runtime/src/jit/symbols/LibcallProbe.cpp, cmake/CheckJitWeakShadow.cmake, test/codegen/RuntimeSymbolMapTest.cpp
+CGEN_102;MLIR_Codegen;JitSymbolResolution;enforced;JIT CODE RESOLVES ONLY AGAINST THE GENERATED SYMBOL TABLE (added via plans/eco-run-jit-03-symbol-table.md). Every external name JIT-compiled eco code calls is defined by eco::registerRuntimeSymbols from these lists: every defined global non-TLS symbol (strong or weak) with prefix eco_ / elm_ / Elm_Kernel_ / Eco_Kernel_ / Eco_System_ / Eco_Runtime_ of the runtime and kernel archives (generated at build time by cmake/EcoGenJitSymbols.cmake with llvm-nm), the libcalls LLVM's code generator emits (runtime/src/codegen/JitLibcSymbols.cpp), and the lazy engine's own entry points (kEngineSymbols in runtime/src/jit/JitEngineSymbols.cpp, a group created empty and filled by plans/eco-run-jit-05-lazy-engine.md with eco_jit_resolve and __eco_jit_resolver). No name is in two groups. Thread-local symbols are never in the table. EcoJIT never searches the process: no DynamicLibrarySearchGenerator and LLJIT's process-symbols JITDylib is an empty bare library. A JIT host links the table (CMake EcoJitSymbols) and no kernel whole and exports nothing. It defines no runtime or kernel name weakly that an archive defines strongly. A new runtime or kernel export needs a JIT prefix and nothing else. A new libcall needs a JitLibcSymbols.cpp entry and a new intrinsic in the lowering a probe line in runtime/src/jit/symbols/LibcallProbe.cpp. A missing name is named before the guest's main runs: the external declarations of the LLVM-dialect module after the MLIR pipeline (eco::externalDeclarationNames, which leaves out llvm. intrinsics, __eco_ markers, extern_weak and thread-locals) are checked against the table before anything is linked (EcoJIT::expectExternalNames in the lazy engine's loadProgram), so a missing kernel stops the run before main although the lazy engine lowers most code later. Each lazily lowered unit's final LLVM module (eco::collectExternalNames, less the names the program defines) is checked again before it is linked (EcoJIT::checkUnitSymbols, a miss there is a backend bug and ends the run with status 125, HEAP_102). Every table check uses one comparison (EcoJIT::missingTableNames) and one text (Symbols not found in the JIT symbol table). Libcalls appear per unit and are covered by the build-time probe, so a unit's link never lacks one. Every lookup and initialize error names the missing symbols (EcoJIT keeps ORC's session errors and can echo them to stderr).;runtime/src/codegen/RuntimeSymbols.cpp, cmake/EcoGenJitSymbols.cmake, runtime/src/codegen/JitLibcSymbols.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/JitExternalNames.h, runtime/src/jit/JitEngineSymbols.cpp, runtime/src/jit/symbols/LibcallProbe.cpp, cmake/CheckJitWeakShadow.cmake, test/codegen/RuntimeSymbolMapTest.cpp
 ```
 
 Documents to update: `RuntimeSymbols.h` comments (step 2), `EcoJIT.h` comments (step 4),
@@ -2067,9 +2067,9 @@ the comments in `test/CMakeLists.txt` (step 5), `HttpExports.cpp:848`, `RuntimeE
 | a new libcall appears (new intrinsic, new target, LLVM upgrade) | the build fails in `eco-jit-libcall-probe`, naming it | add it to `JitLibcSymbols.cpp` |
 | the generator re-runs on every archive change | a second per kernel edit | `copy_if_different` avoids recompiling when the export set did not change |
 | the MLIR-level set (`externalDeclarationNames`) names a declaration whose only use the translation or the backend removes, so it never reaches the object | a fixture or E2E program fails step 4 with `Symbols not found in the JIT symbol table` naming a name the final LLVM module does not use | none expected: the lowering declares only prefixed names, `acos asin atan atan2` and `__eco_` markers (left out); if one appears, add the name to the table's source (a JIT-prefixed export) or stop the lowering from declaring it; never drop the MLIR-level check, which is what reports a missing kernel before `main` under the lazy engine |
-| a unit lowered lazily needs a name outside the table (a backend-inserted name without a JIT prefix, an unexpanded marker, a libcall outside the list) | the run ends mid-way with M33g's line naming it (08's per-unit check, or the link) | a backend bug or a probe gap; the probe and guard make the libcall case a build failure first; fix the backend or the list, never add a process search |
+| a unit lowered lazily needs a name outside the table (a backend-inserted name without a JIT prefix, an unexpanded marker, a libcall outside the list) | the run ends mid-way with M33g's line naming it (05's per-unit check, or the link) | a backend bug or a probe gap; the probe and guard make the libcall case a build failure first; fix the backend or the list, never add a process search |
 | an eco module defines a name the table also defines (the table grows from 581 to about 930 names) | `registerRuntimeSymbols` fails with ORC's duplicate-definition error naming it, in step 4's runs | none seen: no `-emit=jit` fixture under `test/` defines a table name (final pass), and the reviewer found none in six E2E programs' IR; if one appears, the generated function is renamed in the lowering, never dropped from the table |
-| musl lacks something the libcall list names | 03's Docker build: compile or link error | guard the entry with `#if defined(__linux__) && !defined(__GLIBC__)`; musl has `sincos`, `exp10`, `bcmp` (**UNVERIFIED** until 03's H6) |
+| musl lacks something the libcall list names | 07's Docker build: compile or link error | guard the entry with `#if defined(__linux__) && !defined(__GLIBC__)`; musl has `sincos`, `exp10`, `bcmp` (**UNVERIFIED** until 07's H6) |
 
 ## Contract changes
 
@@ -2077,21 +2077,21 @@ The index already carries D1's wording "every runtime and kernel archive member 
 (Part 2), the 3.5 rows for `EcoJitSymbols`, the generator, `JitSymbolTable.h`,
 `JitLibcSymbols.cpp`, the probe, `check-jit-symbols`, `registerRuntimeSymbols`,
 `kArchiveSymbols`, `kLibcSymbols`, `EcoJIT::initialize() -> llvm::Error` and `echoSessionErrors`
-(owner 04). The lazy rewrite adds, for the index rewrite:
+(owner 03). The lazy rewrite adds, for the index rewrite:
 
-- Part 4's order is M34's (01, 02, 04, 07, 08, 15, 03, ...): 04 after 02, before 07 and 08;
-  04 still depends on nothing.
-- 3.5 gains `eco::externalDeclarationNames(mlir::Operation *)` (owner 04, `EcoJIT.{h,cpp}`),
-  `eco::collectExternalNames(const llvm::Module &)` (owner 04, `JitExternalNames.h`, new), and
-  `eco::jit::kEngineSymbols` / `kEngineSymbolCount` (declared by 04 in `JitSymbolTable.h`,
-  defined empty by 04 in the new `runtime/src/jit/JitEngineSymbols.cpp`; 08 fills the list,
+- Part 4's order is M34's (01, 02, 03, 04, 05, 06, 07, ...): 03 after 02, before 04 and 05;
+  03 still depends on nothing.
+- 3.5 gains `eco::externalDeclarationNames(mlir::Operation *)` (owner 03, `EcoJIT.{h,cpp}`),
+  `eco::collectExternalNames(const llvm::Module &)` (owner 03, `JitExternalNames.h`, new), and
+  `eco::jit::kEngineSymbols` / `kEngineSymbolCount` (declared by 03 in `JitSymbolTable.h`,
+  defined empty by 03 in the new `runtime/src/jit/JitEngineSymbols.cpp`; 05 fills the list,
   M35e).
-- Requirements on 08 (and 09 for its linker): Design, "Under the lazy engine (08)", items 1-5.
-  Names agree both ways with 08's text: 08 uses `externalDeclarationNames`, `collectExternalNames`,
-  `appendSessionErrors`, `kEngineSymbols` and `JitEngineSymbols.cpp` as named here, and 04 refers
-  to 08's `expectExternalNames`, `checkUnitSymbols`, `linkObject`, `LoweredUnit::externalNames`,
-  `loadProgram` and `LoweringStage::Symbols`. Two wordings of 08 need a touch (reported to the
-  master): 08 calls `JitEngineSymbols.cpp` "new" (08's step 9 edits 04's file instead), and 08's
+- Requirements on 05 (and 11 for its linker): Design, "Under the lazy engine (05)", items 1-5.
+  Names agree both ways with 05's text: 05 uses `externalDeclarationNames`, `collectExternalNames`,
+  `appendSessionErrors`, `kEngineSymbols` and `JitEngineSymbols.cpp` as named here, and 03 refers
+  to 05's `expectExternalNames`, `checkUnitSymbols`, `linkObject`, `LoweredUnit::externalNames`,
+  `loadProgram` and `LoweringStage::Symbols`. Two wordings of 05 need a touch (reported to the
+  master): 05 calls `JitEngineSymbols.cpp` "new" (05's step 9 edits 03's file instead), and 05's
   step 3 must move `../jit/JitEngineSymbols.cpp` into `EcoProgramLoader` with
   `RuntimeSymbols.cpp`.
 - `echoSessionErrors` stays in `EcoJIT` as a debugging aid; `eco-run` does not call it (open
@@ -2100,7 +2100,7 @@ The index already carries D1's wording "every runtime and kernel archive member 
 ## Open questions for the master
 
 1. **D1 wording** is the index's open decision 1 for the user; this plan assumes it is accepted.
-   Otherwise only 03's link line changes (whole-archive kernels); nothing in this plan does.
+   Otherwise only 07's link line changes (whole-archive kernels); nothing in this plan does.
 2. **Debug fallback.** None is provided: no environment variable brings the process search back
    (it would make glibc and musl differ again). The pre-check and the probe name what is missing.
    The plan assumes this stands.
@@ -2108,21 +2108,21 @@ The index already carries D1's wording "every runtime and kernel archive member 
    (written before the lazy round) had `eco-run` call `echoSessionErrors("eco-run: ")` just before
    `main`. Under M33g a unit that fails after `main` started ends the run with one line that
    already carries the session errors of its link, so the echo would add lines. The master's
-   reconciliation list and 03's "Uses from sub-plan 04" adopt (a): `eco-run` never calls it;
+   reconciliation list and 07's "Uses from sub-plan 03" adopt (a): `eco-run` never calls it;
    `echoSessionErrors` stays in `EcoJIT` for debugging and for T3d.
 
-## Appendix A: handed to sub-plan 03
+## Appendix A: handed to sub-plan 07
 
-03 is implemented after this plan (M16). This is the text 03 adopted ("Uses from sub-plan 04" in
-`plans/eco-run-jit-03-host-binary.md`: H1 and H2 in its steps 3-4, H3 in step 4's check, H4 in
-step 5, H5 in step 6, H6 in step 7); 03's text is authoritative and none of this is a step of 04.
-Kept as the record of what 04 hands over. Line numbers are of 2026-12-14.
+07 is implemented after this plan (M16). This is the text 07 adopted ("Uses from sub-plan 03" in
+`plans/eco-run-jit-07-host-binary.md`: H1 and H2 in its steps 3-4, H3 in step 4's check, H4 in
+step 5, H5 in step 6, H6 in step 7); 07's text is authoritative and none of this is a step of 03.
+Kept as the record of what 03 hands over. Line numbers are of 2026-12-14.
 
-**H1. Link line of `eco-run`.** Wherever 03 defines `eco-run` / `EcoRunDriver`
-(`runtime/src/jit/EcoRun.cmake` in 03's draft):
+**H1. Link line of `eco-run`.** Wherever 07 defines `eco-run` / `EcoRunDriver`
+(`runtime/src/jit/EcoRun.cmake` in 07's draft):
 
 ```cmake
-# Every runtime and kernel symbol JIT code may call (plans/eco-run-jit-04-symbol-table.md): the
+# Every runtime and kernel symbol JIT code may call (plans/eco-run-jit-03-symbol-table.md): the
 # generated table references each one, so the linker pulls every member a guest can use. No
 # --whole-archive of kernels, no exported symbols, no dlsym.
 target_link_libraries(EcoRunDriver PUBLIC EcoJitSymbols)
@@ -2130,7 +2130,7 @@ target_link_libraries(eco-run PRIVATE EcoRunDriver EcoRuntimeStatic)
 ```
 
 - No `ECO_RUN_WHOLE_ARCHIVES`, no `-force_load` branch, no `--whole-archive` of kernels, no
-  `ENABLE_EXPORTS`, no `if(ECO_STATIC_MUSL) return()` (keep the `WIN32` exclusion if 03 has one).
+  `ENABLE_EXPORTS`, no `if(ECO_STATIC_MUSL) return()` (keep the `WIN32` exclusion if 07 has one).
 - `eco-run` must link **no** archive that contains `eco_native_stub.cpp` (`EcoEntryStatic`,
   `EcoEmbedStatic`): `EcoKernel_NativeDriver`'s reference to `eco_native_lower_and_link` could
   bind to the weak stand-in depending on archive order (the trap `compiler/CMakeLists.txt:1067-1072`
@@ -2155,9 +2155,9 @@ and `initialize()` (call it explicitly, before `main`, rather than through `invo
 turn an error into `eco-run: <text>` on stderr and status 125 (index 3.3); `<text>` names every
 missing symbol. Just before calling the guest's `main`: `engine.echoSessionErrors("eco-run: ");`.
 (Superseded under the lazy engine: `eco-run` does not call the echo, open question 3; the
-pre-`main` error paths are inside 08's `loadProgram`.)
+pre-`main` error paths are inside 05's `loadProgram`.)
 
-**H3. Checks for 03's steps** (dev, `/work/build`):
+**H3. Checks for 07's steps** (dev, `/work/build`):
 
 - `nm <eco-run> | grep -c ' T Eco_Kernel_WebSocket_'` = 11 (the archive's count) and
   `nm <eco-run> | grep -c ' T Eco_Kernel_Socket_'` = 17: kernels the compiler does not use are in.
@@ -2166,26 +2166,26 @@ pre-`main` error paths are inside 08's `loadProgram`.)
   above; nothing is exported).
 - `cmake --build build --target check-jit-symbols`: `<eco-run>: 0 shadowed`.
 
-**H4. Tests in 03's harness** (`run-eco-run-tests.sh` in 03's draft):
+**H4. Tests in 07's harness** (`run-eco-run-tests.sh` in 07's draft):
 
 - The existing `link-failure` case (`undefined_symbol.mlir`): status 125, stderr starts `eco-run: `
   and contains the undefined name. With this plan the message is `eco-run: Failed to register
-  runtime symbols: Symbols not found in the JIT symbol table: [ <name> ]` (or 03's own wording
+  runtime symbols: Symbols not found in the JIT symbol table: [ <name> ]` (or 07's own wording
   before the colon).
 - Add a case `http-server-kernel`: `test/eco-system/src/HttpServerMethodsTest.elm`, compiled the
-  way 03's harness compiles every case (with the E2E harness's environment,
+  way 07's harness compiles every case (with the E2E harness's environment,
   `ElmE2ETestBase.hpp:563-567`), run by `eco-run`; its `-- CHECK:` lines in order and `-- EXIT: 0`.
   The compiler imports no `Http.Server`, so this proves a kernel `eco` does not link is available
   to a guest.
 
-**H5. Size** (03 owns it): record `size` (text, data, bss) and `ls -l` of `eco-run`, `ecoc` and
+**H5. Size** (07 owns it): record `size` (text, data, bss) and `ls -l` of `eco-run`, `ecoc` and
 `eco-boot-native` in `/work/build` to the bench folder 01 creates. Estimate: about 82-87 MB
 text+data in the `build` preset (`eco-boot-native` 77.9 MB + runtime 1.9 MB + all kernels 3.2 MB +
 the used part of ORC/RuntimeDyld, at most 4.3 MB; `ecoc` is 81.6 MB). No threshold: D1 accepted the
 cost; if stripped `eco-run` exceeds stripped `eco` by more than 30 MB, look at `--why-extract`
-before 13 ships it.
+before 15 ships it.
 
-**H6. Docker musl check** (03 owns it; the user runs it on the host with `docker/build-dist.sh`).
+**H6. Docker musl check** (07 owns it; the user runs it on the host with `docker/build-dist.sh`).
 In `docker/static-build.Dockerfile`, after the step that builds `eco`:
 
 ```dockerfile
@@ -2214,7 +2214,7 @@ RUN cd /tmp/eco-smoke && mkdir -p jitsmoke/src && cd jitsmoke \
  && echo "OK: static musl eco-run runs the smoke program like the native build (status $jit_rc)"
 ```
 
-(03 fills in the program and its `elm.json`, for example from an existing eco/system example
+(07 fills in the program and its `elm.json`, for example from an existing eco/system example
 under `compiler/examples/`, and `eco-run`'s argument syntax.) Expected: no NEEDED entries, both
 sizes printed, and the `OK:` line. This is also the first musl compile of `JitLibcSymbols.cpp`.
 
@@ -2230,7 +2230,7 @@ exit 0). Lines of the embedded IR are longer than 100 columns where the IR needs
 // target triple, CPU and optimisation level a JIT host may compile with, and checks that every
 // function the resulting objects call is in the JIT libcall list (runtime/src/codegen/
 // JitLibcSymbols.cpp). Run at build time, before EcoJitSymbols is built
-// (plans/eco-run-jit-04-symbol-table.md, M18 (b)). Exit 0 = covered, 1 = a libcall is missing.
+// (plans/eco-run-jit-03-symbol-table.md, M18 (b)). Exit 0 = covered, 1 = a libcall is missing.
 //
 // test/scripts/check-jit-libcall-probe.sh checks that the probe IR covers every intrinsic op the
 // lowering creates: each one has a `; probe-op:` line below and a call in the IR.

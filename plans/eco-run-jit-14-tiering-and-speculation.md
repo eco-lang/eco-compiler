@@ -3,48 +3,48 @@ status: not-started
 updated: 2026-12-15
 ---
 
-# `eco run` JIT 12: hot re-lowering, tiering (measurement and design)
+# `eco run` JIT 14: hot re-lowering, tiering (measurement and design)
 
 Part of the series indexed in `plans/eco-run-jit.md`. The file name keeps "speculation" for
-history only: **speculative lowering is sub-plan 15** (`plans/eco-run-jit-15-speculative-lowering.md`,
+history only: **speculative lowering is sub-plan 06** (`plans/eco-run-jit-06-speculative-lowering.md`,
 built in this series, M34 U9). This plan is about tiering alone (M35l).
 
 **Changes in the lazy rewrite.** This file replaces `eco-run-jit-12-lazy-and-tiered.md`. That
 plan measured lazy linking and lazy lowering of EcoSplit partitions and then built tiering on an
-eager tier 0. Lazy lowering is now the engine itself (sub-plan 08, user decision M32 U8), and
+eager tier 0. Lazy lowering is now the engine itself (sub-plan 05, user decision M32 U8), and
 tiering is not built in this series (M32 U8, answer 3). The partition first-touch measurement, its
 page-fault engine and the host-wide `--fault-around-4k` switch are gone: partitions no longer
 exist, and the lazy engine reports what it lowers itself. The stub, slot and exit-hook ideas moved
-into 08; the soundness arguments that still hold are in Appendix A, restated for units.
+into 05; the soundness arguments that still hold are in Appendix A, restated for units.
 
-**Changes in the reconciliation round (2026-12-15).** Rule R-12B, Model B and Appendix B
-(speculative lowering) moved to 15, which starts from them and builds speculation (M34 U9, M35l);
-this plan measures tiering only, with rules R-12A-dev and R-12A-opt. The engine it measures has
+**Changes in the reconciliation round (2026-12-15).** Rule R-14B, Model B and Appendix B
+(speculative lowering) moved to 06, which starts from them and builds speculation (M34 U9, M35l);
+this plan measures tiering only, with rules R-14A-dev and R-14A-opt. The engine it measures has
 speculation on by default, so every run keeps `--speculate` at its default and Design 3 says how
-that affects attribution. The unit log is 08's (its Design 18, with 15's extensions); the readers
+that affects attribution. The unit log is 05's (its Design 18, with 06's extensions); the readers
 skip what they do not know. The eager runs, which only Model B needed, are gone: twelve runs
 instead of sixteen.
 
 ## Goal
 
-This plan answers one question with measurements of 08's lazy engine (with 15's speculation, as
+This plan answers one question with measurements of 05's lazy engine (with 06's speculation, as
 shipped), and builds nothing:
 
 - **Hot re-lowering (tiering).** Units are lowered at the requested level on their first call.
   Should the engine also re-lower the units that turn out hot at `-O2`, on background threads,
-  and redirect their functions' slots (`__eco_slot.<n>`, 08 Design 7) to the new bodies? Two
+  and redirect their functions' slots (`__eco_slot.<n>`, 05 Design 7) to the new bodies? Two
   uses, with one rule each:
-  - **A-dev:** dev mode runs at `-O0` (index D2); hot units would move to `-O2` (rule R-12A-dev).
+  - **A-dev:** dev mode runs at `-O0` (index D2); hot units would move to `-O2` (rule R-14A-dev).
   - **A-opt:** an `--optimize` run would start at `-O0` and move hot units to `-O2`, instead of
-    lowering every unit at `-O2` on its first call (rule R-12A-opt).
+    lowering every unit at `-O2` on its first call (rule R-14A-opt).
 
 When this plan is done:
 
-- `local-dev/bench-run-history/bin/r12.py` (new) records one session of instrumented `eco-run`
+- `local-dev/bench-run-history/bin/r14.py` (new) records one session of instrumented `eco-run`
   runs of the compiler, attributes time to units, runs the tiering model, and prints the two
   verdicts in M12's form (`=> GO`, `=> NO-GO`, `=> not evaluated (<reason>)`).
-  `bin/r12_selftest.py` (new) checks the model and the unit-log reader on hand-made inputs.
-- One session is recorded under `local-dev/bench-run-history/r12/<machine>/`.
+  `bin/r14_selftest.py` (new) checks the model and the unit-log reader on hand-made inputs.
+- One session is recorded under `local-dev/bench-run-history/r14/<machine>/`.
 - The section "Decision record" of this file holds the inputs, the tables and the two verdicts,
   and the front matter says `done`.
 - Appendix A (tiering) holds a design for a later series that is sound on the lazy engine with
@@ -53,9 +53,9 @@ When this plan is done:
 Non-goals:
 
 - Any code in `eco-run`, `eco`, the runtime, the backend, the compiler or the kernels. The one
-  diagnostic output the measurement needs is 08's unit log (08 Design 18).
-- Speculative lowering: 15 builds and measures it (rules SP-1 to SP-3).
-- New invariant rows (no product code; contract section 5 withdrew CGEN_106 and HEAP_102 from 12).
+  diagnostic output the measurement needs is 05's unit log (05 Design 18).
+- Speculative lowering: 06 builds and measures it (rules SP-1 to SP-3).
+- New invariant rows (no product code; contract section 5 withdrew CGEN_106 and HEAP_102 from 14).
 - Bench, Hello or the E2E corpus as deciding programs: the compiler decides (Design 2).
 - Any measurement that changes a host-wide setting.
 
@@ -66,12 +66,12 @@ Non-goals:
 | plan | what this plan uses | when |
 |---|---|---|
 | 01 | the history folder `local-dev/bench-run-history/`, its session lock, `bin/tree-hash.sh`, its machine-name rule; a peak session with the engines `eco-run-dev-O0` and `eco-run-dev-O2` on `jit-core` (01's `peak.sh --engines=eco-run-dev-O0,eco-run-dev-O2`; CSV `peak/<machine>/<run-id>.csv`, columns read: `engine`, `name`, `ok`, `median_ms`) | step 0, rule (a1) |
-| 03 | `eco-run` options `-O<n>`, `--no-cache`, `--program-name` (contract 3.8); exit status 125 for engine failures (M33g) | step 1 |
-| 08 | the lazy engine (contract 3); the unit log `ECO_RUN_UNIT_LOG` (08 Design 18: `functions.csv`, `plan.csv`, `events.csv`, `code.csv` with the columns of Design 4 below, plus `objects.csv`, which 12 ignores); the unit plan's independence of level, mode, threads and speculation (CGEN_106, 08 Design 5) | steps 1-4 |
-| 15 | speculative lowering, on by default: the run option `--speculate=<off\|plan\|refs>` and `ECO_RUN_SPECULATE` (run-only); the unit log's extensions (`speculate=`/`spec_threads=` on the first line of `events.csv`, a `spec` column, `trigger` values `spec` and `exit`); its default policy `kDefaultSpeculatePolicy`; Model B, rule R-12B and Appendix B of this plan's draft, which 15 now owns (its rules SP-1 to SP-3) | steps 1-4 |
-| 14 | landed, so that compiler-sized runs measure lowering and not the linear FDE scan (M20); this plan reads nothing of 14 | step 0 |
-| 11 | none: every run passes `--no-cache` | |
-| 13 | none for the measurement (13 lands after 12, M34); Appendix A.12 lists what a later series needs from 13 | |
+| 07 | `eco-run` options `-O<n>`, `--no-cache`, `--program-name` (contract 3.8); exit status 125 for engine failures (M33g) | step 1 |
+| 05 | the lazy engine (contract 3); the unit log `ECO_RUN_UNIT_LOG` (05 Design 18: `functions.csv`, `plan.csv`, `events.csv`, `code.csv` with the columns of Design 4 below, plus `objects.csv`, which 14 ignores); the unit plan's independence of level, mode, threads and speculation (CGEN_106, 05 Design 5) | steps 1-4 |
+| 06 | speculative lowering, on by default: the run option `--speculate=<off\|plan\|refs>` and `ECO_RUN_SPECULATE` (run-only); the unit log's extensions (`speculate=`/`spec_threads=` on the first line of `events.csv`, a `spec` column, `trigger` values `spec` and `exit`); its default policy `kDefaultSpeculatePolicy`; Model B, rule R-14B and Appendix B of this plan's draft, which 06 now owns (its rules SP-1 to SP-3) | steps 1-4 |
+| 08 | landed, so that compiler-sized runs measure lowering and not the linear FDE scan (M20); this plan reads nothing of 08 | step 0 |
+| 13 | none: every run passes `--no-cache` | |
+| 15 | none for the measurement (15 lands after 14, M34); Appendix A.12 lists what a later series needs from 15 | |
 | a bootstrap | `build/compiler/build-kernel/bin/eco` and `bin/eco-compiler-boot.mlir` (the compiler's optimized MLIR) | every rule; without it every rule is `not evaluated` |
 
 This plan is linker-neutral (M21): it measures `eco-run` as built, with RuntimeDyld or JITLink,
@@ -79,18 +79,18 @@ and the decision record names the linker.
 
 ### Requirements on other plans
 
-Under M29 a plan places requirements only on plans that land after it. The only plan after 12 is
-13, and the measurement needs nothing from it. What this plan needed from 08 is in 08's revised
-plan (Design 18, CGEN_106); what it needs from 01 is under "Contract changes", with what 12 does
+Under M29 a plan places requirements only on plans that land after it. The only plan after 14 is
+15, and the measurement needs nothing from it. What this plan needed from 05 is in 05's revised
+plan (Design 18, CGEN_106); what it needs from 01 is under "Contract changes", with what 14 does
 if it is not placed.
 
 ### Provides
 
 | name | kind | location |
 |---|---|---|
-| `bin/r12.py` (`collect`, `rules`), `bin/r12_selftest.py` | scripts | `local-dev/bench-run-history/bin/` |
-| `r12/<machine>/runs.csv`, `r12/<machine>/<run-id>/` | session records | `local-dev/bench-run-history/` |
-| rules R-12A-dev, R-12A-opt | verdicts | `r12.py rules`; this file's decision record |
+| `bin/r14.py` (`collect`, `rules`), `bin/r14_selftest.py` | scripts | `local-dev/bench-run-history/bin/` |
+| `r14/<machine>/runs.csv`, `r14/<machine>/<run-id>/` | session records | `local-dev/bench-run-history/` |
+| rules R-14A-dev, R-14A-opt | verdicts | `r14.py rules`; this file's decision record |
 | decision record | section of this file | step 5 |
 | reserved for a later series: tier-1 body name `__eco_hot.<n>` | name | Appendix A.2 |
 
@@ -100,8 +100,8 @@ Nothing in this series uses these.
 
 ### 1. The engine under measurement does not exist yet
 
-08 and 15 are plans (`plans/eco-run-jit-08-lazy-engine.md`,
-`plans/eco-run-jit-15-speculative-lowering.md`, both `not-started`); their interfaces are taken from those plans and the contract
+05 and 06 are plans (`plans/eco-run-jit-05-lazy-engine.md`,
+`plans/eco-run-jit-06-speculative-lowering.md`, both `not-started`); their interfaces are taken from those plans and the contract
 (`CONTRACT-LAZY.md` section 3), not from code. The facts this plan rests on:
 
 - The whole-program MLIR pipeline runs up front; only LLVM work is lazy (contract 1, answer 1).
@@ -119,14 +119,14 @@ Nothing in this series uses these.
 - Data is never lazy: one data unit defines every global (M33i).
 - Unit lowering reuses EcoSplit's partition building and the partition worker of
   `runEcoBackend` (contract 3.6), in three stages: `LazyEngine::buildUnitModule`,
-  `eco::lowerUnitModule`, `linkAndPublish` (08 Design 5, 9).
-- 08's unit log (`ECO_RUN_UNIT_LOG`, 08 Design 18) writes `functions.csv`, `plan.csv`,
+  `eco::lowerUnitModule`, `linkAndPublish` (05 Design 5, 9).
+- 05's unit log (`ECO_RUN_UNIT_LOG`, 05 Design 18) writes `functions.csv`, `plan.csv`,
   `events.csv` and `code.csv` with this plan's columns, and `objects.csv`.
 - 15 adds speculative lowering, on by default (`kDefaultSpeculatePolicy`): idle compile threads
   lower units not yet called at nice +10 and hold the objects; a first call of a held unit only
   links it. `--speculate=off|plan|refs` and `ECO_RUN_SPECULATE` select the policy (run-only).
-  15 adds `spec` and `exit` rows, a `spec` column and the `speculate=`/`spec_threads=` header keys
-  to `events.csv` (15 Design 12).
+  06 adds `spec` and `exit` rows, a `spec` column and the `speculate=`/`spec_threads=` header keys
+  to `events.csv` (06 Design 12).
 
 ### 2. The partition worker, which lowers units
 
@@ -163,7 +163,7 @@ lowered three programs of the JIT suite with `eco-boot-native -O0` and `-O2`
   slots redirected by another thread with release stores at random moments) ran under a
   two-block nursery (5,414 minor and 13 major collections) with unchanged output. In that spike
   calls inside one object went to bodies directly and calls between objects through stubs, which
-  is the call shape of 08's units.
+  is the call shape of 05's units.
 
 The spike did not show in-process linking, compiler-sized objects, units (as opposed to
 partitions) or arm64.
@@ -225,7 +225,7 @@ per partition) make it higher. Neither is measured.
 - `eco_terminate_process` flushes and calls `std::exit(code)` (`runtime/src/allocator/RuntimeExports.cpp:3246-3258`);
   `System.exit` records the code and calls `std::exit(code)`
   (`system-kernel/src/eco-system/System/System.cpp:284-297`). The third exit is the return
-  from the guest's `main` through 03's driver. A grep for `std::exit(` over `runtime/src`,
+  from the guest's `main` through 07's driver. A grep for `std::exit(` over `runtime/src`,
   `elm-kernel/src` and `system-kernel/src` finds only these two.
 - The runtime registers `std::atexit` handlers for its statistics dumps
   (`RuntimeExports.cpp:479`, `:1062`, `:1231`, `:1398`, `:1531`, `:1621`), so a later design
@@ -263,12 +263,12 @@ call-count threshold 10 at `:82`) and `IRSpeculationLayer` (`Orc/Speculation.h:1
 `BlockFreqQuery` and `SequenceBBQuery` analyses at `Orc/SpeculateAnalyses.h:36`, `:48`) are IR
 layers. `eco-run` lowers units through its own backend to objects (contract 3.6), so neither
 applies. Their ideas appear as a CPU-time threshold in Model A (call counts are the
-alternative of A.3) and, for likely callees, in 15's speculation policies.
+alternative of A.3) and, for likely callees, in 06's speculation policies.
 
 ### 11. What existing data cannot tell
 
 The share f of the lowering cost a run touches, the per-unit costs, and how concentrated a run's
-time is in few units. (How well a unit's references predict the next first calls is 15's
+time is in few units. (How well a unit's references predict the next first calls is 06's
 question.) The archived
 plan's page-fault measurement counted EcoSplit partitions, which mix functions without regard to
 calls, so it says nothing about units. Every rule therefore reads measurements of the lazy engine.
@@ -279,10 +279,10 @@ calls, so it says nothing about units. Every rule therefore reads measurements o
 
 | rule | question | deciding runs | verdict sets |
 |---|---|---|---|
-| R-12A-dev | Would re-lowering hot units at `-O2` make long dev-mode runs at least 15 % faster, at bounded memory, while `-O2` everywhere is not simply affordable? | the compiler's dev MLIR, `-O0` and `-O2`, short and long probe | whether the later series builds tiering for dev mode |
-| R-12A-opt | Would an `--optimize` run that starts at `-O0` and re-lowers hot units beat lazy `-O2` on short runs without losing on long ones? | the compiler's optimized MLIR, `-O0` and `-O2` | whether tiering also serves `--optimize` |
+| R-14A-dev | Would re-lowering hot units at `-O2` make long dev-mode runs at least 15 % faster, at bounded memory, while `-O2` everywhere is not simply affordable? | the compiler's dev MLIR, `-O0` and `-O2`, short and long probe | whether the later series builds tiering for dev mode |
+| R-14A-opt | Would an `--optimize` run that starts at `-O0` and re-lowers hot units beat lazy `-O2` on short runs without losing on long ones? | the compiler's optimized MLIR, `-O0` and `-O2` | whether tiering also serves `--optimize` |
 
-Speculative lowering, which the draft measured here as R-12B, is 15's (rules SP-1 to SP-3; M35l).
+Speculative lowering, which the draft measured here as R-14B, is 06's (rules SP-1 to SP-3; M35l).
 
 Each rule prints GO, NO-GO or `not evaluated (<reason>)` (M12). A GO is **provisional**: the
 model is optimistic (Design 4), and the later series' first step is a prototype measured against
@@ -300,8 +300,8 @@ its lowering costs dominate (Current state 4). Two probes:
   Check: status 0 and a non-empty `hello.mlir`.
 - **P_long:** the compiler makes itself, in `build/compiler/build-kernel`:
   `make --optimize --kernel-package eco/compiler --local-package eco/kernel=/work/eco-kernel
-  --builddir=r12-<tag> --output=<tmp>/self-<tag>.mlir /work/compiler/src/Terminal/Main.elm`,
-  after removing `eco-stuff/*/r12-<tag>` (cold), which is removed again afterwards. This is the
+  --builddir=r14-<tag> --output=<tmp>/self-<tag>.mlir /work/compiler/src/Terminal/Main.elm`,
+  after removing `eco-stuff/*/r14-<tag>` (cold), which is removed again afterwards. This is the
   self-build's command (`benchmarks/fe-loop-run.sh:14-19`) without `--stats` and without its
   environment, in a build directory of its own so the bootstrap's cache is not touched. Check:
   status 0, and the output byte-identical across every P_long run of the session (the program
@@ -309,13 +309,13 @@ its lowering costs dominate (Current state 4). Two probes:
 
 Two MLIR files of the compiler: the optimized one, `build/compiler/build-kernel/bin/eco-compiler-boot.mlir`,
 and the dev one, made at the start of the session as `local-dev/bench-dev-history/bin/lowering.sh:61-65`
-makes it (`./bin/eco make --builddir=r12-devmlir --kernel-package eco/compiler
+makes it (`./bin/eco make --builddir=r14-devmlir --kernel-package eco/compiler
 --local-package eco/kernel=/work/eco-kernel --output=<f> /work/compiler/src/Terminal/Main.elm`,
 then the build directory is removed).
 
 Every run is `eco-run --no-cache -O<l> --program-name=eco <mlir> -- <probe args>`, with
 `ECO_RUN_UNIT_LOG=<run dir>/<tag>` and no other `ECO_` variable. No run passes `--speculate`:
-the engine measured is the one users get, with 15's speculation at its default policy and thread
+the engine measured is the one users get, with 06's speculation at its default policy and thread
 count, which each run's unit log records (`speculate=`, `spec_threads=` on the first line of
 `events.csv`; Design 3 says what speculation changes in the attribution). The matrix, for mode m
 in {dev, opt} and level l in {0, 2}:
@@ -336,8 +336,8 @@ The perf runs wrap the command as Current state 9 shows (`-e cpu-clock -F 997 -k
 CLOCK_MONOTONIC`, the user's ids through `setpriv`, the environment through `env -i`). Then:
 
 1. The **mutator** is the thread whose id appears as `requester_tid` in the unit log's `main` and
-   `call:` rows (08 Design 18). No other thread runs Elm code (`THEORY.md:25`). Rows with other
-   `trigger` values (15's `spec` and `exit`, and any later one) are skipped (step 2).
+   `call:` rows (05 Design 18). No other thread runs Elm code (`THEORY.md:25`). Rows with other
+   `trigger` values (06's `spec` and `exit`, and any later one) are skipped (step 2).
 2. A sample counts if its tid is the mutator's and its time lies between the `main` row and the
    end of the process. Its weight is its period (ns).
 3. Its address is attributed with the unit log's code table: inside a body of function i, to i's
@@ -352,24 +352,24 @@ bodies (cross-unit calls go through stubs). One exception: at `-O2` EcoSplit's i
 the caller at `-O2` and for the callee at `-O0`. This shifts per-unit ratios slightly; the model
 clamps them (Design 4).
 
-**What speculation changes.** Every run has 15's speculation on (its default), so:
+**What speculation changes.** Every run has 06's speculation on (its default), so:
 
 - *Samples.* Speculative threads run MLIR and LLVM, never Elm code, so step 2's thread filter
   drops their samples; they reach no unit's T_l(u). They compete with the mutator for cores and
-  memory bandwidth (at nice +10, 15), which slows the mutator a little in every run alike; the
+  memory bandwidth (at nice +10, 06), which slows the mutator a little in every run alike; the
   ratios r(u) compare two runs that both carry it.
 - *Addresses.* A held unit (lowered, not linked) has no code row: `code.csv` lists linked bodies
-  only (08 Design 18), and the mutator can only run linked code. So every mutator sample in a
+  only (05 Design 18), and the mutator can only run linked code. So every mutator sample in a
   unit still finds its range.
 - *Pauses.* A `call:` row's pause (`released_s - request_s`) is shorter when its unit was held
   (`spec` `held`: a link only) or joined (`spec` `joined`: the rest of a running job). Model A
   keeps the `-O0` run's pauses as they are (tiering does not touch first calls), so the measured
   speculation benefit stays in both sides of (a3) and (o2).
 - *Costs.* For units in `call:` rows with `spec` `held` or `joined`, `start_s` and `lowered_s`
-  are the speculative job's (15 Design 12), lowered at nice +10 beside other jobs: L_2(u) is then
+  are the speculative job's (06 Design 12), lowered at nice +10 beside other jobs: L_2(u) is then
   an overestimate of a tier job's cost, which errs towards NO-GO.
-- *Threads.* Tier jobs would share the compile threads with speculative jobs (15's requirement on
-  12, Appendix A.7). Model A gives tiering k = 2 threads of its own, which is optimistic while
+- *Threads.* Tier jobs would share the compile threads with speculative jobs (06's requirement on
+  14, Appendix A.7). Model A gives tiering k = 2 threads of its own, which is optimistic while
   speculation is busy. The script prints, for information, the prediction with tier jobs held
   back until the last `spec` row's `lowered_s` (speculation idle); a GO whose margin vanishes in
   that variant is reported as such in the decision record.
@@ -405,13 +405,13 @@ unit's job ends, its samples advance the clock by d x r(u) instead of d. The pre
 after `main` is the final clock plus `residual`.
 
 What the model leaves out, all of which make a real tiered run slower: background threads
-competing with the mutator, the collector's markers and 15's speculative threads for cores and
+competing with the mutator, the collector's markers and 06's speculative threads for cores and
 memory bandwidth (Design 3); tier-0
 frames that stay live after the switch (a long-running loop in a tier-0 body, and calls inside a
 unit, which go to the tier-0 bodies directly and never through a slot); the stub's indirect jump.
 So a NO-GO is safe, and a GO needs a prototype.
 
-The code (it goes into `r12.py`; step 3):
+The code (it goes into `r14.py`; step 3):
 
 ```python
 HOST, ENGINE = -1, -2
@@ -516,11 +516,11 @@ Lmax in {0.1, 0.25, 1.0} s, and the share of unit time spent in eligible units.
 the `-O2` lowering's working memory on k threads. The rules bound it from above by
 Mpred = RSS_0 + max(0, RSS_2 - RSS_0) + sum of `object_bytes` at `-O2` of the switched units,
 with RSS_l the peak RSS of the plain P_long run at level l. Both RSS figures include speculation's
-held objects (at most 15's 256 MiB budget), as a tiered run with speculation would.
+held objects (at most 06's 256 MiB budget), as a tiered run with speculation would.
 
-### 5. Model B (moved to 15)
+### 5. Model B (moved to 06)
 
-The draft's speculation model, its policies and its code are 15's (M35l); 15 measures speculation
+The draft's speculation model, its policies and its code are 06's (M35l); 06 measures speculation
 on the engine itself and needs no model.
 
 ### 6. The rules
@@ -531,7 +531,7 @@ of the **perf** P_long run and M_{m,l} its `main` time (from the unit log). Mode
 run, so its prediction is compared with perf runs only: both sides carry the same profiling
 overhead, which Design 7 bounds at 10 %.
 
-**R-12A-dev** (dev mode):
+**R-14A-dev** (dev mode):
 
 - (a1) the `jit-core` geomean of `eco-run-dev-O0` / `eco-run-dev-O2` in 01's peak session is at
   least **1.5**, over the workloads `ok` in both engines;
@@ -542,9 +542,9 @@ overhead, which Design 7 bounds at 10 %.
 
 GO if all hold; NO-GO if one fails. If (a2) fails, the verdict line says
 `NO-GO (dev mode could run at -O2: <n> s more on P_short)`, and the decision record passes that
-to the master as a question about dev mode's default level, which is not 12's to decide.
+to the master as a question about dev mode's default level, which is not 14's to decide.
 
-**R-12A-opt** (`--optimize`):
+**R-14A-opt** (`--optimize`):
 
 - (o1) a short run gains: S_{opt,0} <= **0.7** x S_{opt,2} and S_{opt,2} - S_{opt,0} >= **1.0 s**;
 - (o2) a long run does not lose: M_{opt,0} + Tpred_opt <= P_{opt,2}, Tpred_opt being Model A on the
@@ -557,12 +557,12 @@ GO if all hold; NO-GO if one fails. Speculation is on in both `-O2` runs this ru
 
 Why these numbers:
 
-- **1.5 (a1)** is 01's R-12b bar (pre-round 01, D-7): a gap below it does not pay for a second
+- **1.5 (a1)** is 01's R-14b bar (pre-round 01, D-7): a gap below it does not pay for a second
   compilation of the hot code. AOT measures 2.21 (Current state 5).
 - **2.0 s (a2)**: if `-O2` costs a short dev run less than that, making dev mode `-O2` is simpler
   than any tiering.
 - **0.85 and 5.0 s (a3)**: 15 % of a run of minutes is a gain a user notices; 5.0 s is 01's
-  compile-cost bar of R-12b.
+  compile-cost bar of R-14b.
 - **0.7 and 1.0 s (o1)**: starting at `-O0` must save a visible share of a short run's wait.
 - **12 GiB (a4, o3)**: 77 % of this machine's 15.6 GiB, the archived plan's bar: a compiler-sized
   program must not need a bigger machine than the series measures on.
@@ -600,7 +600,7 @@ P_long to show the scale.
   `-O2` (about a quarter of the CPU). (o2): with f = 0.3 and no speculation a lazy `-O2`
   self-build would take about 57 + 115 = 172 s, a tiered one about 33 s of `-O0` pauses plus a
   run between 57 s and 119 s, so (o2) would hold. With speculation on (the measured engine), the
-  lazy `-O2` run approaches 57-65 s if 15's SP rules hold, below the tiered run, and (o2) fails.
+  lazy `-O2` run approaches 57-65 s if 06's SP rules hold, below the tiered run, and (o2) fails.
   The measurement says which.
 
 ### 9. Alternatives considered for the measurement
@@ -609,7 +609,7 @@ P_long to show the scale.
 |---|---|
 | page faults of the AOT executable (the archived plan) | measures partitions or pages, not units; units exist only in the lazy engine |
 | counters compiled into the units | product code (non-goal); perf on an unchanged engine gives time directly |
-| 13's perf map for attribution | 13 lands after 12 (M33b); the unit log's code table gives the same ranges from the engine that owns them |
+| 15's perf map for attribution | 15 lands after 14 (M33b); the unit log's code table gives the same ranges from the engine that owns them |
 | running each P_long configuration several times | the measure-once rule; the perturbation check uses one plain twin |
 | Bench and Hello as deciding programs | their whole `-O2` lowering is 1-3 s (`plans/dev-and-optimized-modes.md:441-443`); they cannot reach the bars, and the compiler is the case that matters |
 | deriving per-unit costs from the eager lowering histories | they record partition totals, not units |
@@ -633,9 +633,9 @@ All paths are under `/work`. Rules for every step:
 
 ### Step 0: preconditions
 
-1. `head -4` of the plan files of 01, 03, 08, 14 and 15 shows `status: done`. `grep -n
-   'ECO_RUN_UNIT_LOG' runtime/src/jit/*.cpp` finds 08's unit log, and `grep -n
-   'kDefaultSpeculatePolicy' runtime/src/jit/*.h` 15's default (write both lines into
+1. `head -4` of the plan files of 01, 07, 05, 08 and 06 shows `status: done`. `grep -n
+   'ECO_RUN_UNIT_LOG' runtime/src/jit/*.cpp` finds 05's unit log, and `grep -n
+   'kDefaultSpeculatePolicy' runtime/src/jit/*.h` 06's default (write both lines into
    `session.json` in step 1). If the unit log is missing, stop and tell the master.
 2. `build/runtime/src/codegen/eco-run` exists; `build/compiler/build-kernel/bin/eco` and
    `bin/eco-compiler-boot.mlir` exist (a bootstrap of the current tree; do not start one for this
@@ -644,34 +644,34 @@ All paths are under `/work`. Rules for every step:
 4. 01's peak session with `eco-run-dev-O0` and `eco-run-dev-O2` exists for the current tree
    (`tree_hash` equals `local-dev/bench-run-history/bin/tree-hash.sh`'s output). If not, record it
    with 01's command (`ECO_RUN=build/runtime/src/codegen/eco-run
-   local-dev/bench-run-history/bin/peak.sh --engines=eco-run-dev-O0,eco-run-dev-O2 r12-peak-dev`)
+   local-dev/bench-run-history/bin/peak.sh --engines=eco-run-dev-O0,eco-run-dev-O2 r14-peak-dev`)
    and note its run id.
 
 **Check:** the four items hold; the decision record's "Inputs" can be filled.
 
-### Step 1: `bin/r12.py collect`
+### Step 1: `bin/r14.py collect`
 
-New file `local-dev/bench-run-history/bin/r12.py` (Python 3.11, standard library only, run with
+New file `local-dev/bench-run-history/bin/r14.py` (Python 3.11, standard library only, run with
 `python3 -I`). Usage:
 
 ```
-r12.py collect [--hist DIR] [--eco-run PATH] [--force] <label>
-r12.py rules --run=<run-id> --peak-dev=<01 peak run id> [--hist DIR]
+r14.py collect [--hist DIR] [--eco-run PATH] [--force] <label>
+r14.py rules --run=<run-id> --peak-dev=<01 peak run id> [--hist DIR]
 ```
 
 `collect`:
 
 1. Refuses to start if any environment variable starts with `ECO_` (as 01's scripts do), if the
    1-minute load is above 1.0 (`--force` overrides), or if a precondition of step 0 items 2-3
-   fails. Takes 01's session lock (the lock file 01's scripts take; `LOCK` at the top of `r12.py`
+   fails. Takes 01's session lock (the lock file 01's scripts take; `LOCK` at the top of `r14.py`
    holds its path) for the whole session.
-2. Run id `YYYYMMDD-HHMMSS-<label>`; run directory `r12/<machine>/<run-id>/`, the machine name as
+2. Run id `YYYYMMDD-HHMMSS-<label>`; run directory `r14/<machine>/<run-id>/`, the machine name as
    01 determines it. Writes `session.json`: run id, `tree_hash`, `eco-run`'s sha256,
    `llvm-config --assertion-mode` (`/opt/llvm-mlir/bin/llvm-config`), the JIT linker
-   (RuntimeDyld, or JITLink if 09's front matter records GO), `nproc`, `MemTotal`, the grep line
-   of 15's `kDefaultSpeculatePolicy` (step 0). After the runs it adds `speculate` and
+   (RuntimeDyld, or JITLink if 11's front matter records GO), `nproc`, `MemTotal`, the grep line
+   of 06's `kDefaultSpeculatePolicy` (step 0). After the runs it adds `speculate` and
    `spec_threads` from the first run's `events.csv` header (Design 7 checks that all agree).
-3. Makes the dev MLIR (Design 2) into `/tmp/eco-r12.<id>/eco-dev.mlir`, untimed.
+3. Makes the dev MLIR (Design 2) into `/tmp/eco-r14.<id>/eco-dev.mlir`, untimed.
 4. Runs the twelve runs of Design 2 in this order: the four short runs, then for each (mode,
    level) the plain P_long run followed by its perf twin. Each run (no `--speculate`, no
    `ECO_RUN_SPECULATE`: the default policy, Design 2):
@@ -701,9 +701,9 @@ r12.py rules --run=<run-id> --peak-dev=<01 peak run id> [--hist DIR]
    then the probe's check (Design 2), and for a perf run step 2's reduction. A run's record
    (`tag`, `rc`, `ok`, `start_mono`, `end_mono`, `exit_s`, `max_rss_kb` from the `.time` file's
    `Maximum resident set size (kbytes):` line) is appended to `<run-id>/runs.csv`.
-5. Removes `/tmp/eco-r12.<id>/` (MLIR copies, perf data, probe folders) and the `r12-*` build
+5. Removes `/tmp/eco-r14.<id>/` (MLIR copies, perf data, probe folders) and the `r14-*` build
    directories under `build/compiler/build-kernel/eco-stuff/*/`. Appends one line to
-   `r12/<machine>/runs.csv`: `run_id,tree_hash,eco_run_sha256,assertion_mode,linker,ok_runs`.
+   `r14/<machine>/runs.csv`: `run_id,tree_hash,eco_run_sha256,assertion_mode,linker,ok_runs`.
    Gzips the unit logs (`*.events.csv`, `*.code.csv` and the plan files stay readable through
    `gzip.open`).
 
@@ -712,18 +712,18 @@ r12.py rules --run=<run-id> --peak-dev=<01 peak run id> [--hist DIR]
 
 ### Step 2: readers and the perf reduction
 
-In `r12.py`:
+In `r14.py`:
 
 1. `read_unit_log(prefix)` returns `(functions, plan, events, header)`:
    `functions` maps a function index to `(name, unit)`; `plan` maps a unit to
    `(ops, members, refs)`; `events` is the list of rows as dicts with floats for the times and
    `None` for empty cells; `header` the `key=value` pairs of the events file's first line. Every
-   file's first line must name version `v1`, else `ValueError`. The reader follows 08 Design 18's
+   file's first line must name version `v1`, else `ValueError`. The reader follows 05 Design 18's
    extension rules: it reads columns by their header names (with `csv.DictReader`), so appended
-   columns (`ops`, `cache`, 15's `spec`, later ones) are carried but ignored; it accepts any
-   further `key=value` pairs on a first line (15's `speculate=` and `spec_threads=` are read,
+   columns (`ops`, `cache`, 06's `spec`, later ones) are carried but ignored; it accepts any
+   further `key=value` pairs on a first line (06's `speculate=` and `spec_threads=` are read,
    others kept); it keeps only `events` rows whose `trigger` is `main`, `start`, `eager` or starts
-   with `call:` and counts the skipped rows per `trigger` value (15's `spec` and `exit`, or any
+   with `call:` and counts the skipped rows per `trigger` value (06's `spec` and `exit`, or any
    other) for the run's record; it opens only the four files it reads, so `objects.csv` and any
    later file are never looked at.
 2. `code_table(prefix)` reads `<prefix>.code.csv` into two sorted lists (`starts`, entries
@@ -745,12 +745,12 @@ In `r12.py`:
    `perfstats` file's `LOST` lines and the kept count go into the run's record.
 
 **Check:** on the first session, `zcat <tag>.samples.csv.gz | head` shows times from 0 upward and
-units mostly `>= 0`; `r12.py` prints the share of samples per class (unit, host, engine) for each
+units mostly `>= 0`; `r14.py` prints the share of samples per class (unit, host, engine) for each
 perf run.
 
 ### Step 3: the model and the self-test
 
-1. Put `simulate_tiering` (Design 4) into `r12.py` with its imports (`heapq`,
+1. Put `simulate_tiering` (Design 4) into `r14.py` with its imports (`heapq`,
    `collections.deque`, `dataclasses.dataclass`).
 2. `tiering_inputs(run, mode)` builds its arguments from step 2's readers as Design 4 defines
    them: `unit_costs(events)` returns L2 and K2 from the `call:` rows (`L = lowered_s -
@@ -758,8 +758,8 @@ perf run.
    run called but the `-O2` run did not is printed. A second call with `hold_until` = the
    largest `lowered_s` over the `-O2` log's skipped `spec` rows (step 2 keeps that maximum) gives
    the information-only variant of Design 3 (tier jobs start no earlier than that time).
-3. New file `local-dev/bench-run-history/bin/r12_selftest.py`, run as
-   `python3 -I local-dev/bench-run-history/bin/r12_selftest.py`; it imports `r12` from its own
+3. New file `local-dev/bench-run-history/bin/r14_selftest.py`, run as
+   `python3 -I local-dev/bench-run-history/bin/r14_selftest.py`; it imports `r14` from its own
    folder and asserts (tolerance 1e-3):
 
    | case | input | expected |
@@ -777,13 +777,13 @@ perf run.
 **Check:** the self-test prints `ALL OK` and exits 0. Changing A2's expected `t_pred` to 9.0 makes
 it fail with the actual value printed.
 
-### Step 4: `bin/r12.py rules`
+### Step 4: `bin/r14.py rules`
 
 `rules --run=<id> --peak-dev=<id>` loads the session, evaluates Design 7's checks, runs the model
 and prints, for each rule, the input lines and then one verdict line:
 
 ```
-R-12A-dev hot re-lowering in dev mode: (a1) geomean 2.31 >= 1.5; (a2) +14.20 s >= 2.0 s;
+R-14A-dev hot re-lowering in dev mode: (a1) geomean 2.31 >= 1.5; (a2) +14.20 s >= 2.0 s;
   (a3) 81.4 s <= 0.85 x 121.9 s, saving 40.5 s >= 5.0 s; (a4) 9.1 GiB <= 12 GiB
   => GO
 ```
@@ -801,8 +801,8 @@ only place that knows 01's file layout (01 Provides: `peak/<machine>/<run-id>.cs
 read by name: `engine`, `name`, `ok`, `median_ms`).
 
 **Check:** on a copy of a session with the `dev-O0-long-perf` run's record set to `ok=false`,
-R-12A-dev prints `not evaluated (run dev-O0-long-perf missing or failed)` and R-12A-opt still
-evaluates; with `--peak-dev` naming a missing run, R-12A-dev prints `not evaluated (no peak
+R-14A-dev prints `not evaluated (run dev-O0-long-perf missing or failed)` and R-14A-opt still
+evaluates; with `--peak-dev` naming a missing run, R-14A-dev prints `not evaluated (no peak
 session)`; with one `events.csv` header's `speculate=` edited to `off`, both rules print
 `not evaluated (speculation differs between runs (<tag>))`.
 
@@ -812,13 +812,13 @@ session)`; with one `events.csv` header's `speculate=` edited to `off`, both rul
 
    ```sh
    cd /work; B=local-dev/bench-run-history/bin
-   python3 -I $B/r12.py collect r12-lazy 2>&1 | tee /tmp/eco-r12-collect.txt
-   python3 -I $B/r12.py rules --run=<run id> --peak-dev=<peak id> 2>&1 | tee /tmp/eco-r12-rules.txt
+   python3 -I $B/r14.py collect r14-lazy 2>&1 | tee /tmp/eco-r14-collect.txt
+   python3 -I $B/r14.py rules --run=<run id> --peak-dev=<peak id> 2>&1 | tee /tmp/eco-r14-rules.txt
    ```
 
    Expected duration: 25-40 minutes, dominated by the eight P_long runs. One compiler-sized
    process at a time; the peak RSS of a P_long run is about the self-build's (7.2 GB) plus the
-   kept module and lowering memory (08's measurement, contract 3.7).
+   kept module and lowering memory (05's measurement, contract 3.7).
 2. Add a section `## Decision record` to this file, above "Tests":
    - **Inputs:** run ids (this session, 01's peak session), tree hash, `eco-run` sha256, linker,
      assertion mode, `nproc`, `MemTotal`, the speculation policy and thread count.
@@ -826,13 +826,13 @@ session)`; with one `events.csv` header's `speculate=` edited to `off`, both rul
      maximum (split by `spec` value), units lowered (and speculated, from the skipped `spec`
      rows), share of unit time in the top 10 / 100 / 1,000 units, RSS; Model A's outputs for both
      modes, with the held-back variant of Design 3.
-   - **The two verdicts**, pasted from `/tmp/eco-r12-rules.txt`.
+   - **The two verdicts**, pasted from `/tmp/eco-r14-rules.txt`.
    - **Consequences:** for each GO, "a later series builds <A-dev | A-opt> from Appendix A,
      starting with its 'verify first' list" (and, if the held-back variant loses the margin, that
      tiering needs compile threads of its own beside speculation); for a NO-GO, "not pursued on
      this engine", with the numbers; for `not evaluated`, what is missing. If (a2) failed, the
      question on dev mode's level for the master.
-3. Front matter: `status: done`, `updated: <date>`. In the index's Part 4, row 12 gets the two
+3. Front matter: `status: done`, `updated: <date>`. In the index's Part 4, row 14 gets the two
    verdicts (the master edits the index).
 
 **Check:** the section exists with its four parts, and `head -4` shows `status: done`.
@@ -844,11 +844,11 @@ Following `GITSTYLE.md` (no attribution trailers):
 ```
 Measure hot re-lowering (tiering) of eco-run's lazy units
 
-Add local-dev/bench-run-history/bin/r12.py, which records instrumented eco-run runs of the
+Add local-dev/bench-run-history/bin/r14.py, which records instrumented eco-run runs of the
 compiler (unit log and perf samples, dev and optimized MLIR, -O0 and -O2, speculation at its
-default) and evaluates rules R-12A-dev and R-12A-opt of
-plans/eco-run-jit-12-tiering-and-speculation.md by replaying each run under a tiering model.
-r12_selftest.py checks the model and the unit-log reader on hand-made cases.
+default) and evaluates rules R-14A-dev and R-14A-opt of
+plans/eco-run-jit-14-tiering-and-speculation.md by replaying each run under a tiering model.
+r14_selftest.py checks the model and the unit-log reader on hand-made cases.
 
 Record the first session and the decision: <verdicts in one sentence each>.
 ```
@@ -857,7 +857,7 @@ Record the first session and the decision: <verdicts in one sentence each>.
 
 | test | asserts | run |
 |---|---|---|
-| `local-dev/bench-run-history/bin/r12_selftest.py` | the five cases of step 3 (three of the model, two of the unit-log reader) | `python3 -I local-dev/bench-run-history/bin/r12_selftest.py` |
+| `local-dev/bench-run-history/bin/r14_selftest.py` | the five cases of step 3 (three of the model, two of the unit-log reader) | `python3 -I local-dev/bench-run-history/bin/r14_selftest.py` |
 | `collect` refusals (step 1 check) | no bootstrap; an `ECO_` variable set | by hand, once |
 | `rules` negative paths (step 4 check) | a failed run, a missing peak session and differing speculation headers give `not evaluated` with the reason | by hand, on a copy of the session |
 
@@ -867,11 +867,11 @@ already require.
 
 ## Acceptance criteria
 
-- [ ] `r12.py` and `r12_selftest.py` exist; the self-test prints `ALL OK`.
-- [ ] One session is recorded under `local-dev/bench-run-history/r12/<machine>/` with twelve runs
+- [ ] `r14.py` and `r14_selftest.py` exist; the self-test prints `ALL OK`.
+- [ ] One session is recorded under `local-dev/bench-run-history/r14/<machine>/` with twelve runs
       whose probe checks passed, all with speculation at its default, or the decision record says
       which failed and why.
-- [ ] `r12.py rules` printed a verdict line for each of R-12A-dev and R-12A-opt.
+- [ ] `r14.py rules` printed a verdict line for each of R-14A-dev and R-14A-opt.
 - [ ] The decision record holds the inputs, tables, verdicts and consequences.
 - [ ] No file under `runtime/`, `compiler/`, the kernel folders or `design_docs/` was changed by
       this plan.
@@ -882,58 +882,58 @@ already require.
 - No row is added or changed: the plan adds no product code.
 - Rows a later series must respect (Appendix A.13): CGEN_072 GcLeafPropagation, CGEN_074
   CapacityCheckHoisting, CGEN_083 EcoSplit (whose "-O>0" text is stale; fixing it belongs to the
-  plan that next edits EcoSplit, not to 12), HEAP_035 CafSlotRooting, HEAP_036 PermanentSpace,
+  plan that next edits EcoSplit, not to 14), HEAP_035 CafSlotRooting, HEAP_036 PermanentSpace,
   and the rows this series adds: CGEN_103 ObjectFlavour, CGEN_106 JitLazyUnits, HEAP_100
-  StackMapSections (07), HEAP_101 (14's walk), HEAP_102 JitLazyResolve, and 15's
+  StackMapSections (04), HEAP_101 (08's walk), HEAP_102 JitLazyResolve, and 06's
   `JitSpeculativeLowering` (a speculated unit is linked only on its first call; a speculative
   failure is reported only on that call), which tier jobs would share threads with.
 - A row a later series would add, by name (ids from that series' master, M1): "JIT unit
   re-lowering" (same unit, same module, bodies never local during optimisation, data only
   declared, redirect after M33f's publication order).
-- `local-dev/bench-run-history/README.md` (01's) gains one line for `r12/` and the two scripts.
+- `local-dev/bench-run-history/README.md` (01's) gains one line for `r14/` and the two scripts.
 
 ## Risks and fallbacks
 
 | risk | how it shows | what to do |
 |---|---|---|
-| 08 does not provide the unit log | step 0 item 1 | 08 Design 18 promises it; if it is missing, the master decides (a step adding it to 08's engine would make 12 change product code) |
-| a later plan extends the unit log | new columns, header keys, `trigger` values or files | the reader follows 08 Design 18's extension rules (step 2, self-test R1) and needs no change |
+| 05 does not provide the unit log | step 0 item 1 | 05 Design 18 promises it; if it is missing, the master decides (a step adding it to 05's engine would make 14 change product code) |
+| a later plan extends the unit log | new columns, header keys, `trigger` values or files | the reader follows 05 Design 18's extension rules (step 2, self-test R1) and needs no change |
 | speculation perturbs the samples or hides the pauses | the perturbation check; pauses split by `spec` value | the same speculation runs in every run of a session (Design 7); its effects are listed in Design 3; the held-back variant shows the thread competition |
 | perf on the JIT perturbs the run | Design 7's 1.10 check | record again with `-F 499`; if still perturbed, `not evaluated` for A |
 | the mutator spends much time in kernels and the runtime | small unit share in step 2's class print | nothing to do: tiering cannot speed host code; the model accounts for it |
 | a P_long run exceeds memory with the kept module | `/usr/bin/time` shows RSS near `MemTotal`, or the run is killed | record when the machine is idle; the 12 GiB bar is not lowered |
-| unit lowering costs are dominated by per-unit fixed costs | L(u) of tiny units near a constant | the model uses measured L(u), so its verdicts stay valid; the record notes it for 08 |
-| plans differ between levels | Design 7's plan-hash check | a defect of 08 (M33h, CGEN_106): report it; Model A cannot join the runs |
+| unit lowering costs are dominated by per-unit fixed costs | L(u) of tiny units near a constant | the model uses measured L(u), so its verdicts stay valid; the record notes it for 05 |
+| plans differ between levels | Design 7's plan-hash check | a defect of 05 (M33h, CGEN_106): report it; Model A cannot join the runs |
 | the dev MLIR changes between sessions | different `plan_hash` across sessions | never compare sessions of different tree hashes |
 
 ## Contract changes
 
-1. **08's unit log (done in 08).** The draft asked 08 for `ECO_RUN_UNIT_LOG` with four files;
-   08 Design 18 provides them with this plan's columns (plus appended `ops` and `cache`), a fifth
-   file `objects.csv` that 12 does not read, and three extension rules every reader accepts
-   (appended columns, appended `key=value` pairs, new `trigger` values). 15 extends it (`spec`,
+1. **05's unit log (done in 05).** The draft asked 05 for `ECO_RUN_UNIT_LOG` with four files;
+   05 Design 18 provides them with this plan's columns (plus appended `ops` and `cache`), a fifth
+   file `objects.csv` that 14 does not read, and three extension rules every reader accepts
+   (appended columns, appended `key=value` pairs, new `trigger` values). 06 extends it (`spec`,
    `exit` triggers, `spec` column, `speculate=`/`spec_threads=`). Step 2's reader follows those
    rules. Nothing remains to place.
-2. **The plan's independence of level (done in 08).** CGEN_106 now says the plan and unit ids do
+2. **The plan's independence of level (done in 05).** CGEN_106 now says the plan and unit ids do
    not depend on the level, `--eager`, the thread count, the cache or lowering on or ahead of
    demand.
-3. **Bodies non-local while LLVM optimises, no stored body address but the slot (done in 08).**
+3. **Bodies non-local while LLVM optimises, no stored body address but the slot (done in 05).**
    CGEN_106 says both; Appendix A rests on them.
-4. **01 (done in 01).** R-12a is withdrawn (M35l; 15's SP rules replace what it asked); R-12b
-   stays as information for 12; 01 keeps the peak session with `eco-run-dev-O0` and
-   `eco-run-dev-O2`, its lock, `tree-hash.sh` and machine-name rule, which `r12.py` reuses.
-5. **M23:** "12's tier switches" (`ECO_JIT_TIER*`) are withdrawn; 12 adds no variable. "12's
-   tracing" is `ECO_RUN_UNIT_LOG`, owned by 08.
+4. **01 (done in 01).** R-14a is withdrawn (M35l; 06's SP rules replace what it asked); R-14b
+   stays as information for 14; 01 keeps the peak session with `eco-run-dev-O0` and
+   `eco-run-dev-O2`, its lock, `tree-hash.sh` and machine-name rule, which `r14.py` reuses.
+5. **M23:** "14's tier switches" (`ECO_JIT_TIER*`) are withdrawn; 14 adds no variable. "14's
+   tracing" is `ECO_RUN_UNIT_LOG`, owned by 05.
 6. **Index open decision 14 (consent for `--fault-around-4k`) is closed:** no measurement needs it.
-7. **Index Part 4, row 12:** file `eco-run-jit-12-tiering-and-speculation.md` (name kept), title
+7. **Index Part 4, row 14:** file `eco-run-jit-14-tiering-and-speculation.md` (name kept), title
    "hot re-lowering, tiering (measurement and design)"; kind "measurement and design"; depends on
-   01, 03, 08, 14, 15 (and a bootstrap); rules R-12A-dev, R-12A-opt. R-12B and Model B moved to
-   15 (M35l).
-8. **15's requirements on 12 are met:** R-12B, Appendix B and Model B removed (Design 1, 5; this
-   file's former Appendix B is 15's starting point); runs record the policy (`speculate=`,
+   01, 07, 05, 08, 06 (and a bootstrap); rules R-14A-dev, R-14A-opt. R-14B and Model B moved to
+   06 (M35l).
+8. **06's requirements on 14 are met:** R-14B, Appendix B and Model B removed (Design 1, 5; this
+   file's former Appendix B is 06's starting point); runs record the policy (`speculate=`,
    `spec_threads=` in `session.json` and the decision record, checked equal across runs in
    Design 7); readers skip `spec` and `exit` rows (step 2); tiering's background re-lowering
-   shares the compile threads with speculation under 15's demand-priority rule (Appendix A.7).
+   shares the compile threads with speculation under 06's demand-priority rule (Appendix A.7).
 
 ## Open questions for the master
 
@@ -941,8 +941,8 @@ already require.
    it; a relative bar would let a bigger machine hide a memory problem. Assumed: 12 GiB.
 
 (The draft's questions on the unit log's form and on moving speculation into this series are
-answered: 08 owns `ECO_RUN_UNIT_LOG` (Design 18), and the user moved speculation into the series
-as 15 (M34 U9).)
+answered: 05 owns `ECO_RUN_UNIT_LOG` (Design 18), and the user moved speculation into the series
+as 06 (M34 U9).)
 
 ## Appendix A: hot re-lowering on the same slots (design for a later series)
 
@@ -957,7 +957,7 @@ never freed (units are never freed, M33f). `eco-run` only. Linux x86-64 first (A
 ### A.2 Objects and names
 
 - The tier-1 object of unit U is U extracted again from the kept LLVM-dialect module (contract
-  3.1) and lowered by the unit worker at the higher level (08's `buildUnitModule`, which clones
+  3.1) and lowered by the unit worker at the higher level (05's `buildUnitModule`, which clones
   and never changes the source, then `lowerUnitModule` at the higher `optLevel`). The extraction
   is repeatable and leaves the module unchanged (CGEN_106).
 - Its bodies are named `__eco_hot.<n>` (reserved name) instead of `__eco_body.<n>`, so they never
@@ -977,8 +977,8 @@ never freed (units are never freed, M33f). `eco-run` only. Linux x86-64 first (A
 | option | for | against |
 |---|---|---|
 | **sampling** (recommended): a per-thread CPU timer on the mutator (`timer_create` on `pthread_getcpuclockid(mutator)`, `SIGEV_THREAD_ID`), a real-time signal whose handler stores the interrupted PC into a lock-free ring; a tier thread maps PCs to units (the code table of item 1) and keeps per-unit CPU | measures time, which is what the models of this plan used; tier-0 objects unchanged, so the cache and the parity gate see the same objects with tiering on or off | a signal on the mutator: every blocking system call of the runtime and kernels must handle `EINTR` (many files do: `IoReactor.cpp`, `WaitService.cpp`, `FdChannel.cpp`; not audited), and the signal number must not collide with one an Elm program can handle (`SignalService.cpp`); macOS needs a different method (`thread_get_state` from a profiler thread) |
-| counters in tier-0 units (one 8-byte counter per unit, incremented at each body's entry, read every 10 ms) | no signals; portable | changes tier-0 objects (11's key); counts calls, not time; a different hotness than the models measured |
-| counting stubs (`incq counter; jmp *slot`) | counts exactly the calls a redirect can switch | changes the stub object and the stub cost of every call (08) |
+| counters in tier-0 units (one 8-byte counter per unit, incremented at each body's entry, read every 10 ms) | no signals; portable | changes tier-0 objects (13's key); counts calls, not time; a different hotness than the models measured |
+| counting stubs (`incq counter; jmp *slot`) | counts exactly the calls a redirect can switch | changes the stub object and the stub cost of every call (05) |
 
 `perf_event_open` self-sampling is not available to unprivileged processes here (Current state 9).
 The threshold is CPU time per unit (the model's theta).
@@ -1022,7 +1022,7 @@ excluded section (`!exclude`, flag `E` without `A`: no linker loads it; the arch
   `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` (registered at engine start; available
   here, Current state 9). Every thread then executes a core-serialising instruction and a full
   barrier after all publication writes, so a mutator that reads a new slot value fetches the new
-  instructions and sees the registries (07, 14) that describe them.
+  instructions and sees the registries (04, 08) that describe them.
 - **Live tier-0 frames** return into tier-0 code, which stays mapped, registered and described:
   its stack map section, unwind entries and `JitCode` registration are never removed. Their later
   calls through stubs reach tier 1; their calls inside the unit stay in tier 0 until they return.
@@ -1039,25 +1039,25 @@ excluded section (`!exclude`, flag `E` without `A`: no linker loads it; the arch
 
 ### A.6 GC and stack maps for two bodies of one function
 
-- Each tier-1 object brings its own `.llvm_stackmaps` section, added with 07's `addSection` before
+- Each tier-1 object brings its own `.llvm_stackmaps` section, added with 04's `addSection` before
   the slot stores. Records are found by return address (`StackMap.hpp:174`), and the two bodies
   have disjoint addresses, so a frame of either level finds its own record.
-- Tier-1 code lives in the one code slab (M19); 14's frame-record walk covers it as it covers
-  tier 0, and 14's frame-pointer check runs on every emitted object, tier-1 ones included.
+- Tier-1 code lives in the one code slab (M19); 08's frame-record walk covers it as it covers
+  tier 0, and 08's frame-pointer check runs on every emitted object, tier-1 ones included.
 - CAF slots are rooted at first evaluation with the one slot address both levels use
   (`PermanentSpace.cpp:82-96`); `__eco_init_globals` ran once (A.2).
 - **What the series must add:** today's contract publishes only while the mutator is parked
   (M33e, M33f). A redirect publishes while the mutator runs and may be walking its stack in a
-  collection. 07's `addSection`, 14's `JitCode` registration and the unwind registration must
-  then be safe concurrently with a walk on the mutator. 07 and 14 should keep designs (snapshots
+  collection. 04's `addSection`, 08's `JitCode` registration and the unwind registration must
+  then be safe concurrently with a walk on the mutator. 04 and 08 should keep designs (snapshots
   read with acquire, published with release) that allow it; the alternative, publishing only at a
   mutator safepoint, would add a hand-shake to `runtime/src/allocator/` (TLA+-modelled code,
   `test/tla/README.md`).
 
 ### A.7 Threads
 
-Tier-1 lowering runs on the engine's compile threads, the same pool 15's speculative jobs use,
-and follows 15's rule for background work: demand work (a first call) goes before any background
+Tier-1 lowering runs on the engine's compile threads, the same pool 06's speculative jobs use,
+and follows 06's rule for background work: demand work (a first call) goes before any background
 job, a background job runs at nice +10 and never holds a lock a demand needs while it lowers, and
 the demand thread never runs one. Tier jobs and speculative jobs share the background queue:
 never more than k tier jobs at a time (Model A used k = 2), and tier jobs go after speculative
@@ -1074,13 +1074,13 @@ Background lowering may be running when the guest exits, and static destructors 
 while a thread is inside LLVM.
 
 - 15 builds the exit path this needs: `eco_set_before_exit_hook`, run on all three exit paths
-  (Current state 7) before `std::exit` and before 03's driver returns, calls 15's
+  (Current state 7) before `std::exit` and before 07's driver returns, calls 06's
   `finishForExit`, which empties the background queue, cancels jobs in flight between passes
   (`EcoBackendJob::cancel`) and waits for them. Tier jobs use the same hook, queue and
   cancellation; nothing new is needed. Units above Lmax are never re-lowered, so the wait is
   bounded by about one Lmax plus one link (Model A used Lmax = 0.25 s; the measurement shows how
   much hot time that excludes), the bound 15's SP-3 rule already measures.
-- 15's fallback covers an exit path added later; tiering adds none.
+- 06's fallback covers an exit path added later; tiering adds none.
 - LLVM statics first constructed by a pass that only the higher level runs would be constructed
   after that hook and destroyed before it runs. A dev-mode run never ran an `-O2` pipeline before
   `main`; so the series either lowers one small unit at `-O2` before `main` (constructing those
@@ -1094,12 +1094,12 @@ stays, nothing is printed unless `--verbose`, the status is unchanged. A fatal L
 process with status 125, as any lazy lowering does (M33g); with non-asserting LLVM (M31 U4) this
 is the same exposure an `--optimize` lazy run already has.
 
-### A.10 Cache (11)
+### A.10 Cache (13)
 
 Tier-1 objects are cached per unit. Their key differs from tier 0's through the lowering options
 (`optLevel`) and the body prefix, which the series adds to `ObjectLoweringOptions` or
-`UnitRequest`; both are field-counted in 11's key (11 Design 4.2), so the compiler forces the
-key change. They are committed after they linked (11's rule, JITC_003). A cached tier-1 entry is
+`UnitRequest`; both are field-counted in 13's key (13 Design 4.2), so the compiler forces the
+key change. They are committed after they linked (13's rule, JITC_003). A cached tier-1 entry is
 used when the unit becomes hot (no lowering), never before `main`.
 
 ### A.11 The `--optimize` variant and platforms
@@ -1115,30 +1115,30 @@ used when the unit becomes hot (no lowering), never before `main`.
 - **Windows**: the JIT registers no unwind data (M31 U2's known defect); tiering adds code such a
   walk misses. Off there.
 
-### A.12 Tooling (13)
+### A.12 Tooling (15)
 
-13's perf map, jitdump and crash-report code map are incremental per published object (13's lazy
+15's perf map, jitdump and crash-report code map are incremental per published object (15's lazy
 amendment); tier-1 objects are more published objects whose bodies are named `__eco_hot.<n>`, so
 a profile shows both levels. The crash report steps through stubs as for tier 0.
 
 ### A.13 What the later series verifies first
 
-1. R-12A-dev (or R-12A-opt) GO on that day's engine (re-run `r12.py`).
-2. A prototype: tier-1 objects of real units, linked into one engine under the linker 09 chose,
+1. R-14A-dev (or R-14A-opt) GO on that day's engine (re-run `r14.py`).
+2. A prototype: tier-1 objects of real units, linked into one engine under the linker 11 chose,
    redirected while the compiler self-builds, with `ECO_GC_WALK_CHECK=1` and the tiny nursery
    (`test/support/heap-tiny-nursery.json`); measured against (a3) with the real detection, the
    real thread competition and live tier-0 frames.
 3. The signal audit of A.3 (every blocking call in `runtime/src` and the kernels handles `EINTR`),
    or the choice of counters.
-4. 07 and 14 accept publication while the mutator runs and walks (A.6).
+4. 04 and 08 accept publication while the mutator runs and walks (A.6).
 5. The exit hook against a test that exits while a tier-1 job is in flight, 20 times.
 
-Tests the series needs: the parity gate (06) with tiering forced on and with every hot threshold
+Tests the series needs: the parity gate (10) with tiering forced on and with every hot threshold
 at zero (every unit re-lowered as soon as it is called); a test that redirects half the units for
 the whole run; `ECO_CAF_PERMANENT` on and `=0` under the tiny nursery; hooks only in a test build
 (M8).
 
-## Appendix B (moved to 15)
+## Appendix B (moved to 06)
 
 The draft's design for speculative background lowering is the starting point of
-`plans/eco-run-jit-15-speculative-lowering.md`, which builds it in this series (M35l).
+`plans/eco-run-jit-06-speculative-lowering.md`, which builds it in this series (M35l).
