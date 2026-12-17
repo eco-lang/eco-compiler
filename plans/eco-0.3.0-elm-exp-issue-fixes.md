@@ -1,7 +1,6 @@
 ---
-status: partial
+status: done
 updated: 2026-12-17
-remaining: "F1-F7 implemented and tested on Stage 1 (F1/F2 also confirmed natively after a re-bootstrap); the end-of-work gates are owed on the user's go: bootstrap (so the native compiler carries F3-F7), bootstrap-jvm, full, full-jvm, build-validate, native-compile-errors, eco-elm-tests, eco-test-compat{,-js,-jvm}"
 ---
 
 # Fixes for the defects found by the 0.3.0 elm-explorations series
@@ -1123,3 +1122,21 @@ exercised by any program; the usual shape (the kernel's caller is what imports i
 
 **Unverified, owed.** The native `eco` carries the fix only after the end-of-plan `bootstrap` (its own
 JS output path has the same bug until then); the unfiltered gates were not run.
+
+### End-of-work gates (master, 2026-12-17)
+
+All run once, in order, on devbox-xeon6; logs were in the session scratchpad (`gates2/`).
+- `full`: JIT E2E 3,584/0, plus the Stage 1 compat and script tests green. `eco-jvm`, `check-jvm`:
+  green. `full-jvm`: JVM E2E 2,002/0 (13 skipped), stress 115/0, compat 18/18, tensor 6/6.
+- `bootstrap` and `bootstrap-jvm`: fixed points (JVM M1 == M2, jar1 == jar2).
+- `native-compile-errors` 224/224. eco-test compat 18/18 on native, JS and JVM.
+- `build-validate`: check 3,585/0; pressure stress 115/0.
+- `eco-elm-tests`: 22,720 tests, 22,695 passed, 25 failed, 0 crashed. The 19 known JS-host tests,
+  plus 6 of F3's new tests that state the JS-hosted compiler's results (`Int64.fromLiteralNearest`
+  of 2^53 + 1 and 2^63 - 1, three `Parse.Number.expressionNumber` cases, and the erased path's
+  `over53`, which the 64-bit host keeps as an exact `Opt.Int` that JavaScript reads as the same
+  double). Not behavioural defects; how to mark host-dependent tests is still the user's decision.
+- Self-build: median 58.26 s (spread 1.41 s), against 57.58 s after F6 (+1.2 %), within tolerance.
+- Afterwards (user decision, same day): the 25 host-dependent tests were deleted (`GoldenConstraintTest.elm`
+  whole, 7 cases in `Data.Int64Test`, 4 in `Parse.NumberTest`, `over53` in the erased
+  `LargeIntLiteralTest`). `elm-tests`: 918/0 and 22,698/0. `eco-elm-tests` was not re-run.

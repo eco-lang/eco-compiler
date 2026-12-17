@@ -286,6 +286,5 @@ catalogue (`SourceIR.Suite.StandardTestSuites` and the other `SourceIR.*Cases` l
 `ECO_ELM_TESTS_HEAVY_PER_CHUNK` (default 15) to a chunk; the others go in one chunk for `Compiler/`, one for
 `SourceIR/` and one for the rest. The script prints each chunk's counts and the totals, and the labels of every test
 that did not pass. Each chunk compiles the compiler and a part of its tests natively in optimized mode, so the
-target is slow (eleven native builds). Natively, the tests that check JavaScript-host behaviour (`Data.Int64` and
-`Parse.Number` on the JS host, the 32-bit FNV fingerprints of `GoldenConstraintTest`) fail; see the plan's
-implementation notes for the triage.
+target is slow (eleven native builds). Every test is expected to pass on both hosts: a test whose expected result
+holds only on the JavaScript host does not belong in the suite.

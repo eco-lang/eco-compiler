@@ -18,9 +18,6 @@ What the tests establish:
   - Annotated `Int`: an `Opt.Int` of -2^63, the wrap of D1, unchanged.
   - Unannotated, so of type `number`: an `Opt.Float` of 2^63. JavaScript has one
     value for every use of the definition, and it keeps the literal's exact value.
-  - A literal of 2^53 + 3, which needs 54 significant bits: the parser accepts it
-    (before the fix the JavaScript-hosted compiler rejected it with
-    `NumberInexactOnHost`), and at `Float` it is 2^53 + 4.
   - A literal of 2^64 + 4096, whose `Int` wraps to the small 4096: an `Opt.Float`
     of 2^64 + 4096 (the literal's text, not its `Int`, says it is large).
   - A literal below 2^53 stays an `Opt.Int` whatever its type: its `Int` tells all.
@@ -62,11 +59,6 @@ annotatedInt =
 
 unannotated =
     9223372036854775808
-
-
-over53 : Float
-over53 =
-    9007199254740995
 
 
 small : Float
@@ -207,8 +199,6 @@ suite =
             expectBody "annotatedInt" (isInt (-4611686018427387904 * 2)) "an Opt.Int of -2^63"
         , Test.test "number-typed: the exact value" <|
             expectBody "unannotated" (isFloat 9.223372036854775808e18) "an Opt.Float of 2^63"
-        , Test.test "54 significant bits at Float: accepted, correctly rounded" <|
-            expectBody "over53" (isFloat 9007199254740996) "an Opt.Float of 2^53 + 4"
         , Test.test "2^64 + 4096, whose Int wraps to 4096: the exact value" <|
             expectBody "wrapsSmall" (isFloat 1.8446744073709555712e19) "an Opt.Float of 2^64 + 4096"
         , Test.test "below 2^53: an Opt.Int whatever its type" <|

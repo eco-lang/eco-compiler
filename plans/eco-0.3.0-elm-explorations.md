@@ -389,8 +389,10 @@ deferred by the user).
   the lambda set `{ f }` because `(<|)` was translated before the list (plans/eco-0.3.0-elm-exp-issue-fixes.md
   F2, LSS_043 amended). `test/elm/src/KernelCallbackGlobalRefLambdaSetTest.elm` passes on Stage 1;
   the test itself needs the re-bootstrap (`eco-elm-tests`, chunk `Compiler`).
-- **19 compiler tests check JavaScript-host behaviour** (found by 12; a user decision on how to mark
-  them is owed): 5 in `Data.Int64`, 1 in `Parse.Number`, the 13 of `GoldenConstraintTest`.
+- ~~**19 compiler tests check JavaScript-host behaviour** (found by 12): 5 in `Data.Int64`, 1 in
+  `Parse.Number`, the 13 of `GoldenConstraintTest`.~~ Deleted 2026-12-17 (user decision), with the 6
+  host-dependent tests F3 added (2 in `Data.Int64`, 3 in `Parse.Number`, 1 in the erased path's
+  `LargeIntLiteralTest`); `GoldenConstraintTest.elm` is removed whole.
 - ~~**A top-level `Float` value is not memoized natively** (found by 03): it is recomputed at each use.~~
   Fixed by plans/eco-0.3.0-elm-exp-issue-fixes.md F6, 2026-12-17: scalar (`Int`, `Float`, `Char`) CAFs
   whose body makes a call are memoized natively and on the JVM (CGEN_068, HEAP_035, JVM_CGEN_006);
