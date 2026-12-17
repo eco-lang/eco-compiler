@@ -5,6 +5,7 @@ every message it receives.
 
     eco make src/WsClient.elm --output=ws-client
     ./ws-client ws://127.0.0.1:9001/ hello world     # against src/WsEchoServer.elm
+    or: eco run src/WsClient.elm -- ws://127.0.0.1:9001/ hello world
     ./ws-client wss://127.0.0.1:9443/ --cacert ca.pem hi
 
     ws-client URL [--cacert FILE | --insecure] [--no-compression] [MESSAGE ...]

@@ -28,9 +28,11 @@ namespace Eco::System {
 ///
 /// `platform` and `arch` are fixed when this file is compiled, spelled as Node's `process.platform` and
 /// `process.arch` are, or "unknown". `appPath` is the executable's path, or "" where it cannot be found or
-/// the platform is none of Linux, macOS and Windows. `argv` is the whole C argv of the process, the program name
-/// included; in a process that embeds the program it is the host's. `argv` is empty on platforms other than
-/// Linux, macOS and Windows, and on Linux when /proc/self/cmdline cannot be read. `startMillis` is the
+/// the platform is none of Linux, macOS and Windows; under `eco-run` it is the path of `eco-run`. `argv` is the
+/// guest argv set with `eco_set_guest_argv` when one is set (a program run by `eco-run`); otherwise the whole C
+/// argv of the process, the program name included; in a process that embeds the program it is the host's.
+/// Without an override, `argv` is empty on platforms other than Linux, macOS and Windows, and on Linux when
+/// /proc/self/cmdline cannot be read. `startMillis` is the
 /// wall-clock time of this call in milliseconds since the Unix epoch, held unboxed, as are the three stream
 /// ids.
 ///

@@ -10,7 +10,9 @@
 #
 # We deliberately do NOT fall back to the system (nongnu) libunwind: mixing the
 # two implementations is how you end up debugging phantom unwinder crashes that
-# only reproduce in one environment.
+# only reproduce in one environment. The JIT on JITLink (Linux) registers its
+# unwind data with __unw_add_dynamic_eh_frame_section and __unw_add_dynamic_fde
+# (runtime/src/jit/EcoJITLink.cpp), which only LLVM's libunwind has.
 #
 # Override search with either -DLLVM_INSTALL_PREFIX=<dir> or the env var of the
 # same name; otherwise CMAKE_PREFIX_PATH (and anything MLIRConfig has already
@@ -32,7 +34,8 @@ if(APPLE)
 endif()
 
 # Windows: libunwind is not used. StackUnwind.cpp falls back to
-# RtlVirtualUnwind, the JIT registers frames via RtlAddFunctionTable, and
+# RtlVirtualUnwind; JIT code registers no unwind data on Windows yet
+# (plans/eco-run-jit-15-tooling-and-release.md D11), and
 # C++ exception handling routes through MSVC native SEH. See
 # plans/build-on-windows.md (libunwind line in Dependency mapping). Expose
 # an empty interface target so target_link_libraries(eco::llvm_libunwind)
@@ -40,7 +43,7 @@ endif()
 if(WIN32)
     add_library(eco_llvm_libunwind_system INTERFACE)
     add_library(eco::llvm_libunwind ALIAS eco_llvm_libunwind_system)
-    message(STATUS "LLVMLibunwind: Windows — libunwind not used (RtlVirtualUnwind + RtlAddFunctionTable)")
+    message(STATUS "LLVMLibunwind: Windows — libunwind not used (RtlVirtualUnwind; JIT code registers no unwind data yet)")
     return()
 endif()
 

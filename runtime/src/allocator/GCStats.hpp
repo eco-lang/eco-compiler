@@ -165,6 +165,31 @@ inline uint64_t sampledEstimateNs(uint64_t d_sampled_ns, uint64_t d_calls,
 constexpr int GC_EXT_SCANNER_CAP = 16;
 
 /**
+ * The GC stack walk's totals (HEAP_101, plans/eco-run-jit-08-jit-frame-walk.md): walks, those in
+ * frame-record (Fast) mode and those checked against the other walker (`ECO_GC_WALK_CHECK`), the
+ * resolver's check walks; the time of the production walk (nanoseconds, its total and its longest);
+ * frames visited and those with a stack-map record; and what the Fast cursor did: frame-record steps,
+ * re-seeds of the host-frame cursor, public-unwinder lookups over JIT frames without a record and how
+ * many failed. Recorded in `collectStackRootsFromStackMap` and `checkStackWalkHere` without phase
+ * timers.
+ */
+struct StackWalkStats {
+    uint64_t walks = 0, fast_walks = 0, checked_walks = 0, resolver_checks = 0;
+    uint64_t ns = 0, ns_max = 0;
+    uint64_t frames = 0, record_frames = 0, fp_steps = 0, reseeds = 0;
+    uint64_t public_lookups = 0, public_failures = 0;
+    // Adds `o` to this one: sums, and the larger `ns_max`.
+    void combine(const StackWalkStats& o) {
+        walks += o.walks; fast_walks += o.fast_walks; checked_walks += o.checked_walks;
+        resolver_checks += o.resolver_checks;
+        ns += o.ns;
+        if (o.ns_max > ns_max) ns_max = o.ns_max;
+        frames += o.frames; record_frames += o.record_frames; fp_steps += o.fp_steps;
+        reseeds += o.reseeds; public_lookups += o.public_lookups; public_failures += o.public_failures;
+    }
+};
+
+/**
  * The measurements of one minor collection, for the phase breakdown and the event log.
  *
  * Times are nanoseconds. The root-phase times cover four groups of roots: long-lived and JIT roots,
@@ -751,6 +776,10 @@ struct GCPhaseTotals {
 // thread at its first row. Numbers are written as given; times are expected to be process-relative
 // nanoseconds. `reason`, `client` and `finish` must not be null; `names` may be null, and a null
 // name is written as "unnamed". Strings are copied.
+//
+// The file is close-on-exec. When `eco run` replaces the `eco` process with eco-run (invariant
+// ExecHandOver), the file does not pass to eco-run, and the rows `eco` buffered since the last
+// flush are lost: no atexit handler runs across an exec. The guest's own log is eco-run's.
 
 struct MinorGCRecord;
 // Returns whether `ECO_GC_EVENT_LOG` is set to a non-empty path. It does not say whether the file
@@ -1245,6 +1274,10 @@ public:
     void printPageSupplyBlock() const;
     // Prints the helper thread block, unless `helper.mode` is 0.
     void printHelperBlock() const;
+
+    StackWalkStats stack_walk;
+    // Prints the stack walk block (HEAP_101), unless no walk and no resolver check walk was counted.
+    void printStackWalkBlock() const;
 
     // Prints the pause distribution (with the MMU tables when `wall_time_ns` is set), the minor
     // phase breakdown and the external root scanner block, each only when `tg` has data for it.

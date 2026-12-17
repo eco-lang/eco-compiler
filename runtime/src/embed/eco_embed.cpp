@@ -1,8 +1,11 @@
 // How the embedding API starts a program on its own thread and stops it again.
 //
-// The eco thread is started much as `main()` in `codegen/eco_entry.cpp` starts a standalone program, without
-// the parts that belong to a process rather than a program: no signal handlers and no statistics printed at
-// exit, since those are the host's. Three things differ because the program is a guest in someone else's
+// The eco thread runs the program through the runtime's one start sequence, `eco::runProgram`
+// (platform/ProgramStart.hpp), as `main()` in `codegen/eco_entry.cpp` does for a standalone program, without
+// the parts that belong to a process rather than a program: no process setup, no signal handlers and no
+// statistics printed at exit, since those are the host's. The eco thread is the program's 64 MiB thread
+// (`eco::kProgramStackSize`), made here because the host joins it later; deeply recursive Elm code, such as a
+// JSON decoder, overflows a typical default thread stack. Three things differ because the program is a guest in someone else's
 // process.
 //
 // First, the collector finds stack roots through the stack map section of the compiled code, and that code
@@ -28,6 +31,7 @@
 #include "../allocator/StackMap.hpp"
 #include "../platform/PlatformRuntime.hpp"
 #include "../platform/PortRuntime.hpp"
+#include "../platform/ProgramStart.hpp"
 #include "../platform/Scheduler.hpp"
 #include "../allocator/SnapshotSpace.hpp"
 #include "../allocator/TypeGraph.hpp"
@@ -58,10 +62,6 @@ static_assert(ECO_FILL_CANCEL == Elm::Platform::kFillCancel);
 #include <vector>
 
 #include "../platform/StackMapSection.hpp"
-
-// The stack size of the eco thread in bytes, 64 MiB, the same as `eco_entry.cpp` gives its program thread:
-// deeply recursive Elm code, such as a JSON decoder, overflows a typical default thread stack.
-static constexpr size_t ECO_EMBED_STACK_SIZE = 64ULL * 1024 * 1024;
 
 // The Host hold that keeps the event loop from returning while the program waits for the host, or
 // `kNoHold` when none is held. The eco thread stores it before running the program; `eco_app_stop` takes it,
@@ -214,20 +214,10 @@ void atexitStopEcoThread() {
     eco_app_join();
 }
 
-// Runs the program on the eco thread: initializes the runtime for this thread, applies what the host
-// recorded before start, takes the Host hold, runs `eco_main`, and records the exit code. Completes the start
-// handshake as it finishes, in case the ready hook never did.
-void* ecoEmbedThread(void* /*arg*/) {
+// Applies, on the eco thread, what the host recorded before start: the program's ready hook and pending flags,
+// embed mode, the Host hold and the activity hook. Runs as `runProgram`'s `beforeMain`, last before `eco_main`.
+void startEmbeddedPlatform() {
     auto& s = state();
-
-    std::atexit(atexitStopEcoThread);
-
-    Elm::Allocator::instance().initialize();
-    Elm::Allocator::instance().initThread();
-    Eco_Kernel_register_all_gc_roots();
-    initStackMapForModuleContaining(reinterpret_cast<void*>(&eco_main));
-    if (__eco_init_globals) __eco_init_globals();
-    eco_register_all_effect_managers();
 
     // The first uses of PlatformRuntime and Scheduler, so they are constructed on this thread.
     auto& platform = Elm::Platform::PlatformRuntime::instance();
@@ -241,13 +231,39 @@ void* ecoEmbedThread(void* /*arg*/) {
     g_lifetime.store(sched.acquireHold(Elm::Platform::HoldKind::Host, "eco_embed"));
     if (s.idleHook)
         sched.setActivityHook(schedActivityTrampoline, nullptr);
+}
 
+// Runs the program on the eco thread through `eco::runProgram`: the runtime is started for this thread, what the
+// host recorded before start is applied just before `main` (`startEmbeddedPlatform`), `eco_main` runs, and the exit
+// code is recorded. Completes the start handshake as it finishes, in case the ready hook never did.
+void* ecoEmbedThread(void* /*arg*/) {
+    auto& s = state();
+
+    std::atexit(atexitStopEcoThread);
+
+    eco::ProgramHooks hooks;
+    hooks.registerKernelGcRoots = &Eco_Kernel_register_all_gc_roots;
+    hooks.installStackMap = [](void*) {
+        initStackMapForModuleContaining(reinterpret_cast<void*>(&eco_main));
+        return true;
+    };
+    hooks.initGlobals = __eco_init_globals;
+    hooks.registerEffectManagers = &eco_register_all_effect_managers;
+    hooks.beforeMain = [](void*) {
+        startEmbeddedPlatform();
+        return true;
+    };
     // The value eco_main returns is the program's `main`, not an exit status. The exit code is whatever the
     // program recorded with eco_set_exit_code, as in eco_entry.cpp.
-    (void)eco_main();
+    hooks.callMain = [](void*, int64_t* v) {
+        *v = eco_main();
+        return true;
+    };
+    hooks.newThread = false;          // this is already the program's 64 MiB thread
+    hooks.honourExitMajorGc = false;  // as before
+    const eco::ProgramResult r = eco::runProgram(hooks);
 
-    Elm::Allocator::instance().cleanupThread();
-    s.exitCode.store(eco_get_exit_code());
+    s.exitCode.store(r.exitCode);
 
     // For a program that is not a worker, or a worker that returned before its ready hook, this is what
     // releases eco_app_start.
@@ -314,7 +330,7 @@ int eco_app_start(int argc, char** argv, const eco_owned_value* flags) {
     };
     // _beginthreadex writes the thread id as an `unsigned`, which is the same width as DWORD on Windows.
     unsigned tmpId = 0;
-    uintptr_t h = ::_beginthreadex(nullptr, ECO_EMBED_STACK_SIZE,
+    uintptr_t h = ::_beginthreadex(nullptr, static_cast<unsigned>(eco::kProgramStackSize),
                                    &WinAdapter::run, nullptr, 0, &tmpId);
     s.threadId = tmpId;
     if (h == 0) {
@@ -324,7 +340,7 @@ int eco_app_start(int argc, char** argv, const eco_owned_value* flags) {
 #else
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, ECO_EMBED_STACK_SIZE);
+    pthread_attr_setstacksize(&attr, eco::kProgramStackSize);
     int rc = pthread_create(&s.thread, &attr, ecoEmbedThread, nullptr);
     pthread_attr_destroy(&attr);
     if (rc != 0) {

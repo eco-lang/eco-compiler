@@ -3,6 +3,7 @@ module WsChat exposing (main)
 {-| A WebSocket chat server: every text message a client sends goes to all connected clients.
 
     eco make src/WsChat.elm --output=ws-chat && ./ws-chat 9002
+    or: eco run src/WsChat.elm -- 9002
 
 Open `http://127.0.0.1:9002/` in a few browser windows (the page is a small chat client), or use
 `src/WsClient.elm`:

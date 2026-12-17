@@ -80,6 +80,14 @@ void LoweringStats::record(llvm::StringRef name, Duration duration) {
     e.count += 1;
 }
 
+void LoweringStats::recordTotal(llvm::StringRef name, Duration total, uint64_t count) {
+    auto &e = localShard().phases[name];
+    e.total += total;
+    e.count += count;
+}
+
+LoweringStats::Clock::time_point LoweringStats::processEpoch() { return kProcessEpoch; }
+
 void LoweringStats::recordPass(llvm::StringRef name, Duration duration) {
     auto &e = localShard().passes[name];
     e.total += duration;
@@ -116,6 +124,12 @@ std::string formatDuration(LoweringStats::Duration d, int width) {
     return body;
 }
 
+// A summary or total row (plans/eco-run-jit-15-tooling-and-release.md, D8): eco-run's 21
+// `eco-run: ` rows contain or overlap the other phases (time to main, time to exit, lazy
+// pauses) or are counts, so counting one in the percentage base or the closing total would
+// shrink every percentage. If the series names such rows without the prefix, list them here.
+bool isSummaryPhase(llvm::StringRef name) { return name.starts_with("eco-run: "); }
+
 /**
  * One line of a printed table.
  */
@@ -129,8 +143,9 @@ struct Row {
 
 // Writes `table` to `os` under `title`, sorted by descending time, with a
 // percentage of `denom` per row (of the table's own sum when `denom` is zero)
-// and a closing total. Names longer than 44 bytes are cut short. Writes
-// nothing for an empty table.
+// and a closing total. Summary rows (`isSummaryPhase`) show `-` for their
+// percentage and are left out of the table's sum and total. Names longer than
+// 44 bytes are cut short. Writes nothing for an empty table.
 void printSection(llvm::raw_ostream &os, llvm::StringRef title,
                   const llvm::StringMap<LoweringStats::Entry> &table,
                   LoweringStats::Duration denom) {
@@ -142,7 +157,8 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
     LoweringStats::Duration sum{};
     for (const auto &kv : table) {
         rows.push_back({kv.getKey(), kv.getValue().total, kv.getValue().count});
-        sum += kv.getValue().total;
+        if (!isSummaryPhase(kv.getKey()))
+            sum += kv.getValue().total;
     }
     llvm::sort(rows, [](const Row &a, const Row &b) {
         return a.total > b.total;
@@ -174,10 +190,12 @@ void printSection(llvm::raw_ostream &os, llvm::StringRef title,
         std::string nm = r.name.str();
         if (nm.size() > 44)
             nm = nm.substr(0, 41) + "...";
-        os << "  " << padString(nm, 44)
-           << formatDuration(r.total, kTimeWidth)
-           << llvm::format("%7.1f%%", pct)
-           << llvm::format("%8llu",
+        os << "  " << padString(nm, 44) << formatDuration(r.total, kTimeWidth);
+        if (isSummaryPhase(r.name))
+            os << padString("      -", 8);   // 8 columns, as the percentage
+        else
+            os << llvm::format("%7.1f%%", pct);
+        os << llvm::format("%8llu",
                            static_cast<unsigned long long>(r.count))
            << "\n";
     }
@@ -229,6 +247,10 @@ void writeCsv(llvm::raw_ostream &os, const char *path,
 } // namespace
 
 void LoweringStats::print(llvm::raw_ostream &os) const {
+    print(os, "eco-boot-native lowering stats");
+}
+
+void LoweringStats::print(llvm::raw_ostream &os, llvm::StringRef title) const {
     std::lock_guard<std::mutex> lock(mu_);
 
     // The lock keeps new shards from being registered, but does not stop a
@@ -249,9 +271,10 @@ void LoweringStats::print(llvm::raw_ostream &os) const {
 
     Duration phaseSum{};
     for (const auto &kv : phases_)
-        phaseSum += kv.getValue().total;
+        if (!isSummaryPhase(kv.getKey()))
+            phaseSum += kv.getValue().total;
 
-    os << "\n=== eco-boot-native lowering stats ===\n";
+    os << "\n=== " << title << " ===\n";
     printSection(os, "Phases (wall clock):", phases_, phaseSum);
     printSection(os, "MLIR passes (wall clock, may overlap with phases):",
                  passes_, phaseSum);

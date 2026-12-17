@@ -781,3 +781,25 @@ Change: `elm-kernel-cpp/`, `eco-kernel-cpp/` and `system-kernel-cpp/` are now `e
 `system-kernel/`. The census lines of F.atexit are the same source lines in the same files; only the path prefix of
 each line, and the folder names in footprint-greps.txt, changed. No source line, atomic step, lock, shared location
 of a modelled protocol or memory order changes. **Verdict: no model change needed.**
+
+## 2026-12-16: the GC statistics exit handler moves to ProgramStart.cpp (plans/eco-run-jit-02-program-start.md, audited with sub-plan 04) — grep F.atexit `cca060a46f94`
+
+Change: sub-plan 02 moved `std::atexit(atexitPrintStats)` from `eco_entry.cpp` to
+`installStatsHandlers` in `runtime/src/platform/ProgramStart.cpp`, which `eco::installExitStatistics()`
+calls once, at the start of `main`, before the allocator, any gang or the program's thread exists, as
+before. The handler is the same stats dump MAPPING.md's row of other `std::atexit` handlers names: it
+reads only mutator-owned counters, takes no gang, registry, pool or allocator lock, and, registered
+before every gang constructor, runs after `stopAllAtExit`. (02 landed without this entry; the canary
+reported the pin when 04 ran it.) No atomic step, lock, shared location of a modelled protocol or
+memory order changes. **Verdict: no model change needed.**
+
+## 2026-12-17: eco-run's exit-report handler (plans/eco-run-jit-07-host-binary.md) — grep F.atexit `3311719c047d`
+
+Change: the new `eco-run` host (`runtime/src/jit/EcoRunDriver.cpp`) registers `atExit` with `std::atexit` in
+`runPreparedProgram`, right after `eco::installExitStatistics()` and before `eco::runProgram`, so before the
+allocator, any gang or the program's thread exists. Registered before every gang constructor, it runs after
+`stopAllAtExit` (and before the GC statistics handler). It calls the JIT engine's `finishForExit` (compile threads
+only: they never touch the heap, a collector structure or a lock a collection takes, HEAP_102, HEAP_103) and, when
+asked for, prints the lowering report (`LoweringStats`, its own mutex). It takes no gang, registry, pool or allocator
+lock and touches no heap object, like the other handlers of MAPPING.md's row. No atomic step, lock, shared location
+of a modelled protocol or memory order changes. **Verdict: no model change needed.**

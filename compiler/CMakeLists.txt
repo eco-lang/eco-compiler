@@ -78,41 +78,10 @@ include(${COMPILER_DIR}/cmake/toolchain.cmake)
 # by compiler/elm.json) serves plain compiles and is never rewritten, so a
 # build leaves the source tree clean.
 # ----------------------------------------------------------------------------
-file(READ "${CMAKE_SOURCE_DIR}/version.txt" ECO_VERSION_BASE)
-string(STRIP "${ECO_VERSION_BASE}" ECO_VERSION_BASE)
-
-# The baseline must agree with version.txt, or plain compiles report a stale version.
-file(READ "${COMPILER_DIR}/src-version/Compiler/Elm/Version_Build.elm" ECO_VERSION_BASELINE_SRC)
-string(REGEX MATCH "userFacing =[ \n\r]+\"([^\"]*)\"" _eco_baseline_match "${ECO_VERSION_BASELINE_SRC}")
-if(NOT CMAKE_MATCH_1 STREQUAL ECO_VERSION_BASE)
-    message(FATAL_ERROR
-        "compiler/src-version/Compiler/Elm/Version_Build.elm has userFacing \"${CMAKE_MATCH_1}\" "
-        "but version.txt says \"${ECO_VERSION_BASE}\": update them together.")
-endif()
-
-if(ECO_VERSION_OVERRIDE)
-    set(ECO_VERSION_USER_FACING "${ECO_VERSION_OVERRIDE}")
-    message(STATUS "Eco version (override): ${ECO_VERSION_USER_FACING}")
-else()
-    execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --short=12 HEAD
-                    OUTPUT_VARIABLE ECO_GIT_HASH
-                    OUTPUT_STRIP_TRAILING_WHITESPACE
-                    ERROR_QUIET)
-    if(ECO_GIT_HASH)
-        set(ECO_VERSION_USER_FACING "${ECO_VERSION_BASE}-dev-${ECO_GIT_HASH}")
-        execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" diff --quiet HEAD --
-                        RESULT_VARIABLE ECO_GIT_DIRTY
-                        ERROR_QUIET)
-        if(ECO_GIT_DIRTY EQUAL 1)
-            string(APPEND ECO_VERSION_USER_FACING "-dirty")
-        endif()
-    else()
-        # Source tarball with no git history — ship the bare baseline so
-        # the welcome banner still has a sensible value.
-        set(ECO_VERSION_USER_FACING "${ECO_VERSION_BASE}")
-    endif()
-    message(STATUS "Eco version: ${ECO_VERSION_USER_FACING}")
-endif()
+# ECO_VERSION_BASE and ECO_VERSION_USER_FACING come from cmake/EcoVersion.cmake, which the
+# top-level CMakeLists.txt includes before any add_subdirectory(), so eco-run prints the same
+# string (plans/eco-run-jit-15-tooling-and-release.md, D9).
+include(${CMAKE_SOURCE_DIR}/cmake/EcoVersion.cmake)
 
 set(ECO_VERSION_GEN_DIR "${CMAKE_BINARY_DIR}/compiler/version")
 set(ECO_VERSION_BUILD_ELM "${ECO_VERSION_GEN_DIR}/Compiler/Elm/Version_Build.elm")
@@ -935,6 +904,7 @@ set_source_files_properties(${ECO_STAGE9_OBJ} PROPERTIES
 # EcoKernel_Http (pkg-config's Libs.private closure on Debian, or the
 # FetchContent libzip target). Adding bare `-lstdc++ -lcurl …` here under
 # ECO_STATIC would re-resolve to the .so siblings and defeat the static link.
+include(${CMAKE_SOURCE_DIR}/cmake/EcoMuslAllocator.cmake)
 function(eco_apply_unified_link target)
     # The in-process JVM lowering (plans/jvm-phase2-08-driver.md): EcoJvmDriverStatic's strong
     # eco_jvm_lower_to_jar must override the weak stub in EcoEntryStatic exactly as
@@ -979,31 +949,9 @@ function(eco_apply_unified_link target)
         endif()
     endforeach()
 
-    # eco's own allocator replaces musl's malloc (plans/bundle-runtime-performance.md, B):
-    # MLIR/LLVM lowering allocates heavily. jemalloc by default (top-level
-    # ECO_MUSL_ECO_ALLOCATOR; benchmarks/lowering-mem-loop.md, M1): its whole archive plus
-    # eco_jemalloc_musl.cpp (its options, and musl's internal __libc_* allocator names). Or
-    # mimalloc's object. Either comes before libc.a on the link line, so its definitions win.
-    # LLVM libc's memory functions replace musl's the same way (D).
-    #
-    # With jemalloc, lld records why it extracted each archive member, and the link fails if
-    # one of musl's allocator members was among them (cmake/CheckNoMuslMalloc.cmake).
-    if(ECO_STATIC_MUSL)
-        target_sources(${target} PRIVATE $<TARGET_OBJECTS:eco-memfuncs-obj>)
-        if(TARGET eco_jemalloc)
-            target_sources(${target} PRIVATE
-                ${CMAKE_SOURCE_DIR}/runtime/src/codegen/eco_jemalloc_musl.cpp)
-            target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,eco_jemalloc>")
-            set(_why ${CMAKE_CURRENT_BINARY_DIR}/${target}.why-extract.txt)
-            target_link_options(${target} PRIVATE "LINKER:--why-extract=${_why}")
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -DWHY_EXTRACT=${_why}
-                        -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoMuslMalloc.cmake
-                VERBATIM)
-        else()
-            target_sources(${target} PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
-        endif()
-    endif()
+    # eco's own allocator and LLVM libc's memory functions on static musl (shared with eco-run,
+    # cmake/EcoMuslAllocator.cmake; plans/eco-run-jit-07-host-binary.md, M17).
+    eco_link_musl_memfuncs_and_allocator(${target})
 
     if(APPLE)
         # Darwin link line: ld64 via Apple Clang driver, no group syntax,
@@ -1214,6 +1162,18 @@ elseif(WIN32)
     install(TARGETS eco RUNTIME DESTINATION bin COMPONENT BundleWindows)
 endif()
 
+# eco-run beside eco (index 3.4; plans/eco-run-jit-15-tooling-and-release.md D10; SYS_012).
+# install(PROGRAMS), so CPack's strip does not remove the two GDB JIT symbols the Release
+# POST_BUILD strip kept (runtime/src/jit/EcoRun.cmake). On Windows eco-run.exe, unverified (master
+# ruling M31 U2).
+if(TARGET eco-run AND ECO_STATIC_MUSL)
+    install(PROGRAMS $<TARGET_FILE:eco-run> DESTINATION bin COMPONENT Bundle)
+elseif(TARGET eco-run AND APPLE)
+    install(PROGRAMS $<TARGET_FILE:eco-run> DESTINATION bin COMPONENT BundleDarwin)
+elseif(TARGET eco-run AND WIN32)
+    install(PROGRAMS $<TARGET_FILE:eco-run> DESTINATION bin COMPONENT BundleWindows)
+endif()
+
 # -- Stage 9a (quick) + eco-quick: dev-iteration sibling of `eco`.
 #
 # Same MLIR → .o lowering and same link line as `eco`, but the
@@ -1254,6 +1214,13 @@ set_target_properties(eco-quick PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${BUILD_KERNEL_DIR}/bin"
 )
 eco_apply_unified_link(eco-quick)
+
+# `eco run` starts eco-run (plans/eco-run-jit-09-cli.md); building eco builds it too, so the
+# build-tree path baked into EcoBootConfig.h exists.
+if(TARGET eco-run)
+    add_dependencies(eco eco-run)
+    add_dependencies(eco-quick eco-run)
+endif()
 
 # `eco make --output=x.jar` with the native compiler (plans/jvm-phase2-08-driver.md, T-DRIVER host 2):
 # test/scripts/check-eco-jar-output.sh against `eco` (run-eco-jar-output-tests) or the dev-iteration
@@ -1357,11 +1324,30 @@ add_custom_target(mlir-timing-report
     VERBATIM
 )
 
+# run-eco-run-cli-tests: `eco run` through the bootstrapped native eco (Stage 9) and eco-run
+# (test/scripts/check-eco-run-cli.sh, plans/eco-run-jit-09-cli.md). Not in `full`: building eco
+# runs the bootstrap chain, so this target does not depend on eco; `bootstrap` runs it as its
+# last step. ECO_RUN_CLI_ECO=<path> tests another eco (eco-quick).
+set(_bootstrap_eco_run_cli)
+if(NOT WIN32 AND TARGET eco-run)
+    add_custom_target(run-eco-run-cli-tests
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-cli.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run> $<TARGET_FILE:eco>
+        DEPENDS eco-run
+        COMMENT "Running the eco run command-line checks (native eco)"
+        USES_TERMINAL)
+    set(_bootstrap_eco_run_cli
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-cli-tests)
+endif()
+
 # Aggregate: run the full bootstrap chain with the two fixed-point checks
 # (Stage 4b JS, Stage 8c native intermediate) plus the Stage 9b unified-eco
-# self-compile, then print the MLIR-pipeline timing table as the final step.
+# self-compile, then print the MLIR-pipeline timing table, then run
+# `run-eco-run-cli-tests` (the one test step of `bootstrap`;
+# plans/eco-run-jit-09-cli.md).
 add_custom_target(bootstrap
     COMMAND ${PYTHON3_EXECUTABLE} ${MLIR_TIMING_SCRIPT} ${MLIR_TIMING_ARGS}
+    ${_bootstrap_eco_run_cli}
     DEPENDS ${ECO_BOOT_VERIFY_STAMP}
         ${BOOTSTRAP_STAMP}
         ${ECO_STAGE9_2_OUTPUT}

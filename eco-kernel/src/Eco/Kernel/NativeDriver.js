@@ -9,6 +9,12 @@ import Elm.Kernel.Utils exposing (Tuple0)
 // reach `handleElfOutput`, so these stubs only exist so the kernel module
 // compiles into eco-boot.js / eco-boot-2.js. Calling them is a programming
 // error and surfaces as a Task failure.
+//
+// `eco run` (plans/eco-run-jit-09-cli.md) reaches three entries here under the
+// JavaScript `eco`: `runJit` is a failing stub that names the MLIR file it was
+// given, so a Stage 1 `eco run` builds the program and stops with CANNOT RUN;
+// `processId` succeeds with Node's process id, so the hand-off file is named
+// as the native `eco` names it; `runSupported` succeeds on every platform.
 
 var _NativeDriver_lowerAndLink = F6(function (optLevel, splitCodegen, parallelOpt, mlirPath, outputPath, rootModule) {
     return __Scheduler_binding(function (callback) {
@@ -22,6 +28,23 @@ var _NativeDriver_lowerAndLinkBytes = F2(function (bytes, outputPath) {
         callback(__Scheduler_fail(
             'Eco.NativeDriver.lowerAndLinkBytes is not available in the JS bootstrap'));
     });
+});
+
+var _NativeDriver_runJit = F5(function (optLevel, mlirPath, programName, cacheDir, guestArgs) {
+    return __Scheduler_binding(function (callback) {
+        callback(__Scheduler_fail(
+            'Eco.NativeDriver.runJit is not available in the JS bootstrap; the program\'s MLIR is at ' + mlirPath));
+    });
+});
+
+var _NativeDriver_processId = __Scheduler_binding(function (callback) {
+    callback(__Scheduler_succeed(process.pid));
+});
+
+// Succeeds on every platform: eco run is enabled on Windows by default (M31 U2), and the
+// runJit above is a stub everywhere, so there is nothing to refuse here.
+var _NativeDriver_runSupported = __Scheduler_binding(function (callback) {
+    callback(__Scheduler_succeed(__Utils_Tuple0));
 });
 
 // lowerToJar (plans/jvm-phase2-08-driver.md): the JavaScript host lowers by running the eco-jvmc

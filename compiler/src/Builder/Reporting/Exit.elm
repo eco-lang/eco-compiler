@@ -2043,8 +2043,13 @@ for HTML output has no `main`.
 one separately. `MakeConfigNotFound` carries the configuration path that does
 not exist, and `MakeBadConfig` the path of a configuration file that could not
 be decoded. `MakeFileIO` is a file system failure, reported under the title
-`FILE ERROR` except where its kind has a title of its own. The other
-constructors wrap a shared failure.
+`FILE ERROR` except where its kind has a title of its own.
+
+`MakeRunNoMain` carries the module given to `eco run` that has no `main`.
+`MakeCannotRun` carries the kept MLIR file of a program `eco run` compiled and
+could not hand to eco-run, and the reason (plans/eco-run-jit-09-cli.md).
+
+The other constructors wrap a shared failure.
 
 -}
 type Make
@@ -2062,6 +2067,8 @@ type Make
     | MakeConfigNotFound FilePath
     | MakeBadConfig FilePath (Decode.Error Never)
     | MakeFileIO IOError
+    | MakeRunNoMain ModuleName.Raw
+    | MakeCannotRun FilePath String
 
 
 {-| Builds the report shown when the `make` command fails with the given failure.
@@ -2302,6 +2309,23 @@ makeToReport make =
                             ]
                         , "Or use https://package.elm-lang.org/packages/elm/core/latest/Platform#worker to make a `main` with no user interface." |> D.reflow
                         ]
+
+        MakeRunNoMain name ->
+            Help.report "NO MAIN"
+                Nothing
+                ("To run a program, I need the file I am given to define `main`, and module "
+                    ++ name
+                    ++ " does not."
+                )
+                [ "Add a `main`, for example `main = System.simpleProgram (\\env -> ...)` from eco/system, or a `Platform.worker`. To check only that this module compiles, use `eco make --output=/dev/null`." |> D.reflow ]
+
+        MakeCannotRun mlirPath message ->
+            Help.report "CANNOT RUN"
+                Nothing
+                "I compiled the program, but I could not start eco-run, the program that runs it:"
+                [ String.lines message |> List.map D.fromChars |> D.vcat |> D.red |> D.indent 4
+                , ("The compiled program is kept at " ++ mlirPath ++ ". eco-run is installed beside eco; to use another one, set the ECO_RUN environment variable to its path.") |> D.reflow
+                ]
 
         MakeCannotBuild buildProblem ->
             toBuildProblemReport buildProblem

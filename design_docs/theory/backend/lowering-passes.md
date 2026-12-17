@@ -178,7 +178,7 @@ Code:
 - Second layer: `JoinpointNormalization`, `EcoControlFlowToSCF.cpp`, `EcoListTemplate`, `EcoFoldProject.cpp`.
 - Third layer: `EcoMarkGCLeafCalls.cpp`, `EcoGCPrepare.cpp`, `EcoGCLivenessAudit` (validation builds: checks that no `eco.cse_safe` survives preparation), `SpanToLLVM`, `EcoToLLVM.cpp`, `EcoToLLVMInternal.h`, `EcoToLLVMHeap.cpp` (`lowerAllocGroups`), `EcoToLLVMRuntime.cpp` (`emitAllocWithSafepoint`), `EcoToLLVMClosures.cpp`, `EcoToLLVMControlFlow.cpp`.
 - Tail: `EcoListCursor.cpp`, `EcoBoxedStoreVerify`, `EcoTailConversions.cpp`, `EcoReachability.cpp`, `EcoCapHoistPlan.cpp`, `EcoGcFreePropagation.cpp`.
-- Shared machinery: `Passes/EcoParallel.h` (`forEachChunk`), `Passes/EcoSymbolGraph.h`, `Passes/EcoMarkerFacts.h`, `EcoCapHoistCore`; `runtime/src/codegen/LoweringStats.cpp` (per-pass timing); `runtime/src/codegen/RuntimeSymbols.cpp` (runtime symbols for the JIT).
+- Shared machinery: `Passes/EcoParallel.h` (`forEachChunk`), `Passes/EcoSymbolGraph.h`, `Passes/EcoMarkerFacts.h`, `EcoCapHoistCore`; `runtime/src/codegen/LoweringStats.cpp` (per-pass timing); `runtime/src/codegen/RuntimeSymbols.cpp` (runtime symbols for the JIT, from the generated table).
 - LLVM-side collector contract: `Passes/EcoGCStrategy.cpp`, `Passes/EcoSlotCastBarriers.h`, `Passes/EcoPtrIntVerify.cpp` (`addEcoGCPipeline`, `StripEcoCastBarriers`).
 - `runtime/src/codegen/Passes.h`: pass declarations. Several are stale: per-family lowering passes are declared but never defined (the conversion is one pass), and some comments describe older types, anchors and gates.
 

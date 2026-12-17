@@ -24,6 +24,7 @@
 #include "mlir/Transforms/Passes.h"
 
 #include "dialect/EcoDialect.h"
+#include "LoweringStats.h"
 
 using namespace mlir;
 
@@ -201,6 +202,33 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     pm.addPass(eco::createEcoGcFreePropagationPass());
     // Compares the early census with the stamps just made; changes no body.
     pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
+}
+
+EcoPipelineOptions closedWorldPipelineOptions() {
+    EcoPipelineOptions opts;
+    opts.capClosedWorld = true;
+    opts.capRoots = {"main", "__eco_init_globals"};
+    opts.reachability = true;
+    return opts;
+}
+
+LogicalResult runEcoToLLVMPipeline(ModuleOp module, const EcoPipelineOptions &opts,
+                                   LoweringStats *stats, bool applyCLOptions) {
+    PassManager pm(module->getName());
+    if (applyCLOptions && failed(applyPassManagerCLOptions(pm)))
+        return failure();
+
+#ifndef ECO_LOWERING_VALIDATION
+    // Release: skip the after-each-pass full-module verifier (O(module) per
+    // pass; the parser already verified the input). Validation builds keep it.
+    pm.enableVerifier(false);
+#endif
+
+    if (stats)
+        pm.addInstrumentation(stats->makePassInstrumentation());
+
+    buildEcoToLLVMPipeline(pm, opts);
+    return pm.run(module);
 }
 
 } // namespace eco

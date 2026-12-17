@@ -31,6 +31,10 @@
 // (local-dev/bench-history/lowering/). The printed tables cut long names and
 // mix time units, so they are not meant to be parsed.
 //
+// eco-boot-native prints its table after lowering; eco-run
+// (runtime/src/jit/EcoRunDriver.cpp) prints its own, with a title of its own
+// and count rows added with `recordTotal`, when the guest exits.
+//
 //===----------------------------------------------------------------------===//
 #ifndef ECO_LOWERING_STATS_H
 #define ECO_LOWERING_STATS_H
@@ -42,6 +46,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -77,6 +82,17 @@ public:
     // of it. May be called from several threads at once, but not while
     // `print` runs.
     void record(llvm::StringRef name, Duration duration);
+
+    // Adds `total` to the phase named `name` and counts `count` more recordings
+    // of it at once (zero is allowed: the phase then exists with what it had).
+    // The same thread rules apply as for `record`. Used for totals that are
+    // counts rather than timed spans (eco-run's summary rows).
+    void recordTotal(llvm::StringRef name, Duration total, uint64_t count);
+
+    // Returns the instant timeline seconds are measured from: the static
+    // initialisation of this component, which is close to the start of the
+    // process.
+    static Clock::time_point processEpoch();
 
     /**
      * A timed phase, running from construction until destruction.
@@ -122,6 +138,11 @@ public:
     // Must not be called while any thread may still be recording into this
     // object.
     void print(llvm::raw_ostream &os) const;
+
+    // As `print(os)`, with `title` in the heading line `=== <title> ===`
+    // (`print(os)` uses "eco-boot-native lowering stats"; eco-run prints its
+    // report at exit as "eco-run lowering stats").
+    void print(llvm::raw_ostream &os, llvm::StringRef title) const;
 
     // Returns an instrumentation that, installed on a pass manager, records
     // the wall-clock time of every pass run into the MLIR pass table under the

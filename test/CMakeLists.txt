@@ -104,6 +104,24 @@ foreach(pkg IN LISTS ELM_TEST_PACKAGES)
     )
 endforeach()
 
+# The same shadow tree for the eco-run and parity engines of the AOT runner
+# (test/eco-run-e2e/<pkg>/, plans/eco-run-jit-10-parity-gate.md), whose .mlir, ELF,
+# run-capture and ready-file outputs must not collide with the AOT engine's. The
+# scaffold (elm.json, src link) survives clean; the per-package outputs do not.
+foreach(pkg IN LISTS ELM_TEST_PACKAGES)
+    set(_er_shadow "${CMAKE_BINARY_DIR}/test/eco-run-e2e/${pkg}")
+    file(MAKE_DIRECTORY ${_er_shadow})
+    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/${pkg}/elm.json DESTINATION ${_er_shadow})
+    eco_create_dir_link(${CMAKE_CURRENT_SOURCE_DIR}/${pkg}/src ${_er_shadow}/src)
+    set_property(DIRECTORY APPEND PROPERTY
+            ADDITIONAL_CLEAN_FILES
+                "${_er_shadow}/eco-stuff"
+                "${_er_shadow}/elm-stuff"
+                "${_er_shadow}/aot-bin"
+                "${_er_shadow}/run-out"
+    )
+endforeach()
+
 # Find MLIR for codegen tests (EcoRunner depends on it)
 find_package(MLIR REQUIRED CONFIG)
 list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}")
@@ -150,6 +168,20 @@ add_executable(test
         allocator/HashSlotViewTest.cpp
         allocator/ReviewBugGuardsTest.cpp
         codegen/RuntimeSymbolMapTest.cpp
+        codegen/StatepointFramePointerTest.cpp
+        jit/EcoSplitUnitModuleTest.cpp
+        jit/JitObjectsTest.cpp
+        jit/UnitSchedulerTest.cpp
+        jit/JitStubTest.cpp
+        jit/JitLazyTest.cpp
+        jit/BeforeExitHookTest.cpp
+        jit/JitSpeculationTest.cpp
+        jit/JitObjectEventsTest.cpp
+        jit/JitToolingTest.cpp
+        jit/JitLinkTest.cpp
+        jit/TlsOffsetsTest.cpp
+        jit/TlsRelocRewriteTest.cpp
+        jit/TlsJitLinkTest.cpp
         allocator/CaseMapTest.cpp
         allocator/StringFormsCompareTest.cpp
         allocator/StringRopeSearchTest.cpp
@@ -164,6 +196,8 @@ add_executable(test
         allocator/TypeGraphTest.cpp
         allocator/SnapshotTest.cpp
         allocator/StackUnwindTest.cpp
+        allocator/StackUnwindFpTest.cpp
+        allocator/StackWalkCheckTest.cpp
         allocator/StackMapTest.cpp
         support/NoCfiThunk.cpp
         embed/EcoValueTest.cpp
@@ -225,7 +259,9 @@ add_executable(test
         kernel/MarkdownTreeTest.cpp
         kernel/TensorOpsTest.cpp
         platform/PlatformServicesTest.cpp
+        platform/ProgramStartTest.cpp
         platform/SpawnTest.cpp
+        platform/EcoRunLaunchTest.cpp
         platform/SchedulerPidTest.cpp
         platform/HeapResetKernelStateTest.cpp
         platform/ComposeTaggersTest.cpp
@@ -277,30 +313,22 @@ target_compile_definitions(test PRIVATE
 # Use --whole-archive for EcoRunner so that Scheduler/PlatformRuntime symbols
 # are available when ElmKernel transitive dependencies are processed by the linker.
 #
-# Also whole-archive EcoKernel_MVar (which also holds the eco/kernel GC root hook) so the JIT's
-# DynamicLibrarySearchGenerator can dlsym the `Eco_Kernel_MVar_*` kernel
-# symbols (test/eco-kernel E2E suite drives the MVar kernel directly).
-# EcoKernel_GC: test/eco-kernel/src/GcReportTest.elm calls Eco.GC.
-# EcoKernel_Crash: the eco-kernel Crash E2E tests (plans/kernel-lib-bug-fixes.md).
-# EcoKernel_NativeDriver (POSIX): test/eco-kernel/src/NativeDriverEmptyBytesTest.elm (HEAP-02). The driver itself
-# is not linked; runtime/src/codegen/eco_native_stub.cpp's weak stand-ins (return -1) satisfy its references.
+# No kernel is whole-archived and nothing is exported: every kernel comes in through EcoRunner ->
+# EcoJitSymbols, the generated JIT symbol table, which references every runtime and kernel archive
+# symbol JIT code may call (plans/eco-run-jit-03-symbol-table.md); the JIT never searches the process.
+# runtime/src/codegen/eco_native_stub.cpp's weak stand-ins (return -1) satisfy EcoKernel_NativeDriver's
+# eco_native_* references (the driver itself is not linked).
+#
+# Without ENABLE_EXPORTS, the dladdr labels of diagnostics (RootSet.cpp, P1Census.cpp,
+# NurserySpace.cpp, RuntimeExports.cpp) show `module+0xoffset` or an address instead of a name for
+# functions of the test binaries; no test asserts on them.
 if(APPLE)
     # ld64 has no --whole-archive; -force_load takes one archive path per
-    # flag. The plain target names afterwards keep the CMake dependency
+    # flag. The plain target name afterwards keeps the CMake dependency
     # edges (build ordering + transitive link interface).
     target_link_libraries(test rapidcheck
         -Wl,-force_load,$<TARGET_FILE:EcoRunner>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_MVar>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_Hash>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_GC>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_Crash>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_NativeDriver>
         EcoRunner
-        EcoKernel_MVar
-        EcoKernel_Hash
-        EcoKernel_GC
-        EcoKernel_Crash
-        EcoKernel_NativeDriver
     )
     target_sources(test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src/codegen/eco_native_stub.cpp)
 elseif(WIN32)
@@ -310,90 +338,36 @@ elseif(WIN32)
     # on the link line; same trick as the APPLE -force_load branch above.
     target_link_libraries(test rapidcheck
         EcoRunner
-        EcoKernel_MVar
-        EcoKernel_Hash
-        EcoKernel_GC
-        EcoKernel_Crash
     )
     target_link_options(test PRIVATE
         /WHOLEARCHIVE:$<TARGET_FILE:EcoRunner>
-        /WHOLEARCHIVE:$<TARGET_FILE:EcoKernel_MVar>
-        /WHOLEARCHIVE:$<TARGET_FILE:EcoKernel_Hash>
-        /WHOLEARCHIVE:$<TARGET_FILE:EcoKernel_GC>
-        /WHOLEARCHIVE:$<TARGET_FILE:EcoKernel_Crash>
     )
 else()
     target_link_libraries(test rapidcheck
         -Wl,--whole-archive
             EcoRunner
-            EcoKernel_MVar
-            EcoKernel_Hash
-            EcoKernel_GC
-            EcoKernel_Crash
-            EcoKernel_NativeDriver
         -Wl,--no-whole-archive
     )
     target_sources(test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/src/codegen/eco_native_stub.cpp)
 endif()
-# Export symbols so the JIT can find them via dlsym.
-set_target_properties(test PROPERTIES ENABLE_EXPORTS ON)
 
-# eco/system kernels (plans/eco-system-library.md Phase 1 step 8e): every
-# EcoSystem_${mod} archive is whole-archived into `test` (and `stress-test`
-# below) so the JIT can dlsym its `Eco_Kernel_*` / `Eco_System_*` symbols.
-# ECO_SYSTEM_MODS is defined in runtime/src/codegen/CMakeLists.txt, which the
-# top-level CMakeLists adds AFTER this directory, so on a fresh configure the
-# list (a CACHE INTERNAL variable) is not yet set here, and on a re-configure
-# it may be stale. The link is therefore deferred to the end of the top-level
-# directory, when the list and the EcoSystem_* targets exist.
-function(eco_test_link_eco_system tgt)
-    if(NOT TARGET ${tgt})
-        return()
-    endif()
-    set(_libs "")
-    foreach(mod ${ECO_SYSTEM_MODS})
-        if(TARGET EcoSystem_${mod})
-            list(APPEND _libs EcoSystem_${mod})
-        endif()
-    endforeach()
-    # eco/experimental's kernels (Dynamic, Json.Auto) the same way (plans/eco-experimental-package.md).
-    foreach(mod ${ECO_EXPERIMENTAL_MODS})
-        if(TARGET EcoExperimental_${mod})
-            list(APPEND _libs EcoExperimental_${mod})
-        endif()
-    endforeach()
-    # The elm-explorations kernels (ElmExplorations_*, elm-explorations-kernel/) the same way: the JIT
-    # finds their Elm_Kernel_* symbols by dlsym, with no KERNEL_SYM rows.
-    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
-        if(TARGET ElmExplorations_${mod})
-            list(APPEND _libs ElmExplorations_${mod})
-        endif()
-    endforeach()
-    # eco/test's kernels (EcoTest_*, eco-test/package/cpp/) the same way.
-    foreach(mod ${ECO_TEST_MODS})
-        if(TARGET EcoTest_${mod})
-            list(APPEND _libs EcoTest_${mod})
-        endif()
-    endforeach()
-    if(NOT _libs)
-        return()
-    endif()
-    if(APPLE)
-        set(_force "")
-        foreach(lib ${_libs})
-            list(APPEND _force -Wl,-force_load,$<TARGET_FILE:${lib}>)
-        endforeach()
-        target_link_libraries(${tgt} ${_force} ${_libs})
-    elseif(WIN32)
-        target_link_libraries(${tgt} ${_libs})
-        foreach(lib ${_libs})
-            target_link_options(${tgt} PRIVATE /WHOLEARCHIVE:$<TARGET_FILE:${lib}>)
-        endforeach()
-    else()
-        target_link_libraries(${tgt} -Wl,--whole-archive ${_libs} -Wl,--no-whole-archive)
-    endif()
-endfunction()
-cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL eco_test_link_eco_system test)
+# JitLink/debugPluginNoHang (plans/eco-run-jit-11-jitlink.md) uses LLVM's ELFDebugObjectPlugin.
+target_link_libraries(test LLVMOrcDebugging)
+# JitTooling/* (plans/eco-run-jit-15-tooling-and-release.md): the code map, the crash reporter and
+# eco-run's tooling functions (JitTooling.cpp, in EcoRunDriver).
+target_link_libraries(test EcoRunDriver EcoRunCrashReport)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    # HEAP_101 (plans/eco-run-jit-08-jit-frame-walk.md): stand-ins for JIT frames (frame
+    # records, no unwind tables of their own) and for host frames (no frame pointer). -fno-exceptions
+    # because the target's -fexceptions would otherwise bring the unwind tables back.
+    target_sources(test PRIVATE allocator/StackUnwindFpFrames.c allocator/StackUnwindHostFrames.c
+                                allocator/StackUnwindFpSupport.cpp)
+    set_source_files_properties(allocator/StackUnwindFpFrames.c PROPERTIES COMPILE_OPTIONS
+        "-O2;-fno-exceptions;-fno-omit-frame-pointer;-mno-omit-leaf-frame-pointer;-fno-asynchronous-unwind-tables;-fno-unwind-tables;-fno-optimize-sibling-calls")
+    set_source_files_properties(allocator/StackUnwindHostFrames.c PROPERTIES COMPILE_OPTIONS
+        "-O2;-fomit-frame-pointer;-fasynchronous-unwind-tables;-fno-optimize-sibling-calls")
+endif()
 
 # Stress test runner — a separate binary so these can be built/run independently
 # of the main E2E suite. Reuses ElmE2ETestBase/TestSuite/IsolatedTestRunner.
@@ -403,6 +377,7 @@ if(NOT WIN32)
 add_executable(stress-test
         stress-elm/main.cpp
         support/NoCfiThunk.cpp
+        ${CMAKE_SOURCE_DIR}/runtime/src/codegen/eco_native_stub.cpp
 )
 target_compile_features(stress-test PRIVATE cxx_std_20)
 target_include_directories(stress-test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)  # <eco/eco_embed.hpp>, via ElmE2ETestBase.hpp
@@ -411,28 +386,21 @@ target_compile_definitions(stress-test PRIVATE
     BUILD_DIR="${CMAKE_BINARY_DIR}"
     REPO_ROOT="${CMAKE_SOURCE_DIR}"
 )
-# Mirror the kernel wiring on stress-test so stress-elm MVar cases work.
+# EcoRunner whole-archived as for `test`; every kernel comes in through EcoRunner -> EcoJitSymbols
+# (plans/eco-run-jit-03-symbol-table.md), and eco_native_stub.cpp (in the sources above) satisfies
+# EcoKernel_NativeDriver's eco_native_* references.
 if(APPLE)
     target_link_libraries(stress-test
         -Wl,-force_load,$<TARGET_FILE:EcoRunner>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_MVar>
-        -Wl,-force_load,$<TARGET_FILE:EcoKernel_Hash>
         EcoRunner
-        EcoKernel_MVar
-        EcoKernel_Hash
     )
 else()
     target_link_libraries(stress-test
         -Wl,--whole-archive
             EcoRunner
-            EcoKernel_MVar
-            EcoKernel_Hash
         -Wl,--no-whole-archive
     )
 endif()
-set_target_properties(stress-test PROPERTIES ENABLE_EXPORTS ON)
-# eco/system kernels for EcoSystem*.elm stress programs (Phase 1 step 8e/h).
-cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL eco_test_link_eco_system stress-test)
 endif() # NOT WIN32 (stress-test)
 
 # mlir-equivalence — compares Stage 2 (eco-boot.js) vs Stage 6 (eco-compiler
@@ -702,3 +670,24 @@ endif()
 if(ECO_NATIVE_BACKEND)
     add_subdirectory(genmc)
 endif()
+
+# The lazy JIT's scheduler under ThreadSanitizer (plans/eco-run-jit-05-lazy-engine.md, step 8):
+# a standalone project built with g++ (the clang here has no TSan runtime), configured and built
+# into build/test/jit-scheduler-tsan/ by this target. Not in ALL.
+add_custom_target(jit-scheduler-tsan
+    COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/jit-scheduler-tsan
+            -B ${CMAKE_CURRENT_BINARY_DIR}/jit-scheduler-tsan -DCMAKE_CXX_COMPILER=g++
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -G ${CMAKE_GENERATOR}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-scheduler-tsan
+    COMMENT "Building jit-scheduler-tsan with g++ and ThreadSanitizer"
+    VERBATIM)
+
+# The JIT code map under ThreadSanitizer (plans/eco-run-jit-15-tooling-and-release.md, review round
+# 2026-12-17): publishing while lookups run. Standalone, as jit-scheduler-tsan; not in ALL.
+add_custom_target(jit-codemap-tsan
+    COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/jit-codemap-tsan
+            -B ${CMAKE_CURRENT_BINARY_DIR}/jit-codemap-tsan -DCMAKE_CXX_COMPILER=g++
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -G ${CMAKE_GENERATOR}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-codemap-tsan
+    COMMENT "Building jit-codemap-tsan with g++ and ThreadSanitizer"
+    VERBATIM)

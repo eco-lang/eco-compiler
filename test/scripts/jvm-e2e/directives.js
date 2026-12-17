@@ -407,6 +407,7 @@ const KNOWN = {
     'XFAIL-NATIVE': 'ignored (native only)', 'TEXT-MLIR': 'ignored (JIT only)',
     'CHECK-MODE': 'ignored (JIT dev-mode harness)',
     'SKIP-JS': 'ignored (JS runner)', 'SKIP-AOT': 'ignored (AOT runner)',
+    'PARITY': 'ignored (eco-run parity gate)', 'PARITY-MASK': 'ignored (eco-run parity gate)',
     'DIVERGENCE': 'ignored (prose)', 'ELM': 'ignored (prose)', 'INTERNAL': 'ignored (prose)',
 };
 

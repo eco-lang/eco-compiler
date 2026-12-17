@@ -24,6 +24,8 @@ backend targets".
 | `elm-tests` | Run the Elm-side compiler tests (front, middle and MLIR-generation stages) via `elm-test-rs` |
 | `run-js-e2e` | Run the eco-system, elm-conformance, elm-explorations and eco-elm-explorations E2E suites on the JS target (Stage 1 `guida.js` + node; not on Windows) |
 | `run-compiler-io-tests` | Run the compiler's IO wrapper tests (`test/scripts/compiler-io.test.js`, Stage 1 + node; not on Windows; `full` runs it) |
+| `run-eco-run-front-tests` | `eco run` through Stage 1 up to the hand-over (which the JavaScript `eco` refuses), then the kept MLIR through `eco-run` (`test/scripts/eco-run-front.test.js`; not on Windows; `full` runs it) |
+| `run-eco-run-cli-tests` | `eco run` through the bootstrapped native `eco` and `eco-run` (`test/scripts/check-eco-run-cli.sh`; not on Windows; `bootstrap` runs it last; `ECO_RUN_CLI_ECO=<path>` tests another `eco`) |
 | `eco-system-elm-tests` | Run the pure-Elm `eco/system` tests (`system-kernel/tests`) via `elm-test-rs` |
 | `eco-test-compat` | The eco-test compatibility corpus (`eco-test/tests/compat/compare.py --target native`): each project run under elm-test-rs 3.0.1 and eco-test, each test's outcome, the counts and the exit codes compared, plus the Tensor property suite; uses the native `eco` (so it builds the bootstrap when that is stale); `TEST_FILTER` selects projects; not on Windows. `full` runs the same script with Stage 1 as the compiler ([testing.md](testing.md) §8) |
 | `eco-test-compat-js` | The same corpus on node workers (dev-mode `.js` runners); not on Windows |
@@ -42,6 +44,11 @@ backend targets".
 | `tla-trace` | TLA+ trace validation (`test/tla/traces.txt`) |
 | `genmc-check` | Weak-memory drivers under GenMC (`test/genmc/`; needs the GenMC image) |
 | `register-guards` / `register-guards-stress` | Code guards for the GC concurrency register |
+| `run-eco-run-tests` | The `eco-run` host's checks (`test/eco-run/run-eco-run-tests.sh`): command line, exit statuses and ready file, lazy and eager, speculation, the lowering report, parity of a few programs with their native executables (run by `full`; not on Windows) |
+| `run-jit-run-e2e-quick` | The eco-run quick leg (plans/eco-run-jit-10-parity-gate.md): the runner's self-test, `eco-run-kernel-families.py quick-check`, the programs of `test/eco-run-quick.txt` under `eco-run` on the JIT suite's MLIR (`aot-e2e-runner --engine=eco-run --mlir-from=jit`), the process script and the negative controls (run by `full` after `test`; not on Windows) |
+| `run-jit-run-e2e` | Gate B2: the whole AOT corpus through the parity engine (Stage 3 MLIR, the native executable and `eco-run` compared), the kernel census, the process script and the controls with the speculation cases; `ECO_RUN_E2E_ENGINE=eco-run` runs `eco-run` alone; mode legs through `ECO_RUN_EXTRA_FLAGS`, `ECO_RUN_E2E_TAG` and inherited `ECO_*` variables (guides/bootstrap.md, "Gate B2") |
+| `run-jit-run-e2e-gc` | Gate B2's parity engine under `test/support/heap-tiny-nursery.json` (a 256 KiB nursery), `--checks=parity-only` |
+| `run-eco-run-process-tests`, `run-eco-run-controls`, `run-eco-run-census` | The parts of the gates on their own: `test/scripts/check-eco-run-process.sh`, `check-eco-run-controls.sh --spec-cases`, `eco-run-kernel-families.py census` over `build/test/eco-run-e2e/results-last.tsv` |
 
 ## JVM backend targets
 
@@ -148,6 +155,7 @@ eco-quick` while iterating on code under `runtime/` or `*-kernel/`.
 | Target | Purpose |
 |---|---|
 | `eco-boot-native` | Native MLIR-lowering tool used by Stages 6–9 |
+| `eco-run` | Runs a whole-program eco MLIR file in memory on the lazy JIT (`eco-run --help`; plans/eco-run-jit-07-host-binary.md); in ALL, at `build/runtime/src/codegen/eco-run` |
 | `ecoc` | Standalone Eco compiler driver |
 | `ecogen` | Code-generation driver |
 

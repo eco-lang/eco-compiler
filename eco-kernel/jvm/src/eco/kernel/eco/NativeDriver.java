@@ -47,6 +47,12 @@ import java.util.List;
  * {@code "Eco.NativeDriver.lowerToJar: eco-jvmc: eco-runtime.jar not found[ at <path>] (set ECO_JVM_RUNTIME_JAR)"},
  * the texts of the other hosts. The root module is not passed to eco-jvmc (the main class stays
  * {@code eco.program.Main}).
+ *
+ * <p>The three entries of {@code eco run} (plans/eco-run-jit-09-cli.md) behave as in the JavaScript {@code eco}
+ * (eco-kernel/src/Eco/Kernel/NativeDriver.js): a JVM-hosted compiler cannot start eco-run, so {@link #runJit}
+ * fails naming the MLIR file it was given and {@code eco run} stops with CANNOT RUN after writing it;
+ * {@link #processId} succeeds with this process's id, which names the hand-off file; {@link #runSupported}
+ * succeeds.
  */
 public final class NativeDriver {
     private NativeDriver() {}
@@ -77,6 +83,27 @@ public final class NativeDriver {
         return Tasks.blocking(() -> runJvmc(mlir, jar),
                 failure -> failure == null ? Task.succeed(Empty.INSTANCE) : Task.fail(Rt.fromJavaString(failure)),
                 e -> Task.fail(Rt.fromJavaString("Eco.NativeDriver.lowerToJar: " + e)));
+    }
+
+    /**
+     * {@code Eco_Kernel_NativeDriver_runJit optLevel mlirPath programName cacheDir guestArgs : Task String ()}:
+     * fails at once, naming the MLIR file.
+     */
+    public static Object runJit(long optLevel, Object mlirPath, Object programName, Object cacheDir,
+            Object guestArgs) {
+        String mlir = Rt.str(mlirPath);
+        return Tasks.sync(() -> Task.fail(Rt.fromJavaString(
+                "Eco.NativeDriver.runJit is not available on the JVM host; the program's MLIR is at " + mlir)));
+    }
+
+    /** {@code Eco_Kernel_NativeDriver_processId : Task Never Int}: this process's id. */
+    public static Object processId() {
+        return Tasks.sync(() -> Task.succeedJ(ProcessHandle.current().pid()));
+    }
+
+    /** {@code Eco_Kernel_NativeDriver_runSupported : Task String ()}: succeeds on every platform. */
+    public static Object runSupported() {
+        return Tasks.sync(() -> Task.succeed(Empty.INSTANCE));
     }
 
     /** Runs eco-jvmc; returns null on success, else the failure message. Service thread. */

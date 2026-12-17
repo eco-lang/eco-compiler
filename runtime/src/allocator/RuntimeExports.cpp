@@ -247,6 +247,35 @@ extern "C" pthread_t eco_process_main_thread() {
 #endif
 
 //===----------------------------------------------------------------------===//
+// Guest argv
+//===----------------------------------------------------------------------===//
+
+namespace {
+std::mutex g_guest_argv_mu;
+// Whether an override is set; guarded by `g_guest_argv_mu`.
+bool g_guest_argv_set = false;
+// The override's copy of the arguments; guarded by `g_guest_argv_mu`.
+std::vector<std::string> g_guest_argv;
+} // anonymous namespace
+
+extern "C" void eco_set_guest_argv(int argc, const char *const *argv) {
+    std::lock_guard<std::mutex> lock(g_guest_argv_mu);
+    g_guest_argv.clear();
+    g_guest_argv_set = argc >= 0;
+    for (int i = 0; i < argc; ++i)
+        g_guest_argv.emplace_back(argv && argv[i] ? argv[i] : "");
+}
+
+namespace eco {
+bool guestArgv(std::vector<std::string> &out) {
+    std::lock_guard<std::mutex> lock(g_guest_argv_mu);
+    if (!g_guest_argv_set) return false;
+    out = g_guest_argv;
+    return true;
+}
+} // namespace eco
+
+//===----------------------------------------------------------------------===//
 // Allocation Functions
 //===----------------------------------------------------------------------===//
 
@@ -397,7 +426,7 @@ extern "C" bool eco_g_list_chunks = false;
 extern "C" uint8_t eco_g_utf8_strings_enabled = UTF8_STRINGS_ENABLED ? 1 : 0;
 
 // Sets `eco_g_list_chunks`, so that lists built from then on may be chunk chains. Generated code calls it by
-// name (EcoToLLVM, at the start of @main); RuntimeSymbols.cpp maps it for the JIT.
+// name (EcoToLLVM, at the start of @main); the generated JIT symbol table (cmake/EcoGenJitSymbols.cmake) maps it for the JIT.
 extern "C" void eco_enable_list_chunks(void) {
     eco_g_list_chunks = true;
 }
@@ -3243,7 +3272,44 @@ extern "C" [[noreturn]] void eco_crash(HPtr message_val) {
     eco_terminate_process(1);
 }
 
+namespace {
+// The before-exit hook (eco_set_before_exit_hook) and how far its one run is: 0 not started, 1
+// running, 2 done.
+std::atomic<void (*)(void)> gBeforeExitHook{nullptr};
+std::atomic<int> gBeforeExitState{0};
+// Whether this thread is the one running the hook (a nested call returns at once).
+thread_local bool tlRunningBeforeExitHook = false;
+} // namespace
+
+extern "C" void eco_set_before_exit_hook(void (*hook)(void)) {
+    gBeforeExitHook.store(hook, std::memory_order_release);
+}
+
+extern "C" void eco_run_before_exit_hook(void) {
+    if (tlRunningBeforeExitHook)
+        return;
+    int expected = 0;
+    if (!gBeforeExitState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        // Another thread runs it: wait until it is done, so that this thread's exit does not
+        // overtake it (plans/eco-run-jit-06-speculative-lowering.md, review S9).
+        while (gBeforeExitState.load(std::memory_order_acquire) != 2)
+            gBeforeExitState.wait(1, std::memory_order_acquire);
+        return;
+    }
+    tlRunningBeforeExitHook = true;
+    if (auto *hook = gBeforeExitHook.load(std::memory_order_acquire))
+        hook();
+    tlRunningBeforeExitHook = false;
+    gBeforeExitState.store(2, std::memory_order_release);
+    gBeforeExitState.notify_all();
+}
+
 extern "C" [[noreturn]] void eco_terminate_process(int code) {
+    // The code the process ends with, for an exit-time reader (eco-run's handler of an LLVM stream
+    // error at exit, plans/eco-run-jit-15-tooling-and-release.md, review round 2026-12-17).
+    eco_set_exit_code(code);
+    // The JIT's speculative compile threads stop before anything of the exit runs.
+    eco_run_before_exit_hook();
     std::cout.flush();
     std::cerr.flush();
     std::fflush(nullptr);

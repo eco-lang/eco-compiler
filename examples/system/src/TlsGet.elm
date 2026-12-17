@@ -3,6 +3,7 @@ module TlsGet exposing (main)
 {-| Fetches `/` from an HTTPS server over a raw TLS connection and prints the status line.
 
     eco make src/TlsGet.elm --output=tls-get && ./tls-get example.com
+    or: eco run src/TlsGet.elm -- example.com
 
 The host is the first argument, the port the optional second (default 443). The server's
 certificate is checked against the system's certificate store.

@@ -3491,6 +3491,8 @@ void testWsHttpHeads() {
 // Shared setup and the area runner (EcoSystemCoreTest.hpp)
 // ===========================================================================
 
+std::vector<std::string> g_coreMainArgv;
+
 void initCoreRuntime() {
     // The Scheduler singleton needs a heap on this (the main) thread, and must
     // be constructed here, before any service thread can touch it.
@@ -3546,6 +3548,7 @@ void usage(const char* self) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    g_coreMainArgv.assign(argv, argv + argc);
     // Child scenarios first: `--child <name>` runs one and exits (ChildScenario.hpp).
     registerHarnessSelfTestScenarios();
     for (const auto& a : kCoreAreas) a.registerScenarios();

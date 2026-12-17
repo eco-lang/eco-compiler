@@ -10,10 +10,17 @@
 #include "../ChildScenario.hpp"
 #include "CoreCheck.hpp"
 
+#include <string>
+#include <vector>
+
 // Initializes what the in-process tests share and what a child scenario usually needs first:
 // the allocator on this thread and the Scheduler singleton. A child scenario calls it itself
 // (after setting any environment it needs); the parent process has called it before any area runs.
 void initCoreRuntime();
+
+// The `argv` main received, set as main's first statement (the system-args area compares the System kernel's
+// `args` with it).
+extern std::vector<std::string> g_coreMainArgv;
 
 #define CORE_DECLARE_AREA(Area)    \
     void run##Area##Tests();       \
@@ -33,6 +40,7 @@ CORE_DECLARE_AREA(CoreServices)
 CORE_DECLARE_AREA(FdChannel)
 CORE_DECLARE_AREA(Socket)
 CORE_DECLARE_AREA(Zlib)
+CORE_DECLARE_AREA(SystemArgs)
 
 #undef CORE_DECLARE_AREA
 
@@ -58,4 +66,5 @@ inline constexpr CoreArea kCoreAreas[] = {
     {"fd-channel", runFdChannelTests, registerFdChannelScenarios},
     {"socket", runSocketTests, registerSocketScenarios},
     {"zlib", runZlibTests, registerZlibScenarios},
+    {"system-args", runSystemArgsTests, registerSystemArgsScenarios},
 };

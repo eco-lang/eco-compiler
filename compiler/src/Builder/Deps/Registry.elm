@@ -22,9 +22,11 @@ the whole list instead.
 A refresh is lazy. Under the `Normal` policy, a `registry.dat` modified less than
 thirty minutes ago is used without asking the server, and a refresh that finds
 nothing new touches the file, so the thirty minutes start again. `ForceRefresh`
-always asks.
+always asks. `NormalQuiet` is `Normal` for `eco run`, whose standard output
+belongs to the program it runs.
 
-Every request prints a line saying how long it took to stdout.
+Every request prints a line saying how long it took to stdout, except under
+`NormalQuiet`.
 
 
 # Registry Types
@@ -111,10 +113,14 @@ minutes before now is used as it is, without asking the server.
 
 Under `ForceRefresh`, the server is always asked.
 
+`NormalQuiet` is `Normal` without the timing line `post` prints: `eco run`
+uses it, so that standard output stays the program's.
+
 -}
 type RegistryPolicy
     = Normal
     | ForceRefresh
+    | NormalQuiet
 
 
 {-| How long, in milliseconds, a cached registry is used without asking the
@@ -146,12 +152,13 @@ read cache =
 
 A failed request gives `RP_Http`, and a response that does not decode gives
 `RP_Data`; neither writes the file. A response listing a package with no
-versions does not decode.
+versions does not decode. `policy` decides only whether `post` prints its
+timing line.
 
 -}
-fetch : Http.Manager -> Stuff.PackageCache -> Task Never (Result Exit.RegistryProblem Registry)
-fetch manager cache =
-    post manager "/all-packages" allPkgsDecoder <|
+fetch : Http.Manager -> Stuff.PackageCache -> RegistryPolicy -> Task Never (Result Exit.RegistryProblem Registry)
+fetch manager cache policy =
+    post policy manager "/all-packages" allPkgsDecoder <|
         \versions ->
             let
                 size : Int
@@ -212,7 +219,7 @@ allPkgsDecoder =
 {-| Brings a cached registry up to date by asking the server for the entries
 after the registry's count, and returns the result.
 
-Under `Normal`, a `registry.dat` modified less than thirty minutes ago returns
+Under `Normal` and `NormalQuiet`, a `registry.dat` modified less than thirty minutes ago returns
 the registry unchanged without asking. Otherwise the new entries are added and
 the file rewritten; when there are none, the file is only touched, which resets
 the thirty minutes.
@@ -229,7 +236,7 @@ update manager cache policy ((Registry size packages) as oldRegistry) =
             Stuff.registry cache
 
         doFetch =
-            post manager ("/all-packages/since/" ++ String.fromInt size) (D.list newPkgDecoder) <|
+            post policy manager ("/all-packages/since/" ++ String.fromInt size) (D.list newPkgDecoder) <|
                 \news ->
                     case news of
                         [] ->
@@ -257,7 +264,7 @@ update manager cache policy ((Registry size packages) as oldRegistry) =
         ForceRefresh ->
             doFetch
 
-        Normal ->
+        _ ->
             Utils.dirGetModificationTime registryPath
                 |> Task.andThen
                     (\mtime ->
@@ -345,7 +352,7 @@ latest manager cache policy =
                         update manager cache policy oldRegistry
 
                     Nothing ->
-                        fetch manager cache
+                        fetch manager cache policy
             )
 
 
@@ -384,11 +391,12 @@ response with `decoder`, and runs `callback` on the result.
 
 A failed request gives `RP_Http`, and a response `decoder` rejects gives
 `RP_Data` with the URL and the body. Whatever the outcome, a line with the URL
-and the time taken, which includes `callback`, is then printed to stdout.
+and the time taken, which includes `callback`, is then printed to stdout,
+unless `policy` is `NormalQuiet`.
 
 -}
-post : Http.Manager -> String -> D.Decoder x a -> (a -> Task Never b) -> Task Never (Result Exit.RegistryProblem b)
-post manager path decoder callback =
+post : RegistryPolicy -> Http.Manager -> String -> D.Decoder x a -> (a -> Task Never b) -> Task Never (Result Exit.RegistryProblem b)
+post policy manager path decoder callback =
     Website.route path
         |> Task.andThen
             (\url ->
@@ -416,8 +424,13 @@ post manager path decoder callback =
                                                         ms =
                                                             Time.posixToMillis after - Time.posixToMillis before
                                                     in
-                                                    IO.print
-                                                        ("Registry: POST " ++ url ++ " completed in " ++ String.fromInt ms ++ "ms\n")
+                                                    (if policy == NormalQuiet then
+                                                        Task.succeed ()
+
+                                                     else
+                                                        IO.print
+                                                            ("Registry: POST " ++ url ++ " completed in " ++ String.fromInt ms ++ "ms\n")
+                                                    )
                                                         |> Task.map (\_ -> result)
                                                 )
                                     )

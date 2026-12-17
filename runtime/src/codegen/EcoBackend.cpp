@@ -1,6 +1,9 @@
 //===- EcoBackend.cpp - Shared Eco LLVM backend helpers -------------------===//
 
 #include "EcoBackend.h"
+#include "EcoObjectLowering.h"
+#include "EcoTlsSymbols.h"
+#include "../jit/JitExternalNames.h"
 
 #include "LoweringStats.h"
 #include "Passes/EcoPtrIntVerify.h" // for addEcoGCPipeline
@@ -8,7 +11,6 @@
 #include "Passes/EcoMarkerFacts.h"   // marker table
 #include "Passes/EcoSlotCastBarriers.h" // REP_LLVM_002: barrier switch <-> gcfree-guard coupling
 
-#include "mlir/ExecutionEngine/OptUtils.h" // for makeOptimizingTransformer
 
 #include <algorithm>
 
@@ -82,6 +84,8 @@
 using namespace llvm;
 
 namespace eco {
+
+char LoweringCancelled::ID = 0;
 
 // The index of the partition this thread lowers, or -1 on a thread that is
 // not a partition worker. It only affects the names of diagnostic files (see
@@ -409,19 +413,16 @@ void instrumentCallCensus(Module &m) {
     }
 }
 
-// Emits `m` as an object file at `path` using `tm`, adding the call census
-// first when it is enabled. Returns an error if the file cannot be opened or
-// `tm` cannot emit objects.
-Error emitObjectFile(Module &m, TargetMachine &tm, const std::string &path) {
+// Emits `m` as an object file into `dest` using `tm`, adding the call census
+// first when it is enabled. Returns an error if a function with a statepoint
+// has no frame pointer (`checkStatepointFramePointers`) or `tm` cannot emit
+// objects. The one caller of `addPassesToEmitFile` in the backend: every AOT
+// object and every JIT unit is emitted here.
+Error emitObjectTo(Module &m, TargetMachine &tm, raw_pwrite_stream &dest) {
+    if (auto err = checkStatepointFramePointers(m))
+        return err;
     if (callCensusEnabled())
         instrumentCallCensus(m);
-    std::error_code ec;
-    raw_fd_ostream dest(path, ec, sys::fs::OF_None);
-    if (ec)
-        return createStringError(ec,
-            "Could not open object file output '" + path + "': " +
-            ec.message());
-
     legacy::PassManager emitPM;
     if (tm.addPassesToEmitFile(emitPM, dest, nullptr,
                                 CodeGenFileType::ObjectFile))
@@ -429,6 +430,20 @@ Error emitObjectFile(Module &m, TargetMachine &tm, const std::string &path) {
             "Target machine can't emit object files");
 
     emitPM.run(m);
+    return Error::success();
+}
+
+// Emits `m` as an object file at `path` using `tm` (see `emitObjectTo`).
+// Returns an error if the file cannot be opened or the emission fails.
+Error emitObjectFile(Module &m, TargetMachine &tm, const std::string &path) {
+    std::error_code ec;
+    raw_fd_ostream dest(path, ec, sys::fs::OF_None);
+    if (ec)
+        return createStringError(ec,
+            "Could not open object file output '" + path + "': " +
+            ec.message());
+    if (Error err = emitObjectTo(m, tm, dest))
+        return err;
     dest.flush();
     return Error::success();
 }
@@ -530,8 +545,15 @@ struct OptPassTimer {
 // is most of an -O2 pipeline's time, and without it each function is
 // optimized on its own. Always returns success.
 Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
-                                  CodeGenOptLevel optLevel) {
+                                  CodeGenOptLevel optLevel,
+                                  const std::atomic<bool> *cancel = nullptr) {
     PassInstrumentationCallbacks pic;
+    // A cancelled speculative JIT unit skips its remaining optional passes;
+    // its object is discarded after emission (EcoBackendJob::cancel).
+    if (cancel)
+        pic.registerShouldRunOptionalPassCallback([cancel](StringRef, IRUnitRef) {
+            return !cancel->load(std::memory_order_relaxed);
+        });
     std::optional<OptPassTimer> timer;
     if (optPassTimesEnabled()) {
         timer.emplace();
@@ -567,7 +589,12 @@ Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
 // chasing and little gain from vector registers is expected, and
 // CalledValuePropagation is skipped, because it only attaches `!callees`
 // metadata and after RS4GC every indirect call is a statepoint.
-Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel) {
+//
+// `cancel`, when not null, is a speculative JIT unit's flag: once it is set
+// the remaining optional passes are skipped (the job discards its object
+// after emission, EcoBackendJob::cancel). While it is clear every pass runs.
+Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel,
+                      const std::atomic<bool> *cancel = nullptr) {
     OptimizationLevel ol = toOptLevel(optLevel);
     PipelineTuningOptions pto;
     pto.LoopUnrolling = true;
@@ -576,7 +603,9 @@ Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel) {
     pto.SLPVectorization = false;
 
     PassInstrumentationCallbacks pic;
-    pic.registerShouldRunOptionalPassCallback([](StringRef pass, IRUnitRef) {
+    pic.registerShouldRunOptionalPassCallback([cancel](StringRef pass, IRUnitRef) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            return false;
         return pass != "CalledValuePropagationPass";
     });
     std::optional<OptPassTimer> timer;
@@ -607,12 +636,14 @@ Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel) {
 
 // Optimizes one partition module in place for the tier `mode`: `Cgu` runs
 // `runEcoModuleOpt`, and any other value runs `runNoInlineFunctionPipeline`.
+// `cancel` as `runEcoModuleOpt` says.
 Error optimizePartitionModule(Module &m, TargetMachine *tm, ParallelOpt mode,
-                              CodeGenOptLevel optLevel) {
+                              CodeGenOptLevel optLevel,
+                              const std::atomic<bool> *cancel = nullptr) {
     if (mode == ParallelOpt::Cgu) {
-        return runEcoModuleOpt(m, tm, optLevel);
+        return runEcoModuleOpt(m, tm, optLevel, cancel);
     }
-    return runNoInlineFunctionPipeline(m, tm, optLevel);
+    return runNoInlineFunctionPipeline(m, tm, optLevel, cancel);
 }
 
 // The (X) join. With GC-free stamping, a `gc-leaf-function` declaration in
@@ -857,6 +888,115 @@ void externalizeAllLocals(Module &m) {
 }
 
 
+// Returns whether `u` is a use of a function as the callee of a call: the
+// called operand of a call, or the target (operand 2) of a `gc.statepoint`.
+bool isCalleeUse(const Use &u) {
+    auto *cb = dyn_cast<CallBase>(u.getUser());
+    if (!cb)
+        return false;
+    if (cb->isCallee(&u))
+        return true;
+    if (const Function *f = cb->getCalledFunction())
+        return f->getIntrinsicID() == Intrinsic::experimental_gc_statepoint &&
+               u.getOperandNo() == 2;
+    return false;
+}
+
+// The call forms of a lazy unit (CGEN_106, the levers round of
+// plans/eco-run-jit-05-lazy-engine.md), applied after the renaming:
+//
+// - A call of another unit's function `n` (a hidden declaration, or a hidden
+//   leaf import copy the optimiser did not inline) loads `__eco_slot.n` and
+//   calls through it: one indirect call to the body once its unit is
+//   published, and to the lazy entry before, instead of a call through
+//   RuntimeDyld's stub and then eco's stub. The load is volatile so that no
+//   later pass hoists a lazy entry's address out of a loop. The call site
+//   keeps its attributes (gc-leaf-function among them) and, for a statepoint,
+//   its return address and stack map record in this unit.
+// - A call of a runtime, kernel or libc function goes through the GOT
+//   (`nonlazybind`, and `RtLibUseGOT` for the libcalls code generation adds)
+//   instead of through RuntimeDyld's stub.
+void applyLazyCallForms(Module &m) {
+    LLVMContext &ctx = m.getContext();
+    PointerType *ptrTy = PointerType::get(ctx, 0);
+    for (Function &f : m)
+        if (f.isDeclaration() && !f.isIntrinsic() && !f.hasHiddenVisibility() && !f.use_empty())
+            f.addFnAttr(Attribute::NonLazyBind);
+    m.setRtLibUseGOT();
+    SmallVector<Function *, 64> targets;
+    for (Function &f : m)
+        if (!f.isIntrinsic() && !f.use_empty() && f.hasHiddenVisibility() &&
+            (f.isDeclaration() || f.hasAvailableExternallyLinkage()))
+            targets.push_back(&f);
+    for (Function *f : targets) {
+        GlobalVariable *slot = nullptr;
+        SmallVector<Use *, 16> calls;
+        for (Use &u : f->uses())
+            if (isCalleeUse(u))
+                calls.push_back(&u);
+        for (Use *u : calls) {
+            if (!slot) {
+                std::string name = "__eco_slot." + f->getName().str();
+                slot = m.getGlobalVariable(name);
+                if (!slot) {
+                    slot = new GlobalVariable(m, ptrTy, /*isConstant=*/false,
+                                              GlobalValue::ExternalLinkage, nullptr, name);
+                    slot->setVisibility(GlobalValue::HiddenVisibility);
+                    slot->setDSOLocal(true);
+                }
+            }
+            auto *cb = cast<CallBase>(u->getUser());
+            IRBuilder<> b(cb);
+            LoadInst *target = b.CreateAlignedLoad(ptrTy, slot, Align(8), f->getName() + ".slot");
+            target->setVolatile(true);
+            u->set(target);
+        }
+    }
+}
+
+// The lazy-unit renaming (CGEN_106): each owned definition `n` of `m` becomes
+// `__eco_body.n`; a new declaration `n` with the same type, calling
+// convention and attributes, external and hidden, takes every use that is
+// not a callee use, so every address of `n` is `n`'s stub. Direct calls
+// inside the unit keep the body. Leaf import copies (available_externally)
+// are not owned and keep their names: calls to them go to the stub. Fills
+// `names.bodies`. Returns an error if an owned function has no definition.
+Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
+    names.bodies.clear();
+    names.bodies.reserve(names.owned.size());
+    for (const std::string &n : names.owned) {
+        Function *body = m.getFunction(n);
+        if (!body || body->isDeclaration())
+            return createStringError(std::errc::invalid_argument,
+                                     "lazy unit: owned function '%s' has no "
+                                     "definition after optimisation",
+                                     n.c_str());
+        std::string bodyName = "__eco_body." + n;
+        body->setName(bodyName);
+        if (body->getName() != bodyName)
+            return createStringError(std::errc::invalid_argument,
+                                     "lazy unit: '%s' is already defined",
+                                     bodyName.c_str());
+        Function *stub = Function::Create(body->getFunctionType(),
+                                          GlobalValue::ExternalLinkage, n, m);
+        stub->setCallingConv(body->getCallingConv());
+        stub->setAttributes(body->getAttributes());
+        stub->setVisibility(GlobalValue::HiddenVisibility);
+        stub->setDSOLocal(true);
+        // Every use moves to the stub (constant users included), then each
+        // callee use moves back to the body.
+        body->replaceAllUsesWith(stub);
+        SmallVector<Use *, 16> calls;
+        for (Use &u : stub->uses())
+            if (isCalleeUse(u))
+                calls.push_back(&u);
+        for (Use *u : calls)
+            u->set(body);
+        names.bodies.push_back(std::move(bodyName));
+    }
+    return Error::success();
+}
+
 } // namespace
 
 Error joinPartitionGcLeafReports(
@@ -945,7 +1085,8 @@ void setDefaultCodegenOptions() {
 }
 
 std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
-                                                      unsigned optLevel) {
+                                                      unsigned optLevel,
+                                                      const EcoObjectCodegenOptions &codegen) {
     std::string triple = sys::getDefaultTargetTriple();
 #if defined(__APPLE__) && defined(ECO_MACOS_MIN)
     // Stamp the minimum macOS version eco and the runtime archives are built
@@ -970,8 +1111,12 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
     // `--gc-sections` link can trim dead code at section granularity. Harmless
     // for shared-lib output. (The .llvm_stackmaps section must be KEPT
     // explicitly at link time, since nothing relocates into it.)
-    targetOpts.FunctionSections = true;
+    targetOpts.FunctionSections = codegen.functionSections;
     targetOpts.DataSections = true;
+    if (codegen.dwarfUnwindAlways)
+        targetOpts.MCOptions.EmitDwarfUnwind = EmitDwarfUnwindType::Always;
+    if (codegen.useInitArray)
+        targetOpts.UseInitArray = true;
     auto codeGenOpt = static_cast<CodeGenOptLevel>(std::min(optLevel, 3u));
 
     // Pinned CPU and features, never the host's: see kEcoTargetCPU.
@@ -985,6 +1130,16 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
 
     module.setDataLayout(tm->createDataLayout());
     return std::unique_ptr<TargetMachine>(tm);
+}
+
+EcoTargetIdentity ecoTargetIdentity(const EcoObjectCodegenOptions &codegen) {
+    LLVMContext ctx;
+    Module scratch("eco-target-identity", ctx);
+    std::unique_ptr<TargetMachine> tm = createEcoTargetMachine(scratch, 0, codegen);
+    if (!tm)
+        return {};
+    return {tm->getTargetTriple().str(), tm->getTargetCPU().str(),
+            tm->getTargetFeatureString().str()};
 }
 
 // Returns whether `f` is an EcoSplit import copy stamped
@@ -1181,6 +1336,23 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
             llvm::errs() << os.str();
         }
     }
+}
+
+Error checkStatepointFramePointers(const Module &m) {
+    for (const Function &f : m) {
+        if (f.isDeclaration())
+            continue;
+        if (f.getFnAttribute("frame-pointer").getValueAsString() == "all")
+            continue;
+        for (const BasicBlock &bb : f)
+            for (const Instruction &i : bb)
+                if (isa<GCStatepointInst>(i))
+                    return createStringError(std::errc::invalid_argument,
+                        "[gc-fp] function '%s' contains a statepoint but not "
+                        "\"frame-pointer\"=\"all\" (CGEN_073, HEAP_101)",
+                        f.getName().str().c_str());
+    }
+    return Error::success();
 }
 
 void internalizeAndDCEForExecutable(Module &m) {
@@ -1432,8 +1604,8 @@ struct CapHoistDecisions {
 // equal to what `eco_bump_state()` returns. The address is stable for a
 // thread; the CONTENTS are still re-loaded per use.
 //
-// NOT for the JIT: ORC cannot resolve an initial-exec TLS reference from
-// JIT'd code, so callers pass allowTls=false there and keep the call.
+// JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
+// host's TP offsets; RuntimeDyld keeps the call (callers pass allowTls=false).
 //===----------------------------------------------------------------------===//
 
 // Returns whether the TLS bump-state load may be used: true unless
@@ -1449,12 +1621,12 @@ static bool bumpStateInlineEnabled() {
 // Returns `m`'s declaration of the runtime's initial-exec TLS variable
 // `eco_tl_bump_state`, adding one if there is none.
 static GlobalVariable *getOrCreateBumpStateTls(Module &m) {
-    if (auto *gv = m.getGlobalVariable("eco_tl_bump_state", /*AllowInternal=*/true))
+    if (auto *gv = m.getGlobalVariable(eco::kTlsBumpStateName, /*AllowInternal=*/true))
         return gv;
     auto *gv = new GlobalVariable(
         m, PointerType::get(m.getContext(), 0), /*isConstant=*/false,
         GlobalValue::ExternalLinkage, /*Initializer=*/nullptr,
-        "eco_tl_bump_state", /*InsertBefore=*/nullptr,
+        eco::kTlsBumpStateName, /*InsertBefore=*/nullptr,
         GlobalValue::InitialExecTLSModel);
     gv->setAlignment(Align(8));
     return gv;
@@ -1515,8 +1687,8 @@ static Value *emitBumpStateAddr(IRBuilder<> &b, GlobalVariable *tls,
 //
 // `allowTls` selects how `%state` is obtained: a TLS load of
 // `eco_tl_bump_state` when it is true and `bumpStateInlineEnabled`, otherwise
-// the `eco_bump_state()` call. It must be false for JIT code, because ORC
-// cannot resolve an initial-exec TLS reference.
+// the `eco_bump_state()` call. JIT objects use it only under CGEN_104
+// (JitHostTls): JITLink with the host's TP offsets; RuntimeDyld keeps the call.
 //
 // Stops the process with a fatal error if a marker's size is not a constant
 // multiple of 8 in (0, 4096], or if the number of unchecked expansions
@@ -1733,9 +1905,9 @@ static void expandInlineAllocsDyn(Module &m, bool allowTls) {
 // destructible, so there is nothing to unwind), which is why restore collapses
 // to a single store. The token is the cursor's address as a `size_t`, the same
 // value the out-of-line forms use, so inline and out-of-line sites can mix.
-// The JIT, which cannot resolve an initial-exec TLS reference from
-// ORC-compiled code, keeps calling them (`allowTls` false there, as for the
-// bump state).
+// JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
+// host's TP offsets; RuntimeDyld keeps the call (`allowTls` false there, as
+// for the bump state).
 //
 // Why this is NOT redundant with RS4GC: an args array is a storage boundary,
 // and REP_LLVM_001 permits `ptr addrspace(1)` -> `i64` there. The moment a GC
@@ -1765,12 +1937,12 @@ static bool rootStackInlineEnabled() {
 // Returns `m`'s declaration of the runtime's initial-exec TLS variable
 // `eco_tl_root_sp`, adding one if there is none.
 static GlobalVariable *getOrCreateRootSpTls(Module &m) {
-    if (auto *gv = m.getGlobalVariable("eco_tl_root_sp", /*AllowInternal=*/true))
+    if (auto *gv = m.getGlobalVariable(eco::kTlsRootSpName, /*AllowInternal=*/true))
         return gv;
     auto *gv = new GlobalVariable(
         m, PointerType::get(m.getContext(), 0), /*isConstant=*/false,
         GlobalValue::ExternalLinkage, /*Initializer=*/nullptr,
-        "eco_tl_root_sp", /*InsertBefore=*/nullptr,
+        eco::kTlsRootSpName, /*InsertBefore=*/nullptr,
         GlobalValue::InitialExecTLSModel);
     gv->setAlignment(Align(8));
     return gv;
@@ -1789,7 +1961,8 @@ static bool isProvablyNonNullStackPtr(Value *v) {
 
 // Replaces the root-stack calls in `m` with inline TLS traffic as described
 // above. Does nothing unless `allowTls` is true and `rootStackInlineEnabled`;
-// `allowTls` must be false for JIT code. A push whose count or base fails the
+// `allowTls` is true for JIT code only under CGEN_104 (JitHostTls). A push
+// whose count or base fails the
 // conditions above keeps its call.
 static void expandRootRangeOps(Module &m, bool allowTls) {
     if (!allowTls || !rootStackInlineEnabled())
@@ -4458,9 +4631,9 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             const bool vcov = !vi.top && vi.budget > 0 && vi.eligible;
             auto it = facts.find(fp);
             if (it == facts.end()) {
-                // Synthesized after planning (e.g. the JIT's _mlir_* packed
-                // wrappers): installed as ⊤ below, never covered, so there is
-                // nothing to compare.
+                // Synthesized after planning (a function the backend creates):
+                // installed as ⊤ below, never covered, so there is nothing to
+                // compare.
                 ++unplanned;
                 continue;
             }
@@ -5203,6 +5376,15 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // CGEN_081: a reachability stamp the caller did not consume must not
     // reach the object.
     stripReachabilityStamp(m);
+    // Inline assembly cannot reach the collector: its call sites are GC
+    // leaves, so RS4GC never wraps one in a statepoint (instruction selection
+    // cannot lower a statepoint of inline assembly). The front end emits no
+    // inline assembly; hand-written MLIR may.
+    for (Function &f : m)
+        for (BasicBlock &bb : f)
+            for (Instruction &inst : bb)
+                if (auto *ci = dyn_cast<CallInst>(&inst); ci && ci->isInlineAsm())
+                    ci->addFnAttr(Attribute::get(m.getContext(), "gc-leaf-function"));
     // CGEN_072: did EcoGcFreePropagation stamp this module?
     std::optional<gcfree::Stamp> gcPlan;
     if (auto flag = moduleFlagString(m, gcfree::kPlanFlag)) {
@@ -5231,6 +5413,11 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         }
     }
     bool planVeq = gcPlan && gcPlan->valueEqLeaf;
+    // The TLS access form (CGEN_103): inline initial-exec TLS for the bump
+    // state and the root-stack cursor in object files a system linker links.
+    // JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
+    // host's TP offsets; RuntimeDyld keeps the call (`inlineTls` false).
+    const bool allowTls = job.inlineTls && job.kind == BackendKind::EmitObjectFile;
     if (!gcPlan)
         if (auto capFlag = capPlanFlag(m))
             if (auto cs = caphoist::parsePlanStamp(*capFlag))
@@ -5355,7 +5542,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             MaybeScope s(job.stats, "  capacity-hoist analysis (serial)");
             if (auto err = applyCapacityHoisting(
                     m, capHoistMode(), &capHoist,
-                    /*allowTls=*/job.kind == BackendKind::EmitObjectFile,
+                    /*allowTls=*/allowTls,
                     /*closedWorld=*/job.capClosedWorld,
                     /*partition=*/job.partition != nullptr))
                 return err;
@@ -5368,22 +5555,22 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // for bodyIsGCCallFree in the barriers-off fallback config).
     // CGEN_074's decisions select the unchecked form per marker; empty when
     // hoisting is off or census-only.
-    // TLS bump-state only for AOT object emission: ORC cannot resolve an
-    // initial-exec TLS reference from JIT'd code.
-    expandInlineAllocs(m, &capHoist,
-                       /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
-    expandInlineAllocsDyn(m, /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
+    // TLS bump-state only for object emission with `inlineTls`: JIT objects
+    // use it only under CGEN_104 (JitHostTls): JITLink with the host's TP
+    // offsets; RuntimeDyld keeps the call.
+    expandInlineAllocs(m, &capHoist, /*allowTls=*/allowTls);
+    expandInlineAllocsDyn(m, /*allowTls=*/allowTls);
     // The plan's attributes and module flag are consumed.
     stripCapPlan(m);
 
 
     // GC shadow-root-stack registration: replace the point/push/restore calls that bracket every args-array call
     // site with inline TLS cursor traffic. Same placement rationale as the
-    // bump-state inlining above — AOT object emission only, since ORC cannot
-    // resolve an initial-exec TLS reference from JIT'd code. Creates no
+    // bump-state inlining above: object emission with `inlineTls` only (JIT
+    // objects only under CGEN_104, JitHostTls: JITLink with the host's TP
+    // offsets; RuntimeDyld keeps the call). Creates no
     // addrspace(1) value, so it is invisible to every RS4GC flavour below.
-    expandRootRangeOps(m,
-                       /*allowTls=*/job.kind == BackendKind::EmitObjectFile);
+    expandRootRangeOps(m, /*allowTls=*/allowTls);
 
     // `$sat` fast-path diamond.
     // MUST precede every RS4GC flavour: the fast edge passes `ptr addrspace(1)`
@@ -5616,49 +5803,62 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         // Under EcoSplit this is the partition worker's pipeline, and the
         // scopes record into the "(sum over workers)" stats rows.
         LoweringStats *workerStats = job.partition ? job.stats : nullptr;
+        // A speculative JIT unit's cancellation points (EcoBackendJob::cancel):
+        // before RS4GC, before the optimiser, before emission and after it.
+        auto cancelled = [&] {
+            return job.cancel && job.cancel->load(std::memory_order_relaxed);
+        };
+        auto stopCancelled = [&]() -> Error {
+            if (job.objectBuffer)
+                job.objectBuffer->clear();
+            return make_error<LoweringCancelled>();
+        };
+        if (cancelled())
+            return stopCancelled();
         if (rs4gcInWorkers) {
             MaybeScope s(workerStats, "  partition RS4GC (sum over workers)");
             runRS4GCAndMaybeFramePointers(m, rs4gcOpts);
         }
         if (job.partition)
             collectGcLeafReport(m, job.partition->gcReport);
+        if (cancelled())
+            return stopCancelled();
         if (perPart != ParallelOpt::None) {
             MaybeScope s(workerStats, "  partition opt (sum over workers)");
             if (auto err = optimizePartitionModule(
-                    m, job.tm, perPart, job.optLevel))
+                    m, job.tm, perPart, job.optLevel, job.cancel))
                 return err;
         }
-        if (!job.objectFilePath.empty()) {
+        if (job.lazyUnit) {
+            if (auto err = renameLazyUnitBodies(m, *job.lazyUnit))
+                return err;
+            applyLazyCallForms(m);
+            job.lazyUnit->externalNames = collectExternalNames(m);
+        }
+        if (cancelled())
+            return stopCancelled();
+        if (!job.objectFilePath.empty() || job.objectBuffer) {
             if (!job.tm)
                 return createStringError(std::errc::invalid_argument,
                     "EmitObjectFile requires a TargetMachine");
             MaybeScope s(workerStats, "  partition emit (sum over workers)");
-            if (auto err = emitObjectFile(m, *job.tm, job.objectFilePath))
+            if (job.objectBuffer) {
+                raw_svector_ostream dest(*job.objectBuffer);
+                if (auto err = emitObjectTo(m, *job.tm, dest))
+                    return err;
+            } else if (auto err = emitObjectFile(m, *job.tm, job.objectFilePath)) {
                 return err;
+            }
         }
+        // After emission: the optimiser may have skipped passes once the flag
+        // was set, so a cancelled job's object is never kept.
+        if (cancelled())
+            return stopCancelled();
         if (result)
             result->objectFiles = {job.objectFilePath};
         return Error::success();
     }
 
-    case BackendKind::JITInvokePacked: {
-        // JIT path: always run makeOptimizingTransformer at job.optLevel
-        // (level 0 does little). `job.tm` may be null.
-        //
-        // `job` must stay alive for the whole call: a caller that reaches
-        // this through a non-owning callable bound to a temporary reads a
-        // dead `job` and passes a garbage opt level here. The Windows skip
-        // below is kept until it has been tested on Windows.
-#if defined(_WIN32)
-        return Error::success();
-#else
-        auto optPipeline = mlir::makeOptimizingTransformer(
-            static_cast<unsigned>(job.optLevel), /*sizeLevel=*/0, job.tm);
-        if (auto err = optPipeline(&m))
-            return err;
-        return Error::success();
-#endif
-    }
     }
 
     llvm_unreachable("Unknown BackendKind");

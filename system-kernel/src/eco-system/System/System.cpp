@@ -1,7 +1,8 @@
 //===- System.cpp - eco/system kernel module System (bodies) --------------===//
 //
-// The arguments are read from the operating system rather than from what `main` was given, so they are
-// the full C argv of the process wherever the program was started from: /proc/self/cmdline on Linux,
+// The arguments are the guest argv when a host set one with `eco_set_guest_argv` (a program run by `eco-run`).
+// Otherwise they are read from the operating system rather than from what `main` was given, so they are the full
+// C argv of the process wherever the program was started from: /proc/self/cmdline on Linux,
 // `_NSGetArgc`/`_NSGetArgv` on macOS and `__argc`/`__argv` on Windows. Elsewhere the list is empty.
 //
 //===----------------------------------------------------------------------===//
@@ -124,11 +125,12 @@ std::string applicationPath() {
 #endif
 }
 
-// Returns the process's command-line arguments: /proc/self/cmdline on Linux, `_NSGetArgc`/`_NSGetArgv` on
-// macOS, `__argc`/`__argv` on Windows, and an empty list elsewhere. On Linux an unreadable
-// /proc/self/cmdline gives an empty list.
+// Returns the program's command-line arguments: the guest argv set with `eco_set_guest_argv` when one is set;
+// otherwise the process's, /proc/self/cmdline on Linux, `_NSGetArgc`/`_NSGetArgv` on macOS, `__argc`/`__argv`
+// on Windows, and an empty list elsewhere. On Linux an unreadable /proc/self/cmdline gives an empty list.
 std::vector<std::string> processArgs() {
     std::vector<std::string> out;
+    if (eco::guestArgv(out)) return out;   // eco-run's guest argv (plans/eco-run-jit-02-program-start.md)
 #if defined(__APPLE__)
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();
@@ -292,6 +294,8 @@ HPointer systemExitWithCodeBody(uint64_t captured) {
             sched.requestStop();
             return succeedUnit();
         }
+        // The JIT's speculative compile threads stop before the exit runs.
+        eco_run_before_exit_hook();
         std::fflush(nullptr);
         std::exit(code);
     )

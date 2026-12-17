@@ -446,16 +446,22 @@ int runChildBody(const std::string& resultPath, const std::function<void()>& bod
 // "KEY=VALUE" strings added to ours; `cwd` empty = ours; `stdinText` absent =
 // the null device. A program that cannot be started reports exit 127 and the
 // reason in `output`, as an execvp failure in a forked child did.
+// `timeoutSeconds` > 0 kills the program (SIGKILL) when it runs longer and sets
+// `timedOut`; 0 waits for ever. `maxRssKiB` is the program's peak resident set
+// (wait4), -1 when not known.
 struct CapturedRun {
     int exitCode = -1;
     int termSignal = 0;
+    bool timedOut = false;
+    long maxRssKiB = -1;
     std::string output;
 };
 
 inline CapturedRun runCaptured(const std::vector<std::string>& argv,
                                const std::vector<std::string>& extraEnv,
                                const std::string& cwd,
-                               const std::optional<std::string>& stdinText = std::nullopt) {
+                               const std::optional<std::string>& stdinText = std::nullopt,
+                               int timeoutSeconds = 0) {
     CapturedRun r;
     if (argv.empty()) {
         r.output = "no program";
@@ -486,7 +492,30 @@ inline CapturedRun runCaptured(const std::vector<std::string>& argv,
         r.exitCode = 127;
         r.output = "spawn(" + argv[0] + ") failed: " + std::strerror(child.err) + "\n";
     } else {
-        const Elm::platform::ChildExit e = Elm::platform::waitChild(child);
+        Elm::platform::ChildExit e;
+        Elm::platform::ChildUsage usage;
+        if (timeoutSeconds <= 0) {
+            e = Elm::platform::waitChild(child, &usage);
+        } else {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
+            for (;;) {
+                const Elm::platform::ChildState st = Elm::platform::pollChild(child, e, &usage);
+                if (st == Elm::platform::ChildState::Ended) break;
+                if (st == Elm::platform::ChildState::Error) {
+                    e = Elm::platform::waitChild(child, &usage);
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    Elm::platform::killChild(child);
+                    e = Elm::platform::waitChild(child, &usage);
+                    r.timedOut = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        r.maxRssKiB = usage.known ? static_cast<long>(usage.peakRssKb) : -1;
         Elm::platform::releaseChild(child);
         if (e.signaled) {
             r.termSignal = e.signal;

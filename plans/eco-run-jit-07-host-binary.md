@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "B-07: FAIL on bench/list, eco-run to main 1.310 s > bar 0.985 s (dev), 1.590 s > 1.203 s (optimized) (levers 05's and M17's); T-05 FAIL (run time geomean 1.311, lowering 1.70 dev / 1.25 optimized; levers 05, 08, 11, 12); LZ-S hello/run FAIL at T = 8 (1.24 / 1.25); step 5.1 and every compiler row (bootstrap); step 7's static musl Docker check (user); full gate on the user's go"
 ---
 
 # `eco run` JIT 07: the `eco-run` host binary
@@ -385,7 +386,7 @@ Rules:
 | `-O0`..`-O3` | digit | `optLevel` (2) | level of every unit (IR optimiser and code generation, 05) |
 | `--jit-threads=<n>` | decimal, 0..256 (`kMaxJitThreads`) | `jitThreads` (0) | compile threads; 0 automatic: `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (05's rule with 06's CPU count; the cap is 05's constant, set by 06's SP-2, M35f); the effective count is printed under `--verbose` |
 | `--eager` | | `eager` | lower and link every unit before `main` (control mode, M33a); speculation off |
-| `--speculate=<p>` | `off` or `plan` (`refs` only if 06's step 11 keeps it) | `speculate` (empty: 06's default, `plan`) | 06's policy; resolved to off when eager or with one compile thread (06 Design 11) |
+| `--speculate=<p>` | `off` or `plan` (`refs` only if 06's step 11 keeps it) | `speculate` (empty: 06's default, `plan`; `refs` since 2026-12-17, U10) | 06's policy; resolved to off when eager or with one compile thread (06 Design 11) |
 | `--program-name=<s>` | non-empty | `programName` | guest `argv[0]`; default: the input path's stem |
 | `--cache-dir=<dir>` | non-empty | `cacheDir`, clears `noCache` | none until 13 (M9) |
 | `--no-cache` | | `noCache`, clears `cacheDir` | none until 13 (M9) |
@@ -433,7 +434,7 @@ requirement on 07):
 | eager by `--eager` or `ECO_JIT_EAGER=1` | `eco-run: speculate: off (eager)` |
 | lazy, one compile thread (`compileThreads < 2`) | `eco-run: speculate: off (one compile thread)` |
 | lazy, policy off (`--speculate=off` or `ECO_RUN_SPECULATE=off`) | `eco-run: speculate: off` |
-| lazy, policy `plan` (06's default) | `eco-run: speculate: plan` (`eco-run: speculate: refs` only while `refs` exists) |
+| lazy, policy `plan` (06's default until 2026-12-17) | `eco-run: speculate: plan` (`eco-run: speculate: refs` only while `refs` exists; `refs` is the default since 2026-12-17, U10) |
 
 Speculation itself starts at `markMainStarted`, which `beforeMain` calls last (06 Design 4). At
 exit, with `--verbose`, `finishRun` prints `eco-run: speculative lowering failed for <k> units
@@ -1757,6 +1758,85 @@ here: the static musl link of `eco-run` and of 05's loader, `--local-package` wi
 Check: `grep -c ';EcoRunHostContract;' design_docs/invariants.csv` = 1;
 `awk -F';' '/;EcoRunHostContract;/ {print NF}' design_docs/invariants.csv` = 6.
 
+## As built (2026-12-17)
+
+Implemented on `devbox-i5-12600h` (12 cores), `build` preset, LLVM assertions ON: every time
+below is `llvm_assertions=ON`. Evidence in `/tmp/ecorun/07/`.
+
+### Deviations from the text above
+
+1. **`eco_native_stub.cpp` is linked into `eco-run` as an object** (as `ecoc` does it). The
+   symbol table pulls `EcoKernel_NativeDriver`, which also calls `eco_jvm_lower_to_jar`; without
+   the JVM backend nothing defines it and the first link failed (`undefined symbol:
+   eco_jvm_lower_to_jar`). As an object (never from an archive, 03 H1's concern) its weak
+   stand-ins are deterministic: `eco_jvm_lower_to_jar` stays the stand-in (`W`, returns -1 with
+   its message), `eco_native_lower_and_link(_bytes)` bind to `EcoNativeDriver.cpp`'s strong
+   definitions (`T`), which `EcoRunDriver` always pulls through `initializeLLVMNativeTarget`.
+2. **`__register_frame` is `U` in the `build` preset**, not `T`: `eco::llvm_libunwind` is LLVM's
+   shared `libunwind.so.1` there, NEEDED before `libgcc_s.so.1`. `LD_DEBUG=bindings` shows the
+   binding to `/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu/libunwind.so.1` (same as `ecoc`).
+3. **`refs` is accepted.** 06 kept `refs`, so `--speculate=off|plan|refs`; the messages are
+   `--speculate expects off, plan or refs, not '<v>'` and 06's `ECO_RUN_SPECULATE: expected off,
+   plan or refs, got '<v>'`. The test case `bad-speculate` no longer lists `refs`;
+   `speculate-option` runs it.
+4. **The `--verbose` speculation line reads `LinkedProgram::speculate`** (the resolved policy,
+   06's name), not `lazyTotals().policy`; same value.
+5. **One reporter on the fatal path too.** `failUnit` and `fatalLlvmError` claim a process-wide
+   reporter flag (a second failing thread waits; a failure while reporting `_Exit`s), as 05 does
+   for `lateFailure`.
+6. **`finishRun` refuses to run on a compile thread** (06 review S4): `eco-run: internal error:
+   the exit path ran on a compile thread`, 125. No path reaches it.
+7. **Version:** `version.txt` holds `0.3.0`, so `eco-run 0.3.0-dev`.
+8. **A stack-map verification failure** prints the engine's own `eco-run: the JIT's stack maps do
+   not verify: ...` line before `eco-run: invalid stack map` (two lines). Never seen; left.
+9. **Size above the estimate:** text+data 111.3 MB (estimate 82-87 MB), stripped 111,303,256
+   bytes; `ecoc` 85.1 MB, `eco-boot-native` 77.9 MB. Stripped `eco` is not in this tree (needs a
+   bootstrap), so the "> eco + 30 MB" check is not evaluated (`local-dev/bench-run-history/eco-run-size.txt`).
+10. **Documentation beyond step 8:** `docs/options.md` (`ECO_RUN_REPORT_LOWERING`, eco-run in the
+    JIT section), `docs/build-targets.md` (`eco-run`, `run-eco-run-tests`),
+    `design_docs/theory/backend/native-drivers.md` (one paragraph). The `full` comment names the
+    eco-run host tests.
+11. **06's review findings (S1-S12)** were handled in this plan by the master's ruling: see 06's
+    "06 review fixes". They change HEAP_103 and this plan's SYS_009 (a speculative fatal error
+    before the backend stage now ends the run like a demand one).
+12. **Canary:** the new `std::atexit(&atExit)` is in grep `F.atexit` (M6 audited,
+    `3311719c047d`); the before-exit hook's three states change the RuntimeExports census (M1
+    audited, `e8081f50a107`).
+
+### Results (step 5, LLVM assertions ON)
+
+Sessions in `local-dev/bench-run-history/startup/devbox-i5-12600h/`: `20261217-024755-l07`
+(`--probes=all`, hello and bench, dev and optimized, aot, aot-serial, eco-run, eco-run-eager),
+`20261217-030622-l07-threads` (`--probes=short --eco-run-flags=--jit-threads=12`); peak:
+`20261217-031038-l07-peak` (`--engines=aot,aot-notls,eco-run,eco-run-eager`, jit-core) and
+`20261217-032122-l07-peak-ecorun` (eco-run alone, started at load 0.94: in the first session the
+eco-run and eager engines started at load 2.27 and 4.01, left by the previous engine's lowering,
+so by the load rule they are replaced by this one). Rules: `/tmp/ecorun/07/rules-l07.txt`, `rules-l07-threads.txt`, `rules-peak.txt`. Each
+started at load below 1.0. No compiler rows: `build/compiler/build-kernel/bin/eco` does not
+exist (a bootstrap is owed, decision 9), so 5.1 (SP-1..SP-4 on the compiler) was not run.
+
+| rule | result |
+|---|---|
+| **B-07** | **FAIL** on `bench/list`: to main 1.310 s against a bar of 0.985 s (dev), 1.590 against 1.203 s (optimized); first output passes (1.631 / 1.949 s, 2.815 / 6.651 s). Hello passes (0.032 / 0.281 s, 0.040 / 0.281 s). The threads session agrees (1.323 / 0.996, 1.579 / 1.185). Phase table of `eco-run bench/list` dev: parse 0.083 s, MLIR pipeline 0.633 s (aot: 0.057 + 0.433 s), unit plan 0.041 s, JIT link + load 0.304 s (stub block for 7,907 functions, data unit, two start-up units), the rest (split facts, symbol table, engine start) about 0.25 s. Optimized: 0.095 + 0.822 + 0.049 + 0.312 s. The pipeline runs about 1.45 x slower than in `eco-boot-native`; eco-run has glibc malloc (M17) where eco-boot-native has jemalloc, an untested hypothesis for that part. Levers are 05's (up-front work) and the malloc decision (M17) |
+| **T-05 lowering arm** (threads session, T = 12) | **FAIL** on Bench: eager ready to run 3.45 s against aot lowering and link 2.03 s (1.70, dev), 8.24 against 6.59 s (1.25, optimized); bar 1.10. JIT link + load 1.84 / 2.23 s against aot's link 0.465 / 0.461 s; summed unit work 25.2 / 79.5 s against aot partition work 10.0 / 58.2 s (6,783 / 6,652 units against EcoSplit's partitions: a fixed per-unit cost). Hello passes (0.18, 0.20) |
+| **T-05 run-time arm** | **FAIL**: jit-core geomean eco-run / aot **1.311** (clean session against `l07-peak`'s aot; same ok set, 26 workloads; 22 beyond 1.15, matmul, bytes-dynamic, hot-lambda worst); in the first session 1.285 (load-tainted), eco-run / aot-notls 1.212, eco-run-eager / aot 1.190, aot-notls / aot 1.060. Each timed run is a fresh eco-run process, so lazy runs include their first-call pauses. By 05's levers round the residual is the TLS call form (12), the FDE search in the GC walk (08), GOT calls (11) and call forms; not this host's |
+| **LZ-S** | default session (T = 8): `bench/list` PASS (0.47, 0.29); `hello/run` **FAIL** (1.24 dev, 1.25 optimized; bar 1.10), as 06 found. At T = 12 (threads session) `hello/run` passes (1.02, 1.08). Overall `not evaluated` without compiler rows |
+| **LZ-L** | every Bench work probe PASS: lazy / eager `bt` 0.928 / 0.902, `ep` 0.967 / 0.888, `ep1` 0.632 / 0.423 (dev / optimized); overall `not evaluated` (compiler/self needs a bootstrap) |
+| SP-1..SP-4, SP-2 on the compiler | not run: needs the bootstrapped compiler (5.1); no default changed |
+| contract 3.7 memory | Bench and Hello peak RSS (information, `rules-l07.txt`): `bench/ep` eco-run 0.627 / 0.696 GiB, eager 0.634 / 0.696 GiB, aot lowering 0.567 / 0.563 GiB, aot run 0.228 / 0.225 GiB (dev / optimized); the compiler rows are owed to a bootstrap |
+
+**06's acceptance 9 (GC counts under eco-run),** `/tmp/ecorun/07/gc/gc.log`, optimized-mode
+Bench MLIR, default threads, `build` preset (exit statistics on), one run each:
+
+| probe | level | `--speculate=off` major / promoted | default (`plan`) major / promoted |
+|---|---|---|---|
+| `bench/ep1` | -O0 | 0 / 100 | 0 / 100 |
+| `bench/ep1` | -O2 | 0 / 100 | 0 / 100 |
+| `bench/ep` | -O0 | 0 / 196 | 0 / 196 |
+| `bench/ep` | -O2 | 0 / 196 | 0 / 196 |
+
+Equal in all four pairs: speculation does not change the collector's work. **Holds.**
+
 ## Tests
 
 All new tests are in `test/eco-run/run-eco-run-tests.sh`, POSIX `sh` in the style of
@@ -2231,7 +2311,7 @@ on Windows the target is not defined, as for `run-driver-cli-tests`.)
 ## Invariants and documentation
 
 Read for this work: HEAP_020 (stack-map roots), HEAP_035 (CAF slots are JIT roots), HEAP_082
-(`environmentConfig` is the one builder of the heap configuration), HEAP_099 `ProgramStartOrder`
+(`environmentConfig` is the one builder of the heap configuration), HEAP_104 `ProgramStartOrder`
 (02), CGEN_102 `JitSymbolResolution` (03), HEAP_100 `StackMapSections` (04), CGEN_103
 `ObjectFlavour`, CGEN_106 `JitLazyUnits` and HEAP_102 `JitLazyResolve` (05), `JitSpeculativeLowering`
 (06; id from the master), REP_BOX_002, SYS_008. No allocator, codegen pass or engine code changes

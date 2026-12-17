@@ -69,8 +69,8 @@ typedef void (*eco_port_release)(void* ctx);
 // the program's event loop is kept from returning when it runs out of work, so that it can wait for the host
 // to send it something.
 //
-// `argc` and `argv` are the arguments the program reads as its command line. `argv` is kept, and must stay
-// valid until the program has finished. `flags` is the program's flags, an owned value of the type
+// `argc` and `argv` are recorded but not used: the program reads the host process's own command line
+// (`System`'s `args`). `argv` must stay valid until the program has finished. `flags` is the program's flags, an owned value of the type
 // `eco_flags_type()` returns, or NULL for none. It is borrowed: the runtime takes its own reference on success.
 // No flags are `()` for a `()` flags type, `Nothing` for a Maybe and JSON null for a `Json.Value`; flags given
 // to a program whose flags type is `()`, or that takes no host flags (`ECO_TYPE_NONE`), are ignored.

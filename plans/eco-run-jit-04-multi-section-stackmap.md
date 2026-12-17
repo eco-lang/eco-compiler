@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-16
+remaining: "the full gate (full, run-aot-e2e, stress) on the user's go; compiler rows and V1 not evaluated (no bootstrap MLIR); two benchmark thresholds missed (single-section arm 5 parse_us 6.2 > 5, --sections 0 hit_ns +80 > +60), diagnosed in As built, for the master's ruling"
 ---
 
 # `eco run` JIT 04: a stack map of several sections
@@ -1611,7 +1612,7 @@ the fork contract), HEAP_020 (stack-map roots go to `StackMapRoots`; not touched
 (thread-local state in collection code; the new `thread_local` is stack-map bookkeeping, not heap
 state), HEAP_096 (the walk starts at the transition frame; unchanged), HEAP_SNAPSHOT_002 (roots,
 stack-map slots included, are read only at the t0 snapshot; unchanged), CGEN_073 (the walk is
-CFI-driven; unchanged). HEAP_099 (`ProgramStartOrder`, sub-plan 02) orders the `installStackMap`
+CFI-driven; unchanged). HEAP_104 (`ProgramStartOrder`, sub-plan 02) orders the `installStackMap`
 step that calls `parse`/`parseInPlace`. HEAP_102 (`JitLazyResolve`, 05, contract section 5) will
 cite this row for M33f's "stack map section added" step.
 
@@ -1725,6 +1726,172 @@ noise): today's code 98-118 / 19-22 ns (hit / miss); 1 section 105-110 / 20-21; 
 120-136 / 43-45; 256 sections 143-171 / 62-66; 4,096 sections 170-246 / 57-67; outside every span
 0.7-1.4 ns. The flattened `Entry` was 8-30 ns faster on hits than pointers to per-section indexes.
 
-### Implementation runs
+### Implementation runs (2026-12-16, devbox-i5-12600h, 12 cores)
 
-(Filled in by steps 0 and 5.)
+**Inputs (step 0.2).** No bootstrap MLIR (`build/compiler/build-kernel/bin/eco-compiler-boot.mlir`
+absent) and no AOT E2E executables in this tree (`build/test/aot-e2e/` holds no `aot-bin`), so `B`
+is the largest stack map found elsewhere on the machine: the `.llvm_stackmaps` of a compiler binary
+left by an earlier session (`/tmp/jvm6/W0/baseline-tools/bin/eco-native`, 34,883,968-byte section,
+232,182 distinct records, 67,814 functions, 48 blobs, every function address non-zero, so
+`synthetic addresses: no`), copied into a minimal ELF `/tmp/ecorun/04/compiler-sm.elf` holding only
+that section. `BIN` (TSan runs) is the 67,816-byte section of `/tmp/jvm5/eq2/fx2/eqtyped-native`
+(`/tmp/ecorun/04/small.elf`, 366 records). V1 is **not evaluated**: it needs the compiler re-lowered
+by the new runtime from its MLIR, which only a bootstrap writes.
+
+**Baseline (step 0.3, today's code, load 0.60):** arm 4 on `B`: `parse_us=0.9`,
+`first_query_us=10953.0`, `hit_ns=125.58`, `miss_ns=12.37`, `verify OK`.
+
+**After (step 5, load 0.95 to 0.96, one run each, final code):**
+
+| run | parse_us | first_query_us | add_us / mean / max | hit_ns | miss_ns | outside_ns | lookup_ns | heap/section (B) |
+|---|---|---|---|---|---|---|---|---|
+| arm 4, parse | 3.1 | 11,299.5 | - | 122.37 | 13.28 | - | - | - |
+| arm 5, parse | 6.2 | 11,142.8 | - | 121.98 | 13.21 | 1.44 | 22.17 | - |
+| arm 5 `--sections 1` | - | 0.60 | 8,139 / 7,786 / 7,786 | 117.54 | 13.42 | 1.46 | 22.45 | 8,392,048 |
+| arm 5 `--sections 16` | - | 0.54 | 8,566 / 513 / 685 | 176.86 | 25.87 | 1.45 | 22.38 | 541,186 |
+| arm 5 `--sections 0` (48 blobs) | - | 0.75 | 7,736 / 159 / 220 | 202.26 | 25.56 | 1.44 | 22.31 | 236,597 |
+| arm 5 `--sections 256` | - | 0.53 | 8,648 / 33 / 132 | 198.51 | 28.62 | 1.44 | 22.39 | 42,702 |
+| arm 5 `--sections 2 --interleave` | - | 0.40 | 8,587 / 4,106 / 4,357 | 122.01 | 30.61 | 1.41 | 22.35 | 4,196,160 |
+| arm 5 `--sections 16 --interleave` | - | 0.62 | 8,772 / 524 / 789 | 345.82 | 197.88 | 1.44 | 22.17 | 557,548 |
+| `--synthetic 1,240000` | - | 0.66 | 7,098 / 6,170 / 6,170 | 32.57 | 14.48 | 1.44 | 22.26 | 8,392,160 |
+| `--synthetic 1000,240` | - | 0.83 | 11,284 / 10.60 / 207 | 93.89 | 40.59 | 1.45 | 22.40 | 8,525 |
+| `--synthetic 20000,12` | - | 0.69 | 88,989 / 4.38 / 712 | 144.57 | 64.51 | 1.41 | 22.46 | 851 |
+| `--synthetic 65536,3` | - | 0.65 | 495,132 / 7.52 / 2,804 | 186.64 | 91.67 | 1.46 | 22.19 | 452 |
+| `--synthetic 20000,12 --add-threads 8 --shuffle` | - | 0.53 | 221,973 / 80.57 / 15,903 | 159.84 | 74.20 | 1.43 | 22.44 | 852 |
+
+Outputs: `/tmp/ecorun/04/m/` (final), `/tmp/ecorun/04/m-pre-cmov/` (the same set before the
+cluster search used a conditional move, As built 4).
+
+**Thresholds:**
+
+| rule | result |
+|---|---|
+| arm 4 single section: parse_us <= 5, first_query +10 %, hit/miss +5 % or +5 ns | pass (3.1; +3.2 %; -2.6 %; +0.9 ns) |
+| arm 5 single section, same | **parse_us fails** (6.2); first_query +1.7 %, hit -2.9 %, miss +0.8 ns pass |
+| lookup_ns <= 80 at every count | pass (22.2-22.5) |
+| `--sections 16` hit and miss <= single + 60 ns | pass (+54.9, +12.7) |
+| `--sections 0` hit and miss <= single + 60 ns | **hit fails** (+80.3); miss pass (+12.4) |
+| scale, 20,000 against 1: hit/miss <= +150 ns, add_mean <= 20, add_max <= 5,000, heap <= 2,000, 8 threads add_us <= 1,000,000 | pass (+112.0, +50.0, 4.38, 712, 851, 221,973) |
+| V1 | not evaluated (no bootstrap MLIR) |
+
+**Diagnosis of the two misses.** `parse_us` is one sample of a call made once per process: the
+same StackMap code gave 3.1 µs in the arm 4 binary and 6.2 µs in the arm 5 one; the parse now
+allocates its section and snapshot and takes the writer lock in a cold process. It is microseconds
+against the 11 ms index build. The `--sections 0` hit cost is mostly transparent huge pages
+(`/sys/kernel/mm/transparent_hugepage/enabled` is `always` here): the single section's one 8 MB
+table and the 34 MB section buffer are huge-page backed, the 48 per-section tables are not. With
+THP disabled for the process (`prctl(PR_SET_THP_DISABLE)` wrapper, by hand, load 0.44) the
+single-section hit is 181.9 ns and `--sections 0` 201.2 ns (+19 ns). The benchmark probes random
+records, a cold-cache upper bound; real walks revisit return addresses.
+
+**Tests and checks (final code, each run once):** `build/test/test --filter StackMap` 43/43 (15
+old cases, 27 new, and the E2E program `RootStackMapNTest` that the filter also matches); P2 at
+`-n 200` passed 200 (by hand); `--filter StackUnwind` 2/2; `--filter codegen` 516/516; `--filter
+elm` 1933/1933; `--filter eco-` 668/668; `build/test/stress-test -n 10` 115/115. TSan (g++): the
+three `--churn` runs 0 warnings, `churn OK rounds=1000 overlapped=1000` each. `--verify` OK for arm
+4, arm 5 parse, `--sections 0`, `--sections 16 --interleave`, `--synthetic 20000,12 --add-threads 8
+--shuffle`. `gc-heap-tsan` builds (in `/tmp/ecorun/04/build-heap-tsan`). `ECO_GC_DEBUG=1` compile
+clean. Canary: rc 0 after the AUDIT entries.
+
+## As built (2026-12-16)
+
+1. **No test hook in shipped code** (step 2.8 not built). The index's M8 forbids test hooks in
+   shipped code, so `failNextIndexBuildForTesting` does not exist. Case 17 provokes the failure
+   instead: in a forked child, `RLIMIT_AS` is lowered to the current size + 1 GiB and the first
+   blob's header claims 2^28 records (a 16 GiB table), so the table allocation fails whatever the
+   overcommit policy; the borrowed header is then repaired and the section added again. Linux
+   only.
+2. **Case 17 (a) not tested; the add form does not index under `call_once`.** In `build/test/test`
+   an exception thrown through `std::call_once` crashes (SIGSEGV in LLVM libunwind's
+   `unw_get_reg`, called from libgcc_s's `_Unwind_Resume`, while unwinding glibc's
+   `pthread_once` frame; gdb backtrace in `/tmp/ecorun/04/dbg/gdb.txt`): the binary links LLVM's
+   libunwind beside libgcc_s. So the parse form's retry after a failed build, which today's code
+   already relies on (HEAP_098), cannot be exercised there, and `addSection` indexes the new
+   section with a direct `buildIndex` call (the section is not shared yet) and then stores `ready`
+   with release, so its `out of memory` path never throws through `call_once`. The parse form is
+   unchanged. Relevant to 08 (private unwinder).
+3. **The duplicate-bytes check remembers borrowed sections only.** A copied section's caller may
+   free its buffer as soon as `addSection` returns, and a later section built at the same address
+   was refused as "already section 1" (case 18 found it). Borrowed bytes stay valid until their
+   section is removed, so their address cannot be another live section's. A parsed section that
+   becomes the base on the first add is remembered too when it was borrowed (`parseInPlace`).
+4. **The cluster search uses a conditional move.** clang 14 turns the select of the binary search
+   into a branch (`__builtin_unpredictable` does not stop it); on random addresses the branch
+   mispredicts. An x86-64 `cmovbe` (inline asm, `selectIfAtMost`; plain C++ elsewhere) cut
+   `--sections 0` misses from 40.1 to 25.6 ns; hits were unchanged (THP, above).
+5. **`replaceAll` publishes through `publishLocked`,** so a parse also runs the grace step
+   (immediate when the contract holds) instead of storing null without one. `publishLocked`
+   reserves its one allocation first, and `addSection` updates its bookkeeping only after
+   everything that can throw, so a `std::bad_alloc` leaves the map unchanged.
+6. **`recent` merges at 257 sections** (`> kRecentMax`, as the plan's code says), so after 300
+   adds base holds 257 and recent 43 (case 25's comment; its assertions do not depend on it).
+7. **Case 24 paces the adders**: every 400 adds each adder waits (10 s deadline) until every
+   reader has finished two more passes, so the readers' at-least-12 passes overlap the adds by
+   construction (without it 20,000 adds finish before a reader's first passes).
+8. **`--churn` churns the last 300 sections when there are more than 400**, removed in one
+   `removeSections` and re-added one by one, so each round of the TSan scale run crosses a merge
+   while readers walk; one section otherwise.
+9. **P2 draws its shape at full size** (`rc::gen::resize(kNominalSize, ...)`): `inRange` scales
+   with the generation size, which at small sizes dealt every function to section 0.
+10. **Benchmark input.** `B` is a compiler binary's section from another session's scratch, not an
+    AOT E2E executable (none in this tree); Runs says which. Arm 5 also prints `outside_ns` and
+    `lookup_ns` on the parse path, and removes every section at the end with `removeSections`.
+11. **Canary.** Besides `StackMap.cpp`, the canary was already firing on two pins sub-plan 02 left
+    unaudited (`RuntimeExports.cpp`'s guest-argv mutex, M1; `F.atexit` moved to
+    `ProgramStart.cpp`, M6). Both were investigated and audited here (no model change), so
+    `--update` could run.
+12. Each section's `ECO_GC_DEBUG` dump prints `section <id>`; an added section is indexed before
+    its id exists and prints `section 0`.
+
+### Review fixes (2026-12-16)
+
+An independent review (`/tmp/ecorun/04-review/REVIEW.md`) found one bug and several hardening
+gaps. Each claim was checked against the code first; all held. Findings 1 and 5 were exposed by
+failing tests before the fix (`/tmp/ecorun/04-fix/prefix-finding{1,5}.txt`).
+
+1. **`parseInPlace(p, n)` then `addSection(p, n, Borrow)` was accepted** (finding 1; the
+   duplicate-bytes check ran before the first add remembered the parsed section). `replaceAll`
+   now remembers a borrowed parsed section itself, building the new `byCallerData` aside and
+   swapping it in only once nothing more can throw (a `std::bad_alloc` in a parse used to leave it
+   cleared). The registration at conversion time is gone. Case 27.
+2. **An add at a borrowed section's address with another size** (finding 5) overwrote that
+   section's `byCallerData` entry, and the catch path erased a pre-existing entry. Any add whose
+   address is that of a live borrowed section is now refused, whatever the two sizes (the bytes
+   are a prefix or an extension of the section, so their records would be in two sections); the
+   insertion is then always new and the catch path is gone. Contract change, in the header and
+   HEAP_100: "same pointer and size" becomes "same address". Case 28.
+3. **A moved-from lookup answered `find`** (finding 2). The move constructor empties the source's
+   span. Case 29.
+4. **A lookup holder adding a section could deadlock with a removal waiting for its lookup**
+   (finding 3). Not fixed by the abort the review proposed: case 12 holds a lookup across an add on
+   the same thread, the header allowed it, and the abort would have made that legal pattern fatal.
+   Instead `removeSections` publishes under the writer lock as before and then waits with the
+   lock released, taking it only for each poll of the retired list, so the deadlock cannot occur
+   and the header's "`addSection` never waits for a mutator outside `lookup()`" is true. A pinned
+   snapshot is never freed, so it stays in the list for the poll, and no later snapshot names a
+   removed id. Case 30 (a forked child with a 20 s alarm). `replaceAll` needs nothing: it never
+   waits for pins.
+5. **A lookup destroyed on another thread** corrupted both threads' counts (finding 4). A lookup
+   keeps the address of its taking thread's `t_lookupsHeld`; the destructor compares it with the
+   current thread's and aborts with `[gc] FATAL: a StackMapLookup was destroyed on a thread other
+   than the one that took it (HEAP_100)`. One compare of a thread-pointer-relative address per
+   walk, so it is checked in every build. Case 31.
+6. **Tests.** Case 32: 257 sections (merged into the base) and a copy of one at another address
+   (recent); `verifySections` reports it through its cross-level branch and a walk aborts in
+   `findInLevels`. Case 26 no longer asserts absolute times (mean < 1 us, best < 50 us), which a
+   sanitizer or a loaded machine could break: it compares the 5,000-section map with a one-section
+   map measured the same way (minimum over 20 batches of 500 lookups, and over 20 first lookups
+   after an add), and fails when the large map is more than 100 times slower (50 ns floors), which
+   any rebuild of the level would be. It still checks every lookup non-empty, and now also that
+   each first lookup after an add finds the new section.
+7. **Nits.** `insertRecord` asserts its address is not 2^64 - 1 (the span would wrap to empty);
+   `addSection` reports `out of memory copying the section` for a failed copy, apart from
+   indexing; `State::current` (with `entering`) and `State::writer` are `alignas(64)`, so writers do
+   not take the line every `lookup()` writes. The canary fired on the census of StackMap.cpp (the
+   `alignas` lines and the new `lock_guard`); M1's AUDIT.md has the entry (no model change: the map
+   is no collector state), then `--update`.
+8. **Left as documented limitations** (findings 6 and 7): a comment at `publishLocked`'s grace
+   loop says the single `entering` counter assumes one mutator and how an epoch pair would bound
+   the wait; a comment at the conversion's `ensureIndexed` and the header's `addSection` say a
+   `std::bad_alloc` from indexing a not-yet-indexed parsed section goes through `call_once`, with
+   HEAP_098's exposure.

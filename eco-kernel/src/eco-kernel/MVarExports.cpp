@@ -76,8 +76,9 @@ extern "C" void Eco_Kernel_Order_register_gc_roots();
 extern "C" __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
 #endif
 
-// The aggregate GC root hook every native program calls once its allocator is up (eco_entry.cpp, eco_embed.cpp,
-// EcoRunner.cpp). It lived with Eco.Runtime's saved state until that module was removed
+// The aggregate GC root hook every native program calls once its allocator is up: eco_entry.cpp and eco_embed.cpp
+// pass it as `ProgramHooks::registerKernelGcRoots` to `eco::runProgram`, and EcoRunner.cpp calls it from the hook
+// it passes (runtime/src/platform/ProgramStart.hpp). It lived with Eco.Runtime's saved state until that module was removed
 // (plans/compiler-io-on-eco-system.md); MVar is now the only eco/kernel module that keeps values off the heap.
 extern "C" void Eco_Kernel_register_all_gc_roots() {
     Eco_Kernel_MVar_register_gc_roots();

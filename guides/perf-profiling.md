@@ -80,3 +80,11 @@ perf script -i /tmp/perf-stage7.data \
 2. **Call-graph attribution** — inclusive (self + callees) time, so a heavy path through `Builder.crawlNewDeps` or major-GC roots accumulates against the right outer frame.
 3. **DSO breakdown** — eco-compiler binary vs libc/libm vs vmlinux — exposes syscall-heavy paths (e.g. `madvise` from BBoP block release).
 4. **Inlined-frame attribution** — DWARF unwind keeps inlined C++ runtime frames visible instead of collapsing them into outer callers.
+
+## Profiling a program under `eco run`
+
+A program run with `eco run` (or `eco-run`) has its functions compiled in memory, so perf cannot
+name them from a binary. `ECO_RUN_PERF_MAP=1` makes `eco-run` write `/tmp/perf-<pid>.map`, and
+`ECO_RUN_JITDUMP=1` a jitdump for `perf inject --jit`; frames then show as
+`__eco_body.<function>`. The commands, and gdb's names for JIT code, are in
+[`docs/eco-run.md`](../docs/eco-run.md), "Profiling and debugging".

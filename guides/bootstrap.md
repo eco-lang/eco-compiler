@@ -52,6 +52,11 @@ The `full` target wraps clean + default-ALL rebuild (which includes Stage 1) + J
 cmake --build build --target full
 ```
 
+Right after the JIT E2E suite, `full` runs the eco-run quick leg, `run-jit-run-e2e-quick`
+(plans/eco-run-jit-10-parity-gate.md): about 140 programs of `test/eco-run-quick.txt` under
+`eco-run` on the MLIR the suite just wrote, the process-behaviour script and the negative
+controls.
+
 ### Stage 2: `guida.js` self-compiles → `eco-boot.js`
 
 The stock-Elm-built compiler compiles itself, now compiling eco/system and eco/kernel as packages, producing a compiler that uses `Eco.Kernel.*` directly.
@@ -82,6 +87,31 @@ cmake --build build --target run-aot-e2e
 ```
 
 Outputs land under `build/test/aot-e2e/<pkg>/` so they coexist with the JIT E2E outputs at `build/test/<pkg>/`.
+
+### Gate B2: eco-run parity
+
+Beside Gate B, `run-jit-run-e2e` runs the same corpus through the parity engine of the AOT runner
+(plans/eco-run-jit-10-parity-gate.md): each program is compiled once by Stage 3, built and run as a
+native executable, and run under `eco-run` on the same MLIR; both runs are checked against the
+test's CHECK lines and compared with each other (output, exit status, signal). Then a kernel census,
+the process-behaviour script and the negative controls run. Outputs land under
+`build/test/eco-run-e2e/<pkg>/`.
+
+```bash
+cmake --build build --target run-jit-run-e2e
+```
+
+The series gate of the eco-run plans also runs, one at a time:
+
+```bash
+ECO_E2E_DEV_MODE=1 cmake --build build --target run-jit-run-e2e
+ECO_RUN_EXTRA_FLAGS=--eager ECO_RUN_E2E_TAG=eager cmake --build build --target run-jit-run-e2e
+ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 ECO_RUN_E2E_TAG=units0 cmake --build build --target run-jit-run-e2e
+ECO_RUN_EXTRA_FLAGS=--speculate=off ECO_RUN_E2E_TAG=spec-off cmake --build build --target run-jit-run-e2e
+ECO_RUN_EXTRA_FLAGS="--speculate=plan --jit-threads=$(nproc)" ECO_JIT_UNIT_MAX_OPS=0 ECO_RUN_E2E_TAG=spec-plan cmake --build build --target run-jit-run-e2e
+ECO_JIT_EAGER=1 build/test/test
+cmake --build build --target run-jit-run-e2e-gc   # at the end of the series, with the ECO_HEAP_VALIDATE run
+```
 
 ### Stage 5: `eco-boot-2.js` → `eco-compiler.mlir`
 
@@ -180,6 +210,7 @@ cmake --build build --target full                 # Gate A: JIT E2E suite via gu
 cmake --build build --target eco-boot             # Stage 2
 cmake --build build --target eco-boot-verify      # Stages 3+4 + JS fixed-point check
 cmake --build build --target run-aot-e2e          # Gate B: AOT E2E suite
+cmake --build build --target run-jit-run-e2e      # Gate B2: eco-run parity
 cmake --build build --target eco-compiler-mlir    # Stage 5
 cmake --build build --target eco-compiler         # Stage 6
 cmake --build build --target eco-compiler-boot    # Stage 7

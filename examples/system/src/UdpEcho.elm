@@ -3,6 +3,7 @@ module UdpEcho exposing (main)
 {-| A UDP echo server: every datagram is sent back to its sender.
 
     eco make src/UdpEcho.elm --output=udp-echo && ./udp-echo 7001
+    or: eco run src/UdpEcho.elm -- 7001
     echo hello | nc -u -w1 127.0.0.1 7001
 
 The port is the first argument (default 7001). The server runs until the process is stopped.

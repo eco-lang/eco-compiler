@@ -4,6 +4,7 @@ module Ls exposing (main)
 line, with a trailing `/` on directories.
 
     eco make src/Ls.elm --output=ls && ./ls /tmp
+    or: eco run src/Ls.elm -- /tmp
 
 -}
 

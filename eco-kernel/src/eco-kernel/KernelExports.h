@@ -174,10 +174,11 @@ void Eco_Kernel_register_all_gc_roots();
 // NativeDriver Module - in-process MLIR lowering + native linking
 //===----------------------------------------------------------------------===//
 
-// Lowering and linking are done by `eco_native_lower_and_link` and `eco_native_lower_and_link_bytes`, which are
-// linked into the program from outside this package. A program that does not link the real ones gets stand-ins that
-// return -1, so the Tasks below fail with the message for code -1 instead of doing any work. The work runs on the
-// thread running the Task, and blocks it until the driver returns.
+// Lowering and linking are done by `eco_native_lower_and_link` and `eco_native_lower_and_link_bytes`, and the
+// hand-over of `eco run` to eco-run by `eco_native_run_jit` (plans/eco-run-jit-09-cli.md), which are linked into the
+// program from outside this package (`EcoNativeDriverStatic`). A program that does not link the real ones gets the
+// weak stand-ins of `eco_native_stub.cpp` that return -1, so the Tasks below fail with the message for code -1
+// instead of doing any work. The work runs on the thread running the Task, and blocks it until the driver returns.
 
 /// Returns a Task that lowers the MLIR file at `mlirPath` to a native executable at `outputPath` and succeeds with
 /// Unit. `rootModule` is the name of the program's root module, passed to the driver, and so are the settings
@@ -196,6 +197,20 @@ HPtr Eco_Kernel_NativeDriver_lowerAndLinkBytes(HPtr bytes, HPtr outputPath);
 /// and succeeds with Unit; `rootModule` is not used. It fails with a plain String naming the function and carrying the
 /// driver's message.
 HPtr Eco_Kernel_NativeDriver_lowerToJar(HPtr mlirPath, HPtr jarPath, HPtr rootModule);
+
+/// Returns a Task that replaces the process with eco-run running the MLIR file at `mlirPath` through
+/// `eco_native_run_jit`, with the level `optLevel`, the guest's argv[0] `programName`, the unit cache directory
+/// `cacheDir` ("" for none) and the guest arguments `guestArgs` (a List String). It never succeeds; it fails with a
+/// plain String saying why eco-run could not be started.
+HPtr Eco_Kernel_NativeDriver_runJit(int64_t optLevel, HPtr mlirPath, HPtr programName,
+                                    HPtr cacheDir, HPtr guestArgs);
+
+/// Returns a Task that succeeds with the process id as an Int.
+HPtr Eco_Kernel_NativeDriver_processId();
+
+/// Returns a Task that succeeds with Unit where `eco run` is supported, and fails with the String
+/// `eco run is not supported on Windows yet` on Windows when built with `ECO_RUN_WINDOWS=OFF`.
+HPtr Eco_Kernel_NativeDriver_runSupported();
 
 } // extern "C"
 

@@ -1,6 +1,6 @@
 # Backend
 
-The backend turns the eco-dialect module that the compiler writes into native code, always in the same order. It loads the module and checks it with the dialect's verifier. A stack of small MLIR passes lowers it to LLVM's own dialect and settles every fact that needs the whole program. LLVM then rewrites each call where the collector might run so that the call records which stack slots hold heap pointers, optimizes the code and emits object files, in parallel partitions for a large program. A link step chosen per platform joins the objects with the prebuilt runtime and kernel archives. The just-in-time (JIT) runner that the tests use and the ahead-of-time (AOT) compiler that users run share all of this code and differ only in what they do with the finished code.
+The backend turns the eco-dialect module that the compiler writes into native code, always in the same order. It loads the module and checks it with the dialect's verifier. A stack of small MLIR passes lowers it to LLVM's own dialect and settles every fact that needs the whole program. LLVM then rewrites each call where the collector might run so that the call records which stack slots hold heap pointers, optimizes the code and emits object files, in parallel partitions for a large program. A link step chosen per platform joins the objects with the prebuilt runtime and kernel archives. The just-in-time (JIT) engine behind `eco run`, which the tests also use, and the ahead-of-time (AOT) compiler behind `eco make` share all of this code and differ only in what they do with the finished code: the JIT lowers each function lazily, the first time it is called, and keeps the code in memory.
 
 ## What the backend decides, and what it does not
 
@@ -18,14 +18,14 @@ flowchart LR
     D -- "verified module" --> P[lowering passes]
     P -- "LLVM dialect, whole-program<br/>facts stamped as attributes" --> N[native drivers]
     N -- "objects per partition,<br/>then link" --> X[executable, library<br/>or Node addon]
-    N -- "code in memory" --> J[JIT for tests and tools]
+    N -- "code in memory" --> J[JIT: eco run, tests and tools]
 ```
 
 The eco dialect is the typed contract between the Elm-written front end and the C++ back end. It has one opaque type for boxed values, plain integer and floating-point types for unboxed ones, and a small family of aggregate types that exist only in the intermediate code and never in the heap. A sibling dialect handles fused encoding and decoding of byte sequences ([bytes-fusion.md](../compiler/bytes-fusion.md)). The verifier checks only facts that one operation shows and that are cheap to test: the shape of a case expression, that each stored field has the kind its operand has, that no single-bit value goes into a heap or closure slot, and limits on object size. It does not check that a direct call matches its callee's signature, or the tuple and list layout attributes that the lowering trusts. See [eco-dialect.md](eco-dialect.md).
 
 The lowering passes run in a fixed order, and each sits where one fact first becomes decidable: once every kernel declaration exists, once types have been converted, or once the module is final. Each pass records its fact as an attribute, a declaration or a module flag that later stages rely on. The order is the design: a fact is decided where its inputs are still visible and where nothing later can invalidate it. The whole-program facts come last, still in MLIR, so that the LLVM work after them can run on each partition separately. See [lowering-passes.md](lowering-passes.md).
 
-The native drivers turn the lowered module into something that runs. An in-process JIT serves the tests and the developer tools. The AOT pipeline partitions the module in MLIR, emits objects in parallel and links them into a self-contained binary. An embedding layer exposes a compiled program as a library to C and Node hosts. One lowering pipeline sits under all of them, and they differ only in what happens after it. See [native-drivers.md](native-drivers.md).
+The native drivers turn the lowered module into something that runs. An in-process JIT runs programs for `eco run` (the `eco-run` host, which lowers each function the first time it is called) and serves the tests and the developer tools. The AOT pipeline partitions the module in MLIR, emits objects in parallel and links them into a self-contained binary. An embedding layer exposes a compiled program as a library to C and Node hosts. One lowering pipeline sits under all of them, and they differ only in what happens after it. See [native-drivers.md](native-drivers.md).
 
 A second target reads the same dialect. The JVM backend, a standalone tool `eco-jvmc` beside this pipeline, lowers an eco-dialect module compiled under a JVM configuration profile to Java class files, through `jvm`, an MLIR dialect of JVM bytecode, and runs it on a Java runtime and a Java port of the kernels. It shares the eco dialect and its verifier with the native back end, and one header, the rule for when a two-way case becomes an `scf.if` (`Passes/EcoCaseDispatch.h`), and nothing else after them. See [jvm-backend.md](jvm-backend.md).
 
@@ -47,7 +47,7 @@ runEcoBackend(llvmModule, job):          # once per partition on the split path
   check the leaf stamps
   rewrite statepoints; add frame pointers where a statepoint exists
   optimize
-  emit an object, print LLVM text, or hand the code to the JIT
+  emit an object (on disk, or in memory for the JIT), or print LLVM text
 ```
 
 From `runtime/src/codegen/EcoBackend.cpp`, trimmed to the steps this document discusses.
@@ -112,14 +112,14 @@ Merging identical allocating operations, as common subexpression elimination wou
 
 ## What the backend trusts
 
-The backend is correct only if five things outside it hold. The front end meets the dialect's contract: typed signatures, explicit layout attributes, the remaining arity on partial applications, and kernel declarations whose calling conventions the compiler computed; the lowering does not repair them. The four representation models stay independent, and the backend never infers one from another. The heap layout and the allocator are exactly what the inline expansions assume. The stack map section survives linking, since the runtime walks every stack map block in the image. And runtime and kernel symbols resolve by name: the JIT registers them explicitly while AOT links the same archives statically, so a symbol missing from the JIT's registration shows up only when the JIT tests run.
+The backend is correct only if five things outside it hold. The front end meets the dialect's contract: typed signatures, explicit layout attributes, the remaining arity on partial applications, and kernel declarations whose calling conventions the compiler computed; the lowering does not repair them. The four representation models stay independent, and the backend never infers one from another. The heap layout and the allocator are exactly what the inline expansions assume. The stack map section survives linking, since the runtime walks every stack map block in the image. And runtime and kernel symbols resolve by name: the JIT resolves them from a table generated from the same archives that AOT links statically, and refuses, naming them, a module that calls names outside it.
 
 ## Changing the backend
 
 A change fits when it carries out a decision the compiler made rather than making one, keeps every heap pointer visible to statepoint rewriting, and keeps whole-program work in MLIR so that the LLVM side stays parallel.
 
 ### Examples of changes that fit the theory
-- A fast path for a hot runtime operation: a bodiless marker in the lowering, and inline code in the backend's expansion, written on garbage-collected pointers and placed before statepoint rewriting, with the runtime symbol registered for the JIT and a rule added to the catalog. Field reads, nursery allocation, the equality fast path and list projections all have this shape.
+- A fast path for a hot runtime operation: a bodiless marker in the lowering, and inline code in the backend's expansion, written on garbage-collected pointers and placed before statepoint rewriting, with the runtime symbol given a JIT prefix, so the generated JIT symbol table has it, and a rule added to the catalog. Field reads, nursery allocation, the equality fast path and list projections all have this shape.
 - An analysis that needs the whole program: an MLIR pass that stamps attributes before the split, which each partition checks again locally. Reachability, capacity hoisting and the leaf stamps are built this way.
 - A platform or output kind: a branch in the link step and its own explicit handling of the stack map section, with the lowering left alone. The macOS link, the Windows link and the glibc set for shared libraries are examples.
 - A kernel intrinsic or typed operation: an operation in the dialect, its verifier and a lowering pattern, plus rules for the models it touches, keeping the boxing rules of the representation models.
@@ -147,9 +147,10 @@ Code:
 - `runtime/src/codegen/Passes/EcoGCStrategy.cpp`: the collector strategy.
 - `runtime/src/codegen/Passes/EcoPtrIntVerify.cpp`, `runtime/src/codegen/Passes/EcoSlotCastBarriers.h`: pointer-to-integer fencing.
 - `runtime/src/codegen/EcoSplit.cpp`: partitioning in MLIR.
-- `runtime/src/codegen/EcoNativeDriver.cpp`, `runtime/src/codegen/EcoNativeAPI.h`, `runtime/src/codegen/EcoBootConfig.cpp`, `runtime/src/codegen/eco_entry.cpp`: the product entry point, the link profiles, runtime archive lookup (`ECO_RUNTIME_DIR`, then `lib/eco-runtime` in the bundle) and the entry stub.
+- `runtime/src/codegen/EcoNativeDriver.cpp`, `runtime/src/codegen/EcoNativeAPI.h`, `runtime/src/codegen/EcoBootConfig.cpp`, `runtime/src/codegen/eco_entry.cpp`: the product entry point, the link profiles, runtime archive lookup (`ECO_RUNTIME_DIR`, then `lib/eco-runtime` in the bundle) and the entry stub. The stub starts the program through `eco::runProgram` (`runtime/src/platform/ProgramStart.cpp`), the one start sequence of every host (HEAP_104).
 - `runtime/src/codegen/ecoc.cpp`, `runtime/src/codegen/eco-boot.cpp`, `runtime/src/codegen/EcoRunner.cpp`, `runtime/src/jit/`, `runtime/src/ecogen.cpp`: the developer tool, the bootstrap compiler, the test JIT, and a tool that only parses, verifies and reprints dialect text.
-- `runtime/src/codegen/RuntimeSymbols.cpp`: runtime symbols registered for the JIT.
+- `runtime/src/jit/EcoRunDriver.cpp`, `runtime/src/jit/eco_run_main.cpp`: the `eco-run` host (`eco run`); `runtime/src/jit/EcoLazyEngine.cpp`, `EcoUnitScheduler.cpp`, `EcoStubBlock.cpp`, `EcoJitResolver.cpp`, `JitEngineSymbols.cpp`, `CodeSlab.cpp`, `EcoProgramLoader.cpp`, `EcoJIT.cpp`, `EcoJITLink.cpp`, `EcoSpeculation.cpp`: the lazy engine, its stubs, resolver, code slab, loader, linkers and speculative lowering; `runtime/src/jit/JitTooling.cpp`, `JitDebugRegistration.cpp`, `JitCodeMap.cpp`, `JitCrashReport.cpp`: perf map, jitdump, gdb registration and the crash report (SYS_011).
+- `runtime/src/codegen/RuntimeSymbols.cpp`: runtime symbols registered for the JIT, from the table generated by `cmake/EcoGenJitSymbols.cmake`.
 - `runtime/src/codegen/CMakeLists.txt`: the targets, the generated `EcoBootConfig.h` and bundle assembly.
 
 Invariants (`design_docs/invariants.csv`):

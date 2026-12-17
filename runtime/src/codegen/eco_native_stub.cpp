@@ -1,15 +1,17 @@
 //===- eco_native_stub.cpp - Weak stubs for EcoNativeAPI ------------------===//
 //
-// A program built on `EcoEntryStatic` or `EcoEmbedStatic` may call the two
+// A program built on `EcoEntryStatic` or `EcoEmbedStatic` may call the four
 // functions `EcoNativeAPI.h` declares without linking the MLIR/LLVM driver
 // that implements them, and this file is what makes such a program link. It
-// is compiled into both of those libraries.
+// is compiled into both of those libraries, and into the JIT hosts (`ecoc`,
+// `test`, `stress-test`, `eco-run`), whose symbol table pulls in the kernel
+// that calls them.
 //
-// It defines all three as weak symbols that do nothing and return -1,
+// It defines all four as weak symbols that do nothing and return -1,
 // meaning that no lowering is available. When `EcoNativeDriverStatic` (the
-// two native functions) or `EcoJvmDriverStatic` (`eco_jvm_lower_to_jar`) is
-// also linked, the linker takes its strong definitions instead and these are
-// unused. The contracts are on the declarations in `EcoNativeAPI.h`.
+// two native functions and `eco_native_run_jit`) or `EcoJvmDriverStatic`
+// (`eco_jvm_lower_to_jar`) is also linked, the linker takes its strong
+// definitions instead and these are unused. The contracts are on the declarations in `EcoNativeAPI.h`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,6 +33,15 @@ __attribute__((weak)) int eco_native_lower_and_link(const char * /*mlirPath*/,
 // Returns -1 without reading its arguments.
 __attribute__((weak)) int eco_native_lower_and_link_bytes(
     const char * /*bytes*/, size_t /*len*/, const char * /*outputPath*/) {
+    return -1;
+}
+
+// Returns -1 without reading its arguments; writes nothing to `errBuf`, so the
+// caller gives its own message.
+__attribute__((weak)) int eco_native_run_jit(
+    const char * /*mlirPath*/, const char * /*programName*/, const char * /*cacheDir*/,
+    int /*optLevel*/, const char *const * /*guestArgs*/, size_t /*guestArgCount*/,
+    char * /*errBuf*/, size_t /*errBufLen*/) {
     return -1;
 }
 

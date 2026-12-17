@@ -5,37 +5,6 @@
 
 #include <cassert>
 
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Func/Extensions/AllExtensions.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
-#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
-
-#include "mlir/ExecutionEngine/ExecutionEngine.h"
-#include "mlir/ExecutionEngine/OptUtils.h"
-
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/IR/OwningOpRef.h"
-#include "mlir/IR/AsmState.h"
-#include "mlir/Parser/Parser.h"
-#include "mlir/Pass/PassManager.h"
-
-#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
-
-#include "mlir/Transforms/Passes.h"
-
-#include "llvm/Support/TargetSelect.h"
-#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/MemoryBuffer.h"
 
 // The kernels' GC-root registration hooks, which a run calls if they are defined. Outside Windows they are weak, so
@@ -53,14 +22,17 @@ extern "C" __attribute__((weak)) void Eco_Kernel_register_all_gc_roots();
 extern "C" __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
 #endif
 
-#include "dialect/EcoDialect.h"
-#include "Passes.h"
-#include "EcoBackend.h"
-#include "EcoPipeline.h"
-#include "RuntimeSymbols.h"
-#include "EcoJIT.h"
+// The kernels' GC roots, as EcoRunner has always registered them: the aggregate hook and, again, the Order hook (a
+// no-op today, elm-kernel/src/core/Utils.cpp:31). The Order hook is separate so that its roots are registered even
+// when the aggregate hook is absent; when both are linked it runs twice.
+static void registerKernelRootsForRunner() {
+    if (Eco_Kernel_register_all_gc_roots)   // always true on Windows, where the declaration is not weak
+        Eco_Kernel_register_all_gc_roots();
+    if (Eco_Kernel_Order_register_gc_roots)
+        Eco_Kernel_Order_register_gc_roots();
+}
 
-#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "EcoProgramLoader.h"
 
 namespace eco { void linkEcoGCStrategy(); }
 // A static object whose constructor calls `eco::linkEcoGCStrategy`, so that the file registering Eco's GC strategy
@@ -73,8 +45,10 @@ static struct EcoGCStrategyLinker {
 #include "../allocator/RuntimeExports.h"
 #include "KernelExports.h"
 #include "../allocator/Allocator.hpp"
+#include "../platform/ProgramStart.hpp"
 
 #include <csignal>
+#include <cstdlib>
 #include <mutex>
 #include <sstream>
 
@@ -120,14 +94,19 @@ bool isCapturingOutput() {
 //===----------------------------------------------------------------------===//
 
 /**
- * The work of an `EcoRunner`, kept out of the header so that it need not include MLIR or LLVM. It holds no state of
- * its own; each run takes the runner's options as an argument.
+ * The work of an `EcoRunner`, kept out of the header so that it need not include MLIR or LLVM. It holds the engine
+ * flags `ECO_RUNNER_FLAGS` gave when it was made; each run takes the runner's options as an argument.
  */
 class EcoRunner::Impl {
 public:
-    // Initializes LLVM's native target if nothing has, and outside Windows sets `SIGPIPE` to be ignored.
+    // Reads ECO_RUNNER_FLAGS, and outside Windows sets `SIGPIPE` to be ignored.
     Impl() {
-        initializeLLVM();
+        if (const char *f = std::getenv("ECO_RUNNER_FLAGS"))
+            flags_ = f;
+        eco::jit::LoadOptions probe;
+        std::string error;
+        if (!eco::jit::applyLoadFlags(flags_, probe, error))
+            flagsError_ = "ECO_RUNNER_FLAGS: " + error;
 #if !defined(_WIN32)
         // A write to a closed pipe must fail with EPIPE in the kernel's write path, not kill the process.
         std::signal(SIGPIPE, SIG_IGN);
@@ -139,26 +118,79 @@ public:
     // Does `EcoRunner::run` for `source` with `options`.
     RunResult run(const std::string& source, const Options& options) {
         RunResult result;
-
-        DialectRegistry registry;
-        eco::registerRequiredDialects(registry);
-
-        MLIRContext context(registry);
-        eco::loadRequiredDialects(context);
-        context.allowUnregisteredDialects();
-
-        auto module = parseMLIR(context, source);
-        if (!module) {
-            result.errorMessage = "Failed to parse or verify MLIR source";
+        if (!flagsError_.empty()) {
+            result.errorMessage = flagsError_;
             return result;
         }
+        eco::jit::LoadOptions lo;
+        lo.optLevel = options.optLevel;
+        lo.jitThreads = options.jitThreads;
+        lo.eager = options.eager;
+        lo.speculate = options.speculate;
+        lo.engine.linker = options.linker;
+        lo.fatalPrefix = "EcoRunner: ";
+        // No compile thread may call exit on an LLVM fatal error; a speculative one is absorbed.
+        eco::jit::installDefaultFatalHandlers("EcoRunner: ");
+        std::string error;
+        eco::jit::applyLoadFlags(flags_, lo, error);   // checked in the constructor
 
-        if (!runPipeline(*module, options)) {
-            result.errorMessage = "Lowering pipeline failed";
+        auto loaded = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(source, "eco_runner_input"), lo);
+        if (!loaded) {
+            result.errorMessage = "Failed to create execution engine: " + llvm::toString(loaded.takeError());
             return result;
         }
+        eco::jit::LinkedProgram linked = std::move(*loaded);
 
-        return executeJIT(*module, options);
+        /**
+         * What the hooks below share: the program, the options they apply, and where they put what they produce.
+         */
+        struct Ctx {
+            eco::jit::LinkedProgram *linked;
+            bool capture;
+            bool programThread;
+            void *callerStream;     // the calling thread's print destination
+            std::string *output;
+        } ctx{&linked, options.captureOutput, options.programThread, eco_get_output_stream(), &result.output};
+
+        eco::ProgramHooks hooks;
+        hooks.context = &ctx;
+        hooks.registerKernelGcRoots = &registerKernelRootsForRunner;
+        // The ready check on the mutator: every unit linked so far added its stack map section.
+        hooks.installStackMap = [](void *c) { return static_cast<Ctx *>(c)->linked->stackMapsComplete(); };
+        hooks.initGlobals = linked.initGlobals;
+        hooks.registerEffectManagers = &eco_register_all_effect_managers;
+        hooks.beforeMain = [](void *c) {
+            auto &x = *static_cast<Ctx *>(c);
+            if (x.programThread) eco_set_output_stream(x.callerStream);
+            if (x.capture) startOutputCapture();
+            x.linked->engine->markMainStarted();
+            return true;
+        };
+        hooks.callMain = [](void *c, int64_t *v) {
+            *v = static_cast<Ctx *>(c)->linked->entry();
+            return true;
+        };
+        hooks.afterMain = [](void *c) {
+            auto &x = *static_cast<Ctx *>(c);
+            if (x.capture) *x.output = stopOutputCapture();
+            if (x.programThread) eco_set_output_stream(nullptr);
+        };
+        hooks.newThread = options.programThread;
+        hooks.honourExitMajorGc = false;   // as before: ECO_GC_EXIT_MAJOR is for executables
+
+        const eco::ProgramResult pr = eco::runProgram(hooks);
+        // No compile thread works after this; the engine is destroyed with `linked`, after the heap is gone.
+        linked.finishForExit();
+        if (pr.status != eco::ProgramStatus::Ran) {
+            result.errorMessage = pr.status == eco::ProgramStatus::StackMapFailed
+                                      ? "the JIT's stack maps are incomplete"
+                                      : "JIT invocation failed";
+            return result;
+        }
+        result.success = true;
+        result.returnValue = pr.mainValue;
+        result.exitCode = pr.exitCode;
+        return result;
     }
 
     // Does `EcoRunner::runFile` for `filePath` with `options`.
@@ -174,143 +206,11 @@ public:
     }
 
 private:
-    // Set once LLVM's native target has been initialized in this process.
-    static std::once_flag llvmInitFlag_;
-
-    // Initializes LLVM's native target and its assembly printer, once per process.
-    static void initializeLLVM() {
-        std::call_once(llvmInitFlag_, []() {
-            llvm::InitializeNativeTarget();
-            llvm::InitializeNativeTargetAsmPrinter();
-        });
-    }
-
-    // Parses and verifies `source` as a module in `context`, and returns it, or null if it is not a valid module.
-    // Parse errors are reported through `context`'s diagnostic handler.
-    OwningOpRef<ModuleOp> parseMLIR(MLIRContext& context, const std::string& source) {
-        llvm::SourceMgr sourceMgr;
-        auto memBuffer = llvm::MemoryBuffer::getMemBuffer(source, "eco_runner_input");
-        sourceMgr.AddNewSourceBuffer(std::move(memBuffer), llvm::SMLoc());
-        return parseSourceFile<ModuleOp>(sourceMgr, &context);
-    }
-
-    // Lowers `module` in place to the LLVM dialect, and returns whether every pass succeeded. `options` does not
-    // affect the lowering.
-    bool runPipeline(ModuleOp module, const Options& options) {
-        (void)options;
-        PassManager pm(module->getName());
-
-        // Default pipeline options: open world, so no reachability pass and no closed-world capacity planning.
-        eco::EcoPipelineOptions pipeOpts;
-        eco::buildEcoToLLVMPipeline(pm, pipeOpts);
-
-        return succeeded(pm.run(module));
-    }
-
-    // Compiles the lowered `module`, prepares the runtime, and calls `main`, as `EcoRunner::run` describes.
-    RunResult executeJIT(ModuleOp module, const Options& options) {
-        RunResult result;
-
-        registerBuiltinDialectTranslation(*module->getContext());
-        registerLLVMDialectTranslation(*module->getContext());
-
-        // The transformer runs the module through `runEcoBackend` as a JIT job, with frame-pointer attributes. It
-        // must own what it captures, because `create` calls it after this statement ends.
-        eco::EcoJITOptions jitOptions;
-        bool enableOpt = options.enableOpt;
-        jitOptions.transformer = [enableOpt](llvm::Module *m) -> llvm::Error {
-            eco::EcoBackendJob job;
-            job.kind = eco::BackendKind::JITInvokePacked;
-            job.tm = nullptr;
-            job.optLevel = enableOpt ? llvm::CodeGenOptLevel::Aggressive
-                                     : llvm::CodeGenOptLevel::None;
-            job.needsFramePointerAttr = true;
-            return eco::runEcoBackend(*m, job);
-        };
-        // Machine code generation at the same level. At LLVM's default (-O2) it took about two thirds of a
-        // JIT run's time and a test's program usually runs for milliseconds; AOT builds keep optimised codegen.
-        jitOptions.jitCodeGenOptLevel = enableOpt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
-
-        auto maybeEngine = eco::EcoJIT::create(module, jitOptions);
-        if (!maybeEngine) {
-            result.errorMessage = "Failed to create execution engine: " +
-                                  llvm::toString(maybeEngine.takeError());
-            return result;
-        }
-
-        auto& engine = maybeEngine.get();
-
-        if (llvm::Error err = eco::registerRuntimeSymbols(*engine)) {
-            result.errorMessage = "Failed to register runtime symbols: " +
-                                  llvm::toString(std::move(err));
-            return result;
-        }
-
-        Elm::Allocator::instance().initialize();
-        Elm::Allocator::instance().initThread();
-
-        // Always true on Windows, where the declaration is not weak.
-        if (Eco_Kernel_register_all_gc_roots)
-            Eco_Kernel_register_all_gc_roots();
-
-        // A separate hook, so that these roots are registered even when the hook above is absent. When both are
-        // linked, the hook above has already called this one, so it runs twice.
-        if (Eco_Kernel_Order_register_gc_roots)
-            Eco_Kernel_Order_register_gc_roots();
-
-        // A raw lookup, so this runs before the module's initializers, which `invokePacked` runs first.
-        auto initGlobalsSymbol = engine->lookup("__eco_init_globals");
-        if (initGlobalsSymbol) {
-            auto initGlobalsFn = reinterpret_cast<void(*)()>(initGlobalsSymbol.get());
-            initGlobalsFn();
-        } else {
-            llvm::consumeError(initGlobalsSymbol.takeError());
-        }
-
-        eco_register_all_effect_managers();
-
-        // Looking up `main` compiles the module, so its stack maps can be read after it.
-        {
-            auto mainLookup = engine->lookup("main");
-            if (mainLookup) {
-                const auto& smData = engine->getStackMapData();
-                if (!smData.empty()) {
-                    Elm::globalStackMap().parse(smData.data(), smData.size());
-                }
-            } else {
-                llvm::consumeError(mainLookup.takeError());
-            }
-        }
-
-        if (options.captureOutput) {
-            startOutputCapture();
-        }
-
-        eco_set_exit_code(0);
-
-        int64_t returnValue = 0;
-        void* args[] = { &returnValue };
-        auto error = engine->invokePacked("main", args);
-
-        if (options.captureOutput) {
-            result.output = stopOutputCapture();
-        }
-
-        Elm::Allocator::instance().cleanupThread();
-
-        if (error) {
-            result.errorMessage = "JIT invocation failed: " + llvm::toString(std::move(error));
-            return result;
-        }
-
-        result.success = true;
-        result.returnValue = returnValue;
-        result.exitCode = eco_get_exit_code();
-        return result;
-    }
+    std::string flags_;        // ECO_RUNNER_FLAGS, read once
+    std::string flagsError_;   // its error, or empty
 };
 
-std::once_flag EcoRunner::Impl::llvmInitFlag_;
+
 
 //===----------------------------------------------------------------------===//
 // EcoRunner Public Interface

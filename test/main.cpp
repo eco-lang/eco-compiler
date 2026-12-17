@@ -53,6 +53,8 @@
 #include "allocator/HashSlotViewTest.hpp"
 #include "allocator/ReviewBugGuardsTest.hpp"
 #include "codegen/RuntimeSymbolMapTest.hpp"
+#include "codegen/StatepointFramePointerTest.hpp"
+#include "jit/JitTests.hpp"
 #include "allocator/CaseMapTest.hpp"
 #include "allocator/StringFormsCompareTest.hpp"
 #include "allocator/StringRopeSearchTest.hpp"
@@ -72,7 +74,10 @@
 #include "allocator/TypeGraphTest.hpp"
 #include "allocator/SnapshotTest.hpp"
 #include "allocator/StackUnwindTest.hpp"
+#include "allocator/StackUnwindFpTest.hpp"
+#include "allocator/StackWalkCheckTest.hpp"
 #include "allocator/StackMapTest.hpp"
+#include "platform/EcoRunLaunchTest.hpp"
 #include "embed/EcoValueTest.hpp"
 #include "embed/EcoBuilderTest.hpp"
 #include "embed/EcoJsonDriverTest.hpp"
@@ -117,6 +122,7 @@
 #include "platform/HeapResetKernelStateTest.hpp"
 #include "platform/ComposeTaggersTest.hpp"
 #include "platform/PlatformServicesTest.hpp"
+#include "platform/ProgramStartTest.hpp"
 #include "platform/PortBytesTest.hpp"
 #include "platform/PortDirectTest.hpp"
 #include "platform/SpawnTest.hpp"
@@ -692,6 +698,7 @@ static IsolatedSuites buildIsolatedSuites() {
     registerTaskBindingTests(*s.platformServices);
     registerPortBytesTests(*s.platformServices);
     registerPortDirectTests(*s.platformServices);
+    registerProgramStartTests(*s.platformServices);
 
     // Crash-risk representation tests (byte-slice GC under F1; elm_bytebuffer_len
     // / Bytes.width on a slice under F3). Spawned per case so each abort is
@@ -820,7 +827,10 @@ static IsolatedSuites buildIsolatedSuites() {
 
 // `<self> --isolated-child <result> <kind> <args…>`: one test in this freshly
 // spawned process (SpawnedChildren.hpp). Kinds: `case <suite> <test>`,
-// `codegen <path>`, `span-codegen <path>`, `elm <test|process> <mlir> <elm> <flags>`.
+// `codegen <path>`, `span-codegen <path>`, `elm <test|process> <mlir> <elm> <flags>`,
+// `eco-run-exec <ok|fail>` (the `eco run` exec tests, platform/EcoRunLaunchTest.cpp) and
+// `walk-floor-death` (allocator/StackUnwindFpTest.cpp); for these two the result argument is unused,
+// the parent passes `-`.
 static int runIsolatedChild(int argc, char* argv[]) {
     if (argc < 4) {
         std::cerr << "usage: " << argv[0] << " " << eco_test::kChildFlag << " <result> <kind> <args…>\n";
@@ -850,6 +860,12 @@ static int runIsolatedChild(int argc, char* argv[]) {
     if (kind == "testrunner-exit" && args.size() == 2) {
         // TestRunnerKernel T6: a worker that dies inside a test (kernel/TestRunnerKernelTest.cpp).
         return runTestRunnerExitChild(args[1]);
+    }
+    if (kind == "walk-floor-death" && args.size() == 1) {
+        return runStackWalkFloorDeathChild();
+    }
+    if (kind == "eco-run-exec" && args.size() == 2) {
+        return runEcoRunExecChild(args[1]);
     }
     std::cerr << "isolated child: unknown kind '" << kind << "'\n";
     return 2;
@@ -1301,6 +1317,38 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite runtimeSymbolMapTests("RuntimeSymbolMap");
     registerRuntimeSymbolMapTests(runtimeSymbolMapTests);
 
+    // The lazy JIT (plans/eco-run-jit-05-lazy-engine.md)
+    Testing::TestSuite ecoSplitUnitModuleTests("EcoSplitUnitModule");
+    registerEcoSplitUnitModuleTests(ecoSplitUnitModuleTests);
+    Testing::TestSuite jitObjectsTests("JitObjects");
+    registerJitObjectsTests(jitObjectsTests);
+    Testing::TestSuite unitSchedulerTests("UnitScheduler");
+    registerUnitSchedulerTests(unitSchedulerTests);
+    Testing::TestSuite jitStubTests("JitStub");
+    registerJitStubTests(jitStubTests);
+    Testing::TestSuite jitLazyTests("JitLazy");
+    registerJitLazyTests(jitLazyTests);
+    // Speculative lowering (plans/eco-run-jit-06-speculative-lowering.md)
+    Testing::TestSuite beforeExitHookTests("BeforeExitHook");
+    registerBeforeExitHookTests(beforeExitHookTests);
+    Testing::TestSuite jitSpeculationTests("JitSpec");
+    registerJitSpeculationTests(jitSpeculationTests);
+    // Object events and the object transform (plans/eco-run-jit-11-jitlink.md)
+    Testing::TestSuite jitObjectEventsTests("JitObjectEvents");
+    registerJitObjectEventsTests(jitObjectEventsTests);
+    // eco-run's tooling (plans/eco-run-jit-15-tooling-and-release.md)
+    Testing::TestSuite jitToolingTests("JitTooling");
+    registerJitToolingTests(jitToolingTests);
+    Testing::TestSuite jitLinkTests("JitLink");
+    registerJitLinkTests(jitLinkTests);
+    // Inline TLS for JIT code (plans/eco-run-jit-12-tls-fast-paths.md)
+    Testing::TestSuite tlsOffsetsTests("TlsOffsets");
+    registerTlsOffsetsTests(tlsOffsetsTests);
+    Testing::TestSuite tlsRelocRewriteTests("TlsRelocRewrite");
+    registerTlsRelocRewriteTests(tlsRelocRewriteTests);
+    Testing::TestSuite tlsJitLinkTests("TlsJitLink");
+    registerTlsJitLinkTests(tlsJitLinkTests);
+
     // Char simple case-mapping tables (KERN_008)
     Testing::TestSuite caseMapTests("CaseMap");
     registerCaseMapTests(caseMapTests);
@@ -1374,10 +1422,22 @@ int main(int argc, char* argv[]) {
     // The stack walker's captured context (plans/native-port-values.md step 8.1)
     Testing::TestSuite stackUnwindTests("StackUnwind");
     registerStackUnwindTests(stackUnwindTests);
+    // The frame-record walk over JIT frames (plans/eco-run-jit-08-jit-frame-walk.md, HEAP_101)
+    registerStackUnwindFpTests(stackUnwindTests);
+    Testing::TestSuite stackWalkCheckTests("StackWalkCheck");
+    registerStackWalkCheckTests(stackWalkCheckTests);
 
     // The stack map table (plans/lazy-stackmap-index.md)
     Testing::TestSuite stackMapTests("StackMap");
     registerStackMapTests(stackMapTests);
+
+    // How `eco run` finds eco-run and replaces itself with it (plans/eco-run-jit-09-cli.md, ExecHandOver)
+    Testing::TestSuite ecoRunLaunchTests("EcoRunLaunch");
+    registerEcoRunLaunchTests(ecoRunLaunchTests);
+
+    // Statepoint functions keep their frame pointers (plans/eco-run-jit-08-jit-frame-walk.md, HEAP_101)
+    Testing::TestSuite statepointFramePointerTests("StatepointFramePointer");
+    registerStatepointFramePointerTests(statepointFramePointerTests);
 
     // The host's value cursor and type introspection (plans/native-port-values.md step 2)
     Testing::TestSuite ecoValueTests("EcoValue");
@@ -1614,6 +1674,19 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(hashSlotViewTests));
     suite.add(std::move(reviewBugGuards));
     suite.add(std::move(runtimeSymbolMapTests));
+    suite.add(std::move(ecoSplitUnitModuleTests));
+    suite.add(std::move(jitObjectsTests));
+    suite.add(std::move(unitSchedulerTests));
+    suite.add(std::move(jitStubTests));
+    suite.add(std::move(jitLazyTests));
+    suite.add(std::move(beforeExitHookTests));
+    suite.add(std::move(jitSpeculationTests));
+    suite.add(std::move(jitObjectEventsTests));
+    suite.add(std::move(jitToolingTests));
+    suite.add(std::move(jitLinkTests));
+    suite.add(std::move(tlsOffsetsTests));
+    suite.add(std::move(tlsRelocRewriteTests));
+    suite.add(std::move(tlsJitLinkTests));
     suite.add(std::move(caseMapTests));
     suite.add(std::move(stringFormsCompareTests));
     suite.add(std::move(stringRopeSearchTests));
@@ -1633,7 +1706,10 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(typeGraphTests));
     suite.add(std::move(snapshotTests));
     suite.add(std::move(stackUnwindTests));
+    suite.add(std::move(stackWalkCheckTests));
     suite.add(std::move(stackMapTests));
+    suite.add(std::move(ecoRunLaunchTests));
+    suite.add(std::move(statepointFramePointerTests));
     suite.add(std::move(ecoValueTests));
     suite.add(std::move(ecoBuilderTests));
     suite.add(std::move(ecoJsonDriverTests));

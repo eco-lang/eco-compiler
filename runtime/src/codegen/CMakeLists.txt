@@ -48,6 +48,16 @@ if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
 # Find MLIR package (this also finds LLVM)
 find_package(MLIR REQUIRED CONFIG)
 
+# llvm-nm of the LLVM tree, for the JIT symbol table, and MLIR's list of LLVM intrinsic ops, for
+# the libcall-probe guard (plans/eco-run-jit-03-symbol-table.md). Both cached, so
+# runtime/src/jit/symbols sees them.
+find_program(ECO_LLVM_NM NAMES llvm-nm HINTS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+if(NOT ECO_LLVM_NM)
+    find_program(ECO_LLVM_NM NAMES llvm-nm REQUIRED)
+endif()
+find_file(ECO_MLIR_INTRINSIC_OPS_INC mlir/Dialect/LLVMIR/LLVMIntrinsicOps.h.inc
+          HINTS ${MLIR_INCLUDE_DIRS} NO_DEFAULT_PATH REQUIRED)
+
 message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
 
@@ -324,11 +334,6 @@ target_compile_options(ecogen PRIVATE -Wno-ambiguous-reversed-operator)
 
 add_llvm_executable(ecoc
     ecoc.cpp
-    EcoBackend.cpp
-    EcoPipeline.cpp
-    LoweringStats.cpp
-    RuntimeSymbols.cpp
-    ../jit/EcoJIT.cpp
     ../allocator/StackMap.cpp
     ../allocator/StackUnwind.cpp
     ../allocator/RuntimeExports.cpp
@@ -371,6 +376,7 @@ add_llvm_executable(ecoc
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../platform/ProgramStart.cpp
     ../embed/EcoValue.cpp
     ../embed/EcoBuilder.cpp
     PARTIAL_SOURCES_INTENDED
@@ -394,12 +400,21 @@ set(ECO_JIT_MLIR_LLVM_LIBS
     MLIRBuiltinToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation
     LLVMSupport LLVMCore LLVMOrcJIT)
 
+# EcoJitSymbols: the JIT symbol table and, through it, every runtime and kernel archive member JIT
+# code may call (plans/eco-run-jit-03-symbol-table.md). It brings EcoKernel_NativeDriver, whose
+# eco_native_* references the weak stand-ins of eco_native_stub.cpp satisfy (POSIX only).
+# EcoProgramLoader (below) brings the lowering (EcoNativeDriverStatic) and the JIT engine
+# (plans/eco-run-jit-05-lazy-engine.md, step 3): one place for that code in every JIT host.
 target_link_libraries(ecoc PRIVATE
+    EcoProgramLoader
     EcoDialect
     EcoPasses
     ElmKernel
+    EcoJitSymbols
     ${ECO_JIT_MLIR_LLVM_LIBS}
 )
+target_sources(ecoc PRIVATE
+    $<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/eco_native_stub.cpp>)
 
 
 target_compile_features(ecoc PRIVATE cxx_std_20)
@@ -420,6 +435,8 @@ target_link_libraries(ecoc PRIVATE Threads::Threads)
 # libunwind for stack unwinding in GC root scanning — LLVM's libunwind,
 # located via cmake/LLVMLibunwind.cmake from the top-level CMakeLists.
 target_link_libraries(ecoc PRIVATE eco::llvm_libunwind)
+# HEAP_101: the GC stack walk's private unwinder copy (cmake/EcoPrivateUnwind.cmake).
+target_link_libraries(ecoc PRIVATE eco::private_unwind)
 
 # HttpService.cpp (compiled directly into ecoc) needs <curl/curl.h>. Under
 # ECO_STATIC OR WIN32 the system curl/curl.h is absent and curl is vendored
@@ -439,11 +456,6 @@ endif()
 
 add_mlir_library(EcoRunner
     EcoRunner.cpp
-    EcoBackend.cpp
-    EcoPipeline.cpp
-    LoweringStats.cpp
-    RuntimeSymbols.cpp
-    ../jit/EcoJIT.cpp
     ../allocator/StackMap.cpp
     ../allocator/StackUnwind.cpp
     ../allocator/RuntimeExports.cpp
@@ -486,6 +498,7 @@ add_mlir_library(EcoRunner
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../platform/ProgramStart.cpp
     ../embed/EcoValue.cpp
     ../embed/EcoBuilder.cpp
     PARTIAL_SOURCES_INTENDED
@@ -521,6 +534,17 @@ target_link_libraries(obj.EcoRunner PRIVATE Threads::Threads)
 # PUBLIC so that test/stress-test, which link against EcoRunner, transitively
 # get LLVM libunwind's include dir, library, and rpath flag.
 target_link_libraries(EcoRunner PUBLIC eco::llvm_libunwind)
+# HEAP_101: the GC stack walk's private unwinder copy, in every executable that links EcoRunner (test,
+# stress-test, ...), once. INTERFACE, so EcoRunner itself never holds the object: test whole-archives EcoRunner, and
+# an archive member beside the executable's own copy would define the ecopu_ symbols twice.
+target_link_libraries(EcoRunner INTERFACE eco::private_unwind)
+# The JIT symbol table and every kernel archive (plans/eco-run-jit-03-symbol-table.md). PUBLIC so
+# that test and stress-test, which link EcoRunner, get the kernels a JIT program may call.
+target_link_libraries(EcoRunner PUBLIC EcoJitSymbols)
+# The lowering and the JIT engine (plans/eco-run-jit-05-lazy-engine.md, step 3). PUBLIC, so it
+# reaches test and stress-test outside their whole-archive group: only the members they use are
+# linked, and EcoNativeDriver.o (the AOT driver's C ABI) is not one of them.
+target_link_libraries(EcoRunner PUBLIC EcoProgramLoader)
 
 
 # HttpService.cpp (compiled into obj.EcoRunner) needs <curl/curl.h>. Same
@@ -530,6 +554,19 @@ if(ECO_STATIC)
 else()
     target_link_libraries(obj.EcoRunner PRIVATE CURL::libcurl)
 endif()
+
+# The JIT libcall probe (plans/eco-run-jit-03-symbol-table.md, M18 (b)): compiles a module that
+# uses every intrinsic the lowering creates, for every triple, CPU and level a JIT host may use,
+# and fails if an emitted call is missing from JitLibcSymbols.cpp. Run at build time by
+# runtime/src/jit/symbols before EcoJitSymbols.
+add_executable(eco-jit-libcall-probe
+    ${CMAKE_SOURCE_DIR}/runtime/src/jit/symbols/LibcallProbe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/JitLibcSymbols.cpp)
+target_compile_features(eco-jit-libcall-probe PRIVATE cxx_std_20)
+target_link_libraries(eco-jit-libcall-probe PRIVATE
+    LLVMSupport LLVMCore LLVMAsmParser LLVMTarget LLVMPasses LLVMCodeGen LLVMAsmPrinter
+    LLVMMC LLVMObject LLVM${LLVM_NATIVE_ARCH}CodeGen LLVM${LLVM_NATIVE_ARCH}AsmParser
+    LLVM${LLVM_NATIVE_ARCH}Desc LLVM${LLVM_NATIVE_ARCH}Info)
 
 # JVM backend, C++ side (plans/jvm-backend-00-master.md): class-file writer, later eco-jvmc.
 if(ECO_JVM_BACKEND)
@@ -585,6 +622,7 @@ add_library(EcoRuntimeStatic STATIC
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
+    ../platform/ProgramStart.cpp
     ../embed/EcoValue.cpp
     ../embed/EcoBuilder.cpp
 )
@@ -707,13 +745,16 @@ if(NOT ECO_GLIBC_OUTPUT_RUNTIME) # MLIR half: the AOT driver library
 #   - eco::compileMlirFileToExecutable / compileMlirBytesToExecutable
 #   - eco::linkExecutable
 #   - eco_native_lower_and_link / eco_native_lower_and_link_bytes (C ABI)
+#   - eco_native_run_jit (C ABI, plans/eco-run-jit-09-cli.md): `eco run`'s
+#     hand-over to eco-run (EcoRunLaunch.cpp over platform/EcoRunLaunch.hpp)
 #
 # Consumers:
 #   - eco-boot-native (CLI driver): links it for the EcoBackend/EcoPipeline
 #     helper functions its main() calls.
 #   - The unified `eco` binary (Stage 9): links it so the Eco-side
 #     Eco.NativeDriver.lowerAndLink kernel intrinsic can drive lowering and
-#     linking in-process via the C ABI.
+#     linking in-process via the C ABI, and Eco.NativeDriver.runJit can start
+#     eco-run.
 #
 # EcoBackend.cpp / EcoPipeline.cpp / LoweringStats.cpp live in this library
 # (not duplicated in the eco-boot-native executable target).
@@ -723,9 +764,12 @@ add_library(EcoNativeDriverStatic STATIC
     EcoNativeDriver.cpp
     EcoBackend.cpp
     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
+    EcoUnitPlan.cpp  # plans/eco-run-jit-05-lazy-engine.md
+    EcoUnitLowering.cpp  # plans/eco-run-jit-05-lazy-engine.md
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
+    EcoRunLaunch.cpp  # plans/eco-run-jit-09-cli.md
 )
 
 target_include_directories(EcoNativeDriverStatic PUBLIC
@@ -763,6 +807,91 @@ target_compile_options(EcoNativeDriverStatic PRIVATE
 if(ECO_LOWERING_VALIDATION)
     target_compile_definitions(EcoNativeDriverStatic PRIVATE
         ECO_LOWERING_VALIDATION=1)
+endif()
+
+#------------------------------------------------------------------------------
+# EcoProgramLoader — the JIT engine and its loader (plans/eco-run-jit-05-lazy-engine.md).
+#
+# One place for the code every JIT host (ecoc, EcoRunner and so test and
+# stress-test) runs programs with: the object engine (EcoJIT), the symbol
+# table registration, the lazy engine and `eco::jit::loadProgram`. The lowering
+# it calls (EcoBackend, EcoSplit, EcoPipeline, the unit plan and unit
+# lowering) comes from EcoNativeDriverStatic, so each source file is compiled
+# once. New runtime/src/jit/ files of the engine go here; new lowering files
+# go into EcoNativeDriverStatic.
+#------------------------------------------------------------------------------
+
+add_library(EcoProgramLoader STATIC
+    ../jit/EcoProgramLoader.cpp
+    ../jit/CodeSlab.cpp
+    ../jit/EcoUnitScheduler.cpp
+    ../jit/EcoStubBlock.cpp
+    ../jit/EcoJitResolver.cpp
+    ../jit/EcoLazyEngine.cpp
+    ../jit/EcoSpeculation.cpp
+    ../jit/EcoJIT.cpp
+    ../jit/EcoJITLink.cpp
+    ../jit/EcoJitTls.cpp
+    ../jit/EcoUnitDigest.cpp
+    ../jit/EcoUnitLoweringKey.cpp
+    RuntimeSymbols.cpp
+    ../jit/JitEngineSymbols.cpp
+)
+target_include_directories(EcoProgramLoader PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../jit
+    ${CMAKE_CURRENT_BINARY_DIR}/include
+)
+target_include_directories(EcoProgramLoader PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../elm-kernel/src
+)
+target_link_libraries(EcoProgramLoader PUBLIC
+    EcoNativeDriverStatic
+    EcoJitSymbols
+    MLIRExecutionEngine
+    LLVMOrcJIT
+    LLVMJITLink
+    Threads::Threads
+)
+# EcoJITLink.cpp registers JIT unwind data with LLVM libunwind's __unw_add_dynamic_* (Linux).
+if(TARGET eco::llvm_libunwind)
+    target_link_libraries(EcoProgramLoader PUBLIC eco::llvm_libunwind)
+endif()
+target_compile_features(EcoProgramLoader PRIVATE cxx_std_20)
+target_compile_options(EcoProgramLoader PRIVATE
+    -Wno-ambiguous-reversed-operator $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+if(ECO_LOWERING_VALIDATION)
+    target_compile_definitions(EcoProgramLoader PRIVATE ECO_LOWERING_VALIDATION=1)
+endif()
+# Inline TLS in JIT code (CGEN_104) stays off in a static musl host until
+# ECO_JIT_TLS_MUSL is proven there (plans/eco-run-jit-12-tls-fast-paths.md, step 7).
+if(ECO_STATIC_MUSL AND NOT ECO_JIT_TLS_MUSL)
+    target_compile_definitions(EcoProgramLoader PRIVATE ECO_JIT_TLS_UNVERIFIED_HOST=1)
+elseif(ECO_STATIC_MUSL)
+    # A checked static musl build (step 7): EcoJitTls.cpp otherwise allows glibc only (12 review T3).
+    target_compile_definitions(EcoProgramLoader PRIVATE ECO_JIT_TLS_STATIC_MUSL=1)
+endif()
+
+
+# eco-jit-link-bench: lowers a program as the lazy engine does and links its objects one by one
+# under one linker, RuntimeDyld (EcoJIT) or JITLink (its own engine over EcoJITLink.h), printing
+# time, memory and stack per link (plans/eco-run-jit-11-jitlink.md, step 0). Not shipped, not in
+# ALL.
+if(NOT WIN32)
+    add_executable(eco-jit-link-bench
+        ${CMAKE_SOURCE_DIR}/runtime/src/jit/eco_jit_link_bench.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/eco_native_stub.cpp)
+    set_target_properties(eco-jit-link-bench PROPERTIES EXCLUDE_FROM_ALL ON)
+    target_include_directories(eco-jit-link-bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_BINARY_DIR}/include)
+    target_link_libraries(eco-jit-link-bench PRIVATE
+        EcoProgramLoader EcoJitSymbols EcoRuntimeStatic eco::private_unwind)
+    target_compile_features(eco-jit-link-bench PRIVATE cxx_std_20)
+    target_compile_options(eco-jit-link-bench PRIVATE -Wno-ambiguous-reversed-operator -fexceptions)
+    eco_drop_no_exceptions_define(eco-jit-link-bench)
+    target_compile_definitions(eco-jit-link-bench PRIVATE
+        ECO_LLVM_ASSERTIONS="$<IF:$<BOOL:${LLVM_ENABLE_ASSERTIONS}>,ON,OFF>")
 endif()
 
 endif() # NOT ECO_GLIBC_OUTPUT_RUNTIME — AOT driver library
@@ -1186,6 +1315,16 @@ string(APPEND ECO_BOOT_CONFIG_CONTENT
     "// .so/.node link profile requires under ECO_STATIC_MUSL bundles.\n"
     "bool hasGlibcOutputProfile();\n\n")
 
+# The eco-run of this build tree and the tree's root, for `eco run`
+# (plans/eco-run-jit-09-cli.md, index 3.4). TARGET_EXISTS is evaluated at
+# generate time, so the order of directories does not matter and no build
+# edge is added.
+string(APPEND ECO_BOOT_CONFIG_CONTENT
+    "// The eco-run of this build tree and the tree's root, for `eco run`\n"
+    "// (plans/eco-run-jit-09-cli.md). The path is used only by an eco inside the root.\n"
+    "inline const char *ecoRunBuildPath = \"$<$<TARGET_EXISTS:eco-run>:$<TARGET_FILE:eco-run>>\";\n"
+    "inline const char *ecoBuildTreeRoot = \"${CMAKE_BINARY_DIR}\";\n\n")
+
 # Path baked into nodeGlueLib (empty when node headers are unavailable —
 # resolveFile() then fails with a clear message if a .node link is attempted).
 if(TARGET EcoNodeGlue)
@@ -1547,6 +1686,24 @@ target_link_libraries(eco-boot-native PRIVATE
     EcoNativeDriverStatic
 )
 
+# The lazy JIT's dump tool (plans/eco-run-jit-05-lazy-engine.md, step 6): writes the unit plan,
+# every unit's object, the data unit's object and the stub block of a program, for inspection.
+# A developer tool, not shipped.
+add_llvm_executable(eco-native-lower-check
+    EcoNativeLowerCheck.cpp
+    PARTIAL_SOURCES_INTENDED
+)
+set_target_properties(eco-native-lower-check PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_include_directories(eco-native-lower-check PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_BINARY_DIR}/include
+)
+target_include_directories(eco-native-lower-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../jit)
+target_link_libraries(eco-native-lower-check PRIVATE EcoNativeDriverStatic)
+target_sources(eco-native-lower-check PRIVATE ../jit/EcoStubBlock.cpp ../jit/CodeSlab.cpp)
+target_compile_features(eco-native-lower-check PRIVATE cxx_std_20)
+
 # eco-boot-native's allocator (top-level ECO_BOOT_ALLOCATOR; benchmarks/lowering-mem-loop.md,
 # M1). mimalloc's object, or jemalloc's whole archive, comes ahead of every library on the link
 # line, so its malloc/free/... replace glibc's.
@@ -1612,4 +1769,6 @@ if(ECO_LOWERING_VALIDATION)
     target_compile_definitions(eco-boot-native PRIVATE ECO_LOWERING_VALIDATION=1)
 endif()
 
+# eco-run (plans/eco-run-jit-07-host-binary.md).
+include(${CMAKE_SOURCE_DIR}/runtime/src/jit/EcoRun.cmake)
 endif() # NOT ECO_GLIBC_OUTPUT_RUNTIME — eco-boot-native CLI

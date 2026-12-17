@@ -412,6 +412,10 @@ void EcoCapHoistPlanPass::runOnOperation() {
                 return;
             setTop(caphoist::Reason::Other);
         });
+        // Inline assembly is a call to LLVM, which the backend's verification
+        // treats as non-transparent: the plan must agree (the front end emits
+        // none; hand-written MLIR may).
+        fn.walk([&](LLVM::InlineAsmOp) { setTop(caphoist::Reason::Other); });
     };
     eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k)

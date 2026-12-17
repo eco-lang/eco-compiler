@@ -3,6 +3,7 @@ module Bench exposing (main)
 {-| Compute benchmarks: pure computation, no IO, timed inside one running program.
 
     eco make src/Bench.elm --output=bench && ./bench
+    or: eco run src/Bench.elm
     ./bench fib sort                     # only these workloads
     ./bench mandelbrot=800               # a different size
     ./bench --warmup 10 --runs 25        # more samples

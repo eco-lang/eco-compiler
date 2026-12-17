@@ -1,5 +1,6 @@
 module Terminal.Terminal exposing
     ( app
+    , splitAtSeparator, wantsHelp
     , enabled, disabled
     , flags, noFlags, more, flag, onOff
     , noArgs, zeroOrMore, oneOf, require0, require1, require2, require3
@@ -25,6 +26,11 @@ of the program. `app` drops the disabled ones before doing anything else.
 # Application
 
 @docs app
+
+
+# The program's arguments
+
+@docs splitAtSeparator, wantsHelp
 
 
 # Command registration
@@ -66,8 +72,9 @@ With no arguments, or with `--help` as the only argument, it shows the overview
 of the enabled commands. With `--version` as the only argument it prints
 `Compiler.Elm.Version_Build.userFacing` to stdout and exits with code 0.
 Otherwise the first argument names the command, and an unknown name is reported
-with suggestions. If `--help` is any of the remaining arguments, the command's
-help is shown. Otherwise the command's `run` is given the remaining arguments,
+with suggestions. If `--help` is any of the remaining arguments before the first
+`--` (`wantsHelp`), the command's help is shown; a `--help` after it belongs to
+the program `eco run` starts. Otherwise the command's `run` is given the remaining arguments,
 and either the task it returns runs or the parse error it returns is reported.
 Help, the overview and the error messages are printed and exited with as
 `Terminal.Terminal.Error` describes.
@@ -100,7 +107,7 @@ app intro outro registrations =
                                 Error.exitWithUnknown command (List.map toName commands)
 
                             Just (Command cmdData) ->
-                                if List.member "--help" chunks then
+                                if wantsHelp chunks then
                                     Error.exitWithHelp (Just command) cmdData.details cmdData.example cmdData.args cmdData.flags
 
                                 else
@@ -111,6 +118,44 @@ app intro outro registrations =
                                         Err err ->
                                             Error.exitWithError err
             )
+
+
+
+-- ====== THE PROGRAM'S ARGUMENTS ======
+
+
+{-| Splits a command's arguments at the first `--`: the arguments before it, and
+those after it, which belong to the program `eco run` starts. The `--` itself is
+in neither list. Without a `--`, the second list is empty. Later `--` and empty
+strings are kept.
+-}
+splitAtSeparator : List String -> ( List String, List String )
+splitAtSeparator chunks =
+    splitAtSeparatorHelp [] chunks
+
+
+{-| The loop of `splitAtSeparator`, with the arguments before the `--` seen so
+far in reverse order.
+-}
+splitAtSeparatorHelp : List String -> List String -> ( List String, List String )
+splitAtSeparatorHelp revBefore chunks =
+    case chunks of
+        [] ->
+            ( List.reverse revBefore, [] )
+
+        "--" :: after ->
+            ( List.reverse revBefore, after )
+
+        arg :: rest ->
+            splitAtSeparatorHelp (arg :: revBefore) rest
+
+
+{-| Whether the arguments ask for the command's help: `--help` among the
+arguments before the first `--`.
+-}
+wantsHelp : List String -> Bool
+wantsHelp chunks =
+    List.member "--help" (Tuple.first (splitAtSeparator chunks))
 
 
 

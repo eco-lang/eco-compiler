@@ -378,7 +378,7 @@ transparentKernels =
       -- put_Int/put_Float/put_Char variants) and hand it back in a Task.
       ( "MVar", [ "drop", "new", "put", "read", "take" ] )
     , -- NativeDriver: eco-kernel/src/eco-kernel/NativeDriverExports.cpp
-      ( "NativeDriver", [ "lowerAndLink", "lowerToJar" ] )
+      ( "NativeDriver", [ "lowerAndLink", "lowerToJar", "processId", "runJit", "runSupported" ] )
     , -- Parser: elm-kernel/src/parser/ParserExports.cpp
       ( "Parser", [ "chompBase10", "consumeBase", "consumeBase16", "findSubString", "isAsciiCode", "isSubChar", "isSubString" ] )
     , -- Regex: elm-kernel/src/regex/RegexExports.cpp

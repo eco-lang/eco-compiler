@@ -61,6 +61,7 @@
 #include "NurserySpace.hpp"
 #include "OldGenSpace.hpp"
 #include "StackMapRoots.hpp"
+#include "StackUnwind.hpp"
 #include "GCStats.hpp"
 
 namespace Elm {
@@ -69,9 +70,6 @@ namespace ext {
 struct Buffer;   // ExternalBody.hpp
 }
 
-namespace StackUnwind {
-class Context;
-}
 
 class Allocator;
 
@@ -490,6 +488,18 @@ public:
     // the stack walk starts there instead of at the collector's frame, and no Elm code runs. Eco thread only.
     StackUnwind::Context* hostBoundary() const { return host_boundary_; }
     void setHostBoundary(StackUnwind::Context* ctx) { host_boundary_ = ctx; }
+    // The GC stack walk's floor (HEAP_101): an address in the frame of eco::runProgram's runWithWalkFloor
+    // (around initGlobals and around main), or 0. While it is set, a frame-record walk and the check walks stop
+    // at the first frame whose sp is above it, and a walk that ends below it, at a frame no unwinder can step or
+    // at an outermost frame, is fatal. Mutator only, like
+    // setHostBoundary.
+    void setStackWalkFloor(uintptr_t floor) { stack_walk_floor_ = floor; }
+    uintptr_t stackWalkFloor() const { return stack_walk_floor_; }
+    // The resolver's check walk (HEAP_101): unless walk checking is on (ECO_GC_WALK_CHECK=1, or an
+    // ECO_HEAP_VALIDATE build), returns at once; otherwise walks the calling (mutator) thread's stack from here
+    // in Fast and in unwinder mode, reading no slot, and aborts naming `where` if the two walks' record frames
+    // or ends differ or an end is not acceptable. Allocates only with malloc and reaches no safepoint (M33e).
+    void checkStackWalkHere(const char* where);
     // The no-collection depth at which the running host callback's direct-builder calls may collect (the depth
     // its own HostCallbackScope opened), or -1 outside one. A deeper region, a fill's, keeps them refused.
     int allowedDepth() const { return allowed_depth_; }
@@ -571,6 +581,11 @@ private:
     // callback it makes, because the stack walk cannot be trusted across host frames.
     int no_collect_depth_ = 0;
     StackUnwind::Context* host_boundary_ = nullptr;   // See hostBoundary(); plain, eco thread only.
+    uintptr_t stack_walk_floor_ = 0;                  // See setStackWalkFloor(); plain, eco thread only.
+    StackUnwind::StackBounds stack_bounds_;           // This heap's thread's stack, read on the first Fast walk.
+    bool stack_bounds_known_ = false;
+    // Returns this heap's thread's stack bounds, read once; fatal if they cannot be read (HEAP_101).
+    const StackUnwind::StackBounds& stackBoundsForWalk();
     int allowed_depth_ = -1;                          // See allowedDepth(); plain, eco thread only.
     bool pause_had_major_ = false;   // Whether the current pause ran a major or a cycle handoff.
 
@@ -666,6 +681,11 @@ private:
     // writes nothing to the `RootSet` (HEAP_020).
     StackWalkCounts collectStackRootsFromStackMap();
 };
+
+// HEAP_101: the resolver's check walk. A no-op unless walk checking is on, and on a thread that has no heap (a
+// compile thread, or a test thread that never ran initThread). Lets the lazy resolver reach the check without
+// referring to any Allocator symbol.
+void checkStackWalkHereIfMutator(const char* where);
 
 } // namespace Elm
 

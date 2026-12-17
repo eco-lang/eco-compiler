@@ -30,7 +30,8 @@ Both archives carry the same tree.
 ```
 eco-0.1.0-x86_64-linux-musl/
 ├─ bin/
-│  └─ eco                                      (the static eco binary)
+│  ├─ eco                                      (the static eco binary)
+│  └─ eco-run                                  (the static JIT host `eco run` starts; SYS_012)
 ├─ include/eco/
 │  └─ eco_embed.h, eco_embed.hpp               (C and C++20 headers for hosts of a .so program)
 ├─ lib/eco-runtime/
@@ -89,6 +90,10 @@ eco make src/Main.elm --output=main
 No system packages required — no binutils, no glibc-dev, no clang, no
 musl-tools. Just untar and run.
 
+`eco-run` must stay beside `eco`: `eco run` starts the `eco-run` next to
+its own binary (or the one `ECO_RUN` names). A symlink to `bin/eco`, as
+above, is fine, since `eco` resolves its own real path.
+
 ## ECO_RUNTIME_DIR override
 
 Set `ECO_RUNTIME_DIR` if the runtime tree lives somewhere other than
@@ -108,6 +113,11 @@ for debugging missing-file problems.
   Alpine, NixOS, …
 - ARM64 and other architectures are not supported in v1
   (see [`plans/static-link-eco-binary.md`](../plans/static-link-eco-binary.md)).
+- `eco run` (the in-memory JIT, `bin/eco-run`) runs on Linux x86-64 and,
+  in the macOS bundle, on macOS arm64. On Windows x86-64 `bin\eco-run.exe`
+  ships but is not verified, and has a known defect: JIT code registers no
+  unwind data, so a garbage collection can miss roots
+  ([`docs/eco-run.md`](../docs/eco-run.md), "Platform support").
 
 ## ABI of the produced binaries
 

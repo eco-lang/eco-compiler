@@ -133,6 +133,10 @@ Introduce small platform seams rather than scattering `#ifdef`s:
       Note RTDyld/MCJIT are deprecated upstream (LLVM 20+) in favor of
       ORC+JITLink — not urgent, but the macOS port is the natural moment
       to evaluate migrating `EcoJIT.cpp`.
+      (2026-12-17: the JIT's JITLink layer, `plans/eco-run-jit-11-jitlink.md`
+      Design 3 and its As built, uses the same plain RW→`mprotect`→RX sequence
+      over the packed code slab, without `MAP_JIT`; JITLink is the Linux
+      default and stays off on macOS until that plan's step 6 runs on a Mac.)
     - **aarch64 statepoints**: confirmed supported upstream since LLVM 12
       (`Statepoints.html`: "only Aarch64 and X86_64 are supported") and
       production-proven (GraalVM ships statepoint+stackmap binaries on

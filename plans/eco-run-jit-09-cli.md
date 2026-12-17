@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "run-eco-run-cli-tests not evaluated (needs the bootstrapped native eco: the user's go for `cmake --build build --target bootstrap`); Stage 9b self-compile and `full` (incl. run-eco-run-front-tests inside it) on the user's go; macOS posix_spawn(SETEXEC) hand-over and the Windows launcher and refusal unverified (no Mac or Windows host)"
 ---
 
 # `eco run` JIT 09: the `eco run` command
@@ -487,7 +488,8 @@ of 65536 is dropped with `eco-run --split`.
 set by 06, M35f) applies, and no eco setting describes it. It passes no `--eager` and no
 `--speculate` either (06: "09: none"). Eager mode and the speculation policy can still be chosen
 for one run through the environment, which reaches `eco-run` unchanged: `ECO_JIT_EAGER=1` (05,
-contract 3.8) and `ECO_RUN_SPECULATE=off|plan|refs` (06, run-only). 05 defines no thread-count
+contract 3.8) and `ECO_RUN_SPECULATE=off|plan|refs` (06, run-only); without it `eco run` gets
+`eco-run`'s default policy (`refs` since 2026-12-17, U10; `plan` before). 05 defines no thread-count
 variable (its variables are `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_EAGER`, `ECO_RUN_CODE_SLAB_MB`,
 `ECO_RUNNER_FLAGS`, `ECO_RUN_UNIT_LOG`), so the thread count stays `eco-run`'s default under
 `eco run` (open question 1). `eco run` gains no flag of its own for any of them.
@@ -2402,3 +2404,88 @@ native command-line test runs as the last step of `bootstrap`. One choice made h
 refusal is decided by a new kernel `Eco.NativeDriver.runSupported` (above, item 5); the
 alternative, refusing only inside `eco_native_run_jit`, would refuse after building, which M25
 excludes.
+
+## As built (2026-12-17)
+
+Implemented on `devbox-i5-12600h`, `build` preset. Evidence in `/tmp/ecorun/09/`. Steps 1-8 and 10-12
+are done; step 9's native script is written and its Elm programs were checked under eco-run, but the
+script itself is `not evaluated`: no bootstrapped `eco` exists in this tree.
+
+### Deviations from the text above
+
+1. **The JVM host has a NativeDriver too.** `eco-kernel/jvm/src/eco/kernel/eco/NativeDriver.java`
+   (the JVM-hosted compiler's kernel, added after this plan was written) gains `runJit` (fails at
+   once naming the MLIR file, like the JavaScript twin), `processId` (`ProcessHandle`) and
+   `runSupported` (succeeds); without them a JVM-hosted compiler could not bind the new kernels.
+   Compiled by `jvm-runtime` (javap shows the three methods); the JVM self-tests were not run.
+2. **Kernel licence pins.** `NativeDriver.cpp` and `NativeDriverExports.cpp` are pinned by the
+   LSS_022 licence manifest for `lowerAndLink`, `lowerAndLinkBytes` and `lowerToJar`. With exactly
+   this plan's additions removed, both files hash to their old pins (`676dc94b...`, `d0277cea...`),
+   so those kernels are unchanged; a re-audit line per kernel was added to
+   `kernel-license-audit.csv` and the pins updated with `check-kernel-license-manifest.sh --update`.
+   The three new kernels have no `KernelSetFacts` row (poisoned by default, as the plan says).
+3. **`Utils.modifyMVar` does not exist** in the compiler: the quiet style's download line takes and
+   puts the `MVar Bool` (`Utils.takeMVar`, `Utils.putMVar`), which serialises concurrent
+   `DRequested` messages the same way.
+4. **Shadowing.** Elm refuses a parameter named like a top-level value: `splitAtSeparator`'s
+   parameter is `chunks`, not `args` (`Terminal.Terminal` has a top-level `args`).
+5. **The usage line.** A command's `details` string is reflowed, so the plan's
+   `"...:\n\n    eco run <elm-file> [flags] [-- <program arguments>]"` came out broken across
+   lines. The details are one sentence and the full usage line is the first green line of the
+   example ("Arguments for the program go after --, so the whole command line is:").
+6. **`Terminal.Run.parse`** uses `Chomp.chompExactly (Chomp.chompArg n elmFile parseElmFile)`
+   directly (the plan's `pure identity |> andThen` wrapper is the same chomper), with `n` the length
+   of the short-flag-expanded list.
+7. **`CANNOT RUN`** prints the launcher's message one line per document line (the not-found
+   message has four lines; one `D.fromChars` with newlines would lose the indentation).
+8. **`Make.Output(..)` was already exposed** and has a `Jar` constructor since the plan was written;
+   `Run` is added beside it and every existing branch of `handleArtifacts` maps to `Nothing`. The
+   private alias `Make.RunLaunch = ( Settings, Launch )` names the threaded type.
+9. **Help in the Stage 1 test.** The test helper adds `--local-package` unless `--help` comes before
+   the first `--` (its first version also skipped it for a guest `--help`, which then failed on
+   the bundled-package lookup; a test bug, fixed before the recorded run).
+10. **The native script's `split-ignored` case** expects status 1, not 0: `Args.elm` exits with the
+    number of its arguments, and that run has only `argv[0]`. `Cat.elm` carries no type
+    annotation, because `elm/bytes` is only an indirect dependency of the test project (the plan's
+    `elm.json`), so `Bytes` cannot be imported there. `spy.sh`'s first argv line is `spy.py`'s path
+    (python's `sys.argv[0]`), and the script expects that.
+11. **The plan's single-file elm-test command** (`cd compiler && ... tests/Terminal/RunArgsTest.elm`)
+    fails ("matches no source directory"); it works from `build/compiler/build-xhr`, whose `tests`
+    is a link to `compiler/tests`.
+12. **Reconfigure.** `cmake -S /work -B /work/build` (the existing cache, preset `build`) instead of
+    `cmake --preset build`, to change nothing but the new option and the new source.
+13. **Global compile definition.** `add_compile_definitions(ECO_RUN_WINDOWS=1)` changes every
+    target's command line, so the first build after it recompiles the whole C++ tree (3 min 15 s
+    here); AOT objects do not depend on it (no runtime code reads the macro outside the launcher).
+
+14. **`handover-state` changed (2026-12-17, by sub-plan 13, master's ruling).** Its first run, in the
+    bootstrap of 2026-12-17 (`/tmp/ecorun/13/bootstrap.txt`), failed under ninja only: the spy saw
+    descriptor 5 and a SigIgn without signal 33, both inherited from the build tool's environment (from
+    an interactive shell the same check passes). The case now expects the descriptors a plain child of
+    the script has (0-2 plus any the caller left open without close-on-exec, which a native executable
+    would inherit too) and compares the ignore masks without glibc's internal signals 32 and 33 (glibc
+    installs its own handler at start-up, which the exec resets). `run-eco-run-cli-tests` then 23/23
+    (`/tmp/ecorun/13/cli-tests.txt`).
+
+### Results
+
+| check | result | evidence |
+|---|---|---|
+| `elm-tests` | 22,703 passed, 0 failed (compiler) and 918 passed (eco/system); the new files alone: RunArgsTest 14/14, SplitAtSeparatorTest 7/7, MakeModeTest 64/64 | `elm-tests.txt`, `single-*.txt` |
+| `build/test/test --filter EcoRunLaunch` | 18/18 (incl. `launch-exec-resets-signals`, `launch-exec-failure-restores`, both refusal rows) | `eco-run-launch.txt` |
+| `run-eco-run-front-tests` | 11/11 (incl. eco-run end to end on the kept file) | `eco-run-front2.txt` |
+| `run-eco-run-tests` | 68 cases, 0 failed | `run-eco-run-tests.txt` |
+| `check-jit-symbols` | 0 shadowed on ecoc, test, stress-test, eco-run; 16 intrinsic ops probed | `cjs.txt` |
+| `check-eco-kernel-guard.sh`, `check-kernel-abi-bool.sh`, `check-kernel-c-symbols.sh`, `check-kernel-alias-arity.py` | all exit 0 | `check-*.txt`, `alias.txt` |
+| kernel licence manifest | exit 0 after the re-audit | `license-after.txt` |
+| `nm` checks | `T eco_native_run_jit` in `libEcoNativeDriverStatic.a`, `W` in `libEcoEntryStatic.a`; eco-run keeps the weak stand-in | |
+| `EcoBootConfig.h` | `ecoRunBuildPath = "/work/build/runtime/src/codegen/eco-run"`, `ecoBuildTreeRoot = "/work/build"` | |
+| `eco-boot` (Stage 2) | builds; `eco-boot-runner.js run --optimize ... src/Hello.elm` stops at CANNOT RUN with the kept file, and eco-run runs that file (`hello`) | `eco-boot.txt` |
+| `cmake -LH build \| grep -A1 ECO_RUN_WINDOWS` | option present, `ON` | `CMakeCache.txt` |
+| `run-eco-run-cli-tests` | **not evaluated**: needs the bootstrapped `eco`; its Elm programs (Args, Cat, Sleep, DebugLog) and `spy.sh`/`spy.py` were run by hand through Stage 1 and eco-run (exit 6 and the six argv lines; `x`,`y` through stdin; status 143 on SIGTERM; `debug-log: 1`; spy argv, `0 1 2` descriptors, empty masks) | `cli/` |
+| C++ legs (after this plan and the 08 review fixes, one run each) | elm 1933, elm under `ECO_GC_WALK_CHECK=1` 1933, stress 115, stress tiny nursery 115, codegen 527, eco- 668, port 38, Jit 35, Unit 45, StackMap 49, StackUnwind 13 (then 14), StackWalkCheck 6, EcoRunLaunch 18: all 0 failures; `run-eco-run-tests` 68/68 again | `legs.log`, `run-eco-run-tests-2.txt` |
+| TLA canary; `check-private-unwind`; licence check | exit 0; ok; exit 0 | `canary-direct.txt`, `final-checks.txt` |
+| AOT objects (M33j) | the ten objects of `aot-hash.sh` hash-identical to 08's | `aot/hashes.txt` |
+| Stage 9b, `full`, `bootstrap` | not run (the user's go) | |
+| macOS, Windows | not verified (no host) | |
+

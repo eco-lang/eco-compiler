@@ -1,0 +1,5 @@
+{
+  "alloc_buffer_size": "16K",
+  "nursery_block_count": 16,
+  "nursery_max_block_count": 16
+}

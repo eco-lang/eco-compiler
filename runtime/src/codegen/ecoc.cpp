@@ -18,7 +18,9 @@
 //   mlir-llvm  the module after `eco::buildEcoToLLVMPipeline` (the default).
 //   llvm       LLVM IR after the full lowering, translation and RS4GC, on
 //              standard output.
-//   jit        the full lowering compiled by `eco::EcoJIT` and `main` run.
+//   jit        the program loaded by the lazy JIT (`eco::jit::loadProgram`)
+//              and `main` run.
+//   unit-plan  the lazy JIT's unit plan, closed world.
 //
 // The four MLIR actions print with `Operation::dump`, which writes to standard
 // error. `-o`, `-verify-diagnostics` and `-dump-rs4gc-ir` with any action but
@@ -88,6 +90,10 @@
 #include "EcoPipeline.h"
 #include "RuntimeSymbols.h"
 #include "EcoJIT.h"
+#include "EcoProgramLoader.h"
+#include "../allocator/RuntimeExports.h"
+#include "EcoSplit.h"
+#include "EcoUnitPlan.h"
 
 #include "llvm/Analysis/TargetLibraryInfo.h"
 
@@ -102,15 +108,12 @@ static struct EcoGCStrategyLinker {
 #include "../allocator/StackMap.hpp"
 
 #include "../allocator/Allocator.hpp"
+#include "../platform/ProgramStart.hpp"
 #include "KernelExports.h"
 
-// Registers the Eco kernel's GC roots; here, does nothing.
-//
-// The Eco kernel library, which defines the real function, is not linked
-// into this tool. A weak reference to a missing symbol would be null on ELF
-// but is refused by the macOS linker, so this weak empty definition stands in
-// for it. A strong definition in the same link would replace it.
-extern "C" __attribute__((weak)) void Eco_Kernel_register_all_gc_roots() {}
+// Registers the eco/kernel GC roots (MVar, then the Order hook). Defined in EcoKernel_MVar,
+// which the JIT symbol table links in (plans/eco-run-jit-03-symbol-table.md).
+extern "C" void Eco_Kernel_register_all_gc_roots();
 // Registers the GC roots of the Elm kernel's `Order` singletons, defined in the
 // `ElmKernel` library this tool links. The declaration is weak except on
 // Windows, where it is an ordinary declaration that the definition in
@@ -120,6 +123,13 @@ extern "C" void Eco_Kernel_Order_register_gc_roots();
 #else
 extern "C" __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
 #endif
+
+// ecoc's kernel roots: the eco/kernel aggregate hook and the Order hook, as runJIT always did.
+static void registerKernelRootsForEcoc() {
+    Eco_Kernel_register_all_gc_roots();
+    if (Eco_Kernel_Order_register_gc_roots)   // the address test is always true on Windows
+        Eco_Kernel_Order_register_gc_roots();
+}
 
 using namespace mlir;
 
@@ -155,7 +165,8 @@ enum Action {
     DumpMLIROpt,
     DumpMLIRLLVM,
     DumpLLVMIR,
-    RunJIT
+    RunJIT,
+    DumpUnitPlan
 };
 } // namespace
 
@@ -170,7 +181,9 @@ static cl::opt<enum Action> emitAction(
                    "Dump MLIR after the M4 slot (fold-project + CSE), before GC prep"),
         clEnumValN(DumpMLIRLLVM, "mlir-llvm", "Dump MLIR after LLVM lowering"),
         clEnumValN(DumpLLVMIR, "llvm", "Dump LLVM IR"),
-        clEnumValN(RunJIT, "jit", "JIT compile and run")),
+        clEnumValN(RunJIT, "jit", "JIT compile and run"),
+        clEnumValN(DumpUnitPlan, "unit-plan",
+                   "Print the lazy JIT's unit plan (closed world)")),
     cl::init(DumpMLIRLLVM));
 
 // The `-opt` option. For `llvm` and `jit` it raises the backend job to
@@ -185,12 +198,13 @@ static cl::opt<bool> enableOpt(
 // The `-exe-reachability` option. It sets `EcoPipelineOptions::reachability`
 // with the roots an executable has, `main` and `__eco_init_globals`, so the
 // full lowering erases and internalizes as for an executable, unless
-// `ECO_REACH_MLIR` is `0`. It is refused with `-emit=jit`. `capClosedWorld`
-// stays false, as the backend here expects.
+// `ECO_REACH_MLIR` is `0`. `capClosedWorld` stays false, as the backend here
+// expects. `-emit=jit` and `-emit=unit-plan` are closed world whether or not
+// it is given (CGEN_081).
 static cl::opt<bool> exeReachability(
     "exe-reachability",
     cl::desc("Erase what main/__eco_init_globals cannot reach and "
-             "internalize the rest, as for an executable (not with -emit=jit)"),
+             "internalize the rest, as for an executable"),
     cl::init(false));
 
 // The `-forbid-primitive-boxes` option. ecoc runs hand-written MLIR that boxes Ints on purpose, so it permits boxes
@@ -253,8 +267,7 @@ static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
 // the M4 slot for `DumpMLIROpt`, and the full lowering to the LLVM dialect
 // for every other action.
 //
-// Returns 0 on success and 1 if the pass manager options or a pass fail, or
-// if `-exe-reachability` is combined with `RunJIT`.
+// Returns 0 on success and 1 if the pass manager options or a pass fail.
 static int runPipeline(ModuleOp module, Action action) {
     PassManager pm(module->getName());
 
@@ -262,14 +275,10 @@ static int runPipeline(ModuleOp module, Action action) {
         return 1;
 
     eco::EcoPipelineOptions pipeOpts;
-    if (exeReachability) {
-        // The JIT gives packed wrappers only to functions without local
-        // linkage, so internalizing would hide functions from it.
-        if (action == RunJIT) {
-            llvm::errs() << "Error: --exe-reachability cannot be used with "
-                            "-emit=jit\n";
-            return 1;
-        }
+    if (action == DumpUnitPlan) {
+        // The plan is cut from the module the JIT lowers: closed world.
+        pipeOpts = eco::closedWorldPipelineOptions();
+    } else if (exeReachability) {
         pipeOpts.reachability = true;
         pipeOpts.capRoots = {"main", "__eco_init_globals"};
     }
@@ -370,111 +379,130 @@ static int dumpLLVMIR(ModuleOp module) {
 // JIT Execution
 //===----------------------------------------------------------------------===//
 
-// Compiles `module`, which must already be in the LLVM dialect, with
-// `eco::EcoJIT`, starts the runtime on the calling thread, and calls `main`
-// through its packed wrapper.
+// The `-jit-arg` option, repeatable: the guest's argv after the program name
+// (`eco_set_guest_argv`), so a program that reads its arguments can run here.
+static cl::list<std::string> jitArgs(
+    "jit-arg",
+    cl::desc("An argument for the program run by -emit=jit (repeatable)"),
+    cl::value_desc("arg"));
+
+// The `-jit-load-only` option: load the program into the JIT and stop,
+// printing `units: <total> lowered: <k> slab: <bytes>`.
+static cl::opt<bool> jitLoadOnly(
+    "jit-load-only",
+    cl::desc("With -emit=jit: load the program (lowering what the engine lowers "
+             "before main) and stop without running it"),
+    cl::init(false));
+
+// Loads the file `path` with the lazy JIT's loader (`eco::jit::loadProgram`,
+// plans/eco-run-jit-05-lazy-engine.md): the closed-world pipeline, then the
+// data, start-up and pinned units (every unit with --eager), each lowered by
+// the AOT backend. Then starts the runtime with `eco::runProgram` on the
+// calling thread and calls `main`; every other unit is lowered on its first
+// call. The level is -O0, or -O2 with `-opt`; `ECO_RUNNER_FLAGS` (-O0..-O3,
+// --eager, --jit-threads=<n>, --speculate=off|plan) applies on top. `-jit-arg` gives the guest's
+// arguments.
 //
-// Before `main` runs, the kernel GC roots are registered, `__eco_init_globals`
-// is called if the module defines it, the effect managers are registered,
-// and the stack maps of the compiled code are parsed into the global stack
-// map. The module is lowered by `eco::runEcoBackend` as a `JITInvokePacked`
-// job with frame-pointer attributes, at `Aggressive` with `-opt` and `None`
-// otherwise.
-//
-// Prints `main() returned: ` and the 64-bit result, the stack map size when
-// there is one, and a completion line, all to standard output. Returns 0
-// then, or 1 after printing a message if the engine cannot be created or
-// `main` cannot be found or called.
-static int runJIT(ModuleOp module) {
-    llvm::InitializeNativeTarget();
-    llvm::InitializeNativeTargetAsmPrinter();
-
-    registerBuiltinDialectTranslation(*module->getContext());
-    registerLLVMDialectTranslation(*module->getContext());
-
-    eco::EcoJITOptions options;
-    bool enableOptCapture = enableOpt;
-    options.transformer = [enableOptCapture](llvm::Module *m) -> llvm::Error {
-        eco::EcoBackendJob job;
-        job.kind = eco::BackendKind::JITInvokePacked;
-        job.tm = nullptr;
-        job.optLevel = enableOptCapture ? llvm::CodeGenOptLevel::Aggressive
-                                        : llvm::CodeGenOptLevel::None;
-        job.needsFramePointerAttr = true;
-        return eco::runEcoBackend(*m, job);
-    };
-
-    auto maybeEngine = eco::EcoJIT::create(module, options);
-    if (!maybeEngine) {
-        llvm::errs() << "Failed to create execution engine: "
-                     << llvm::toString(maybeEngine.takeError()) << "\n";
-        return 1;
-    }
-
-    auto &engine = maybeEngine.get();
-
-    // Before the first lookup, which is what compiles the module.
-    if (llvm::Error err = eco::registerRuntimeSymbols(*engine)) {
-        llvm::errs() << "Failed to register runtime symbols: "
-                     << llvm::toString(std::move(err)) << "\n";
-        return 1;
-    }
-
-    Elm::Allocator::instance().initialize();
-    Elm::Allocator::instance().initThread();
-
-    if (Eco_Kernel_register_all_gc_roots)
-        Eco_Kernel_register_all_gc_roots();
-
-    if (Eco_Kernel_Order_register_gc_roots)
-        Eco_Kernel_Order_register_gc_roots();
-
-    // A module with no GC-root globals and no type graph has no __eco_init_globals.
-    auto initGlobalsSymbol = engine->lookup("__eco_init_globals");
-    if (initGlobalsSymbol) {
-        auto initGlobalsFn = reinterpret_cast<void(*)()>(initGlobalsSymbol.get());
-        initGlobalsFn();
-    } else {
-        llvm::consumeError(initGlobalsSymbol.takeError());
-    }
-
-    eco_register_all_effect_managers();
-
-    // The stack map bytes exist only once a lookup has compiled the module
-    // (the __eco_init_globals lookup above, if it succeeded, otherwise this
-    // one), so they are parsed here, before main runs.
-    {
-        auto mainLookup = engine->lookup("main");
-        if (!mainLookup) {
-            llvm::errs() << "Failed to look up main: "
-                         << llvm::toString(mainLookup.takeError()) << "\n";
-            Elm::Allocator::instance().cleanupThread();
+// Prints `main() returned: ` and the 64-bit result, the number of stack map
+// sections when there are any, and a completion line, all to standard
+// output, and returns 0. Returns 1 after printing a message if the flags are
+// invalid or the program cannot be loaded. A unit that fails after `main`
+// started ends the process with status 125 and one line
+// `eco-run: cannot lower or link <function>: <error>`.
+static int runJIT(const std::string &path) {
+    // No compile thread may call exit on an LLVM fatal error; a speculative
+    // one is absorbed (plans/eco-run-jit-06-speculative-lowering.md).
+    eco::jit::installDefaultFatalHandlers("eco-run: ");
+    eco::jit::LoadOptions lo;
+    lo.optLevel = enableOpt ? 2 : 0;
+    if (const char *flags = std::getenv("ECO_RUNNER_FLAGS")) {
+        std::string error;
+        if (!eco::jit::applyLoadFlags(flags, lo, error)) {
+            llvm::errs() << "ECO_RUNNER_FLAGS: " << error << "\n";
             return 1;
         }
-        const auto& smData = engine->getStackMapData();
-        if (!smData.empty()) {
-            Elm::globalStackMap().parse(smData.data(), smData.size());
-        }
     }
-
-    int64_t result = 0;
-    void *args[] = { &result };
-    auto error = engine->invokePacked("main", args);
-    if (error) {
-        llvm::errs() << "JIT invocation failed: " << error << "\n";
-        Elm::Allocator::instance().cleanupThread();
+    auto file = llvm::MemoryBuffer::getFile(path);
+    if (!file) {
+        llvm::errs() << "Error: cannot read " << path << "\n";
         return 1;
     }
-    llvm::outs() << "main() returned: " << result << "\n";
-
-    const auto &stackMap = engine->getStackMapData();
-    if (!stackMap.empty()) {
-        llvm::outs() << "Stack map: " << stackMap.size() << " bytes\n";
+    auto loaded = eco::jit::loadProgram(std::move(*file), lo);
+    if (!loaded) {
+        llvm::errs() << "Failed to create execution engine: "
+                     << llvm::toString(loaded.takeError()) << "\n";
+        return 1;
+    }
+    eco::jit::LinkedProgram linked = std::move(*loaded);
+    if (jitLoadOnly) {
+        eco::jit::LazyTotals t = linked.lazyTotals();
+        llvm::outs() << "units: " << t.units << " lowered: " << t.unitsLowered
+                     << " slab: " << linked.engine->jit().codeSlab().usedBytes() << "\n";
+        linked.finishForExit();
+        return 0;
     }
 
-    Elm::Allocator::instance().cleanupThread();
+    std::vector<const char *> argv{path.c_str()};
+    for (const std::string &a : jitArgs)
+        argv.push_back(a.c_str());
+    eco_set_guest_argv((int)argv.size(), argv.data());
 
+    eco::ProgramHooks hooks;
+    hooks.context = &linked;
+    hooks.registerKernelGcRoots = &registerKernelRootsForEcoc;
+    hooks.installStackMap = [](void *c) {
+        return static_cast<eco::jit::LinkedProgram *>(c)->stackMapsComplete();
+    };
+    hooks.initGlobals = linked.initGlobals;
+    hooks.registerEffectManagers = &eco_register_all_effect_managers;
+    hooks.beforeMain = [](void *c) {
+        static_cast<eco::jit::LinkedProgram *>(c)->engine->markMainStarted();
+        return true;
+    };
+    hooks.callMain = [](void *c, int64_t *v) {
+        *v = static_cast<eco::jit::LinkedProgram *>(c)->entry();
+        return true;
+    };
+    hooks.newThread = false;
+    hooks.honourExitMajorGc = false;
+
+    const eco::ProgramResult pr = eco::runProgram(hooks);
+    linked.finishForExit();
+    if (pr.status != eco::ProgramStatus::Ran) {
+        llvm::errs() << "JIT invocation failed: the JIT's stack maps are incomplete\n";
+        return 1;
+    }
+    llvm::outs() << "main() returned: " << pr.mainValue << "\n";
+    if (unsigned sections = linked.engine->jit().stackMapSectionCount())
+        llvm::outs() << "Stack map: " << sections << " sections\n";
     llvm::outs() << "JIT execution completed successfully\n";
+    return 0;
+}
+
+// Prints the lazy JIT's unit plan of `module` (already lowered closed world):
+// one line `unit <k> ops <n>: <member> ...` per unit, members by LLVM name in
+// member order, then `units: <total>`. The cap is ECO_JIT_UNIT_MAX_OPS's.
+// Returns 0, or 1 after printing a message.
+static int dumpUnitPlan(ModuleOp module) {
+    auto maxOps = eco::unitMaxOpsFromEnvironment();
+    if (!maxOps) {
+        llvm::errs() << "Error: " << llvm::toString(maxOps.takeError()) << "\n";
+        return 1;
+    }
+    eco::prepareSplitSource(module);
+    auto plan = eco::buildUnitPlan(module, *maxOps);
+    if (!plan) {
+        llvm::errs() << "Error: " << llvm::toString(plan.takeError()) << "\n";
+        return 1;
+    }
+    for (size_t k = 0; k < plan->units.size(); ++k) {
+        const eco::Unit &u = plan->units[k];
+        llvm::outs() << "unit " << k << " ops " << u.ops << ":";
+        for (uint32_t m : u.members)
+            llvm::outs() << " " << plan->index.functions[m].name;
+        llvm::outs() << "\n";
+    }
+    llvm::outs() << "units: " << plan->units.size() << "\n";
     return 0;
 }
 
@@ -503,6 +531,10 @@ int main(int argc, char **argv) {
 #if ECO_FORBID_PRIMITIVE_BOXES
     if (forbidPrimitiveBoxes) eco_primitive_boxes_permitted = false;
 #endif
+
+    // The JIT loads the file itself (parse, verify, the closed-world pipeline).
+    if (emitAction == RunJIT)
+        return runJIT(inputFilename);
 
     DialectRegistry registry;
     eco::registerRequiredDialects(registry);
@@ -551,8 +583,8 @@ int main(int argc, char **argv) {
     if (emitAction == DumpLLVMIR)
         return dumpLLVMIR(*module);
 
-    if (emitAction == RunJIT)
-        return runJIT(*module);
+    if (emitAction == DumpUnitPlan)
+        return dumpUnitPlan(*module);
 
     llvm::errs() << "No action specified, use -emit=<action>\n";
     return 1;

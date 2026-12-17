@@ -203,10 +203,10 @@ census  81894732fcabcd2f5a50f16d3e6ee70c2ea9e8fdaf0c295caefb0b17bae2a67c  runtim
 census  6b573f21bc92e8cb5825b369014dfe420f61aec4f98963ba30ece4ce00cd1fae  runtime/src/allocator/ExternalBody.hpp  -  M1,M8
 census  014bd8331f1ad33347817b10e2dce4a5d67dabd6ed1db6f1fff73fb741befb90  runtime/src/allocator/TypeGraph.cpp  -  M1
 census  bfd6a8f4d353b68ce0536121c6f8c2a4ac9e6cae36e6a261b71757ad98ccecb9  runtime/src/allocator/TypeGraph.hpp  -  M1
-census  25208234e64118313965e274d5a139b7395aa1260845a9aa65808801c84466f3  runtime/src/allocator/StackMap.cpp  -  M1
+census  1b4b8657f0245a446e8be44cb6c108f5496e1b9f50b985ba02c5a33af09b546a  runtime/src/allocator/StackMap.cpp  -  M1
 census  b4b1d15a7664fd5a53f1478809a791459fe43bbf99454762dd8e3954d797ced1  runtime/src/allocator/ReservedArray.hpp  -  W4
 census  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  runtime/src/allocator/RootSet.hpp  -  M1
-census  e6ce850a9a95ab206443a84bea04db89bbd9ce2e51f23dab0e0a054d8c200dc3  runtime/src/allocator/RuntimeExports.cpp  -  M1
+census  e8081f50a107f01eabb42ff007a1c6c44bb2784ca7476916426a6dfa4b036d73  runtime/src/allocator/RuntimeExports.cpp  -  M1
 census  a675c557bda53bf1bd6a7b43e04322bda8ec89328f821c704fee6a2866524f7b  runtime/src/allocator/TenureWork.hpp  -  M5,W5
 census  6c0c1a3929d7c680e144779e3c42a8f8d61c058a556a26963fc6400915d9e70b  runtime/src/allocator/ThreadLocalHeap.cpp  -  M6
 census  c23960239217be0cd2416371f364904215d8bc6eb75e2c188265083f87d2a7ee  runtime/src/allocator/ThreadLocalHeap.hpp  -  M6
@@ -258,7 +258,7 @@ grep    aa2c1da831f42ec16f354613bd7904215a04f1938b5e0aaade7cb69e02ab3226  -  F.e
 grep    7476bbda7198ae0acbf62316cfa443ba7cef6e570d5ffb9b2ed1d0dc21367fe7  -  F.zapFiller  M1,M5
 grep    e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -  F.vnodeRegistry  M1
 grep    850ac4ab5ed2fc800171f2724a8572a25286e8e5de604df12365aadb8d117285  -  F.atfork  M6
-grep    c661849373d7d88cf698dded34f5aab3f53da2ce19621e1463990642f8910674  -  F.atexit  M6
+grep    3311719c047d2363987c61c2df7e80891bdc9642fc137bee72937e455b844ea3  -  F.atexit  M6
 grep    e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -  F.fork  M6
 grep    2da021596e6c45076f374d5deffdd52811161df7bc02dab79206ce9d0356ea95  -  F.promoMu  M4,M7
 grep    00cb061f21bdc5bf7972cff8c5fd2c64ea1fe1a1139a360bca68ecb1f4dd2bdc  -  F.threadMutex  M6,M7

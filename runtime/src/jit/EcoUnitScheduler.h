@@ -1,0 +1,372 @@
+//===- EcoUnitScheduler.h - Compile threads and unit states of the lazy JIT ===//
+//
+// The lazy JIT (plans/eco-run-jit-05-lazy-engine.md, Design 12) lowers and
+// links units on compile threads, never on the mutator's stack (M33d). This
+// is the LLVM-free half of the engine: the threads, the queues of units to
+// make, each unit's state, the mutator's wait for a unit (`demand`), the
+// totals of the run, and the exit handshake (`finishForExit`). What making a
+// unit means is the engine's two callbacks: `Lower` (stages 1-2: an object
+// in memory) and `Publish` (stage 3: link it and point its slots at it).
+//
+// A unit moves NotStarted -> InProgress -> Published | Failed, under the
+// scheduler's mutex. With speculation (plans/eco-run-jit-06-speculative-
+// lowering.md) a unit nobody has called yet may also be lowered ahead on an
+// idle compile thread and kept as `Held`: InProgress (speculative) -> Held
+// -> InProgress (publishing) -> Published. Lowering ahead never links: every
+// unit is published by `Publish` on compile thread 0 after main, while the
+// mutator waits for that unit, so links and publications keep the order of
+// HEAP_102 (HEAP_103 JitSpeculativeLowering).
+//
+// The scheduler allocates nothing on the Elm heap and holds no lock the
+// mutator or a collector needs while it runs compiled code (HEAP_102, M33e).
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef ECO_JIT_UNIT_SCHEDULER_H
+#define ECO_JIT_UNIT_SCHEDULER_H
+
+#include "EcoJITTypes.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <vector>
+
+namespace eco::jit {
+
+// The automatic compile-thread count is min(available CPUs, this cap) (M35f;
+// set by 06's SP-2).
+constexpr unsigned kDefaultJitThreadsCap = 8;
+// The largest `--jit-threads` value.
+constexpr unsigned kMaxJitThreads = 256;
+// Each compile thread's stack: MLIR translation, LLVM's optimiser and code
+// generation recurse deeply on large functions, and platform defaults differ
+// (static musl's is small).
+constexpr size_t kCompileThreadStackBytes = 8u << 20;
+
+/**
+ * The state of one unit. `Held`: lowered ahead of its first call and kept,
+ * not linked.
+ */
+enum class UnitState : uint8_t { NotStarted, InProgress, Held, Published, Failed };
+
+/**
+ * The kind of work a compile thread does for a unit.
+ */
+enum class WorkKind : uint8_t {
+    Demand,        // lower then publish (after main only on thread 0 while speculating)
+    Publish,       // publish a held unit, on thread 0
+    Speculative,   // lower and hold, on threads 1..S; lowest priority
+};
+
+/**
+ * How a `Lower` call ended.
+ */
+enum class LowerResult : uint8_t { Lowered, Failed, Cancelled };
+
+/**
+ * What a `Lower` call returns: its result and, for a lowered unit, the bytes
+ * the engine keeps for it until it is published.
+ */
+struct LowerOutcome {
+    LowerResult result = LowerResult::Failed;
+    uint64_t heldBytes = 0;
+};
+
+/**
+ * How a scheduler speculates (plans/eco-run-jit-06-speculative-lowering.md,
+ * Design 3, 6 and 7). The default speculates nothing.
+ */
+struct SpeculationOptions {
+    SpeculatePolicy policy = SpeculatePolicy::Off;   // resolved: Off or Plan
+    unsigned speculativeThreads = 0;                 // S: threads 1..S speculate after main
+    uint64_t heldBytes = 0;                          // no new job while this much is held (0: no limit)
+    // Memory admission: may a new speculative job start while `running` run?
+    // Called under the scheduler's mutex, so it must not block (read a cached
+    // value). Null: always.
+    std::function<bool(unsigned running)> admit;
+    // Refreshes what `admit` reads (it may read files). Called by speculative
+    // threads without the mutex: after each job and while a budget holds them
+    // back. Null: nothing to refresh.
+    std::function<void()> refreshAdmission;
+    // Policy Refs: the unit reference graph (per unit, the units it refers
+    // to), built once on speculative thread 1 after main starts, without the
+    // mutex. Until it is built Refs takes nothing. The build counts as work in
+    // flight: `finishForExit` sets `cancel` and waits for it to return (its
+    // result is then dropped), so it should check `cancel` now and then.
+    std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildRefs;
+};
+
+/**
+ * What one call of `finishForExit` saw (the unit log's `exit` row).
+ */
+struct ExitWait {
+    bool first = false;          // this call stopped the scheduler (later calls only wait)
+    unsigned jobsWaited = 0;     // items in flight when it started
+    uint64_t heldBytesDropped = 0;   // held objects never published
+    std::chrono::steady_clock::duration wait{};
+};
+
+/**
+ * What became of a unit's speculation, for the unit log's `spec` column of
+ * its `call:` row.
+ */
+enum class SpeculationNote : uint8_t {
+    None,     // lowered on demand, never speculated
+    Held,     // published from a held object
+    Joined,   // a first call waited for its running speculative job
+    Failed,   // its speculative job failed; it was lowered again on demand
+};
+
+/**
+ * The totals of one run (07's lowering report, 01's rows).
+ */
+struct LazyTotals {
+    using Duration = std::chrono::steady_clock::duration;
+    uint64_t functions = 0, units = 0;   // the plan (stub object and data unit not counted)
+    uint64_t unitsLowered = 0, functionsLowered = 0;
+    Duration unitTime{};                 // sum of lowering-plus-link wall time of those units
+    uint64_t opsPlanned = 0, opsLoweredBeforeMain = 0, opsLoweredAfterMain = 0;
+    uint64_t unitsLoweredBeforeMain = 0, functionsLoweredBeforeMain = 0;
+    uint64_t pauses = 0, pausesBeforeMain = 0;
+    Duration pauseTotal{}, pauseTotalBeforeMain{}, pauseMax{};
+    // Speculation (plans/eco-run-jit-06-speculative-lowering.md, Design 13).
+    // 05's counts above keep their meaning for published units.
+    uint8_t policy = 0;           // 0 off, 1 plan, 2 refs (resolved)
+    uint16_t specThreads = 0;     // S
+    uint32_t specLowered = 0;     // speculative jobs that produced a held unit
+    uint32_t specUsed = 0;        // of those, published on a first call (held or joined)
+    uint32_t specFailed = 0;      // speculative jobs that failed (recoverable)
+    uint32_t specFatal = 0;       // speculative jobs that hit an LLVM fatal error (absorbed)
+    uint32_t specCancelled = 0;   // stopped at exit
+    uint64_t specNs = 0;          // lowering work of speculative jobs, summed over threads
+    uint64_t specUnusedNs = 0;    // the part of specNs for held units not published when read
+    uint64_t heldPeakBytes = 0;
+    uint64_t exitWaitNs = 0;
+};
+
+// The requester of a unit no call asked for (start-up, pinned and eager
+// units): the engine reports such a unit by its head.
+constexpr uint32_t kNoRequester = UINT32_MAX;
+
+// Returns the compile-thread count for a request of `requested` (0
+// automatic: min(cpus, kDefaultJitThreadsCap), at least 1). `cpus` is the
+// CPUs the process may use (the engine passes Elm::gc::availableCpus()); 0
+// means the hardware threads.
+unsigned effectiveJitThreads(unsigned requested, unsigned cpus = 0);
+
+/**
+ * The compile threads, the queues and the unit states of one engine.
+ *
+ * Destroying it stops the threads after the item each is working on and joins
+ * them (a thread parked after an absorbed LLVM fatal error is detached);
+ * units still queued are left as they are.
+ */
+class UnitScheduler {
+public:
+    // Stages 1-2 of `unit`, requested by function `requester` (kNoRequester
+    // for start-up, pinned, eager and speculative units), for `reason`
+    // (Demand for every queued item: the engine tells Start and Eager apart;
+    // Speculative for a speculative job). For a non-speculative reason a
+    // failure is reported by the callee and returns Failed; for Speculative
+    // the callee reports nothing. `cancel` is non-null only for speculative
+    // jobs; once it is set the callee may return Cancelled. Runs on compile
+    // threads only.
+    using Lower = std::function<LowerOutcome(uint32_t unit, uint32_t requester, LowerReason reason,
+                                             const std::atomic<bool> *cancel)>;
+    // Stage 3 of a lowered or held unit: links and publishes it (its slots
+    // point at its bodies) and returns true; or reports the failure itself and
+    // returns false. Runs on compile threads only (after main, while
+    // speculating, on thread 0 only).
+    using Publish = std::function<bool(uint32_t unit, uint32_t requester)>;
+
+    // Starts `threads` compile threads (at least 1) with stacks of
+    // `stackBytes` for `units` units, all NotStarted. `speculation` takes
+    // effect at `markMainStarted`.
+    UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes,
+                  const CompileThreadHooks &hooks, Lower lower, Publish publish,
+                  SpeculationOptions speculation = {});
+    ~UnitScheduler();
+    UnitScheduler(const UnitScheduler &) = delete;
+    UnitScheduler &operator=(const UnitScheduler &) = delete;
+
+    // Queues every unit of `units` that is NotStarted, with requester
+    // `kNoRequester` (the engine names the unit's head), and waits until each
+    // of them is Published or Failed. Returns false if one Failed. After
+    // `finishForExit` it calls the after-exit handler instead.
+    bool runAll(std::span<const uint32_t> units);
+
+    // The mutator's wait (05 Design 8): returns once `unit` is Published. A
+    // NotStarted unit is queued for lowering, a Held one for publishing; a
+    // unit a speculative job is lowering is waited for (joined), so nothing is
+    // lowered twice. Waits for ever on Failed (the failure ends the process).
+    // For a unit not in flight after `finishForExit` it calls the after-exit
+    // handler (JIT code ran after the engine stopped for exit).
+    void demand(uint32_t unit, uint32_t requester);
+
+    // Sets what `demand` and `runAll` do when asked for a unit after
+    // `finishForExit` (review finding F7); `what` names the request. The
+    // default prints "eco JIT: <what> after the JIT stopped for exit" on
+    // stderr and ends the process with `_Exit(125)`. The handler must not
+    // return into the scheduler's caller: it is called without the mutex.
+    void setAfterExitHandler(std::function<void(const char *what)> handler);
+
+    // Returns `unit`'s state.
+    UnitState state(uint32_t unit) const;
+
+    // From now on lowered units count as after main, and with a speculation
+    // policy thread 0 serves first calls and publications only while threads
+    // 1..S lower units ahead.
+    void markMainStarted();
+    // Returns whether `markMainStarted` was called.
+    bool mainStarted() const;
+
+    // Puts `units` first in the speculative threads' order, once each (13's
+    // seeding). Units not NotStarted when their turn comes are skipped.
+    void seedSpeculation(std::span<const uint32_t> units);
+
+    // Policy Refs (Design 5): offers the units `refs` that `unit` refers to,
+    // at `depth`, for the demand ordinal `anchor`. Speculative threads take
+    // the highest anchor first, then the smallest depth, then the smallest
+    // unit id. The scheduler calls it itself when a unit is published (depth
+    // 1, the anchor of the first call that published it; start-up units 0)
+    // and when a speculative job ends Held (the job's anchor, depth + 1).
+    // Takes the mutex; a no-op for other policies.
+    void noteReferences(uint32_t anchor, uint32_t depth, uint32_t unit,
+                        std::span<const uint32_t> refs);
+
+    // Sets the plan's totals.
+    void setPlanTotals(uint64_t functions, uint64_t units, uint64_t ops);
+    // Adds one made unit to the totals: its functions, ops and wall time.
+    // Called by `Publish` before it returns.
+    void recordUnit(uint64_t functions, uint64_t ops, LazyTotals::Duration time);
+    // Adds one mutator pause (a resolve that had to wait).
+    void recordPause(LazyTotals::Duration pause);
+    // Returns a copy of the totals; safe on any thread at any time.
+    LazyTotals totals() const;
+    // Returns what speculation did for `unit` (for its `call:` row).
+    SpeculationNote speculationNote(uint32_t unit) const;
+
+    // Stops taking work and waits until nothing is in flight: queued items
+    // and the speculative order are dropped, running speculative jobs that no
+    // first call waits for are cancelled (they stop at their next cancellation
+    // point), and a speculative job a first call joined still finishes and is
+    // published. Idempotent; callable from any thread. Afterwards no compile
+    // thread takes an item or ends until the scheduler is destroyed, a
+    // `demand` for a unit not in flight blocks for ever, and nothing more is
+    // recorded.
+    ExitWait finishForExit();
+
+    // On a compile thread whose current job is speculative and hit an LLVM
+    // fatal error: marks the unit speculation-failed (or queues it for the
+    // first call that waits for it), finishes the job, calls
+    // `beforePark(reason)` (when given, outside the lock) and parks the thread
+    // for ever. Returns at once on any other thread, without calling it.
+    void absorbFatalOnThisThread(void (*beforePark)(const char *reason) = nullptr,
+                                 const char *reason = nullptr);
+
+    // Returns the number of compile threads.
+    unsigned threads() const { return (unsigned)threads_.size(); }
+
+    // Returns the calling compile thread's number (0-based, per scheduler),
+    // or -1 on any other thread.
+    static int currentThreadNumber();
+
+private:
+    /**
+     * One queued unit. A continuation finishes a speculative job a first call
+     * joined: it is already counted in flight and is taken even after
+     * `finishForExit` started.
+     */
+    struct Item {
+        uint32_t unit;
+        uint32_t requester;
+        WorkKind kind;
+        bool continuation = false;
+    };
+
+    void threadMain(int number);
+    // Under mutex_: whether thread `number` may take an item now, and which.
+    bool takeItem(int number, Item &out);
+    // Under mutex_: the next unit a speculative thread lowers, or false;
+    // `budgetBound` says a unit was available but a budget refused it.
+    bool takeSpeculative(uint32_t &unit, bool &budgetBound);
+    // Under mutex_: whether thread `number` is a speculative thread now.
+    bool speculativeRole(int number) const;
+    // Runs a Demand or Publish item (lock held on entry and exit).
+    void runItem(std::unique_lock<std::mutex> &lock, const Item &item);
+    // Runs a speculative job of `unit` (lock held on entry and exit).
+    void runSpeculative(std::unique_lock<std::mutex> &lock, int number, uint32_t unit);
+    // Under mutex_: noteReferences' work.
+    void noteReferencesLocked(uint32_t anchor, uint32_t depth, uint32_t unit,
+                              std::span<const uint32_t> refs);
+    // Under mutex_: noteReferences of a unit's own references, when the graph
+    // exists (depth and anchor as noteReferences says).
+    void offerRefsLocked(uint32_t unit, uint32_t anchor, uint32_t depth);
+    // Under mutex_: a speculative job of `unit` ended without an object
+    // (failed or absorbed fatal): back to NotStarted, or on to a first call
+    // that joined it.
+    void speculationFailedLocked(uint32_t unit);
+
+    mutable std::mutex mutex_;
+    std::condition_variable queueCv_;   // a worker may take an item, or must stop
+    std::condition_variable stateCv_;   // a unit changed state, or inFlight_ dropped
+    std::deque<Item> publishQueue_, demandQueue_;
+    std::vector<UnitState> states_;
+    unsigned inFlight_ = 0;
+    bool closing_ = false;    // finishForExit: take no more work
+    bool stopping_ = false;   // destructor: threads end
+    bool mainStarted_ = false;
+    LazyTotals totals_;
+    CompileThreadHooks hooks_;
+    Lower lower_;
+    Publish publish_;
+    SpeculationOptions speculation_;
+    std::function<void(const char *)> afterExit_;
+    // Per unit, under mutex_ (Design 3): the job in progress is speculative;
+    // a first call waits for it; who asked; its speculation failed; a first
+    // call joined its speculative job; it was lowered ahead; its held bytes
+    // and speculative lowering time.
+    std::vector<uint8_t> speculative_, demanded_, specFailed_, joined_, specLowered_;
+    std::vector<uint32_t> requester_;
+    std::vector<uint64_t> heldBytesOf_, specNsOf_;
+    uint32_t next_ = 0;                 // the `plan` cursor
+    std::deque<uint32_t> seeds_;
+    uint64_t heldBytes_ = 0, heldNs_ = 0;
+    // Policy Refs: the graph (once built), the heap of offered units, the
+    // anchor and depth each unit was offered or published with, the demand
+    // ordinals, and the units published before the graph existed.
+    struct Offer {
+        uint32_t anchor, depth, unit;
+        // The heap's top is the highest anchor, then the smallest depth and id.
+        bool operator<(const Offer &o) const {
+            if (anchor != o.anchor) return anchor < o.anchor;
+            if (depth != o.depth) return depth > o.depth;
+            return unit > o.unit;
+        }
+    };
+    std::vector<std::vector<uint32_t>> refs_;
+    bool refsReady_ = false, refsBuilding_ = false;
+    std::atomic<bool> refsCancel_{false};   // set by finishForExit while the graph is built
+    std::vector<Offer> heap_;
+    std::vector<uint32_t> anchorOf_, depthOf_;
+    uint32_t demandOrdinal_ = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> publishedBeforeRefs_;   // (unit, anchor)
+    unsigned speculativeRunning_ = 0;
+    /**
+     * A started compile thread and, under mutex_, its current job.
+     */
+    struct Thread;
+    std::vector<std::unique_ptr<Thread>> threads_;
+};
+
+} // namespace eco::jit
+
+#endif // ECO_JIT_UNIT_SCHEDULER_H

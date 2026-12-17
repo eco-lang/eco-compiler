@@ -3,6 +3,7 @@ module Cat exposing (main)
 {-| `cat`: copy each file named on the command line to stdout, or stdin when no file is named.
 
     eco make src/Cat.elm --output=cat && ./cat README.md
+    or: eco run src/Cat.elm -- README.md
 
 -}
 

@@ -47,6 +47,9 @@ Run it:
 
     ./hello
 
+Or compile and run in one step: `eco run src/Hello.elm`. Arguments for the program go after `--`:
+`eco run src/Cat.elm -- README.md`. `eco run` writes no executable; see [eco-run.md](eco-run.md).
+
 # Embedding in a C or C++ program
 
 A program built with `--output=<name>.so` is a library that a C or C++ host runs and talks to

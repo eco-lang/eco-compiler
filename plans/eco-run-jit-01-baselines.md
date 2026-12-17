@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-16
+remaining: "compiler rows, predict and TLS self-build (steps 9.4, 9.5): need a bootstrap of the current tree (and, on devbox-i5-12600h, local-dev/bench-history/bin/selfbuild.sh, absent there); the selfbuild.sh edit (step 7) and the README cross-references (step 8) wait for those files"
 ---
 
 # `eco run` JIT 01: baselines and the measurement harness
@@ -1132,6 +1133,160 @@ sessions later plans record.
     **Check:** `cat /work/commit.txt` holds the message; `grep -ci co-authored /work/commit.txt`
     prints 0.
 
+## Results (2026-12-16)
+
+Machine `devbox-i5-12600h` (12 cores; see "As built" item 1), tree hash `cd4759948ba628b9`, the
+build of 2026-12-16 16:54 ("As built" item 6), front end Stage 1. **Every row has
+`llvm_assertions` `ON`: the LLVM rebuild of step 0 (M31 U4) had not happened**
+(`/opt/llvm-mlir/bin/llvm-config --assertion-mode` prints `ON`). These rows are compared only with
+other `ON` rows.
+
+Run ids: start-up `20261216-165801-baseline`, Bench work `20261216-170241-baseline-work`, peak
+`20261216-171317-tls-probe`. MLIR: Hello dev `2bc4e514c48e77cf` (23,066 bytes), optimized
+`9a692642a8359eb4` (23,467); Bench dev `20733080779b6812` (1,305,518), optimized
+`88aecd0ab76abc62` (1,587,113).
+
+**`20261216-165801-baseline`** (`llvm_assertions` ON; times in seconds, RSS in kB):
+
+| program | probe | mode | engine | parse_s | mlir_pipeline_s | backend_wall_s | first_output_s | exit_s | run_rss_kb | status |
+|---|---|---|---|---|---|---|---|---|---|---|
+| hello | run | dev | aot | 0.0098 | 0.0120 | 0.3777 | 0.0068 | 0.0085 | 20192 | ok |
+| hello | run | dev | aot-serial | 0.0088 | 0.0125 | 0.3822 | 0.0072 | 0.0089 | 20308 | ok |
+| hello | run | dev | ecoc-jit | | | | | 0.3338 | 90736 | compile-only |
+| hello | run | optimized | aot | 0.0088 | 0.0165 | 0.6589 | 0.0092 | 0.0109 | 20032 | ok |
+| hello | run | optimized | aot-serial | 0.0079 | 0.0123 | 0.6533 | 0.0073 | 0.0088 | 20320 | ok |
+| hello | run | optimized | ecoc-jit | | | | | 0.5358 | 96712 | compile-only |
+| bench | list | dev | aot | 0.0616 | 0.4296 | 1.9379 | 0.0099 | 0.0120 | 28436 | ok |
+| bench | list | dev | aot-serial | 0.0574 | 0.4486 | 6.0592 | 0.0096 | 0.0117 | 26220 | ok |
+| bench | list | dev | ecoc-jit | | | | | 30.3213 | 650996 | compile-only |
+| bench | list | optimized | aot | 0.0711 | 0.5406 | 6.4445 | 0.0087 | 0.0102 | 27688 | ok |
+| bench | list | optimized | aot-serial | 0.0728 | 0.5503 | 33.2922 | 0.0082 | 0.0102 | 25928 | ok |
+| bench | list | optimized | ecoc-jit | | | | | 62.6454 | 826580 | compile-only |
+
+Front end (`fe_s`, median): Hello 0.96 s dev, 1.10 s optimized; Bench 13.45 s dev, 21.23 s
+optimized (one run each, over 2 s).
+
+**`20261216-170241-baseline-work`** (`llvm_assertions` ON; `aot-profile` timings are perturbed):
+
+| program | probe | mode | engine | parse_s | mlir_pipeline_s | backend_wall_s | first_output_s | exit_s | run_rss_kb | program_share | sampled_ops_share | status |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| bench | ep1 | dev | aot | 0.0606 | 0.4267 | 1.9035 | 0.3768 | 0.3810 | 238668 | | | ok |
+| bench | bt | dev | aot | 0.0606 | 0.4267 | 1.9035 | 62.3332 | 62.3376 | 236608 | | | ok |
+| bench | ep | dev | aot | 0.0606 | 0.4267 | 1.9035 | 110.7815 | 110.7851 | 238800 | | | ok |
+| bench | ep1 | dev | aot-profile | | | | 0.5340 | 1.1080 | 238380 | 0.7875 | 0.0098 | ok |
+| bench | bt | dev | aot-profile | | | | 61.8268 | 62.1575 | 236376 | 0.9684 | 0.0040 | ok |
+| bench | ep | dev | aot-profile | | | | 111.0523 | 111.2110 | 238756 | 0.7802 | 0.0134 | ok |
+| bench | ep1 | optimized | aot | 0.0729 | 0.5422 | 6.4094 | 0.1449 | 0.1485 | 235376 | | | ok |
+| bench | bt | optimized | aot | 0.0729 | 0.5422 | 6.4094 | 38.6458 | 38.6488 | 235288 | | | ok |
+| bench | ep | optimized | aot | 0.0729 | 0.5422 | 6.4094 | 38.1820 | 38.1857 | 235964 | | | ok |
+| bench | ep1 | optimized | aot-profile | | | | 0.3050 | 1.1151 | 235692 | 0.6515 | 0.0101 | ok |
+| bench | bt | optimized | aot-profile | | | | 39.0205 | 39.1260 | 235344 | 0.9519 | 0.0001 | ok |
+| bench | ep | optimized | aot-profile | | | | 38.4470 | 39.1279 | 236168 | 0.7543 | 0.0113 | ok |
+
+`aot-profile` samples: 367, 62,609, 110,926 (dev), 132, 39,802, 38,400 (optimized): `perf script`
+resolves Bench's symbols, so the engine stays.
+
+**`LONG_SIZES`:** binary-trees 375,000, expr-parser 50,000 (step 4; 38.65 s and 38.19 s on this
+build's optimized `aot`).
+
+**Peak `20261216-171317-tls-probe`** (`--set=all --engines=aot,aot-notls`, `llvm_assertions` ON;
+both engines compiled the same MLIR `88aecd0ab76abc62`; `eco_bump_state` calls: `aot` 0, `aot-notls`
+11,238; engine start loads 0.70 and 1.37, the latter the `aot` run's own residue).
+`compare.py peak 20261216-171317-tls-probe aot-notls aot`:
+
+```
+  all workloads (229): geomean 1.039
+  alloc (9): geomean 1.022
+  closure (5): geomean 1.079
+  kernel (7): geomean 1.037
+  numeric (5): geomean 1.114
+  beyond 1.15: 28  (largest: cb-array-filter-kernel 1.62, matmul 1.52, array-get-32 1.45,
+                    floyd-warshall 1.38, array-get-1k 1.38, ki-string-cons 1.33, ...)
+  ok on one side only: 0
+```
+
+**R-12: GO** (`compare.py rules --peak-tls=20261216-171317-tls-probe`: suite geomean 1.0392 >=
+1.03, same `ok` set; self-build not measured). The margin is 0.9 % above the bar, under the 1.3 %
+session noise of the Xeon's suite history; 12's step 0 decides on its own day's session (M13).
+
+**Not run (need a bootstrap of the current tree; open decision 9):** step 9.4 (the compiler rows,
+`eco-make`, and `predict` on the compiler) and step 9.5 (the TLS self-build; on this machine also
+`local-dev/bench-history/bin/selfbuild.sh`, which does not exist here). For information only,
+`compare.py predict --startup=20261216-170241-baseline-work` on Bench (8 threads): `bench/ep1`
+lazy/eager >= 0.39 (dev) and >= 0.16 (optimized); `bench/bt` >= 0.98 / 0.84; `bench/ep` >= 0.99 /
+0.85; all far inside LZ-L's 1.10 x + 0.25 s, as D-8 expected for Bench.
+
+## As built (2026-12-16)
+
+Implemented on a different machine from the one this plan was written on, which changes some
+steps. Everything below is in `local-dev/` (git-ignored) unless it names a plan file.
+
+1. **Machine.** This container runs on a 12th Gen Intel Core i5-12600H (12 cores, one thread per
+   core, KVM guest, 29.4 GiB RAM, 2 GiB swap), not on `devbox-xeon6` (Xeon 6521P, 24 cores). The
+   machine folder is therefore `devbox-i5-12600h` (`machine-name`), and its `machine.json` was
+   written from `lscpu`, `/proc/meminfo` and `/etc/os-release`: the file step 1 copies
+   (`local-dev/bench-history/suite/devbox-xeon6/machine.json`) is not on this disk. `aot` lowers
+   with 12 workers here, so T-05's lowering arm needs `--eco-run-flags=--jit-threads=12` on this
+   machine (D-3's "24 here" is the Xeon's). No number of this history may be compared with the
+   Xeon's histories.
+2. **The other histories are absent on this disk.** `local-dev/bench-history/` (with
+   `bin/selfbuild.sh`, its README and its sessions), `local-dev/bench-dev-history/` and
+   `local-dev/bench-eco-wrap.sh` do not exist here. Consequences:
+   - `local-dev/bench-dev-history/bin/dev-native-flags.sh` was re-created with the one line the
+     plan quotes, `DEV_NATIVE_FLAGS="-O=0"` (dev mode's `native.optLevel` 0, `Config.elm`), because
+     `startup.py` reads it for dev mode;
+   - `local-dev/bench-eco-wrap.sh` was re-created (native output only: Stage 1 front end with the
+     tree's `guida.js`, `--optimize` passed through, `--local-package` eco/system and
+     eco/experimental, then `eco-boot-native <mlir> -o <exe>` at its defaults), as
+     `plans/eco-span-01-core-and-bf-migration.md` records it was once before; `peak.sh` (`aot`) and
+     `aot-notls-wrap.sh` call it;
+   - **step 7 not done:** `selfbuild.sh` does not exist, so its `SELFBUILD_OUT` and first-session
+     edits could not be made; `tls-selfbuild.sh` is installed (and passes `bash -n`) but cannot run
+     until `selfbuild.sh` exists here, and needs a bootstrap anyway (9.5);
+   - **step 8 not done:** the two README files to cross-reference do not exist;
+   - `compare.py`'s `--selfbuild-base` reads `../bench-history/selfbuild/<machine>/selfbuild.csv`,
+     absent here, so R-12's self-build arm stays `not evaluated` on this machine.
+3. **Fix: `out_sha256` hashed the runtime's exit statistics.** The `build` preset's runtime prints
+   its GC statistics on stdout at exit (`GCStats.cpp:975`, `"\n=== GC Statistics ==="`), and they
+   hold CPU times (`process cpu 0.007 s`), so two runs of the same program had different digests
+   (seen in the step-3 smoke session: `hello/run` optimized `aot` 2c98… against `aot-serial`
+   a6a6…). SP-1 (a) would then fail every policy as a "bug". `startup.py` gains
+   `program_stdout(out)` (stdout up to `EXIT_STATS`) and hashes that; `selftest.py` part 1 gained
+   the check "program stdout drops the runtime's exit statistics" (failed before the fix, passes
+   after). Bench's stdout still holds its times: 06's `out_filter` is still needed.
+4. **Fix: the first front-end run was not package-warm.** D-3 says each timed front-end run has
+   "packages warm (`~/.eco`)", but nothing made them warm: in the first smoke session Hello's dev
+   front end took 6.95 s (a registry update and dependency verification) against 0.99 s for the
+   optimized mode right after, and since the first run was over 2 s it was not repeated. `startup.py`
+   now runs the front end once untimed (`<key>.fe.warm`, own build dir, wiped) before the timed runs.
+5. **Step 0:** the two Dockerfile lines already read `-DLLVM_ENABLE_ASSERTIONS=OFF`
+   (`docker/llvm-debian.Dockerfile:58`, `docker/llvm-alpine.Dockerfile:86`); the rebuild has not
+   happened: `/opt/llvm-mlir/bin/llvm-config --assertion-mode` prints `ON` on 2026-12-16, so every
+   row of this history says `llvm_assertions` `ON`.
+6. **The build tree was stale, and the first sessions were withdrawn.** `build/` had been built on
+   2026-12-15 from an older tree: its Stage 1 `guida.js` had no `Config.devDefaults`, so dev and
+   optimized mode gave byte-identical MLIR (Hello `1511963c…`, Bench `db005f3f…`), and at -O0
+   `eco-boot-native` did not run EcoSplit (no `ECO_MLIR_SPLIT_OWNERS` file, so the dev
+   `aot-profile` rows were `not-split`). The sessions `20261216-163624-baseline` and
+   `20261216-164146-baseline-work` recorded on it were moved out of the history (to
+   `/tmp/ecorun/01/stale-build/`, with their index rows), and a `tls-probe` peak session was
+   stopped before it recorded anything. `cmake --build build` (the plain build, no gate) then
+   failed in `SpanToLLVM.cpp` (`no member named 'StringAsciiUnitOp'`): the tablegen output had
+   moved to `build/runtime/src/codegen/dialect/include/eco/`, and the stale copies of 2026-12-15
+   in `build/runtime/src/codegen/include/eco/Eco*.inc` came first on the include path. Moving
+   those stale generated files aside (`/tmp/ecorun/01/stale-inc/`; `EcoBootConfig.h` stays) let
+   the build finish, and every session of "Results" was recorded on that build.
+7. **Step 4 (calibration):** `LONG_SIZES` binary-trees 375,000 (39.69 s) and expr-parser 50,000
+   (40.16 s), from 330,000 in 35.17 s and 56,000 in 45.14 s, on the `aot` executable of an
+   optimized Bench MLIR made by the stale build of item 6 (`db005f3f8d6ec707`). On the current
+   build the `baseline-work` session's optimized `aot` rows ran them in 38.65 s and 38.19 s,
+   inside 32-48 s, so the sizes were kept. Appendix B.2 and B.11 hold the installed text.
+8. **Scratch:** the checks of steps 3 and 5 used `/tmp/ecorun/01/hist` instead of
+   `/tmp/eco-run-hist-check` (the series' scratch rule).
+9. **Per-row load.** The rows' `load_1m` reaches 2-3 during Bench sessions: it is the session's own
+   12-worker `eco-boot-native` lowering, not another job (the start load was under 0.8 and nothing
+   else ran).
+
 ## Tests
 
 No product code, so no test target. The scripts are checked by:
@@ -1530,7 +1685,8 @@ PROGRAMS = {
 }
 # Bench sizes of the two long probes: about 40 s each on the aot executable of optimized mode.
 # Set once by the plan's step 4 (calibration); 0 = not calibrated, and the probe refuses to run.
-LONG_SIZES = {"binary-trees": 0, "expr-parser": 0}
+# Calibrated 2026-12-16 on devbox-i5-12600h (LLVM assertions ON): 39.69 s and 40.16 s.
+LONG_SIZES = {"binary-trees": 375000, "expr-parser": 50000}
 # A probe: its class; its arguments ("{tmp}" = the session folder, "{bd}" = a build-dir name wiped
 # before every run); the bytes whose first appearance on `stream` (out or err) is the first output
 # (None: the stream's first byte); where it runs (None = the session folder, "hello-project" = the
@@ -1980,6 +2136,18 @@ def eco_run_flags(mode, devflags):
     return out
 
 
+# The runtime of a stats build (the `build` preset) prints its GC statistics on stdout at exit,
+# after the program's own output; they hold CPU times, so they differ from run to run.
+EXIT_STATS = b"\n=== GC Statistics ===\n"
+
+
+def program_stdout(out):
+    """The program's own stdout: `out` without the runtime's exit statistics (EXIT_STATS and all
+    that follows), which out_sha256 must not hash (SP-1 (a) compares the digests of two runs)."""
+    i = out.find(EXIT_STATS)
+    return out if i < 0 else out[:i]
+
+
 def num(x):
     return "" if x is None else (f"{x:.4f}" if isinstance(x, float) else str(x))
 
@@ -2160,6 +2328,14 @@ def main():
                 tool = "untimed"
             else:
                 # Each timed run gets an empty build dir of its own: project modules cold, packages warm.
+                # One untimed run first makes the packages warm: without it the first timed run also
+                # pays the registry update and the package build of a cold ~/.eco (seen 2026-12-16:
+                # Hello's first run 6.9 s, the others under 1 s).
+                bd = f"fe-{key}-warm"
+                r = timed(fe_cmd(fe_tool, prog, mode, mlir, bd), project, env, raw, f"{key}.fe.warm")
+                wipe_builddir(project, bd)
+                if r.rc != 0:
+                    die(f"{key}: the front end failed (rc {r.rc}); see {raw}/{key}.fe.warm.err", 1)
                 runs = []
                 for i in range(REPS):
                     bd = f"fe-{key}-{i}"
@@ -2235,8 +2411,9 @@ def main():
                                          p.expect, p.stream, before)
                     cols, problems = read(tag, k, r) if read else ({}, [])
                     status = probe_status(pkey, r, check)
-                    # The output digest: stdout, and the file the probe must create (SP-1 (a) compares it).
-                    h = hashlib.sha256(r.out)
+                    # The output digest: the program's stdout (without the runtime's exit statistics),
+                    # and the file the probe must create (SP-1 (a) compares it).
+                    h = hashlib.sha256(program_stdout(r.out))
                     if check and os.path.exists(check):
                         h.update(open(check, "rb").read())
                     cols["out_sha256"] = h.hexdigest()[:16]
@@ -3779,6 +3956,10 @@ check("program symbol", S.program_symbol("List_map.llvm.12", names) == "List_map
 check("select probes", S.select_probes("short", ["hello", "bench"]) == [("hello", "run"), ("bench", "list")]
       and ("compiler", "self") in S.select_probes("work", ["compiler"])
       and S.select_probes("bench/ep1", ["bench"]) == [("bench", "ep1")])
+stats_out = (b"Hello World!\n\n=== GC Statistics ===\n\n  process cpu 0.007 s\n\n"
+             b"[caf-permanent] promoted=1\n")
+check("program stdout drops the runtime's exit statistics",
+      S.program_stdout(stats_out) == b"Hello World!\n" and S.program_stdout(b"fib 1\n") == b"fib 1\n")
 check("eco-run flags", S.eco_run_flags("dev", ["-O=0", "--split-codegen=8"]) == ["-O0"]
       and S.eco_run_flags("optimized", ["-O=0"]) == [])
 print("selftest: startup.py " + ("ok" if not FAILS else "FAILED"))

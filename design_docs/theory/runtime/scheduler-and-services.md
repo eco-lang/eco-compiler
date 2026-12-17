@@ -237,7 +237,7 @@ Code:
 - `runtime/src/embed/EcoValue.hpp`, `EcoValue.cpp`, `EcoBuilder.cpp`, `runtime/src/allocator/DirectStore.hpp`, `runtime/include/eco/eco_embed.h`, `eco_embed.hpp`: the cursor, the snapshot and direct builders and the host's C and C++ interfaces. `PortRuntime::callHostWithBoundary` is the transition frame.
 - `runtime/src/platform/TimerService.*`, `HttpService.*`, `WaitService.*`: the three worker services, `withdrawParkedTimer`, `RequestControl`.
 - `runtime/src/platform/Spawn.hpp`, `Spawn.cpp`: child processes.
-- `runtime/src/codegen/eco_entry.cpp`, `runtime/src/embed/eco_embed.cpp`: the eco thread's entry points.
+- `runtime/src/codegen/eco_entry.cpp`, `runtime/src/embed/eco_embed.cpp`: the eco thread's entry points; both start the program through `eco::runProgram` (`runtime/src/platform/ProgramStart.cpp`, HEAP_104).
 - `runtime/src/allocator/Heap.hpp`: the Process and Task layouts, `ID_BITS`.
 - `elm-kernel/src/EffectManagerRegistry.cpp`, `elm-kernel/src/core/TaskEffectManager.cpp`, `elm-kernel/src/http/HttpExports.cpp`: the elm/* managers, and the per-message drain for HTTP progress.
 - `test/platform/PlatformServicesTest.cpp`, `test/platform/SpawnTest.cpp`: timer cancellation, wait lanes, quiescence listeners, subscription holds during dispatch, spawning without fork.

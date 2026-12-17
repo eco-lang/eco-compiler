@@ -712,6 +712,18 @@ inline std::string verifyPatterns(const std::string& output,
 //                    skips the test, and rejects the line without a reason; for behaviour
 //                    the JVM backend cannot have (E8, docs/jvm-backend.md). The native
 //                    harnesses and the JS runners ignore it, as they ignore `-- SKIP-JS:`.
+//   -- PARITY: unordered|exit-only|skip <reason>
+//                    how the parity engine of the AOT runner (aot_e2e_main.cpp
+//                    --engine=parity, plans/eco-run-jit-10-parity-gate.md Design 5)
+//                    compares the native run with the eco-run run: `unordered` compares
+//                    the output as a multiset of lines, `exit-only` compares only the exit
+//                    status and signal, `skip` compares nothing. Without it the output is
+//                    compared byte for byte after normalisation. The reason is required;
+//                    at most one line. Every other harness ignores it.
+//   -- PARITY-MASK: <regex>
+//                    an ECMAScript regex (std::regex); in the parity comparison every
+//                    match, in both outputs, becomes `<MASK>` (repeatable). For printed
+//                    values that legitimately differ between two runs (times, paths).
 //
 // Child-environment directives (plans/kernel-lib-bug-fixes.md, "Shared
 // infrastructure"). Applied by the JIT harness (ElmE2ETestBase.hpp
@@ -904,6 +916,57 @@ inline bool checkModeOptimizedDirective(const std::string& content) {
         found = true;
     });
     return found;
+}
+
+/// The `-- PARITY:` and `-- PARITY-MASK:` directives (plans/eco-run-jit-10-parity-gate.md,
+/// Design 5): how the parity engine of the AOT runner compares the native and eco-run runs.
+struct ParitySpec {
+    enum class Mode { Full, Unordered, ExitOnly, Skip };
+    Mode mode = Mode::Full;
+    std::string reason;               // for every mode but Full
+    std::vector<std::string> masks;   // ECMAScript regexes; matches become <MASK>
+};
+
+/// Reads a test's parity directives. Throws std::runtime_error on a mode other than unordered /
+/// exit-only / skip, on a missing reason, on two `-- PARITY:` lines, or on a mask that std::regex
+/// rejects. `-- PARITY:` does not match `-- PARITY-MASK:` lines: the whole marker, colon
+/// included, is compared.
+inline ParitySpec parityDirectives(const std::string& content) {
+    ParitySpec spec;
+    bool seen = false;
+    detail::forEachDirectiveLine(content, "-- PARITY:", [&](const std::string& rest) {
+        if (seen) throw std::runtime_error("two -- PARITY: lines (at most one is allowed)");
+        seen = true;
+        const std::string t = trimCheckPattern(rest);
+        const size_t sp = t.find_first_of(" \t");
+        const std::string mode = t.substr(0, sp);
+        std::string reason;
+        if (sp != std::string::npos) {
+            const size_t b = t.find_first_not_of(" \t", sp);
+            if (b != std::string::npos) reason = t.substr(b);
+        }
+        if (mode == "unordered") spec.mode = ParitySpec::Mode::Unordered;
+        else if (mode == "exit-only") spec.mode = ParitySpec::Mode::ExitOnly;
+        else if (mode == "skip") spec.mode = ParitySpec::Mode::Skip;
+        else
+            throw std::runtime_error("-- PARITY: '" + mode +
+                                     "' (the modes are unordered, exit-only and skip)");
+        if (reason.empty())
+            throw std::runtime_error("-- PARITY: " + mode + " needs a reason");
+        spec.reason = reason;
+    });
+    detail::forEachDirectiveLine(content, "-- PARITY-MASK:", [&](const std::string& rest) {
+        const std::string t = trimCheckPattern(rest);
+        if (t.find_first_not_of(" \t") == std::string::npos)
+            throw std::runtime_error("-- PARITY-MASK: with no regex");
+        try {
+            std::regex check(t, std::regex::ECMAScript);
+        } catch (const std::regex_error& e) {
+            throw std::runtime_error("-- PARITY-MASK: '" + t + "' is not a valid regex: " + e.what());
+        }
+        spec.masks.push_back(t);
+    });
+    return spec;
 }
 
 /// The `-- ENV: NAME=VALUE` pairs in file order, VALUE unexpanded (see

@@ -3,21 +3,32 @@
 // Runs a program written in Eco dialect MLIR inside the calling process, so that C++ code can run one and inspect
 // what it printed and returned without starting a separate executable.
 //
-// An `EcoRunner` takes MLIR text, lowers it with the shared Eco-to-LLVM pass order
-// (`buildEcoToLLVMPipeline`), compiles it with `EcoJIT`, and calls its `main`. The result is a `RunResult`.
+// An `EcoRunner` takes MLIR text and loads it with the lazy JIT's loader (`eco::jit::loadProgram`,
+// plans/eco-run-jit-05-lazy-engine.md): the closed-world Eco-to-LLVM pipeline once, then each unit lowered by the AOT
+// backend on a compile thread the first time one of its functions is called (or every unit before `main` in eager
+// mode). It then calls `main`. The result is a `RunResult`.
 //
-// The compiled program runs on the process's runtime, not on a private copy of it. The heap is the one
+// `ECO_RUNNER_FLAGS` adds engine flags to every run of every runner: blank-separated `-O0`..`-O3`, `--eager` and
+// `--jit-threads=<n>` (0..256), the last occurrence winning. An invalid value makes every run fail with
+// `ECO_RUNNER_FLAGS: <error>`.
+//
+// The compiled program runs on the process's runtime, not on a private copy of it, and is started by the runtime's
+// one start sequence, `eco::runProgram` (runtime/src/platform/ProgramStart.hpp). The heap is the one
 // `Elm::Allocator` instance, the GC's stack map table is the one `Elm::globalStackMap`, and the exit code is the one
 // `eco_set_exit_code` keeps. A run makes the calling thread the mutator for its duration, as
-// `Elm::Allocator::initThread` describes. Two runs therefore must not overlap, from one runner or from several, and
-// a run inherits whatever heap state earlier runs left unless `reset` is called between them. Only printed output is
-// kept per thread: the capture functions below redirect the calling thread's print destination, which is set by
-// `eco_set_output_stream`.
+// `Elm::Allocator::initThread` describes, or with `Options::programThread` a new thread of
+// `eco::kProgramStackSize` bytes. Two runs therefore must not overlap, from one runner or from several, and a run
+// inherits whatever heap state earlier runs left unless `reset` is called between them. Only printed output is kept
+// per thread: the capture functions below redirect the calling thread's print destination, which is set by
+// `eco_set_output_stream`; with `programThread` the calling thread's destination is carried onto the program's
+// thread for the run.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef ECO_RUNNER_HPP
 #define ECO_RUNNER_HPP
+
+#include "../jit/EcoJITTypes.h"
 
 #include <cstdint>
 #include <functional>
@@ -106,11 +117,21 @@ public:
      * The settings a runner applies to each run.
      */
     struct Options {
-        bool enableOpt = false;        // Compiles at LLVM's aggressive optimization level instead of none.
+        unsigned optLevel = 0;         // The level every unit is lowered at, 0..3.
+        unsigned jitThreads = 0;       // Compile threads, 0..256; 0 automatic.
+        bool eager = false;            // Lowers every unit before `main` instead of on first call.
+        // Which units idle compile threads lower ahead of their first call: Default is ECO_RUN_SPECULATE, else
+        // `plan` (plans/eco-run-jit-06-speculative-lowering.md); off in eager mode and with one compile thread.
+        eco::jit::SpeculatePolicy speculate = eco::jit::SpeculatePolicy::Default;
         bool captureOutput = true;     // Collects what `main` prints into `RunResult::output`.
 
-        // Creates the defaults: no optimization, output captured.
-        Options() = default;
+        // Runs `main` on a new thread of `eco::kProgramStackSize` bytes, as a native executable does, instead of on
+        // the calling thread. The calling thread's print destination (`eco_set_output_stream`) is carried onto that
+        // thread for the run, and output capture happens there. Off by default.
+        bool programThread = false;
+
+        // The linker (plans/eco-run-jit-11-jitlink.md); empty: ECO_JIT_LINKER, else the platform default.
+        std::optional<eco::jit::JITLinkerKind> linker;
     };
 
     // Creates a runner with the default `Options`.
@@ -134,14 +155,18 @@ public:
     // Throws what `Elm::Allocator::environmentConfig` throws for an invalid configuration.
     void reset();
 
-    // Parses `source` as an MLIR module, lowers and compiles it, and calls its `main` on the calling thread.
+    // Parses `source` as an MLIR module, loads it into the lazy JIT, and calls its `main` on the calling thread, or
+    // on a new thread of `eco::kProgramStackSize` bytes with `Options::programThread`.
     //
-    // `main` must take no arguments and return nothing wider than 64 bits; nothing checks this. Before calling it,
-    // the run initializes the allocator if nothing has, makes the calling thread the mutator, registers the
-    // kernel's GC roots and effect managers, calls `__eco_init_globals` if the module defines it, loads the
-    // compiled code's stack maps into `Elm::globalStackMap` (replacing what was there) when it has any, and sets
-    // the exit code to 0 so that a code recorded by an earlier run does not show through. Once the call to `main`
-    // returns, with or without an error, the calling thread's heap is destroyed.
+    // `main` must take no arguments and return nothing wider than 64 bits; nothing checks this. The module is
+    // loaded first (its data, start-up and pinned units linked, their stack map sections added to
+    // `Elm::globalStackMap`). Then, in the steps of `eco::runProgram`, the run initializes the allocator if nothing
+    // has, makes the running thread the mutator, registers the kernel's GC roots, checks the stack maps, calls
+    // `__eco_init_globals` if the module defines it, registers the effect managers, and sets the exit code to 0 so
+    // that a code recorded by an earlier run does not show through. Once the call to `main` returns, with or without
+    // an error, the running thread's heap is destroyed, then the engine (its sections leave the stack map). A unit
+    // that fails to lower after the program started ends the process with status 125 and one line
+    // `EcoRunner: cannot lower or link <function>: <error>`.
     RunResult run(const std::string& source);
 
     // Reads the file at `filePath` and runs its contents as `run` does. A file that cannot be read gives a

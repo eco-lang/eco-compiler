@@ -59,6 +59,9 @@ function parseRunLines(content) {
             run.expectFail = true;
             i++;
             if (i < toks.length && toks[i] === '--crash') { run.expectCrash = true; i++; }
+            else if (i < toks.length && /^--status=[0-9]+$/.test(toks[i])) {
+                run.expectStatus = parseInt(toks[i].slice(9), 10); i++;
+            }
         }
         if (i < toks.length && toks[i] === 'env') {
             for (i++; i < toks.length && toks[i].indexOf('=') >= 0 && toks[i][0] !== '-' && toks[i][0] !== '%'; i++) {

@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "host-only steps: the static musl Docker build and its checks (Step 11 items 4, 6, 7, 9: OK lines, NEEDED/symbol/allocator checks, glibc smoke, bundle sizes and their limits, musl RSS), the macOS CI (Step 12), the Windows CI and eco-run.exe (Step 10), the bundle parity run (Gate B2), `full`; the workflow edits proposed in the As-built section (not applied, the user's rule); a Release-preset crash check (no self-chaining); D13 items 2-11 and 13-14"
 ---
 
 # `eco run` JIT 15: tooling and release
@@ -1008,7 +1009,8 @@ text is written from the owning plans' fixed texts named in brackets:
    reachable only at its first call, on the thread that serves first calls), so later first calls
    wait less or not at all. `--speculate=off|plan` chooses the policy (`plan`: every unit in plan
    order; `off`: none), `ECO_RUN_SPECULATE` sets it when no option does (run-only; any other
-   value is a start-up error naming the variable); the default is `plan` (06's measured choice).
+   value is a start-up error naming the variable); the default is `plan` (06's measured choice;
+   `refs` since 2026-12-17, the user's decision U10).
    It is off with `--eager`, with one compile thread (`--jit-threads=1`, or one available CPU) and
    where lazy mode is off; `eco-run --verbose` prints `eco-run: speculate: <policy>` or
    `eco-run: speculate: off (<reason>)`. Threads: the automatic `--jit-threads` is the available
@@ -2580,3 +2582,401 @@ decided: M31 U4. gdb names on RuntimeDyld stay out (M28, M30).
 (Filled in by Steps 0, 6 and 11: the world and the lazy engine's facts with `path:line` (Step 0),
 debugger overhead with `--eager` (Step 6), `eco-run` RSS in the musl image lazy and `--eager`,
 bundle sizes (Step 11), each with `llvm-config --assertion-mode` and `nproc`.)
+
+Step 0 (2026-12-17, `devbox-i5-12600h`, `llvm-config --assertion-mode` OFF, `nproc` 12): GO world
+(`eco-run --verbose`: `JIT linker: jitlink`; `ECO_JIT_LINKER=rtdyld` accepted, status 37); lazy
+on; no slab line before this plan; listener, hook and engine-symbol facts as Step 0 lists, all
+present; `option(ECO_RUN_WINDOWS ... ON)`; eco-run 209,909,216 bytes (dev build, unstripped).
+
+Step 6 (`llvm_assertions=OFF`, `nproc` 12, idle machine, compiler MLIR
+`build/compiler/build-kernel/bin/eco-compiler-boot.mlir`, `-O2 --eager`, warm cache: 74,295
+hits, 0 misses; raw output /tmp/ecorun/15/meas/run.txt):
+
+| `ECO_RUN_DEBUGGER` | process start to guest main | wall | peak RSS | slab |
+|---|---|---|---|---|
+| 0 | 31.898 s | 31.99 s | 2,904,920 KiB | 84,205,568 of 1,610,612,736 bytes, 63,655 stack map sections |
+| 1 | 31.845 s | 31.95 s | 3,085,540 KiB | the same |
+
+Ratios: start-up 0.998 (< 1.02 holds), RSS 1.062 (< 1.05 fails), slab equal. The default stays
+"auto".
+
+Step 11: musl RSS and bundle sizes not evaluated (Docker). Dev-tree eco-run stripped by the
+Release command: 83,849,248 bytes.
+
+## As built (2026-12-17)
+
+Implemented on `devbox-i5-12600h` (12 cores), LLVM assertions OFF, in the GO world: JITLink is the
+Linux x86-64 default and `ECO_JIT_LINKER=rtdyld` still selects RuntimeDyld. Step 0's facts are in
+"Measurements". Steps 1-9 and 13-15 are done here. Steps 10-12 are written but not run: they need
+Docker, a Mac, Windows or CI, which this container does not have (see "Proposed workflow changes
+(not applied)").
+
+**Files.**
+
+- New: `cmake/EcoVersion.cmake`, `runtime/src/jit/JitCodeMap.{h,cpp}`,
+  `runtime/src/jit/JitTooling.{h,cpp}`, `runtime/src/jit/JitDebugRegistration.{h,cpp}`,
+  `runtime/src/jit/JitCrashReport.{h,cpp}`, `test/eco-run/mlir/crash_null.mlir`,
+  `test/eco-run/src/SleepRun.elm`, `test/scripts/report-bundle-sizes.sh`, `docs/eco-run.md`.
+- Changed: `CMakeLists.txt`, `compiler/CMakeLists.txt`, `runtime/src/jit/EcoRun.cmake`,
+  `runtime/src/jit/EcoRunDriver.cpp`, `runtime/src/jit/EcoProgramLoader.cpp` (one line),
+  `runtime/src/codegen/LoweringStats.cpp`, `test/eco-run/run-eco-run-tests.sh`,
+  `test/aot_e2e_main.cpp`, `test/scripts/check-eco-run-process.sh`,
+  `test/scripts/check-run-cache-env.py` (READ_SITES for the two new files),
+  `docker/static-build.Dockerfile`, `cmake/LLVMLibunwind.cmake`, `design_docs/invariants.csv`,
+  `docs/options.md`, `docs/getting-started.md`, `Readme.md`, `design_docs/distribution.md`,
+  `guides/perf-profiling.md`, `THEORY.md`, `design_docs/theory/backend/backend.md`,
+  `design_docs/theory/backend/native-drivers.md`, the 12 example headers
+  (`examples/system/src/*.elm`, `examples/benchmarks/src/Bench.elm`), `plans/eco-run-jit.md`,
+  this plan.
+
+**Deviations.**
+
+1. **jitdump plugin.** It is built with `PerfSupportPlugin`'s public constructor and the three
+   `llvm_orc_registerJITLoaderPerf*` addresses in eco-run, not with `Create` and a bare
+   `<eco tooling>` JITDylib. So no JITDylib holds the writers, and CGEN_102 holds without an
+   exception. LLVM's plugin ignores a failed start, and then every later link fails with
+   "PerfState not initialized". `toolingLinkPlugins` therefore creates
+   `$JITDUMPDIR/.debug/jit` (else `$HOME`, else `.`) first. A directory that cannot be written
+   is a start-up error, status 125: `ECO_RUN_JITDUMP: cannot write <dir>: <reason> (set
+   JITDUMPDIR)`.
+2. **Engine creation is a link failure.** `EcoProgramLoader.cpp` tags a failed `EcoJIT::create`
+   (the slab, the linker, a link plugin) as `LoweringStage::Link`, not `Symbols`. Before this
+   change the jitdump error, and also `cannot reserve the JIT code slab`, printed under "Failed to
+   register runtime symbols". One line of 05's code (M29); no test asserted the old wording.
+3. **Percentage base.** `isSummaryPhase` also keeps summary rows out of each section's `total`
+   line, not only out of the percentage base, so the total is the sum of the phases above it.
+   The CSV is unchanged.
+4. **Crash walk sanity bound.** The walk also stops at a return address below 64 KiB. Without
+   it, a frame-0 address in C++ code without a frame pointer (`eco::lowerUnitModule` at a
+   breakpoint) printed one garbage frame (`0x14 ??`). Still only reads `[sp, hi)`.
+5. **gdb test commands.** The crash cases under gdb add `-ex delete` and
+   `-ex 'handle SIGSEGV nostop noprint pass'` before `-ex 'signal SIGSEGV'`. gdb stops on the
+   signal that the report re-raises, and `nopass` is its default for SIGSEGV, so without these
+   lines the process is not seen to end by the signal. Environment variables are given with
+   `set environment`, not `env`, because under `env` gdb cannot set breakpoints in eco-run. The
+   speculative condition reads the thread_local
+   `'eco::jit::(anonymous namespace)::tlLoweringReason'` instead of calling
+   `currentLoweringReason()`, because a function call in a breakpoint condition failed in this
+   multi-threaded inferior ("Couldn't get registers").
+6. **Step 13's check.** Its regex matches the prefix mentions `ECO_GC_*`, `ECO_HEAP_*`,
+   `ECO_JIT_*`, `ECO_NURSERY_*` and `ECO_TENURE_*` as `ECO_GC` and so on, so it prints five
+   `missing:` lines for names that are prefixes, not variables. Every full variable name on the
+   page exists in the code; no `undocumented` line.
+7. **SYS_012's text** says the mac-aot.yml and win-aot.yml checks are proposed, not applied.
+8. **`WsClient.elm`'s header** puts its `or: eco run` line after the first `./ws-client` example,
+   with the same arguments, instead of right below the `eco make` line.
+9. **Tooling-ON legs.** `test` and `stress-test` run programs through `EcoRunner`, which reads none
+   of the `ECO_RUN_*` tooling variables. The elm and stress legs with each switch on therefore
+   only show that the variables disturb nothing. The tooling itself is exercised through
+   `eco-run`: the 23 new `run-eco-run-tests` cases, and the eco-divergence quick leg with each of
+   perf map, jitdump and debugger on. The crash report cannot be switched on there, because
+   Step 9 makes the runner set `ECO_RUN_CRASH_REPORT=0`.
+
+**Decisions taken by the plan's rule or default (the user's to confirm).**
+
+- Debugger default (Step 6's rule): **stays "auto"** (under a debugger, or with
+  `ECO_RUN_DEBUGGER=1`). Start-up with registration was 0.998 x without it (rule < 1.02, holds),
+  and slab use was equal. Peak RSS was 1.062 x (rule < 1.05, fails): the heap copies of 74,265
+  objects.
+- Bundle size limits (open decision 13): both limits are 0, report only, until the first green
+  Docker build prints sizes (D10's rule, Step 11 item 6).
+- M17 (open decision 2, answered U5): eco-run links eco's allocator; the Docker check compares
+  them.
+
+**Proposed workflow changes (not applied).** `.github/workflows/*` is not edited, by the user's
+standing rule. The patch below implements Step 10 item 2 (`win-aot.yml`), Step 11 item 5
+(`linux-aot.yml`) and Step 12 items 1-6 (`mac-aot.yml`). It is also in
+/tmp/ecorun/15/workflow-proposal.md. `patch -p1 --dry-run` applies it cleanly to the current
+tree, and PyYAML parses all three patched files.
+
+**Tests (each once, 2026-12-17; summary in /tmp/ecorun/15/legs.log).** elm 1935/0 under default,
+`ECO_GC_WALK_CHECK=1`, eager, `ECO_JIT_UNIT_MAX_OPS=0`, `ECO_JIT_TLS=0` and rtdyld; `stress-test -n
+10` 115/0 under default, tiny nursery and rtdyld; codegen 527, eco- 670, port 38, Jit 76 (with
+`JitObjects`, `JitStub`, `JitObjectEvents`: Step 3), Tls 46, Unit 46, StackMap 50, StackUnwind 14,
+StackWalkCheck 6, EcoRunLaunch 18; `run-eco-run-tests` **122/0** (99 before + the 23 cases of
+Step 8); `run-eco-run-front-tests` 11, `run-eco-run-controls` 9, `run-eco-run-cli-tests` 23/0
+(with `ECO_RUN_CLI_ECO` = a relinked `eco-quick`); cache unit 39, digest 11; env check: **failed
+once** (rule 4: the new file accesses of `JitTooling.cpp` and `JitCrashReport.cpp`), then rc 0 after
+classifying them in `test/scripts/check-run-cache-env.py` (perf map and jitdump directory are
+outputs, `/proc/self/status` the tracer check, the crash reporter's are anonymous mappings);
+its fixture 22/22; eco-divergence quick leg 6/6; TSan scheduler `ok`; `check-jit-symbols`,
+`check-private-unwind`, the TLA canary and the licence check rc 0. Tooling on: elm 1935/0 and
+stress 115/0 with each of `ECO_RUN_PERF_MAP=1`, `ECO_RUN_JITDUMP=1`, `ECO_RUN_DEBUGGER=1`,
+`ECO_RUN_CRASH_REPORT=1` (deviation 9: these hosts ignore them); eco-divergence 6/6 with each of
+perf map, jitdump and debugger on (`eco-run` itself). AOT objects hash-identical to
+/tmp/ecorun/r1/aot-hashes.txt (10 objects). `elm-tests` not run (no compiler Elm change).
+Step 3's named cases: `JitObjects` has no case called "listeners see each object once" (the
+per-object listener contract is `JitObjectEvents/eventsPerObject`), and `JitStub` has no "a
+stub's JitObject lists every `__eco_slot.*`" case; `perf-map` shows the stub object announced.
+Recorded for 05, not added here.
+
+**Manual perf check (Tests, "Manual").** `perf record -g` of `eco-run -O2 Bench.mlir -- fib` with
+`ECO_RUN_PERF_MAP=1`: the top symbol is `__eco_body.Fib_fib_$_6386` (7.2 %). With
+`ECO_RUN_JITDUMP=1` and `perf inject --jit`: the same symbol, 7.6 %.
+
+**Not run here (forbidden or host-only), recorded unverified.** `full`, `check`, `run-aot-e2e`,
+corpus `run-jit-run-e2e`, bootstrap, `ECO_HEAP_VALIDATE`; the static musl Docker build (Step 11
+items 4, 6, 7, 9), the macOS CI (Step 12), Windows (Step 10); the Release preset (the
+no-self-chaining check). The Release strip command itself was exercised on a copy of the dev
+`eco-run`: `nm` then lists exactly `__jit_debug_descriptor` and `__jit_debug_register_code`; the
+stripped binary (83,849,248 bytes, from 210,870,000) runs exit_code.mlir (37), prints the crash
+report and gdb names `__eco_body.Crash_null`. `report-bundle-sizes.sh` was exercised on a scratch
+tree (report, a limit exceeded: rc 1, a bad limit: rc 2).
+
+### Proposed workflow changes (not applied)
+
+```diff
+--- a/.github/workflows/win-aot.yml	2026-12-17 12:17:53.254901949 +0000
++++ b/.github/workflows/win-aot.yml	2026-12-17 12:18:17.972516644 +0000
+@@ -459,7 +459,7 @@
+         # `--target eco` pulls the whole chain: Stages 1-5, eco-boot-native,
+         # Stage 6 eco-compiler.exe, 7, the 8c fixed point and 9a/9b.
+         shell: pwsh
+-        run: cmake --build build-release --target eco -- -k 20
++        run: cmake --build build-release --target eco eco-run -- -k 20
+ 
+       - name: Verify PE output (Stage 9 unified eco.exe)
+         shell: pwsh
+@@ -471,6 +471,11 @@
+           Write-Host "=== PE header sanity (llvm-readobj) ==="
+           & "$env:LLVM_DIR\bin\llvm-readobj.exe" --file-headers $eco | Select-String -Pattern 'Machine|Magic|Subsystem' | Write-Host
+           Write-Host "OK: Stage 9 AOT-produced eco.exe is a valid Win64 PE"
++          # eco-run.exe beside eco.exe (plans/eco-run-jit-15-tooling-and-release.md Step 10).
++          $run = "build-release\runtime\src\codegen\eco-run.exe"
++          if (-not (Test-Path $run)) { Write-Host "ERROR: $run not built"; exit 1 }
++          & "$env:LLVM_DIR\bin\llvm-readobj.exe" --file-headers $run | Select-String -Pattern 'Machine|Magic|Subsystem' | Write-Host
++          Write-Host "OK: eco-run.exe is a valid Win64 PE"
+ 
+       # ---- Ship: package + smoke-test the Windows bundle in isolation. ----
+       - name: Package Windows bundle (ZIP)
+@@ -524,6 +529,22 @@
+               Write-Host "ERROR: bundled eco --help crashed with rc=$rc"; exit 1
+           }
+           Write-Host "OK: bundled eco.exe runs in isolation"
++          # eco run from the bundle (plans/eco-run-jit-15-tooling-and-release.md Step 10).
++          $runBin = "$root\bin\eco-run.exe"
++          if (-not (Test-Path $runBin)) { Write-Host "ERROR: bundle missing bin/eco-run.exe"; exit 1 }
++          & $runBin --version
++          if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: eco-run.exe --version rc=$LASTEXITCODE"; exit 1 }
++          $hello = "$env:RUNNER_TEMP\eco-run-hello"
++          Copy-Item -Recurse -Force "$root\share\eco\examples\system" $hello
++          Push-Location $hello
++          $out = & $ecoBin run --optimize src\Hello.elm 2> "$env:RUNNER_TEMP\run.err"
++          $rc = $LASTEXITCODE
++          Pop-Location
++          Get-Content "$env:RUNNER_TEMP\run.err" -ErrorAction SilentlyContinue | Select-Object -First 20 | Write-Host
++          if ($rc -ne 0 -or (($out -join "`n") -notmatch 'Hello World!')) {
++              Write-Host "ERROR: eco run Hello from the bundle: rc=$rc, stdout: $out"; exit 1
++          }
++          Write-Host "OK: eco run from the Windows bundle"
+ 
+       - name: Save ccache (master only)
+         if: success() && github.ref == 'refs/heads/master'
+@@ -554,5 +575,6 @@
+             build-release/eco-*.zip
+             ${{ runner.temp }}/help.txt
+             ${{ runner.temp }}/help.txt.err
++            ${{ runner.temp }}/run.err
+           if-no-files-found: warn
+           retention-days: 7
+--- a/.github/workflows/linux-aot.yml	2026-12-17 12:17:53.254901949 +0000
++++ b/.github/workflows/linux-aot.yml	2026-12-17 12:18:17.972516644 +0000
+@@ -505,6 +505,7 @@
+             -t eco-static-ci-bin --load .
+           id=$(docker create eco-static-ci-bin)
+           docker cp "$id:/eco" ./eco
++          docker cp "$id:/eco-run" ./eco-run
+           docker rm "$id"
+           file ./eco
+           needed=$(readelf -d ./eco | grep -c NEEDED || true)
+@@ -512,6 +513,11 @@
+           [ "$needed" -eq 0 ] || { echo "ERROR: eco is not fully static"; exit 1; }
+           ./eco --version || true
+           echo "OK: eco is a fully-static binary"
++          # eco-run (plans/eco-run-jit-15-tooling-and-release.md Step 11).
++          needed=$(readelf -d ./eco-run | grep -c NEEDED || true)
++          [ "$needed" -eq 0 ] || { echo "ERROR: eco-run is not fully static"; exit 1; }
++          ./eco-run --version
++          echo "OK: eco-run is a fully-static binary"
+ 
+       - name: Prune superseded bundle ccache entries
+         # Unlike the other ccaches, "Restore bundle ccache" is actions/cache,
+--- a/.github/workflows/mac-aot.yml	2026-12-17 12:17:53.254901949 +0000
++++ b/.github/workflows/mac-aot.yml	2026-12-17 12:18:17.972516644 +0000
+@@ -211,6 +211,14 @@
+           tail -30 /tmp/test_output.txt
+           exit $rc
+ 
++      - name: eco-run host tests
++        # plans/eco-run-jit-15-tooling-and-release.md Step 12: the crash report's macOS register
++        # names and the arm64 frame-record walk (crash-null-all-fp); Linux-only cases skip.
++        run: |
++          set +e
++          cmake --build build --target run-eco-run-tests 2>&1 | tee /tmp/eco-run-tests.txt
++          exit ${PIPESTATUS[0]}
++
+       - name: MAX smoke test
+         # Loads the pinned MAX, compiles and runs a small graph, and checks the
+         # guard that keeps malformed modules away from it.
+@@ -229,7 +237,7 @@
+         # ld64's "built for newer macOS version" warnings.
+         run: |
+           set +e
+-          cmake --build build --target eco -- -k 20 2>&1 | tee /tmp/eco-build.log
++          cmake --build build --target eco eco-run -- -k 20 2>&1 | tee /tmp/eco-build.log
+           exit ${PIPESTATUS[0]}
+ 
+       - name: Verify Mach-O output (Stage 9 unified eco)
+@@ -401,7 +409,7 @@
+         # ld64's "built for newer macOS version" warnings.
+         run: |
+           set +e
+-          cmake --build build-release --target eco -- -k 20 2>&1 | tee /tmp/eco-build.log
++          cmake --build build-release --target eco eco-run -- -k 20 2>&1 | tee /tmp/eco-build.log
+           exit ${PIPESTATUS[0]}
+ 
+       - name: Verify Mach-O output (Stage 9 unified eco)
+@@ -424,6 +432,13 @@
+               echo "ERROR: eco --help crashed at runtime"; exit 1
+           fi
+           echo "OK: unified eco runs as native Mach-O"
++          run_bin=build-release/runtime/src/codegen/eco-run
++          file $run_bin | grep -q 'Mach-O 64-bit executable arm64' || {
++              echo "ERROR: $run_bin is not arm64 Mach-O"; exit 1; }
++          codesign -dv $run_bin 2>&1 | tee /tmp/codesign-run.txt
++          grep -q 'adhoc' /tmp/codesign-run.txt || {
++              echo "ERROR: $run_bin is not ad-hoc-signed"; exit 1; }
++          echo "OK: eco-run is an ad-hoc-signed arm64 Mach-O"
+ 
+       # ---- Ship: package + smoke-test the Darwin bundle in isolation. ----
+       - name: Package Darwin bundle (TGZ)
+@@ -472,6 +487,17 @@
+           fi
+           echo "OK: bundled eco built a runnable hello (rc=$rc)"
+ 
++          # eco run from the bundle (plans/eco-run-jit-15-tooling-and-release.md Step 12).
++          test -x /tmp/eco-bundle/bin/eco-run || { echo "ERROR: bundle missing bin/eco-run"; exit 1; }
++          cp -R /tmp/eco-bundle/share/eco/examples/system /tmp/eco-run-smoke && cd /tmp/eco-run-smoke
++          out=$(/tmp/eco-bundle/bin/eco run --optimize src/Hello.elm)
++          rc=$?
++          echo "$out"
++          if [ $rc -ne 0 ] || [ "$out" != "Hello World!" ]; then
++              echo "ERROR: eco run Hello from the bundle: rc=$rc"; exit 1
++          fi
++          echo "OK: eco run from the Darwin bundle"
++
+       - name: Check macOS floor and linked libraries
+         # The floor (CMAKE_OSX_DEPLOYMENT_TARGET, 15.0) must hold for eco, the
+         # programs it links and every archive the bundle ships, including
+@@ -484,6 +510,7 @@
+           eco=/tmp/eco-bundle/bin/eco
+           test/scripts/check-macho-floor.sh "$min" \
+             "$eco" \
++            /tmp/eco-bundle/bin/eco-run \
+             build-release/compiler/build-kernel/bin/eco-compiler \
+             /tmp/eco-smoke/hello \
+             /tmp/eco-bundle/lib/eco-runtime/project/*.a
+@@ -498,6 +525,13 @@
+               echo "ERROR: eco links a library outside macOS (expected static LLVM/MLIR/OpenSSL)"
+               exit 1
+           fi
++          echo "=== otool -L bin/eco-run ==="
++          otool -L /tmp/eco-bundle/bin/eco-run
++          if otool -L /tmp/eco-bundle/bin/eco-run | tail -n +2 \
++              | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
++              echo "ERROR: eco-run links a library outside macOS"
++              exit 1
++          fi
+           echo "=== otool -L hello ==="
+           otool -L /tmp/eco-smoke/hello
+           if otool -L /tmp/eco-smoke/hello | tail -n +2 \
+@@ -636,3 +670,12 @@
+               grep -q adhoc "/tmp/codesign-$f.txt" || { echo "ERROR: $f is not ad-hoc signed"; exit 1; }
+           done
+           echo "OK: the bundle installs and builds runnable programs with only the Command Line Tools"
++
++          # eco run on the clean Mac: JIT memory without Xcode
++          # (plans/eco-run-jit-15-tooling-and-release.md Step 12).
++          cp -R "$(dirname "$(dirname "$eco")")/share/eco/examples/system" "$RUNNER_TEMP/run-smoke"
++          cd "$RUNNER_TEMP/run-smoke"
++          out=$(run "$eco" run --optimize src/Hello.elm)
++          echo "$out"
++          [ "$out" = "Hello World!" ] || { echo "ERROR: eco run Hello on the clean Mac"; exit 1; }
++          echo "OK: eco run on the clean Mac"
+```
+
+## Review round (2026-12-17)
+
+An independent review (/tmp/ecorun/15-review/REVIEW.md, R1-R13) was answered on
+`devbox-i5-12600h`, LLVM assertions OFF. Every code fix was preceded by a test seen failing for the
+stated reason with the unfixed code (the test binary built with the new tests and the old code; the
+eco-run cases reproduced with a copy of the unfixed `eco-run`, /tmp/ecorun/15-fix/eco-run.before).
+
+| finding | verdict | test that exposes it | files changed |
+|---|---|---|---|
+| R1 overflow band gives an unregistered thread's crash to a neighbouring slot | fixed: on Linux the slot is found by the kernel thread id stored at registration (`syscall(SYS_gettid)`); the sp bands only choose the overflow wording. macOS keeps the sp method (unverified there, recorded) | `JitTooling/crashUnregisteredBelowStack` (thread B on a stack right below registered thread A's): failed with "on a JIT compile thread", passes. `crash-null-init` (`--jit-threads=8`) did not reproduce R1 here (layout-dependent); it pins R2 | `JitCrashReport.{h,cpp}` |
+| R2 program thread unregistered before `initGlobals` | fixed: eco-run's `installStackMap` hook (program thread, right before `__eco_init_globals`) registers it; the call in `beforeMain` is removed (always after it). On the failure paths StackMapFailed and BeforeMainFailed the slot is not forgotten (no hook runs there; the process ends with 125) | `crash-overflow-init` (new fixture `overflow_init.mlir`): old binary status 139 with no line; now the `stack overflow` line. `crash-null-init` (new fixture `crash_null_init.mlir`): old binary printed frame 0 and "no further frames"; now `#1 __eco_body.__eco_init_globals` | `EcoRunDriver.cpp` |
+| R3 a second crash ends the process mid-report and can choose the signal | fixed: the handler tests `gReporting` first; a losing thread waits (nanosleep, at most 5 s for the report, then 1 s for the first signal to end the process) and then ends by its own signal; the winner restores and raises at the end | `JitTooling/crashTwoThreads` (first crash blocked on a full stderr pipe, then SIGABRT on another thread): failed with status 6, passes (SIGSEGV, whole report, nothing of the second crash) | `JitCrashReport.cpp` |
+| R4 long names lose the newline | fixed: `Line` keeps one byte, `flush` always ends the line with `\n`; symbol names are cut at 300 bytes | `crash-long-name` (600-byte name): the old binary ran frames #0 and #1 together on one line; now one `eco-run:` per line | `JitCrashReport.cpp` |
+| R5 a thread marked parked that 06 does not park | fixed: `absorbSpeculativeFatal(reason, beforePark)` and `UnitScheduler::absorbFatalOnThisThread(beforePark, reason)` call the callback only once the thread is certain to park (after the scheduler's bookkeeping, outside its lock). eco-run's prelude moved into `parkSpeculativeFatal` (JitTooling) so the test runs eco-run's own code | `JitTooling/parkedOnlyWhenParked` (fatal error in `unitBegins` of g's speculative job, before the backend): failed with "compile thread 3: parked after LLVM error", passes. `JitTooling/parkedListed` (fatal error in the backend) passes before and after: the parked line still appears | `EcoLazyEngine.{h,cpp}`, `EcoUnitScheduler.{h,cpp}` (06's files, the callback only), `JitTooling.{h,cpp}`, `EcoRunDriver.cpp` |
+| R6 perf map opened through a planted name | fixed: `O_NOFOLLOW`, no `O_TRUNC`; `fstat` requires a regular file of `geteuid()` with one link, then `ftruncate`; otherwise one warning and no map | `perf-map-symlink`: the old binary wrote the map through the symlink into the victim file; now status 37, victim unchanged, one `cannot write` warning. Checked by hand too: a hard link (warning, file unchanged) and a stale own file (emptied, rewritten) | `JitTooling.cpp` |
+| R7 (a) SIGXFSZ from tooling writes | fixed: SIGXFSZ is blocked around the perf-map write and around LLVM's three jitdump writers (eco-run passes the plugin wrappers of `llvm_orc_registerJITLoaderPerf{Start,Impl,End}`), a SIGXFSZ the write raised is taken before the mask is restored (as JITC_003) | `perf-map-fsize`, `jitdump-fsize` (`ulimit -f`): old binary status 153 for both; now the guest's status | `JitTooling.cpp` |
+| R7 (b) jitdump write error replaces the exit status | **reproduced** (old binary, SIGXFSZ ignored, `ulimit -f 4`, many_units_2000 at -O0: status 125, `eco-run: LLVM error: IO failure on output stream: File too large`, from the destructor of LLVM's static jitdump stream at exit). Fixed: after the run finished, `fatalLlvmError` turns "IO failure on output stream" into `eco-run: warning: ECO_RUN_JITDUMP: ... (the jitdump file is incomplete)` and `_Exit`s with runTool's returned status, else `eco_get_exit_code()`; `eco_terminate_process` now records its code with `eco_set_exit_code`, so Debug.todo and crash exits keep their status too. Verified by hand: main-return status 37 and `eco_terminate_process(9)` status 9 under `ulimit -f 8`. Records still buffered are lost on 125 and on a signal (documented) | `jitdump-fsize` (status 0 and one warning; would be 125 with (a) alone) | `EcoRunDriver.cpp`, `runtime/src/allocator/RuntimeExports.{h,cpp}` |
+| R8 code-map keys per listener | fixed (confirmed bug, one-line fix, although the brief classed it a note): keys come from one process-wide atomic | `JitTooling/codeMapKeysPerProcess`: failed (L2's function retired with L1), passes. The TSan driver covers retirement of other keys | `JitTooling.cpp` |
+| R9 missing frames understated | note recorded: `docs/eco-run.md` now says the caller of a frameless frame may be missing, and that at the default `ECO_FP_LEAF` code that never reaches a collection may show frame 0 alone (crash_null at the default shows only #0, before and after this round). No test pins that limitation | - | `docs/eco-run.md` |
+| R10 64 KiB alternate stack on arm64 with SME | note recorded, not changed (no arm64 host; open for the Mac/arm64 CI) | - | - |
+| R11 cache-writer thread and non-blocking stderr lose the report | note recorded in `docs/eco-run.md`; no `EAGAIN` retry added (the brief: no code for notes) | - | `docs/eco-run.md` |
+| R12 core dumps and automatic debugger mode overstated | note recorded: the page now says the core's `$_siginfo` shows `SI_TKILL` and no fault address, and that any tracer (strace, ltrace, rr, sandboxes) turns registration on | - | `docs/eco-run.md` |
+
+**Test gaps (R13).** `crash-sent-signal` now requires the exact first line `eco-run: SleepRun: fatal
+signal 11 (SIGSEGV)` and a `#0` line (the kernel gives the process-directed signal to the main
+thread). `jitdump` now requires `__eco_body.eco_main` in the dump, not only the magic. Cache hit:
+`crash-null-cached` (runs on `--cache-dir` until a run links only hits, at most 5 runs, then
+compares frame names and perf-map names with the first run's) and
+`JitObjectEvents/eventsPerObjectCached` (two processes on one cache: all misses then all hits,
+identical event names and symbol sets); speculation: `JitObjectEvents/eventsPerObjectSpeculative`
+(many_units_2000, Plan: a unit has exactly one event if and only if its slot was published; some
+units were lowered ahead and never published). Code map under TSan:
+`test/jit-codemap-tsan` (target `jit-codemap-tsan`: 100,000 segments across chunk boundaries,
+every seventh retired, four readers). Not closed: the GDB plugin's removal path (gap 6, not in
+this round's brief), and the two 05 cases that only need names.
+
+**Other files.** `SYS_011`'s text (first crash decides, tid lookup, program thread from
+`installStackMap`, the parked callback, new pinning cases), `test/CMakeLists.txt` (the test binary
+links `EcoRunDriver` and `EcoRunCrashReport`; target `jit-codemap-tsan`), `test/main.cpp`,
+`test/jit/JitTests.hpp`, new `test/jit/JitToolingTest.cpp`, `test/jit/JitObjectEventsTest.cpp`,
+`test/eco-run/run-eco-run-tests.sh` (cases `perf-map-symlink`, `perf-map-fsize`, `jitdump-fsize`,
+`crash-null-init`, `crash-overflow-init`, `crash-long-name`, `crash-null-cached`; `jitdump` and
+`crash-sent-signal` strengthened), fixtures `test/eco-run/mlir/{crash_null_init,overflow_init}.mlir`.
+
+**Legs (each once, logs in /tmp/ecorun/15-fix/leg-*.txt).** `run-eco-run-tests` 129 cases, 1 failed:
+`crash-long-name`, a bug of the new case's own check (dash writes its "Segmentation fault" notice
+into the case's stderr file, a line without `eco-run:`); the check now looks only at lines holding
+`eco-run:`, verified on that leg's output (passes) and on the unfixed binary's output (fails), the
+script not run again. Test binary: Jit 83/0 (76 + 5 JitTooling + 2 JitObjectEvents), Unit 46/0,
+StackUnwind 14/0, StackWalkCheck 6/0, EcoRunLaunch 18/0. `jit-codemap-tsan` ok (no TSan warning),
+`jit-scheduler-tsan` ok (EcoUnitScheduler.cpp changed). `run-eco-run-controls` 9/9.
+`stress-test -n 10` 115/0. `check-run-cache-env.py` rc 0. Not run: `run-eco-run-cli-tests` (no
+command-line change), `full` and the other forbidden gates.
+
+
+## Checklist state (2026-12-17)
+
+D13's items:
+
+1. Front matters: open. Every sub-plan has a status. Partial: 01, 02, 04-13, and this plan, with
+   the remaining work recorded. Done: 03 and 14.
+2. Gate A (`full`): open, on the user's go.
+3. `run-jit-run-e2e` glibc and musl bundle: open, on the user's go.
+4. `ECO_HEAP_VALIDATE`: open, on the user's go.
+5. CI green and the Docker/Windows OK lines: open (Docker, CI, and the workflow edits proposed above).
+6. `bin/eco-run` in the tar, zip, deb, tgz and Windows zip: open. The install rules are written, the archives not built.
+7. No `NEEDED` (musl), `otool -L` (macOS): open (Docker, Mac).
+8. Version pair: done for the dev tree (`version-matches-eco`); the bundle check is in the Dockerfile, not run.
+9. `nm` lists exactly the two symbols: done on a locally stripped copy; the release binary is open (Docker).
+10. Sizes and limits: open (limits 0 until the first Docker build).
+11. Windows Hello: open. The warning is on the user page: done.
+12. Every variable and flag on docs/eco-run.md exists: done (Step 13's check; its five prefix lines, deviation 6).
+13. 01's numbers in the release notes: open (bootstrap sessions, release notes).
+14. Known limits in the release notes: open (`release.yml` is a workflow; the text is on the user page, "Limits").
+15. Lazy-mode line: done on Linux x86-64 (`lazy-platform-line`); macOS open.

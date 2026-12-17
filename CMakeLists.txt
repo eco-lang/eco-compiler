@@ -10,6 +10,11 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING
 
 project(EcoRuntime LANGUAGES C CXX)
 
+# ECO_VERSION_BASE and ECO_VERSION_USER_FACING, before any add_subdirectory(): eco (compiler/)
+# and eco-run (runtime/src/jit/EcoRun.cmake) print the same version
+# (plans/eco-run-jit-15-tooling-and-release.md, D9).
+include(${CMAKE_SOURCE_DIR}/cmake/EcoVersion.cmake)
+
 # Read by EcoBootConfig.h (darwinMacosMin): AOT objects and the Darwin link
 # are stamped with the same floor as eco itself.
 if(APPLE)
@@ -71,6 +76,7 @@ message(STATUS "Backends: native ${ECO_NATIVE_BACKEND}, JVM ${ECO_JVM_BACKEND}")
 
 if(ECO_NATIVE_BACKEND)
     include(LLVMLibunwind)
+    include(EcoPrivateUnwind)   # HEAP_101: the JIT hosts' private unwinder copy
 endif()
 
 # Platform-conditional source list for the small VM primitives the allocator
@@ -139,6 +145,17 @@ option(ECO_HEAP_VALIDATE
        OFF)
 if(ECO_HEAP_VALIDATE)
     add_compile_definitions(ECO_HEAP_VALIDATE=1)
+endif()
+
+# `eco run` on Windows (plans/eco-run-jit-09-cli.md, master ruling M31 U2). On (default): the
+# unverified spawn-wait-exit launcher builds the program and runs eco-run.exe. Known defect:
+# JIT code registers no unwind data on Windows, so a GC stack walk can miss roots in deeper JIT
+# frames and a program run with `eco run` can corrupt its heap under collection. Off: `eco run`
+# prints "eco run is not supported on Windows yet" and exits 1 before building. No effect on
+# other platforms.
+option(ECO_RUN_WINDOWS "Enable `eco run` on Windows (unverified; see plans/eco-run-jit-09-cli.md)" ON)
+if(ECO_RUN_WINDOWS)
+    add_compile_definitions(ECO_RUN_WINDOWS=1)
 endif()
 
 # threaded-gc-04 (plans/threaded-gc-04-frozen-published-heap.md): the P1
@@ -291,6 +308,9 @@ int main(void) { return 0; }
     # (signal 11). musl takes the default from PT_GNU_STACK's size, up to 8 MiB.
     add_link_options(LINKER:-z,stack-size=8388608)
 endif()
+
+# Let a static musl JIT host use inline TLS (plans/eco-run-jit-12-tls-fast-paths.md, step 7).
+option(ECO_JIT_TLS_MUSL "Let a static musl JIT host use inline TLS" OFF)
 
 # Stage D: archive-only configure mode for the glibc OUTPUT runtime — the
 # second set of link inputs the musl bundle ships under
@@ -742,6 +762,12 @@ if(NOT ECO_FRONTEND_ONLY)
     # Here, not in eco-test/CMakeLists.txt (added after the compiler), so that the runtime jar and the `eco`
     # link see them (plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md).
     add_subdirectory(eco-test/package/cpp ${CMAKE_BINARY_DIR}/eco-test/kernel)
+
+    # The JIT symbol table, generated from the archives above
+    # (plans/eco-run-jit-03-symbol-table.md).
+    if(ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
+        add_subdirectory(runtime/src/jit/symbols)
+    endif()
 
     # The JVM runtime jar: runtime/jvm/src and the Java source roots the kernel folders registered.
     if(ECO_JVM_BACKEND)
@@ -1504,8 +1530,11 @@ if(ECO_STATIC_MUSL)
     set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
         "Eco — Elm compiler with static AOT runtime (Stage B / MUSL)")
     set(CPACK_PACKAGE_VENDOR "thesett")
-    # Strips the eco binary and bundled ld.lld at package time. Static
-    # archives are stripped separately via install(CODE …) in
+    # Strips the eco binary at package time: CPack strips only what
+    # install(TARGETS) installs. ld.lld and eco-run are installed with
+    # install(PROGRAMS), so it leaves them alone; eco-run's Release build strips
+    # itself, keeping the two GDB JIT symbols (runtime/src/jit/EcoRun.cmake,
+    # SYS_012). Static archives are stripped separately via install(CODE …) in
     # runtime/src/codegen/CMakeLists.txt, gated on ECO_BUNDLE_STRIP.
     set(CPACK_STRIP_FILES ON)
     # Restrict the package to the explicit Bundle component so add_mlir_library
@@ -1818,6 +1847,18 @@ add_custom_target(register-guards-stress
     COMMENT "Register guards, stress tier (fork-harness storms; report only)"
     USES_TERMINAL VERBATIM)
 
+# Every ECO_* variable lowering names is keyed, bypasses, or is audited run-only for the eco-run
+# object cache, and the cache's unit and digest tests pass (plans/eco-run-jit-13-warm-start-cache.md,
+# JITC_001..003).
+set(_eco_run_cache_checks)
+if(NOT WIN32 AND TARGET EcoRunDriver AND TARGET eco-run-cache-test)
+    set(_eco_run_cache_checks
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-run-cache-env.py
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/eco-run-cache-archives.txt
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-run-cache-env-test.sh ${CMAKE_SOURCE_DIR}
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-unit-digest-test
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-cache-test)
+endif()
 # Usage: cmake --build build --target check
 # Usage with filter: TEST_FILTER=elm cmake --build build --target check
 #
@@ -1854,6 +1895,7 @@ add_custom_target(check
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src --merge
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+    ${_eco_run_cache_checks}
     # The static_assert translation units (test/static-asserts), compiled with the build tree's flags, and
     # the kernel archives' exported C names (REP_ABI_001), so after the build.
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-static-asserts.sh ${CMAKE_BINARY_DIR}
@@ -1865,10 +1907,15 @@ add_custom_target(check
     # The generated JS kernel override module matches compiler/kernel-overrides (plans/js-kernel-overrides.md).
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-overrides.sh ${CMAKE_SOURCE_DIR} ${NODE_EXECUTABLE}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target test
+    # The JIT hosts' symbols and the libcall probe's coverage (plans/eco-run-jit-03-symbol-table.md).
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target check-jit-symbols
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
     COMMENT "Gate A (incremental): build default ALL + Stage 1, run JIT E2E"
     USES_TERMINAL
 )
+if(TARGET check-private-unwind)
+    add_dependencies(check check-private-unwind)
+endif()
 
 # Usage: cmake --build build --target run-tests
 # Usage with filter: TEST_FILTER=elm cmake --build build --target run-tests
@@ -1926,12 +1973,129 @@ if(NOT WIN32 AND TARGET eco-boot-native)
     )
     set(_full_driver_cli COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-driver-cli-tests)
 endif()
+# run-eco-run-tests: the eco-run host's own checks (test/eco-run/run-eco-run-tests.sh,
+# plans/eco-run-jit-07-host-binary.md). `full` runs it after the driver CLI checks.
+set(_full_eco_run)
+if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
+    if(ECO_GC_STATS)
+        set(_eco_run_stats 1)
+    else()
+        set(_eco_run_stats 0)
+    endif()
+    add_custom_target(run-eco-run-tests
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run>
+            $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
+            $<TARGET_FILE:eco-run-cache-tool>
+        DEPENDS eco-run eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the eco-run host tests"
+        USES_TERMINAL
+    )
+    set(_full_eco_run COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-tests)
+endif()
+# The eco-run gate (plans/eco-run-jit-10-parity-gate.md): the quick leg in `full` (Stage 1 MLIR of
+# the JIT suite, a checked-in list), and Gate B2 (the whole AOT corpus, parity, Stage 3).
+#
+#     cmake --build build --target run-jit-run-e2e-quick   # in `full`, after `test`
+#     cmake --build build --target run-jit-run-e2e         # Gate B2, beside run-aot-e2e
+#     cmake --build build --target run-jit-run-e2e-gc      # parity under a 256 KiB nursery
+#     cmake --build build --target run-eco-run-process-tests run-eco-run-controls run-eco-run-census
+#     TEST_FILTER=eco-system/ cmake --build build --target run-jit-run-e2e
+#     ECO_RUN_E2E_ENGINE=eco-run cmake --build build --target run-jit-run-e2e   # eco-run alone
+#
+# Mode legs forward flags and variables (Design 2a, 9a): ECO_RUN_EXTRA_FLAGS=--eager
+# ECO_RUN_E2E_TAG=eager; ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 ECO_RUN_E2E_TAG=units0;
+# ECO_RUN_EXTRA_FLAGS=--speculate=off ECO_RUN_E2E_TAG=spec-off; ECO_RUN_EXTRA_FLAGS="--speculate=plan
+# --jit-threads=$(nproc)" ECO_JIT_UNIT_MAX_OPS=0 ECO_RUN_E2E_TAG=spec-plan. ECO_E2E_DEV_MODE=1 runs
+# a target in dev mode; ECO_RUN=<path> replaces the eco-run binary. With TEST_FILTER set a target
+# runs the matching tests only and skips quick-check, the census, the process script and the
+# controls.
+set(_full_eco_run_quick)
+if(NOT WIN32 AND TARGET eco-run AND TARGET aot-e2e-runner AND TARGET eco-boot-native)
+    set(_er_runner $<TARGET_FILE:aot-e2e-runner>)
+    set(_er_bin $<TARGET_FILE:eco-run>)
+    set(_er_filter "$\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}")
+    # Strings, not lists: they are spliced into `sh -c "..."`, where a list's `;` would split the
+    # shell command.
+    set(_er_quick_args "--engine=eco-run --mlir-from=jit --eco-run=${_er_bin} --list-file=${CMAKE_SOURCE_DIR}/test/eco-run-quick.txt")
+    set(_er_process "sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-process.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${_er_bin} ${NODE_EXECUTABLE}")
+    add_custom_target(run-eco-run-process-tests
+        COMMAND sh -c "${_er_process}"
+        DEPENDS eco-run eco-boot-native guida
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
+        COMMENT "eco-run process behaviour against the native executable")
+    add_custom_target(run-jit-run-e2e-quick
+        COMMAND ${_er_runner} --self-test
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-kernel-families.py
+            quick-check ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        COMMAND sh -c "${_er_runner} ${_er_quick_args} ${_er_filter}"
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || ${_er_process}"
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} -- --engine=eco-run --mlir-from=jit"
+        DEPENDS aot-e2e-runner eco-run eco-boot-native guida
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
+        COMMENT "Gate A: eco-run quick leg (test/eco-run-quick.txt, JIT-suite MLIR)")
+    add_custom_target(run-jit-run-e2e
+        COMMAND ${_er_runner} --self-test
+        COMMAND sh -c "${_er_runner} --engine=$\${ECO_RUN_E2E_ENGINE:-parity} --eco-run=${_er_bin} ${_er_filter}"
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || python3 ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-kernel-families.py census ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/test/eco-run-e2e/results-last.tsv"
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || ${_er_process}"
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} --spec-cases -- --engine=parity"
+        DEPENDS aot-e2e-runner aot-port-host eco-run eco-boot-native eco-boot-2
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
+        COMMENT "Gate B2: AOT E2E corpus through eco-run, compared with the native executables")
+    add_custom_target(run-jit-run-e2e-gc
+        COMMAND ${CMAKE_COMMAND} -E env
+            ECO_HEAP_CONFIG=${CMAKE_SOURCE_DIR}/test/support/heap-tiny-nursery.json
+            ECO_RUN_E2E_TIMEOUT_SECONDS=900 ECO_TEST_TIMEOUT_SECONDS=900
+            sh -c "${_er_runner} --engine=parity --checks=parity-only --tag=gc --eco-run=${_er_bin} ${_er_filter}"
+        DEPENDS aot-e2e-runner aot-port-host eco-run eco-boot-native eco-boot-2
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
+        COMMENT "eco-run parity under a tiny nursery")
+    add_custom_target(run-eco-run-controls
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh
+            ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} --spec-cases
+            -- --engine=eco-run --mlir-from=jit
+        DEPENDS aot-e2e-runner eco-run
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL)
+    add_custom_target(run-eco-run-census
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-kernel-families.py census
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/test/eco-run-e2e/results-last.tsv
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL)
+    set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
+        "${CMAKE_BINARY_DIR}/test/eco-run-quick"
+        "${CMAKE_BINARY_DIR}/test/eco-run-process"
+        "${CMAKE_BINARY_DIR}/test/eco-run-probes")
+    set(_full_eco_run_quick COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+        --target run-jit-run-e2e-quick)
+endif()
+# run-eco-run-front-tests: `eco run` through Stage 1 up to the hand-over, which the JS stub
+# refuses, then the written MLIR through eco-run itself (plans/eco-run-jit-09-cli.md).
+set(_full_eco_run_front)
+if(NOT WIN32 AND TARGET guida)
+    if(TARGET eco-run)
+        set(_eco_run_front_bin "ECO_RUN_BIN=$<TARGET_FILE:eco-run>")
+        set(_eco_run_front_deps guida eco-run)
+    else()
+        set(_eco_run_front_bin "ECO_RUN_BIN=")
+        set(_eco_run_front_deps guida)
+    endif()
+    add_custom_target(run-eco-run-front-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+            GUIDA_JS_PATH=${CMAKE_BINARY_DIR}/compiler/build-xhr/bin/guida.js
+            ECO_BUILD_DIR=${CMAKE_BINARY_DIR} ${_eco_run_front_bin}
+            ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-front.test.js
+        DEPENDS ${_eco_run_front_deps}
+        COMMENT "Running the eco run front-end tests (Stage 1 + eco-run)"
+        USES_TERMINAL)
+    set(_full_eco_run_front COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-front-tests)
+endif()
 set(_full_js_e2e)
 set(_full_casemap_check)
 if(NOT WIN32)
     set(_full_js_e2e COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-js-e2e
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-js-kernel-override-tests
-        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-compiler-io-tests)
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-compiler-io-tests
+        ${_full_eco_run_front})
     # The case tables must be what the vendored UCD generates, and node's Unicode version must be
     # theirs (plans/char-simple-case-mapping.md).
     set(_full_casemap_check COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-casemap-tables.sh
@@ -2011,6 +2175,7 @@ add_custom_target(full
     ${_full_casemap_check}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+    ${_eco_run_cache_checks}
     # The static_assert translation units (test/static-asserts), compiled with the build tree's flags, and
     # the kernel archives' exported C names (REP_ABI_001), so after the build.
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-static-asserts.sh ${CMAKE_BINARY_DIR}
@@ -2023,18 +2188,23 @@ add_custom_target(full
     COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-overrides.sh ${CMAKE_SOURCE_DIR} ${NODE_EXECUTABLE}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target test eco-system-core-test eco-system-examples
         ${_full_time_test_target}
+    # The JIT hosts' symbols and the libcall probe's coverage (plans/eco-run-jit-03-symbol-table.md).
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target check-jit-symbols
     COMMAND ${CMAKE_BINARY_DIR}/system-kernel/eco-system-core-test
     ${_full_time_test}
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
+    # The eco-run quick leg reads the MLIR the `test` run above wrote (plans/eco-run-jit-10-parity-gate.md).
+    ${_full_eco_run_quick}
     # The eco-system and elm-conformance suites on the JS target (plans/eco-system-library.md
     # Phase 10, plans/char-simple-case-mapping.md).
     ${_full_js_e2e}
     ${_full_eco_test_compat}
     ${_full_node_addon}
     ${_full_driver_cli}
+    ${_full_eco_run}
     ${_full_max_smoke}
     ${_full_jvm}
-    COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the JS eco-system E2E, the eco-test compatibility corpus, the Node addon tests, the driver CLI checks and (with MAX) the MAX smoke test"
+    COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the eco-run quick leg, the JS eco-system E2E, the eco-test compatibility corpus, the Node addon tests, the driver CLI checks, the eco-run host tests and (with MAX) the MAX smoke test"
     USES_TERMINAL
 )
 

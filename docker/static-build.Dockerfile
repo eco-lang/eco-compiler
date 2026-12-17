@@ -223,6 +223,8 @@ RUN git clone --depth=1 https://github.com/emil-e/rapidcheck.git /tmp/rapidcheck
  && rm -rf /tmp/rapidcheck
 
 COPY --from=llvm /opt/llvm-mlir /opt/llvm-mlir
+# The release LLVM is built without assertions (master ruling M31 U4; plans/eco-run-jit-01-baselines.md step 0).
+RUN echo "LLVM assertions: $(/opt/llvm-mlir/bin/llvm-config --assertion-mode)"
 
 # Stage D: the glibc link-input tree built by the glibc-runtime stage above.
 # The release configure below points ECO_GLIBC_RUNTIME_TREE at it; the
@@ -238,6 +240,12 @@ ENV NODE_OPTIONS=--max-old-space-size=12000
 
 WORKDIR /eco
 COPY . .
+
+# Tools for sub-plan 08's private libunwind copy (plans/eco-run-jit-15-tooling-and-release.md).
+RUN command -v ld.lld && command -v llvm-objcopy \
+ && ls /opt/llvm-mlir/lib/*/libunwind.a /opt/llvm-mlir/lib/libunwind.a /usr/lib/libunwind.a 2>/dev/null \
+      | head -1 | grep -q . \
+ || { echo "FATAL: ld.lld, llvm-objcopy or libunwind.a missing (EcoPrivateUnwind)" >&2; exit 1; }
 
 # Optional release version. When set (e.g. --build-arg ECO_VERSION=1.2.3) it
 # stamps BOTH the bundle archive names and `eco --version` via the CMake
@@ -285,6 +293,22 @@ RUN for bin in build-static/compiler/build-kernel/bin/eco build-static/eco-test/
      && echo "OK: $bin is fully static (no NEEDED entries)" \
      && ls -lh "$bin" || exit 1; \
     done
+
+# eco-run (plans/eco-run-jit-07-host-binary.md, step 7): fully static, no NEEDED entries. The
+# Release build's POST_BUILD strip keeps exactly the two GDB JIT symbols; no second strip here
+# (plans/eco-run-jit-15-tooling-and-release.md D10, SYS_012). eco-run uses eco's allocator (M17).
+RUN --mount=type=cache,target=/ccache,sharing=locked \
+    cmake --build build-static --target eco-run \
+ && if readelf -d build-static/runtime/src/codegen/eco-run 2>/dev/null | grep -q NEEDED; then \
+        echo "FATAL: eco-run has dynamic NEEDED entries" >&2; exit 1; fi \
+ && nm build-static/runtime/src/codegen/eco-run | awk '{print $NF}' | sort > /tmp/eco-run.syms \
+ && printf '%s\n' __jit_debug_descriptor __jit_debug_register_code | cmp - /tmp/eco-run.syms \
+ && a=$(strings build-static/compiler/build-kernel/bin/eco | grep -c '<jemalloc>' || true) \
+ && b=$(strings build-static/runtime/src/codegen/eco-run | grep -c '<jemalloc>' || true) \
+ && { { [ "$a" -gt 0 ] && [ "$b" -gt 0 ]; } || { [ "$a" -eq 0 ] && [ "$b" -eq 0 ]; } \
+      || { echo "FATAL: eco-run's allocator differs from eco's (M17)" >&2; exit 1; }; } \
+ && echo "OK: eco-run is static, keeps the two GDB JIT symbols, uses eco's allocator" \
+ && ls -l build-static/compiler/build-kernel/bin/eco build-static/runtime/src/codegen/eco-run
 
 # Build the Stage C distribution bundles (.tar.gz + .zip). CPack stages
 # the eco binary + lib/eco-runtime/{crt,project,ld.lld,libc.a,…} tree
@@ -352,6 +376,64 @@ RUN cd /tmp/eco-smoke \
  && /tmp/memfuncs-check \
  && echo "OK: memfuncs.o replaces musl's memory functions and passes test/memfuncs"
 
+# eco run from the installed tree (plans/eco-run-jit-15-tooling-and-release.md, Step 11): the
+# version pair, Hello and Cat from the bundled examples (optimized mode, as every test build; the
+# retries are for package downloads, as in the eco make smoke above), and the bundle's sizes.
+RUN cd /tmp/eco-smoke && test -x bin/eco-run \
+ && v_eco=$(./bin/eco --version) && v_run=$(./bin/eco-run --version | head -1) \
+ && if [ "$v_run" != "eco-run $v_eco" ]; then \
+        echo "FATAL: eco-run --version '$v_run' does not match eco '$v_eco'" >&2; exit 1; fi \
+ && cp -R share/eco/examples/system /tmp/eco-run-smoke && cd /tmp/eco-run-smoke \
+ && for attempt in 1 2 3; do \
+        out=$(/tmp/eco-smoke/bin/eco run --optimize src/Hello.elm) && break; \
+        if [ "$attempt" -eq 3 ]; then echo "FATAL: eco run failed 3 times" >&2; exit 1; fi; \
+        echo "eco run failed (attempt $attempt of 3); retrying in 30s" >&2; sleep 30; \
+    done \
+ && [ "$out" = "Hello World!" ] \
+ && out=$(/tmp/eco-smoke/bin/eco run --optimize src/Cat.elm -- elm.json | head -1) \
+ && [ "$out" = "{" ] \
+ && sh /eco/test/scripts/report-bundle-sizes.sh /tmp/eco-smoke 0 0 \
+      "$(ls /eco/build-static/eco-*-x86_64-linux-musl.tar.gz)" \
+ && echo "OK: eco run from the installed bundle"
+
+# eco-run runs a program like the static native build does (exit status and stdout), lazily
+# and eagerly (plans/eco-run-jit-07-host-binary.md, step 7). Built with --optimize both ways.
+RUN cd /tmp/eco-smoke && mkdir -p jitsmoke/src && cd jitsmoke \
+ && cp /eco/test/eco-system/elm.json elm.json \
+ && printf '%s\n' 'module Main exposing (main)' '' 'import Stream' 'import System' \
+      'import Task' '' 'main : Platform.Program System.Environment () ()' 'main =' \
+      '    System.simpleProgram' '        (\env ->' \
+      '            Stream.logLine "one" env.stdout' \
+      '                |> Task.andThen (\_ -> Stream.logLine "two" env.stdout)' \
+      '                |> Task.andThen (\_ -> Stream.logLine "three" env.stdout)' \
+      '        )' > src/Main.elm \
+ && L="--local-package eco/system=/eco/system-kernel --local-package eco/experimental=/eco/experimental-kernel" \
+ && for attempt in 1 2 3; do \
+        ../bin/eco make src/Main.elm --optimize $L --output=main-aot \
+        && ../bin/eco make src/Main.elm --optimize $L --output=main.mlir && break; \
+        if [ "$attempt" -eq 3 ]; then echo "FATAL: eco make failed 3 times" >&2; exit 1; fi; \
+        echo "eco make failed (attempt $attempt of 3); retrying in 30s" >&2; sleep 30; \
+    done \
+ && ER=/eco/build-static/runtime/src/codegen/eco-run \
+ && aot_rc=0 && { ./main-aot > aot.out || aot_rc=$?; } \
+ && jit_rc=0 && { $ER main.mlir > jit.out || jit_rc=$?; } \
+ && eag_rc=0 && { $ER --eager main.mlir > eag.out || eag_rc=$?; } \
+ && [ "$aot_rc" = "$jit_rc" ] && [ "$aot_rc" = "$eag_rc" ] && cmp aot.out jit.out && cmp aot.out eag.out \
+ && $ER --verbose main.mlir 2>&1 >/dev/null | grep -q '^eco-run: lazy: on$' \
+ && echo "OK: static musl eco-run runs the smoke program like the native build, lazy and eager (status $jit_rc)"
+
+# eco-run on JITLink in the static musl build (plans/eco-run-jit-11-jitlink.md, step 4): lazy units
+# link on compile threads; the eh-frame registration reaches the libunwind that C++ exceptions and
+# the GC walk's check mode use (ECO_GC_WALK_CHECK=1 compares both walks at every collection).
+RUN cd /tmp/eco-smoke && cp -r /eco/test/elm-bytes elmbytes && cd elmbytes \
+ && L="--local-package eco/system=/eco/system-kernel --local-package eco/experimental=/eco/experimental-kernel" \
+ && for t in DecodeInsufficientBytesTest DecodeFailTest DecodeLoopTest; do \
+      ../bin/eco make src/$t.elm --optimize --debug $L --output=$t.mlir \
+      && ECO_JIT_LINKER=jitlink ECO_GC_WALK_CHECK=1 \
+         /eco/build-static/runtime/src/codegen/eco-run $t.mlir > $t.out 2>&1 \
+      && grep -q "^$t: " $t.out && ! grep -q -e FATAL -e '\[gc-fp\]' $t.out || exit 1; done \
+ && echo "OK: static musl eco-run on JITLink"
+
 # Stage D negative check (plans/stage-d-hybrid-link-profiles.md, step 7.4):
 # the extracted bundle must carry the glibc link-input tree, and with it
 # deleted a `.node` link attempt must fail with the capability error from
@@ -378,11 +460,32 @@ RUN cd /tmp/eco-smoke \
     fi \
  && echo "OK: .node correctly refused without the glibc output profile"
 
+# Inline TLS in the static musl JIT host (plans/eco-run-jit-12-tls-fast-paths.md, step 7). Last
+# in the stage: it rebuilds eco-run with ECO_JIT_TLS_MUSL=ON for the check, then OFF again, after
+# the bundle has been packaged. The smoke program must print what the native build printed, and
+# the three decode programs must pass the GC walk check, with the TLS fast paths on.
+RUN --mount=type=cache,target=/ccache,sharing=locked \
+    cmake -S /eco -B build-static -DECO_JIT_TLS_MUSL=ON \
+ && cmake --build build-static --target eco-run \
+ && cd /tmp/eco-smoke/jitsmoke \
+ && ECO_JIT_LINKER=jitlink /eco/build-static/runtime/src/codegen/eco-run --verbose main.mlir \
+      > tls.out 2> tls.err \
+ && grep -q "eco-run: TLS fast paths: on" tls.err && cmp aot.out tls.out \
+ && cd /tmp/eco-smoke/elmbytes \
+ && for t in DecodeInsufficientBytesTest DecodeFailTest DecodeLoopTest; do \
+      ECO_JIT_LINKER=jitlink ECO_GC_WALK_CHECK=1 \
+        /eco/build-static/runtime/src/codegen/eco-run $t.mlir > $t.tls.out 2>&1 \
+      && grep -q "^$t: " $t.tls.out && ! grep -q -e FATAL -e '\[gc-fp\]' $t.tls.out || exit 1; done \
+ && cd /eco && cmake -S /eco -B build-static -DECO_JIT_TLS_MUSL=OFF \
+ && cmake --build build-static --target eco-run \
+ && echo "OK: static musl inline TLS"
+
 # ============================================================================
 # Stage 4: ship just the binary (back-compat, slim image)
 # ============================================================================
 FROM scratch AS eco-static
 COPY --from=eco-builder /eco/build-static/compiler/build-kernel/bin/eco /eco
+COPY --from=eco-builder /eco/build-static/runtime/src/codegen/eco-run /eco-run
 ENTRYPOINT ["/eco"]
 
 # ============================================================================
@@ -442,6 +545,14 @@ RUN mkdir -p /opt/eco \
  && test -f /opt/eco/include/eco/eco_embed.h \
  && test -f /opt/eco/include/eco/eco_embed.hpp \
  && test -d /opt/eco/lib/eco-runtime/glibc
+
+# eco run on a glibc host from the musl bundle (plans/eco-run-jit-15-tooling-and-release.md).
+RUN test -x /opt/eco/bin/eco-run && cp -R /opt/eco/share/eco/examples/system /tmp/run-glibc \
+ && cd /tmp/run-glibc && for attempt in 1 2 3; do \
+        out=$(/opt/eco/bin/eco run --optimize src/Hello.elm) && break; \
+        if [ "$attempt" -eq 3 ]; then echo "FATAL: eco run failed 3 times" >&2; exit 1; fi; \
+        sleep 30; done \
+ && [ "$out" = "Hello World!" ] && echo "OK: eco run on a glibc host"
 
 # Port-echo project. test/embed/echo_host.c's header documents the pairing:
 # it is the C host for the PortEchoTest program

@@ -69,6 +69,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 |---|---|---|---|
 | `init` | enabled; no args | Creates elm.json, `src/` and a starter `src/Main.elm` | compiler/src/Terminal/Main.elm:119 |
 | `make` | enabled; `[FILE.elm ...]` (zero or more) | Compiles to JS, HTML, MLIR or native. With no files it builds the package's exposed modules (docs) | compiler/src/Terminal/Main.elm:314 |
+| `run` | enabled; `FILE.elm [-- ARGS]` | Compiles one program and runs it in memory with `eco-run`, which lowers each function on its first call; everything after the first `--` goes to the program. [eco-run.md](eco-run.md) | compiler/src/Terminal/Main.elm (`run`), compiler/src/Terminal/Run.elm |
 | `install` | enabled; `[author/project]` (0 or 1) | Adds a package dependency | compiler/src/Terminal/Main.elm:395 |
 | `uninstall` | enabled; `[author/project]` (0 or 1) | Removes a package dependency | compiler/src/Terminal/Main.elm:467 |
 | `bump` | enabled; no args, no flags | Computes the next package version from API changes | compiler/src/Terminal/Main.elm:520 |
@@ -105,6 +106,13 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--inline-threshold` | int >= 0; 10 | The three inliner budgets `inline.{preMono,postMono,eta}Threshold` together | compiler/src/Builder/Eco/Config.elm |
 | `--inline-report` | switch | `inline.report`: the inliner census on stderr | compiler/src/Builder/Eco/Config.elm |
 | `--borrow` | `on\|off\|rc`; off | `borrow.enabled` (and `borrow.reify` for `rc`) | compiler/src/Builder/Eco/Config.elm |
+
+**`run` flags**: those of `make` that choose how the program is built, with the same meaning:
+`--debug`, `--optimize`, `--builddir`, `--local-package`, `--config`, `--stats`, `--no-cache` (also
+no object cache for `eco-run`), `--opt-level`/`-O` (the level every unit is lowered at),
+`--mono-engine`, `--mono-lss`, `--mono-lss-report`, `--inline-threshold`, `--inline-report`,
+`--borrow`. `--split-codegen` and `--parallel-opt` are accepted and ignored. The output-only flags
+(`--output`, `--report`, `--docs`, `--sourcemaps`, ...) are refused. See [eco-run.md](eco-run.md).
 
 **Other command flags**
 
@@ -309,8 +317,11 @@ Source: `runtime/src/codegen/ecoc.cpp`, target at `runtime/src/codegen/CMakeList
 |---|---|---|---|
 | `<input.mlir>` (positional) | required | Eco-dialect MLIR input | `runtime/src/codegen/ecoc.cpp:112` |
 | `-o <file>` | default `-` | **DEAD**: declared but never read. MLIR dumps go to stderr (`module->dump()`), and LLVM IR and JIT output go to stdout | `runtime/src/codegen/ecoc.cpp:117` |
-| `-emit=` | `mlir` \| `mlir-eco` \| `mlir-opt` \| `mlir-llvm` (default) \| `llvm` \| `jit` | Stage to stop at: input MLIR; after the eco-to-eco passes; after the M4 slot (fold-project + CSE, before GC prep); after full LLVM-dialect lowering; LLVM IR after RS4GC (+opt); JIT-compile and run `main` | `runtime/src/codegen/ecoc.cpp:135` |
-| `-opt` | bool, default `false` | Enable LLVM optimisation (`CodeGenOptLevel::Aggressive` + O3 transformer) for `llvm`/`jit` | `runtime/src/codegen/ecoc.cpp:148` |
+| `-emit=` | `mlir` \| `mlir-eco` \| `mlir-opt` \| `mlir-llvm` (default) \| `llvm` \| `jit` \| `unit-plan` | Stage to stop at: input MLIR; after the eco-to-eco passes; after the M4 slot (fold-project + CSE, before GC prep); after full LLVM-dialect lowering; LLVM IR after RS4GC (+opt); load the program into the lazy JIT (`eco::jit::loadProgram`, closed world) and run `main`; print the lazy JIT's unit plan (closed world; `ECO_JIT_UNIT_MAX_OPS` sets the cap) | `runtime/src/codegen/ecoc.cpp` (`emitAction`) |
+| `-opt` | bool, default `false` | `llvm`: `CodeGenOptLevel::Aggressive` and the O3 transformer before printing; `jit`: every unit at -O2 instead of -O0 (`ECO_RUNNER_FLAGS` applies on top) | `runtime/src/codegen/ecoc.cpp` (`enableOpt`) |
+| `-jit-arg=<arg>` | repeatable | The guest's argv after the program name (`eco_set_guest_argv`), for `-emit=jit` | `runtime/src/codegen/ecoc.cpp` (`jitArgs`) |
+| `-jit-load-only` | bool, default `false` | With `-emit=jit`: load the program and stop, printing `units: <total> lowered: <k> slab: <bytes>` | `runtime/src/codegen/ecoc.cpp` (`jitLoadOnly`) |
+| `-exe-reachability` | bool, default `false` | Closed-world reachability for the MLIR dumps; `jit` and `unit-plan` are closed world anyway | `runtime/src/codegen/ecoc.cpp` (`exeReachability`) |
 | `-verify-diagnostics` | bool, default `false` | **DEAD**: declared but never read | `runtime/src/codegen/ecoc.cpp:153` |
 | `-dump-rs4gc-ir=<file>` | default empty | Write the post-RS4GC LLVM IR to a file (`-emit=llvm` path) | `runtime/src/codegen/ecoc.cpp:158` |
 | `-no-verify-parse` | bool, default `false` | Parse without running the verifier, so invalid IR can be dumped (for example with `-emit=mlir`). The module is still verified right after parsing (`:451`), so this helps only if that verify passes | `runtime/src/codegen/ecoc.cpp:168` |
@@ -361,7 +372,7 @@ These are not command-line flags, but they are how startup options reach a compi
 |---|---|---|---|
 | `eco_app_start(argc, argv, flags_json)` | `flags_json` may be NULL (no flags) | Host C API. `argv` backs `Eco.Kernel.Env.rawArgs`; `flags_json` is decoded by the program's flags decoder, and a mismatch crashes at startup. One app per process | `runtime/include/eco/eco_embed.h:90`, `runtime/src/embed/eco_embed.cpp:268`. Embedding guide: [embedding.md](embedding.md) |
 | Node addon `Elm.<Root>.init({flags})` | `flags` optional; undefined decodes as `null` | `JSON.stringify(opts.flags)` is passed to the embed API; `init` may be called only once per process | `runtime/src/embed/eco_node_addon.cpp:350` |
-| Generated program `argv` | none | `main()` in `eco_entry.cpp` stores argc/argv for `Eco.Kernel.Env.rawArgs` (argv[0] is dropped). Compiled executables parse **no runtime flags of their own**. They run `eco_main` on a 64 MiB-stack thread | `runtime/src/codegen/eco_entry.cpp:118`, `:300`, `eco-kernel/src/eco-kernel/Env.cpp:40` |
+| Generated program `argv` | none | `System`'s `args` is the process's command line as the operating system holds it, argv[0] included, or the guest argv a host set with `eco_set_guest_argv` (`eco-run`). Compiled executables parse **no runtime flags of their own**. They run `eco_main` through `eco::runProgram` on a 64 MiB-stack thread | `system-kernel/src/eco-system/System/System.cpp` (`processArgs`), `runtime/src/platform/ProgramStart.cpp` |
 
 ### Backend lowering environment variables: MLIR pipeline (eco dialect)
 
@@ -414,7 +425,7 @@ These are not command-line flags, but they are how startup options reach a compi
 | `ECO_ALLOC_HOIST_M2` | default-on, `0` = off | M2: folds a root function's own markers into the hoisted run | `runtime/src/codegen/EcoBackend.cpp:174` |
 | `ECO_ALLOC_HOIST_DUMP` | path | Writes coverable functions (`name;budget;sites;…`) to a file | `runtime/src/codegen/EcoBackend.cpp:3335` |
 | `ECO_CAP_INLINE_MAX_INSTS` | integer, default `64`; `0` disables | Size threshold for the pre-RS4GC `$cap` AlwaysInline prepass | `runtime/src/codegen/EcoBackend.cpp:3379` |
-| `ECO_CAP_INLINE_LIST` | path to a file with one symbol per line | Marks exactly the listed `$cap` functions and ignores the threshold (delta-debug) | `runtime/src/codegen/EcoBackend.cpp:3387` |
+| `ECO_CAP_INLINE_LIST` | path to a file with one symbol per line | Marks exactly the listed `$cap` functions and ignores the threshold (delta-debug). Turns `eco-run`'s object cache off for the run (the file is read at every unit's lowering) | `runtime/src/codegen/EcoBackend.cpp:3387` |
 | `ECO_CAP_INLINE_GCFREE_ONLY` | presence | Restricts `$cap` inlining to GC-call-free bodies (forced automatically when slot-cast barriers are off) | `runtime/src/codegen/EcoBackend.cpp:3412` |
 | `ECO_CAP_INLINE_DEBUG` | presence | Prints a `[cap-inline]` line per marked function | `runtime/src/codegen/EcoBackend.cpp:3420` |
 | `ECO_CAP_GCLEAF_REPORT` | named | Prints the count of `$cap` clones that ended up gc-leaf | `runtime/src/codegen/EcoBackend.cpp:2668` |
@@ -424,6 +435,30 @@ These are not command-line flags, but they are how startup options reach a compi
 | `ECO_VALUE_EQ_GCLEAF` | default-off; exactly `1` = on | Stamps the value-eq slow call as gc-leaf | `runtime/src/codegen/EcoBackend.cpp:2157` |
 | `ECO_CALL_CENSUS` | non-empty, not `0`; `1`/`all` = every bucket, or a comma list of `elm,kernel,cap,helper,runtime,extern,indirect` | Instruments surviving call instructions per bucket. The runtime dumps the counts under `ECO_DISPATCH_STATS`. Census only; changes the binary | `runtime/src/codegen/EcoBackend.cpp:245`, `:257` |
 | `ECO_FCA_SCAN` | presence | Scans for aggregate-with-GC-pointer instructions after the pre-RS4GC fold: prints `FCA-SCAN: clean`, or `report_fatal_error` listing the sites | `runtime/src/codegen/Passes/EcoPtrIntVerify.cpp:501` |
+
+### The lazy JIT's environment (`eco-run`, EcoRunner, `ecoc -emit=jit`; plans/eco-run-jit-05-lazy-engine.md)
+
+The user page is [eco-run.md](eco-run.md); `eco-run --help` lists the options and these variables. `eco-run` (plans/eco-run-jit-07-host-binary.md) reads `ECO_JIT_EAGER` and `ECO_RUN_SPECULATE` itself as well, so a bad value is a usage error (status 125) before any work, and it takes the same settings as options: `eco-run --help`.
+
+| Name | Values / default | Effect | Source |
+|---|---|---|---|
+| `ECO_RUNNER_FLAGS` | blank-separated `-O0`..`-O3`, `--eager`, `--jit-threads=<n>` (0..256), `--speculate=off\|plan\|refs`; the last occurrence wins | Engine flags for every `EcoRunner` run and `ecoc -emit=jit` (not read by `eco-run`). Anything else fails every run with `ECO_RUNNER_FLAGS: <error>` | `runtime/src/jit/EcoProgramLoader.cpp` (`applyLoadFlags`) |
+| `ECO_JIT_EAGER` | exactly `1` | Lowers and links every unit before `main` (as `--eager`); the objects are the same as in lazy mode | `runtime/src/jit/EcoProgramLoader.cpp` |
+| `ECO_RUN_SPECULATE` | `off`, `plan` or `refs` (default `refs`) | Speculative lowering when no `--speculate` is given: after `main` starts, idle compile threads lower units nobody has called yet and keep the objects until a first call links them (plans/eco-run-jit-06-speculative-lowering.md); `plan` takes units in unit plan order, `refs` first the units that the units called so far refer to. Off in eager mode and with one compile thread. It changes no object, link or output. Anything else fails the load with `ECO_RUN_SPECULATE: expected off, plan or refs, got '<v>'` | `runtime/src/jit/EcoSpeculation.cpp` (`resolveSpeculatePolicy`) |
+| `ECO_JIT_UNIT_MAX_OPS` | decimal 0..4294967295; default 1024 | The unit plan's cap in MLIR ops; `0` (or `1`) puts every function in a unit of its own. Anything else is a load error naming the variable. Changes the objects | `runtime/src/codegen/EcoUnitPlan.cpp` (`unitMaxOpsFromEnvironment`) |
+| `ECO_JIT_LINKER` | `rtdyld` or `jitlink`; empty = unset; default `jitlink` on Linux x86-64, `rtdyld` elsewhere | The linker the JIT links its objects with (plans/eco-run-jit-11-jitlink.md). Under `jitlink` the data unit is linked as slices of at most 2,000 globals, which changes the data objects. `jitlink` on Windows, or on macOS before that plan's Mac step, and any other value fail the load (status 125 under `eco-run`): `ECO_JIT_LINKER is '<v>'; expected 'rtdyld' or 'jitlink'`. `eco-run --verbose` prints `eco-run: JIT linker: <rtdyld\|jitlink>` | `runtime/src/jit/EcoJITLink.cpp` (`selectJITLinker`) |
+| `ECO_JIT_TLS` | exactly `0` turns it off; anything else (`off`, `false`, `1`, empty, or unset) leaves the default; read once per process | Inline TLS in JIT units (plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104): on Linux x86-64 under `jitlink` the units read the nursery bump state and the root-stack cursor through the host's thread-pointer offsets, as AOT code does; `0`, `rtdyld`, macOS, Windows and static musl (unless built with `ECO_JIT_TLS_MUSL=ON`) keep the call form (`eco_bump_state()` and the root-stack calls). Changes every unit object. `eco-run --verbose` prints `eco-run: TLS fast paths: on` or `off (<reason>)` | `runtime/src/jit/EcoJitTls.cpp` (`decideHostTls`) |
+| `ECO_RUN_CODE_SLAB_MB` | 1..2048; default 1536 | Size of the code slab all JIT memory comes from; a full slab fails the unit that does not fit, naming the variable | `runtime/src/jit/CodeSlab.cpp` (`codeSlabBytesFromEnvironment`) |
+| `ECO_RUN_REPORT_LOWERING` | exactly `1` | `eco-run` only, as `--report-lowering`: prints the lowering report `=== eco-run lowering stats ===` on stderr when the guest exits (with `ECO_LOWERING_STATS_CSV`, also as CSV), with the run's lazy and speculation totals as `eco-run: ` rows. None after a failure (status 125) | `runtime/src/jit/EcoRunDriver.cpp` (`parseCommandLine`, `finishRun`) |
+| `ECO_RUN_UNIT_LOG` | path prefix; unset = off | Writes `<prefix>.{functions,plan,events,code,objects}.csv`: the program index, the unit plan, one event per unit made (and the `main` row), the bodies' code ranges and one row per linked object | `runtime/src/jit/EcoLazyEngine.cpp` (`UnitLog`) |
+| `ECO_RUN_CACHE` | exactly `0` | `eco-run` only, as `--no-cache`: no object cache even with `--cache-dir`. Without `--cache-dir` `eco-run` has no cache at all (it never picks a directory itself); `eco run` passes `--cache-dir=<eco-stuff>/<version>[/<builddir>][/dev]/jit-cache` (plans/eco-run-jit-13-warm-start-cache.md). The cache keeps one verified file per linked unit, keyed by the unit's content and every setting that changes objects (the build IDs of `eco-run`, the level, `ECO_JIT_*` but `ECO_JIT_EAGER`, every `ECO_*` variable not run-only); a warm run lowers only the units that changed. Any cache problem is a miss; it never changes the program's output or status. Off on Windows and on network file systems, and while a lowering diagnostic variable (`ECO_*_DUMP`, `_STATS`, `_CENSUS`, ...) or `ECO_CAP_INLINE_LIST` is set. Nothing more is stored in a run once its keyed `ECO_*` variables differ from those at its start. `eco-run --verbose` prints `eco-run: cache: ...` lines | `runtime/src/jit/EcoRunCache.cpp` (`resolveConfig`) |
+| `ECO_RUN_CACHE_MAX_SIZE` | `<n>`, `<n>K`, `<n>M` or `<n>G` (binary), at least `1M`; default `1G` | The cap of one cache directory's disk use, the entries of every `eco-run` build in it counted; above it the least recently used entries go (down to 90 %; never one the run used), in the background after a run stored something. Every run also removes stale temporary files and the trees of other `eco-run` builds unused for 10 minutes, whether it stored or not. An invalid value keeps the default (a `--verbose` warning) | `runtime/src/jit/EcoRunCache.cpp` (`parseMaxSize`, `cleanup`, `evictToCap`) |
+| `ECO_RUN_CACHE_REPORT` | a file path | Appends one tab-separated line per cache decision: `<event> <kind> <key> <head> <why> <reason> <ms>`, events `off`, `hit`, `miss`, `linked`, `load-failed`, `store`, `store-failed`, `store-skipped`, `evict`, `prefetch`, `exit` | `runtime/src/jit/EcoRunCache.cpp` (`reportLine`) |
+| `ECO_RUN_PERF_MAP` | exactly `1` | `eco-run` only (plans/eco-run-jit-15-tooling-and-release.md): writes `/tmp/perf-<pid>.map` (`<start hex> <size hex> <name>`), one line per JIT symbol as each object is linked or announced, before its code can run; stubs are `<f>`, bodies `__eco_body.<f>`. A failure to open the file is a warning | `runtime/src/jit/JitTooling.cpp` (`ToolingOptions::fromEnvironment`, `CodeMapListener`) |
+| `ECO_RUN_JITDUMP` | exactly `1` | `eco-run` only: a jitdump for `perf inject --jit`, under `$JITDUMPDIR/.debug/jit` (else `$HOME/.debug/jit`); a directory that cannot be written is a start-up error (status 125). Needs the JITLink linker on Linux; otherwise one warning and ignored | `runtime/src/jit/JitTooling.cpp` (`toolingLinkPlugins`) |
+| `ECO_RUN_DEBUGGER` | `1` on, `0` off; default: on when `eco-run` starts under a debugger (`TracerPid` on Linux) | `eco-run` only: registers each linked object with the GDB JIT interface (heap copies; the code slab is unchanged), so gdb names JIT frames. JITLink on Linux only; an explicit `1` elsewhere is a warning | `runtime/src/jit/JitTooling.cpp`, `runtime/src/jit/JitDebugRegistration.cpp` |
+| `ECO_RUN_CRASH_REPORT` | exactly `0` turns it off; default on | `eco-run` only: the crash report on stderr after a fatal signal, which then still ends the process by that signal (SYS_011). The parity gate sets `0` | `runtime/src/jit/JitCrashReport.cpp`, `runtime/src/jit/EcoRunDriver.cpp` |
+| `ECO_RUN` | path of an executable file; empty = unset | Read by `eco` for `eco run` (plans/eco-run-jit-09-cli.md): the `eco-run` to start. When set, it is used or it is an error naming the value (`CANNOT RUN`); otherwise `eco-run` beside `eco`, then the build tree's `eco-run` only when `eco` lies inside that build tree. `eco run` passes `eco-run` only `-O<n>`, `--program-name`, `--cache-dir` or `--no-cache`, `--delete-input`, the MLIR and the program's arguments; every other `ECO_*` variable reaches `eco-run` and the program through the environment, and the heap, GC and backend ones also configure `eco` itself, which compiles first | `runtime/src/platform/EcoRunLaunch.hpp` (`locateEcoRun`), `runtime/src/codegen/EcoRunLaunch.cpp` |
 
 ### Program-run-time instrumentation environment (runtime, non-GC)
 
@@ -437,7 +472,7 @@ These are read by the runtime (`runtime/src/allocator/RuntimeExports.cpp`) when 
 | `ECO_CLOSURE_STATS` | non-empty, not `0` | At exit, dumps per-evaluator closure creates/extends (blind at inline-alloc sites; build with `ECO_INLINE_ALLOC=0`) | `runtime/src/allocator/RuntimeExports.cpp:877` |
 | `ECO_HASH_CENSUS` | `1` | At exit, prints the value hash's String census to stderr: String hashes and units read by form, length, where the String lived at hash time (nursery age 0, survived, old generation, PermanentSpace) and nesting, and repeated hashes of the same object within a minor epoch (plans/seq-data-structures-performance.md D4) | `runtime/src/allocator/ValueHash.cpp` (`census`) |
 | `ECO_CONS_SITES` | presence | Tallies cons allocations per site and dumps them at exit | `runtime/src/allocator/RuntimeExports.cpp:368` |
-| `ECO_GC_EXIT_MAJOR` | exactly-`1` prefix (`[0]=='1'`) | Forces one major GC after `eco_main` returns, so the exit stats show the live retained set (GC section cross-reference) | `runtime/src/codegen/eco_entry.cpp:132`, `:200` |
+| `ECO_GC_EXIT_MAJOR` | exactly-`1` prefix (`[0]=='1'`) | Forces one major GC after `eco_main` returns, so the exit stats show the live retained set (GC section cross-reference) | `runtime/src/platform/ProgramStart.cpp` (`runOnThisThread`, `atexitPrintStats`) |
 
 ### Kernel C++ environment variables and debug toggles
 
@@ -449,6 +484,7 @@ These are read by the runtime (`runtime/src/allocator/RuntimeExports.cpp`) when 
 | `HOME`; Windows `APPDATA`, then the home directory (`HOME`, `USERPROFILE`) | standard | The compiler's application data directory (`~/.name`, `~/Library/Application Support/name` on macOS, `%APPDATA%/name` on Windows); an unset or empty `HOME` falls back to the user database | `compiler/src/Utils/Main.elm` (`appDataDirFor`), `system-kernel/src/eco-system/FileSystem/FileSystem.cpp` (`homeDirectoryString`) |
 | any name (`System.environmentVariables`) | arbitrary | Elm programs read any variable through eco/system's `System.environmentVariables` (read when the task runs) | `system-kernel/src/eco-system/System/System.cpp` |
 | `ECO_KERNEL_DEBUG` (compile-time macro / CMake option) | CMake option default **OFF**; the `dev` preset turns it ON | Enables `ECO_KLOG` `[eco-kernel:<tag>]` stderr traces in the ElmKernel_Http target | `CMakeLists.txt`, `elm-kernel/src/KernelDebug.hpp:15`, `elm-kernel/CMakeLists.txt:343` |
+| `ECO_RUN_WINDOWS` (CMake option) | **ON** | `eco run` on Windows (master ruling M31 U2): ON compiles the unverified spawn-wait-exit launcher that runs `eco-run.exe`, with the known defect that JIT code registers no unwind data on Windows, so a GC walk can miss roots in deeper JIT frames; OFF makes `eco run` print `eco run is not supported on Windows yet` and exit 1 before building. No effect elsewhere | `CMakeLists.txt`, `runtime/src/platform/EcoRunLaunch.hpp`, `plans/eco-run-jit-09-cli.md` |
 
 ### Test runners (`test/`)
 
@@ -556,7 +592,7 @@ All runtime heap/GC tuning lives in one struct, `Elm::HeapConfig` (`runtime/src/
 
 | Step | What happens | Source |
 |---|---|---|
-| 1. Struct defaults | `Allocator::initialize(const HeapConfig& = HeapConfig())` starts from the in-class initializers. The generated-program entry calls `initialize()` with no arguments, so it gets pure struct defaults. | `runtime/src/allocator/Allocator.hpp:84`, `runtime/src/codegen/eco_entry.cpp:103` |
+| 1. Struct defaults | `Allocator::initialize(const HeapConfig& = HeapConfig())` starts from the in-class initializers. The generated-program entry calls `initialize()` with no arguments, so it gets pure struct defaults. | `runtime/src/allocator/Allocator.hpp:84`, `runtime/src/platform/ProgramStart.cpp` (`runOnThisThread`) |
 | 2. `ECO_HEAP_CONFIG` | If set and non-empty, it must be a **file path** to a JSON object. Inline JSON is not accepted: the value goes to `std::ifstream`. Keys are applied on top of step 1. An **unknown key throws** (`std::invalid_argument`), so the program fails at heap init. | `runtime/src/allocator/HeapConfigJson.cpp:485-489`, `:154-275` |
 | 3. `ECO_GC_*` / region env vars | Applied after the JSON file, so **env beats JSON** (see the env table). | `HeapConfigJson.cpp:591-612`, `Allocator.cpp:246` |
 | 4. `resolveNurseryRegions()` | `nursery_regions = 2` (auto) becomes 1; an incompatible config throws (see `nursery_regions` below). | `AllocatorCommon.hpp:949-951`, `Allocator.cpp:247` |
@@ -729,7 +765,8 @@ There is **no env override** for the other 78 keys (10 keys have one). They can 
 |---|---|---|---|---|---|
 | `ECO_GC_EVENT_LOG` | file path | unset | Per-collection TSV log. | Minor, major, pause and cycle rows need `ECO_GC_PHASE_TIMERS`. Helper-job and stall rows need `ECO_GC_STATS`. | `GCStats.cpp:2611`; `ThreadLocalHeap.cpp:634-682,915`; `Allocator.cpp:1189` |
 | `ECO_GC_PHASE_PROFILE` | any value except `0` | off | Prints `[gc-profile]` lines to stderr for majors and cycle hand-offs. | none | `ThreadLocalHeap.cpp:44-51,799,1224` |
-| `ECO_GC_EXIT_MAJOR` | `1` | off | Forces one major GC at exit so the exit stats report the live retained set. | none (the report itself needs stats) | `runtime/src/codegen/eco_entry.cpp:132,200` |
+| `ECO_GC_WALK_CHECK` | any value except `0` | off (always on in `ECO_HEAP_VALIDATE` builds) | Differential stack walk (HEAP_101): every collection walks the stack in frame-record mode and with the unwinder alone and aborts on a difference; in `eco-run` and the JIT hosts, also at every entry to the lazy resolver. A diagnostic: slow on large lazy runs. | none | `ThreadLocalHeap.cpp` (`walkCheckEnabled`) |
+| `ECO_GC_EXIT_MAJOR` | `1` | off | Forces one major GC at exit so the exit stats report the live retained set. | none (the report itself needs stats) | `runtime/src/platform/ProgramStart.cpp` (`runOnThisThread`, `atexitPrintStats`) |
 | `ECO_HEAP_TRACE` | any value except `0` | off | Prints `[heap-trace]` growth and GC dumps. | `-DECO_HEAP_TRACE=ON` | `Allocator.cpp:78-93` |
 | `ECO_OLDGEN_DEBUG` | set / unset | off | Old-gen block and free-list debug prints. | none | `OldGenSpace.cpp:34,4897,5097` |
 | `ECO_NURSERY_BULK_CLEAR` | `1` | off | Restores bulk to-space / eden zeroing, which per-site zeroing replaced. This is the bisection switch. | none | `NurserySpace.cpp:2368`; `NurseryRegion.cpp:1042` |
@@ -793,6 +830,7 @@ Everything here is fixed when you configure (`cmake --preset …` / `-D…`) or 
 | `ECO_FRAME_POINTERS` | OFF | Adds `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` globally, for perf/flamegraphs. | `CMakeLists.txt:171-174` |
 | `ECO_STATIC` | OFF (`release`: ON, forced by `ECO_STATIC_MUSL`) | Statically links curl/openssl/libzip/libunwind/libstdc++ into `eco`, prefers `.a` libraries, and vendors libcurl (and zlib on Windows) via FetchContent. Emits `ecoStatic=true` in the generated `EcoBootConfig.h`. | `CMakeLists.txt:182`; `runtime/src/codegen/CMakeLists.txt:1401-1416` |
 | `ECO_STATIC_MUSL` | OFF (`release`: ON) | Stage B: fully static musl build (libc++/compiler-rt/LLVM libunwind, `-static` non-PIE). Force-sets `ECO_STATIC=ON` and enables the Stage C bundle install rules and CPack. | `CMakeLists.txt:192-197` |
+| `ECO_JIT_TLS_MUSL` | OFF | Lets a static musl JIT host (`eco-run`) use inline TLS in JIT units (CGEN_104); off, musl keeps the call form until plans/eco-run-jit-12-tls-fast-paths.md step 7's Docker check has passed. | `CMakeLists.txt` (after `ECO_STATIC_MUSL`); `runtime/src/codegen/CMakeLists.txt` (`ECO_JIT_TLS_UNVERIFIED_HOST`) |
 | `ECO_GLIBC_OUTPUT_RUNTIME` | OFF | Stage D archive-only mode: builds only the glibc-ABI PIC output-runtime archive set, with no compiler or tests. Requires `ECO_STATIC`. Incompatible with `ECO_STATIC_MUSL`. Adds `-stdlib=libc++`. | `CMakeLists.txt:207-228` |
 | `ECO_LINK_WITH_BFD` | ON (`release`: OFF) | Links `eco` with `-fuse-ld=bfd`, because lld rejects `.llvm_stackmaps` relocations in PIE builds. | `CMakeLists.txt:237`; used at `compiler/CMakeLists.txt:824` |
 | `ECO_KERNEL_DEBUG` | OFF (`dev`: ON) | Stderr tracing (`ECO_KLOG`) in the HTTP/File/zip kernels and the HttpService runtime. Per-target define `ECO_KERNEL_DEBUG` on ElmKernel_Http, EcoKernel_Http, EcoKernel_File and EcoRuntimeStatic. | `CMakeLists.txt:247`; `elm-kernel/CMakeLists.txt:343`, `eco-kernel/CMakeLists.txt:300`, `runtime/src/codegen/CMakeLists.txt:748` |

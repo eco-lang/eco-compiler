@@ -115,11 +115,13 @@ started, and its standard streams.
     JavaScript backend it is the path of the compiled JavaScript file, with symbolic links
     resolved where possible, or of the `node` executable when the program is not loaded as a
     CommonJS module. The text is read with [`Path.fromPosixString`](Path#fromPosixString) on every
-    system.
+    system. Under `eco run` it is the path of the `eco-run` binary, not of any file of the
+    program.
   - `args` holds the command line arguments. On the native backend, on Linux, macOS and
     Windows, it is the process's C `argv`, so it starts with the program as it was invoked;
     elsewhere the list is empty. Embedded
-    in a host application, it is the host's `argv`. On the JavaScript backend it is Node's
+    in a host application, it is the host's `argv`. Under `eco run` it is the program name
+    followed by the arguments after `--`. On the JavaScript backend it is Node's
     `process.argv` without the `node` executable, so it starts with the script.
   - `startTime` is read once, when the environment is built just before `init`, so `init` does
     not need to ask for the time.

@@ -13,22 +13,28 @@
 // so that this sum is the address the called function returns to, which is what a walker knows
 // about each frame.
 //
-// One section may hold several blobs one after another, each with its own v3 header. Nothing is
-// read when a section is handed over: `StackMap::parse` copies the bytes and
-// `StackMap::parseInPlace` only records where they are. The first `StackMap::lookup` indexes every
-// blob, mapping each return address to where its record lies in the section, so a program that
-// never collects never reads its stack maps. A lookup returns a `StackMapRecordRef`, a view of the
-// record where it lies; records are never decoded into memory of their own
-// (plans/lazy-stackmap-index.md, HEAP_098).
+// One section may hold several blobs one after another, each with its own v3 header. The map holds
+// a set of sections. `StackMap::parse` and `StackMap::parseInPlace` replace the whole set with one
+// section and read nothing of it: `parse` copies the bytes, `parseInPlace` only records where they
+// are, and the first `StackMap::lookup` indexes every blob, mapping each return address to where
+// its record lies, so a program that never collects never reads its stack maps (HEAP_098). A JIT
+// that links code in many units hands each unit's section to `StackMap::addSection`, which indexes
+// it on the calling thread before any walk can see it, so no collection pause indexes JIT code; it
+// takes the sections back with `StackMap::removeSections` before it frees their memory (HEAP_100).
+// A lookup returns a `StackMapRecordRef`, a view of the record where it lies; records are never
+// decoded into memory of their own (plans/lazy-stackmap-index.md,
+// plans/eco-run-jit-04-multi-section-stackmap.md).
 //
 // Most frames a walk visits belong to code with no records. `StackMapLookup::find` therefore first
-// compares an address with the lowest and highest return addresses indexed, and rejects one outside
-// that span without a hash lookup.
+// compares an address with the lowest and highest return addresses indexed over every section, and
+// rejects one outside that span without a hash lookup. Inside it, a binary search over the sections'
+// spans finds the one section to probe; sections whose spans overlap are all probed.
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace Elm {
@@ -64,7 +70,8 @@ struct StackMapLocation {
  * lies in the section: nothing is decoded or copied until a field is asked for, and then only that
  * field. A default-constructed ref is null.
  *
- * Valid until the next `parse` or `parseInPlace` of the map it came from, or the map's destruction.
+ * Valid until its section is removed from the map it came from, the next `parse` or `parseInPlace`
+ * of that map, or the map's destruction.
  *
  * A v3 record: patchPointID (u64, +0), instructionOffset (u32, +8), reserved (u16, +12),
  * numLocations (u16, +14), then 12 bytes per location from +16 (see `locationAt`).
@@ -142,8 +149,8 @@ private:
 };
 
 /**
- * The index `StackMap::lookup` builds: from return address to the byte offset of the record in the
- * section. An open-addressing hash table with linear probing.
+ * The index of one section: from return address to the byte offset of the record in the section. An
+ * open-addressing hash table with linear probing, sized by the section's own records.
  */
 struct StackMapIndex {
     struct Slot {
@@ -159,52 +166,142 @@ struct StackMapIndex {
     size_t functions = 0;                    // Function entries read, over all blobs.
 };
 
+// The implementation of the set of sections (StackMap.cpp). Not part of the API.
+namespace stackmap_detail {
+struct Section;
+struct Level;
+struct Snapshot;
+struct State;
+
 /**
- * What a stack walk queries: a built index and the section it indexes. A walk gets one from
- * `StackMap::lookup()` and queries it for each frame. It is valid until the next `parse` or
- * `parseInPlace` of that map, or the map's destruction. Querying it writes nothing in the map.
+ * A maximal run of a level's sections whose spans overlap, directly or through others. Its first
+ * span start is kept apart, in the level's `starts`, so the binary search reads one array.
+ */
+struct Cluster {
+    uint64_t hi;     // One past the highest return address of any member.
+    uint32_t first;  // Index of the first member in the level's entries.
+    uint32_t count;  // Number of members; 1 unless spans overlap.
+};
+} // namespace stackmap_detail
+
+/**
+ * What a stack walk queries: the sections of the map at the moment `StackMap::lookup()` was called.
+ * A walk gets one from `lookup()` once and queries it for each frame.
+ *
+ * It pins that snapshot of the map for its whole life, so a section removed meanwhile stays readable
+ * through it, and `StackMap::removeSection` waits until it is destroyed (HEAP_100). It must be
+ * destroyed on the thread that took it: destroying it on another thread prints `[gc] FATAL: a
+ * StackMapLookup was destroyed on a thread other than the one that took it (HEAP_100)` and aborts.
+ * A thread that holds one must not remove a section (see `StackMap::removeSections`). It is valid
+ * until it is destroyed, the next `parse` or `parseInPlace` of that map, or the map's destruction.
+ * `find` writes nothing; taking and destroying a lookup update only the snapshot's pin count.
  */
 class StackMapLookup {
 public:
+    // One indexed section with records, as `find` reads it.
+    struct Entry {
+        uint64_t lo = ~static_cast<uint64_t>(0);  // The section's span [lo, hi).
+        uint64_t hi = 0;
+        const StackMapIndex::Slot* slots = nullptr;
+        size_t mask = 0;                          // Slot count - 1.
+        const uint8_t* data = nullptr;            // The section's bytes.
+        uint64_t id = 0;                          // The section's id, for the duplicate message.
+    };
+    // One level of sections, as `find` reads it.
+    struct LevelView {
+        uint64_t lo = ~static_cast<uint64_t>(0);  // The level's union span [lo, hi).
+        uint64_t hi = 0;
+        uint32_t nClusters = 0;
+        const uint64_t* starts = nullptr;         // Each cluster's lowest return address, ascending.
+        const stackmap_detail::Cluster* clusters = nullptr;
+        const Entry* entries = nullptr;           // The members, by (lo, id).
+    };
+
+    StackMapLookup() = default;
+    // Takes `other`'s pin; `other` is left empty, and its `find` finds nothing.
+    StackMapLookup(StackMapLookup&& other) noexcept;
+    StackMapLookup(const StackMapLookup&) = delete;
+    StackMapLookup& operator=(const StackMapLookup&) = delete;
+    StackMapLookup& operator=(StackMapLookup&&) = delete;
+    // Unpins the snapshot.
+    ~StackMapLookup();
+
     // Returns whether there is no record to find.
-    bool empty() const { return index_ == nullptr || index_->records == 0; }
+    bool empty() const { return snap_ == nullptr; }
 
     // Returns the record whose return address is `returnAddress`, or a null ref if there is none.
-    // The ref points into the section; nothing is decoded.
+    // The ref points into the section; nothing is decoded. A return address with records in two
+    // sections is fatal: it prints `[gc] FATAL: return address ...` and aborts (HEAP_100).
     StackMapRecordRef find(uint64_t returnAddress) const;
 
 private:
     friend class StackMap;
-    const StackMapIndex* index_ = nullptr;
-    const uint8_t* data_ = nullptr;
+
+    // Probes the index of one section.
+    static StackMapRecordRef probe(const Entry& e, uint64_t returnAddress);
+    // Probes every member of cluster `cluster` of `v` whose span holds the address; the id of the
+    // section found goes to `foundId`. A second hit is fatal.
+    static StackMapRecordRef findInCluster(const LevelView& v, uint32_t cluster, uint64_t returnAddress,
+                                           uint64_t* foundId);
+    // Finds the record in one level: a binary search over its clusters, then the probe.
+    static StackMapRecordRef findInLevel(const LevelView& v, uint64_t returnAddress, uint64_t* foundId);
+    // Finds the record in both levels; a hit in both is fatal.
+    StackMapRecordRef findInLevels(uint64_t returnAddress) const;
+
+    uint64_t lo_ = ~static_cast<uint64_t>(0);  // Union span of every section: one compare rejects
+    uint64_t hi_ = 0;                          // most frames.
+    bool levels_ = false;                      // False: exactly one section with records, in single_.
+    Entry single_;
+    LevelView base_;
+    LevelView recent_;
+    stackmap_detail::Snapshot* snap_ = nullptr;  // The pinned snapshot; null when empty.
+    const void* owner_ = nullptr;  // The taking thread's count of held lookups; null when empty.
 };
 
 /**
- * A table from return address to the record of the statepoint there, read from one
- * `__LLVM_StackMaps` section.
+ * A table from return address to the record of the statepoint there, read from a set of
+ * `__LLVM_StackMaps` sections (HEAP_098, HEAP_100).
  *
- * It is empty until a parse succeeds. `parse` and `parseInPlace` must not run while any other
- * thread is using the same map. `lookup()`, `findRecord()`, `hasRecords()`, `numRecords()` and
- * `numFunctions()` may be called from several threads at once: the index is built once, under
- * `std::call_once`, and is not written again until the next parse (HEAP_098).
+ * Every change of the set publishes a new immutable snapshot of it; a `StackMapLookup` pins the
+ * snapshot it took. So:
+ * - `addSection`, `removeSection` and `removeSections` may run on any thread, concurrently with
+ *   each other and with lookups. They never wait for a thread that is not inside `lookup()` itself,
+ *   except that a removal waits for the lookups that can still see a removed section. It waits
+ *   without holding the lock the changes take, so other changes, an add by a thread that holds
+ *   such a lookup included, go ahead meanwhile.
+ * - `lookup()`, `findRecord()`, `hasRecords()`, `numRecords()`, `numFunctions()`, `numSections()`
+ *   and `verifySections()` may be called from several threads at once.
+ * - `parse` and `parseInPlace` must not run concurrently with any other use of the same map.
+ *
+ * A process must not fork while a thread is inside `addSection`, a removal, `parse` or
+ * `parseInPlace`, and a forked child must not add or remove sections (HEAP_100).
  */
 class StackMap {
 public:
+    using SectionId = uint64_t;  // 0 is never an id; ids are never reused.
+
+    // How `addSection` holds a section's bytes.
+    enum class Ownership : uint8_t {
+        Copy,   // A private copy, freed with the section.
+        Borrow  // The caller's bytes, which stay valid and unchanged until the section is removed.
+    };
+
     StackMap();
     ~StackMap();
     StackMap(const StackMap&) = delete;
     StackMap& operator=(const StackMap&) = delete;
 
-    // Hands the map a copy of the section held in the `size` bytes at `data`, replacing the
-    // previous one, and returns whether the section starts with a v3 blob header (at least 16 bytes,
-    // version byte 3). Nothing else is read here: the first `lookup()` reads the blobs.
+    // Hands the map a copy of the section held in the `size` bytes at `data`, replacing every
+    // section it held, and returns whether the section starts with a v3 blob header (at least 16
+    // bytes, version byte 3). Nothing else is read here: the first `lookup()` reads the blobs.
     //
     // `loadBase` is added to every function address in the section. Pass 0 when those addresses
     // are already the ones the code runs at. `data` is copied and not kept, so this suits a section
     // in a buffer its owner frees.
     //
-    // The previous section is dropped even when this returns false, so a failed parse leaves the
-    // map empty. It invalidates every `StackMapLookup` and `StackMapRecordRef` obtained before.
+    // The previous sections are dropped even when this returns false, so a failed parse leaves the
+    // map empty. It invalidates every `StackMapLookup` and `StackMapRecordRef` obtained before. A
+    // host that has added sections never calls it (HEAP_100).
     bool parse(const uint8_t* data, size_t size, uint64_t loadBase = 0);
 
     // Like `parse`, but borrows the `size` bytes at `data` instead of copying them. They must stay
@@ -213,53 +310,124 @@ public:
     // are then read only when the first `lookup()` indexes them.
     bool parseInPlace(const uint8_t* data, size_t size, uint64_t loadBase = 0);
 
-    // Indexes the section if no call has yet since the last parse, then returns the lookup a stack
-    // walk queries. A walk calls this once and queries the result per frame, so the check that the
-    // index exists is paid once per walk, not once per frame: one acquire load once it is built.
+    // Adds the section held in the `size` bytes at `data` to the set and returns its id, or 0 with
+    // a reason in `*error` (when `error` is not null) and the map unchanged. It is refused when it
+    // does not start with a v3 blob header, when the first blob's function table runs past its end,
+    // when copying or indexing it runs out of memory, or when a section the map borrows (added with
+    // `Ownership::Borrow`, or given to `parseInPlace`) starts at `data`, whatever the two sizes. A
+    // copied section is not remembered: its caller may free the buffer at once. It indexes the
+    // section on the calling thread before any lookup can see it. `loadBase` is added to every
+    // function address, as for `parse`.
     //
-    // Thread-safe: callers that arrive while the index is being built wait for it. One limit
-    // (HEAP_098): with several mutators (test-only, CR-012) on musl or libc++, a child forked while
-    // another thread is inside the first build blocks here forever; glibc restarts the build.
+    // A JIT calls it with a unit's relocated section after the link and before any code of the
+    // unit can be reached, and keeps the id. `Ownership::Borrow` keeps the caller's bytes, which
+    // must stay valid and unchanged until the section is removed and the removal has returned;
+    // `Ownership::Copy` keeps a private copy. A section without records is accepted and takes part
+    // in no lookup. Sections whose return-address spans overlap are legal; one return address with
+    // records in two sections is fatal to the walk that meets it (see `verifySections`). May be
+    // called from any thread, several at once, also by a thread that holds a `StackMapLookup`; it
+    // never waits for a mutator outside `lookup()`, since no change holds the lock it takes while
+    // waiting for a walk. A `std::bad_alloc` while the new set is built propagates with the map
+    // unchanged, except one from the first add after a parse that no lookup has indexed yet: that
+    // add indexes the parsed section under `std::call_once`, with HEAP_098's exposure.
+    SectionId addSection(const uint8_t* data, size_t size, Ownership ownership, uint64_t loadBase = 0,
+                         std::string* error = nullptr);
+
+    // Removes the section `id` and returns whether it was a section of the map.
+    // `removeSections(&id, 1) == 1`.
+    bool removeSection(SectionId id);
+
+    // Removes every listed id that is a section of the map, in one change, and returns how many it
+    // removed; unknown ids and repeats are skipped. Returns once no lookup can still see a removed
+    // section; lookups that cannot see one never delay it. Borrowed bytes may be freed after it
+    // returns.
+    //
+    // The caller guarantees that no frame of the removed sections' code is on any thread's stack
+    // and that the code cannot be entered again. The calling thread must hold no `StackMapLookup`
+    // of any map: that aborts with `[gc] FATAL: removeSection called by a thread that holds a
+    // StackMapLookup (HEAP_100)`. Removing n sections one call each costs O(n^2); a host that frees
+    // many units removes them in one call.
+    size_t removeSections(const SectionId* ids, size_t count);
+
+    // Returns the number of sections in the set: 1 after a successful parse, plus the sections
+    // added since; sections without records count.
+    size_t numSections() const;
+
+    // Returns whether no return address has records in two sections; otherwise sets `*error` (when
+    // not null) to the first one found, naming the address and both section ids. Never aborts.
+    // Indexes a parsed section if needed. True for an empty map.
+    bool verifySections(std::string* error = nullptr) const;
+
+    // Returns the lookup a stack walk queries: the current snapshot of the set, pinned until the
+    // lookup is destroyed. A walk calls this once and queries the result per frame. Taking it costs
+    // a few atomic operations whatever the number of sections; it builds nothing, except that a
+    // parsed section is indexed the first time.
+    //
+    // Thread-safe: callers that arrive while a parsed section is being indexed wait for it. One
+    // limit (HEAP_098): with several mutators (test-only, CR-012) on musl or libc++, a child forked
+    // while another thread is inside the first build blocks here forever; glibc restarts the build.
     //
     // Indexing reads the blobs from the start, each beginning at the next multiple of 8 bytes from
     // the section's start. It stops at the end of the section, where fewer than 16 bytes remain, or
     // at a blob whose version byte is not 3; what follows is ignored. Records beyond those the
-    // blob's function entries account for are dropped. Of two records with the same return address,
-    // the later one is kept. The bounds of a blob's tables are checked only by `assert`, so the
-    // section must be well formed: a truncated one is read past its end when assertions are off.
+    // blob's function entries account for are dropped. Of two records of one section with the same
+    // return address, the later one is kept. The bounds of a blob's tables are checked only by
+    // `assert`, so the section must be well formed: a truncated one is read past its end when
+    // assertions are off.
     StackMapLookup lookup() const;
 
     // `lookup().find(returnAddress)`; see `StackMapLookup::find`. For tests and debugging: a stack
     // walk calls `lookup()` once instead.
     StackMapRecordRef findRecord(uint64_t returnAddress) const { return lookup().find(returnAddress); }
 
-    // Returns whether the table holds any record. Indexes the section if needed.
+    // Returns whether the table holds any record. Indexes a parsed section if needed.
     bool hasRecords() const { return !lookup().empty(); }
 
-    // Returns the number of records in the table. Indexes the section if needed.
+    // Returns the number of records over every section. Indexes a parsed section if needed.
     size_t numRecords() const;
 
-    // Returns the number of function entries in the section, over all its blobs. Indexes the
-    // section if needed.
+    // Returns the number of function entries over every section and blob. Indexes a parsed section
+    // if needed.
     size_t numFunctions() const;
 
 private:
-    struct Lazy;  // The index, its once flag and its ready flag (StackMap.cpp).
+    // Builds the index of the `size` bytes at `data` into `out`, which it first empties. `id` names
+    // the section in the ECO_GC_DEBUG dump (0 while `addSection` indexes it).
+    static void buildIndex(const uint8_t* data, size_t size, uint64_t loadBase, SectionId id,
+                           StackMapIndex& out);
+    // Builds the section's index once (HEAP_098's pattern).
+    static void ensureIndexed(stackmap_detail::Section& s);
+    static StackMapLookup::Entry entryOf(const stackmap_detail::Section& s);
+    static StackMapLookup::LevelView viewOf(const stackmap_detail::Level& l);
+    // Groups the level's entries, sorted by (lo, id), into clusters, and sets its union span.
+    static void sweep(stackmap_detail::Level& l);
+    // `l` plus the indexed section `s`, whose id is above every id of `l`.
+    static std::shared_ptr<const stackmap_detail::Level> withSection(const stackmap_detail::Level& l,
+                                                                     std::shared_ptr<stackmap_detail::Section> s);
+    // The two levels as one: every id of `base` is below every id of `recent`.
+    static std::shared_ptr<const stackmap_detail::Level> merged(const stackmap_detail::Level& base,
+                                                                const stackmap_detail::Level& recent);
+    // `l` without the sections whose ids are in the ascending vector `ids`.
+    static std::shared_ptr<const stackmap_detail::Level> without(const stackmap_detail::Level& l,
+                                                                 const std::vector<SectionId>& ids);
+    // Pins the current snapshot and returns it, or returns null for an empty map.
+    static stackmap_detail::Snapshot* pinCurrent(stackmap_detail::State& st) noexcept;
+    // Makes `next` (null: the empty map) the current snapshot, waits until no reader can newly pin
+    // the previous one, and frees the retired snapshots nobody pins. Caller holds the writer lock.
+    static void publishLocked(stackmap_detail::State& st, std::unique_ptr<stackmap_detail::Snapshot> next);
+    // Frees the retired snapshots whose pin count is 0. Caller holds the writer lock.
+    static void reclaimLocked(stackmap_detail::State& st);
+    // `verifySections` on one pinned snapshot.
+    static bool checkDuplicates(const stackmap_detail::Snapshot& s, std::string* error);
+    // `parse` and `parseInPlace`.
+    bool replaceAll(const uint8_t* data, size_t size, uint64_t loadBase, Ownership ownership);
 
-    // Clears the section and the index, and sets the load base.
-    void reset(uint64_t loadBase);
-
-    // Builds the index of the section into `out`, which it first empties. Run under `call_once`.
-    void buildIndex(StackMapIndex& out) const;
-
-    std::vector<uint8_t> owned_;     // The copy `parse` made; empty after `parseInPlace`.
-    const uint8_t* data_ = nullptr;  // The section: `owned_.data()` or the borrowed bytes.
-    size_t size_ = 0;
-    uint64_t load_base_ = 0;         // Added to every function address in the section.
-    std::unique_ptr<Lazy> lazy_;     // Null until a parse succeeds; replaced by every parse.
+    std::unique_ptr<stackmap_detail::State> state_;  // Created by the constructor; never null.
 };
 
-// Returns the process-wide stack map. It is empty until something parses a section into it.
+// Returns the process-wide stack map. It is empty until something parses or adds a section. The
+// instance is never destroyed, so a mutator still collecting while the process exits never reads a
+// destroyed map.
 StackMap& globalStackMap();
 
 } // namespace Elm

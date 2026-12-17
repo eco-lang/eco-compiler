@@ -15,10 +15,14 @@ chomper chain, and the two lists are kept in step by hand. The exception is
 `Terminal.Make.settingsChomper` both build from the one list
 `Builder.Eco.Config.subset`.
 
-The available commands are `init`, `make`, `install`, `uninstall`, `bump` and
-`diff`. `test` is listed with them but is not run here: `main` hands a command
-line that starts with `test` over to `eco-test` before `Terminal.Terminal.app`
-sees it (`Terminal.Test`). One further slot in the command list is
+The available commands are `init`, `make`, `run`, `install`, `uninstall`,
+`bump` and `diff`. `test` is listed with them but is not run here: `main` hands
+a command line that starts with `test` over to `eco-test` before
+`Terminal.Terminal.app` sees it (`Terminal.Test`). `run` parses its own command
+line in `Terminal.Run`, which splits it at the first `--` so that the program's
+arguments are never taken for eco's, and checks with
+`Eco.NativeDriver.runSupported` that this build may run programs before
+anything is read or built. One further slot in the command list is
 `Terminal.Terminal.disabled`, so it is neither listed nor runnable.
 
 Some help text is worded as for the Elm compiler: the closing message points
@@ -33,6 +37,7 @@ to the Elm Slack.
 
 import Compiler.Elm.Version_Build as Version_Build
 import Compiler.Reporting.Doc as D
+import Eco.NativeDriver
 import System.Exit as Exit
 import System.IO as IO
 import Task exposing (Task)
@@ -41,8 +46,10 @@ import Terminal.Diff as Diff
 import Terminal.Init as Init
 import Terminal.Install as Install
 import Terminal.Make as Make
+import Terminal.Run as Run
 import Terminal.Terminal as Terminal
 import Terminal.Terminal.Chomp as Chomp
+import Terminal.Terminal.Error as Error
 import Terminal.Terminal.Helpers as Terminal
 import Terminal.Terminal.Internal as Terminal
 import Terminal.Test as Test
@@ -75,6 +82,7 @@ app =
         [ Terminal.enabled test
         , Terminal.enabled init
         , Terminal.enabled make
+        , Terminal.enabled run
         , Terminal.enabled install
         , Terminal.enabled uninstall
         , Terminal.enabled bump
@@ -390,6 +398,80 @@ make =
                     |> Tuple.second
                     |> Result.map (\( args, flags ) -> Make.run args flags)
         }
+
+
+
+-- ====== RUN ======
+
+
+{-| The `run` command, which takes one `.elm` file, the flags of
+`Terminal.Run.flags` and, after `--`, the program's arguments, and runs
+`Terminal.Make.run` with the output `Make.Run` (plans/eco-run-jit-09-cli.md).
+A bad command line is reported with a note about `--` where one helps
+(`Terminal.Run.errorNote`).
+-}
+run : Terminal.Command
+run =
+    let
+        summary : String
+        summary =
+            "Compile an Elm program and run it at once, without writing an executable. Arguments after -- go to the program."
+
+        details : String
+        details =
+            "The `run` command compiles an Elm program and runs it in memory:"
+
+        example : D.Doc
+        example =
+            stack
+                [ reflow "Arguments for the program go after --, so the whole command line is:"
+                , D.green (D.fromChars "eco run <elm-file> [flags] [-- <program arguments>]") |> D.indent 4
+                , reflow "For example:"
+                , D.green (D.fromChars "eco run src/Main.elm") |> D.indent 4
+                , reflow "This compiles src/Main.elm in dev mode, which compiles fastest, and runs it. The program's output, input, exit status and signals are its own: eco prints nothing of its own unless compiling fails, apart from one line on stderr when packages have to be downloaded."
+                , D.green (D.fromChars "eco run src/Main.elm --optimize -- input.txt --verbose") |> D.indent 4
+                , reflow "This builds in optimized mode, which builds the fastest program and refuses uses of `Debug` (add --debug to allow them), and runs it with the arguments input.txt and --verbose. Everything after -- goes to the program, flags included. Settings in eco-config.json, ECO_* variables or flags override either mode's defaults, as for `eco make`; ECO_* runtime variables apply to the compiler too, which runs first."
+                , reflow "The program sees the .elm path as its first argument and eco-run as its applicationPath, so it cannot start itself again; build it with `eco make` for that."
+                , reflow "eco-run compiles each part of the program to machine code the first time it is called, at the level --opt-level gives. --split-codegen and --parallel-opt apply to `eco make` only; `eco run` accepts and ignores them."
+                ]
+    in
+    Terminal.Command
+        { name = "run"
+        , summary = Terminal.Common summary
+        , details = details
+        , example = example
+        , args = Terminal.require1 Terminal.elmFile
+        , flags = Run.flags
+        , run =
+            \chunks ->
+                case Run.parse chunks of
+                    Ok ( path, flags ) ->
+                        Ok (refuseOrRun path flags)
+
+                    Err err ->
+                        Ok (Error.exitWithErrorNote err (Run.errorNote err))
+        }
+
+
+{-| Runs `eco run` on `path`, or, where `eco run` is not supported (Windows,
+when built with ECO_RUN_WINDOWS=OFF), writes the reason to stderr and exits 1
+before anything is read or built.
+-}
+refuseOrRun : String -> Make.Flags -> Task Never ()
+refuseOrRun path flags =
+    Eco.NativeDriver.runSupported
+        |> Task.map (\() -> Nothing)
+        |> Task.onError (\reason -> Task.succeed (Just reason))
+        |> Task.andThen
+            (\refusal ->
+                case refusal of
+                    Nothing ->
+                        Make.run [ path ] flags
+
+                    Just reason ->
+                        IO.writeLn IO.stderr reason
+                            |> Task.andThen (\_ -> Exit.exitFailure)
+            )
 
 
 

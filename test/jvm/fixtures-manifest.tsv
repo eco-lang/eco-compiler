@@ -229,7 +229,16 @@ codegen	invalid_pap_slot_kinds_mismatch.mlir	B	verifier	B-jvmc-same-diag	run	-	1
 codegen	invalid_to_heap_closure_env.mlir	B	verifier	B-jvmc-same-diag	run	-	1	!mlir	
 codegen	is_constant.mlir	A	jit	c-repr	out	native-repr	-	jit	op:eco.is_constant
 codegen	jit_backend_error_reported.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit	hand-written llvm.module_flags (eco-jvmc does not register the LLVM dialect)
+codegen	jit_flags_bad.mlir	A	jit	d-native-flag	out	native-flag	-	!jit+env	ECO_RUNNER_FLAGS is the native JIT's engine-flag variable
+codegen	jit_lazy_gc_across_units.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit+env	hand-written llvm.func runtime GC calls; the lazy JIT's unit cap
+codegen	jit_lazy_initialiser_calls_stub.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit	hand-written llvm.mlir.global_ctors; the lazy JIT's initialiser rule
+codegen	jit_lazy_late_failure.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit+args	hand-written llvm.inline_asm; the lazy JIT's late failure
+codegen	jit_lazy_stub_call.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit+args	hand-written llvm.func loop; the lazy JIT's stub cost
 codegen	jit_list_chunks_enable.mlir	A	jit	b1-pass	run	-	1	jit	
+codegen	jit_spec_failure_called.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit+env,!jit+env	hand-written llvm.inline_asm; speculative lowering (native JIT)
+codegen	jit_spec_failure_uncalled.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit+env,jit+env	hand-written llvm.inline_asm; speculative lowering (native JIT)
+codegen	jit_spec_flags_bad.mlir	A	jit	d-native-flag	out	native-flag	-	!jit+env,!jit+env	ECO_RUNNER_FLAGS and ECO_RUN_SPECULATE are the native JIT's variables
+codegen	jit_spec_system_exit.mlir	A	jit	d-llvm	out	llvm-dialect	-	!jit+env	hand-written llvm.func table; speculative lowering at exit (native JIT)
 codegen	joinpoint_eco_value_args.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
 codegen	joinpoint_loop.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
 codegen	joinpoint_loop_iteration.mlir	A	jit	b2	run	-	1	jit	research tier 2: joinpoint
@@ -314,7 +323,7 @@ codegen	project_unboxed_i32.mlir	A	jit	b1-pass	run	-	1	jit
 codegen	rc_placeholder_ops_roundtrip.mlir	D	parse-print	backend-independent	out	parse-print	-	mlir	
 codegen	reach_basic.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
 codegen	reach_global_init.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
-codegen	reach_jit_rejected.mlir	A	jit	d-native-flag	out	native-flag	-	!jit+args	JIT line passes --exe-reachability
+codegen	reach_jit_closed_world.mlir	A	jit	d-native-flag	out	native-flag	-	jit+args	JIT line passes --exe-reachability
 codegen	reach_no_main.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm+args	
 codegen	refcount_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
 codegen	reset_rejected.mlir	C	late-rejection	d-native	out	late-rejection	-	!llvm	eco-jvmc would reject it for an unrelated reason, so a non-zero exit would pass vacuously
@@ -372,6 +381,8 @@ codegen	unbox_bool.mlir	A	jit	b1-pass	run	-	1	jit
 codegen	unbox_char.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	unbox_roundtrip.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	uncons_fusion_inline.mlir	A	jit+ir	b1-pass	run	-	3	mlir-eco,mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-eco), 2 (-emit=mlir-llvm) not run (native IR shape)
+codegen	unit_plan_cap.mlir	C	ir-shape	d-native	out	native-ir	-	unit-plan+env,unit-plan+env,unit-plan+env,unit-plan,!unit-plan+env	the lazy JIT's unit plan
+codegen	unit_plan_certain.mlir	C	ir-shape	d-native	out	native-ir	-	unit-plan	the lazy JIT's unit plan
 codegen	value_closure_env.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
 codegen	value_cons.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	
 codegen	value_custom.mlir	C	ir-shape	d-native	out	native-ir	-	mlir-llvm	

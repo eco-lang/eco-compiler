@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-16
+remaining: "acceptance 6 at -O2: eager JIT code on bench/ep is 1.245 x AOT (bar 1.10; -O0 passes at 1.095 after the levers round); the residual is 12's TLS call form (13.2 points), 08's GC-walk FDE search (about 3.7) and 11's direct runtime calls (about 1); the full gate (check, full, ECO_HEAP_VALIDATE) on the user's go; the compiler rows of step 13.7 (bootstrap); the Mac step (arm64 stubs and resolver written, unverified)"
 ---
 
 # `eco run` JIT 05: the lazy engine
@@ -1732,7 +1733,7 @@ only if the landed row lacks it):
 
 - CGEN_102 (03's): the up-front check over `eco::externalDeclarationNames` and the per-unit check
   over `eco::collectExternalNames` before each unit's link.
-- HEAP_099 (02's): the lazy engine links the data unit, the units of `__eco_init_globals` and
+- HEAP_104 (02's): the lazy engine links the data unit, the units of `__eco_init_globals` and
   `eco_main` and the pinned units before `runProgram`, and `stackMapsComplete` is the ready check.
 - HEAP_100 (04's): a JIT adds a unit's section after the link and before the stores that make its
   functions reachable; its unwind data may be registered first.
@@ -1804,12 +1805,322 @@ None. (Closed by M35: the `ecoc` developer engines stay, M35i; LZ-L is gated in 
 
 | plan | requirement |
 |---|---|
-| 06 | plug into `UnitScheduler` (a second `WorkKind`, lower priority; a state between `InProgress` and `Published` for held units; publication only on demand, while the mutator is parked, M34); split the scheduler's callback at `LazyEngine::makeUnit`'s second call (Design 12, M35s); read `currentLoweringReason()` rather than change `CompileThreadHooks` (M35h); raise `kDefaultJitThreadsCap` only by its measurement (M35f); add `eco_set_before_exit_hook` unless step 11 of 05 already did (M35g); re-check Design 10 item 6 (compile threads run while the mutator runs, so at a fork) and the `finishForExit` contract with speculative items in flight |
+| 06 | plug into `UnitScheduler` (a second `WorkKind`, lower priority; a state between `InProgress` and `Published` for held units; publication only on demand, while the mutator is parked, M34); split the scheduler's callback at `LazyEngine::makeUnit`'s second call (Design 12, M35s); read `currentLoweringReason()` rather than change `CompileThreadHooks` (M35h); raise `kDefaultJitThreadsCap` only by its measurement (M35f); add `eco_set_before_exit_hook` unless step 11 of 05 already did (M35g); re-check Design 10 item 6 (compile threads run while the mutator runs, so at a fork) and the `finishForExit` contract with speculative items in flight; the packed code slab (levers round) makes pages holding published code writable during every link, which is sound only while no JIT code runs during a link: a speculative link while the mutator runs must take fresh pages for its code (or a dual RX/RW mapping) |
 | 07 | call `eco::jit::loadProgram` with `lateFailure` (flush before `_Exit`), `epochMonotonicNs = processEpoch()` and its own fatal handlers (which may read `currentLoweringFunction()`); `installStackMap` = `linked.stackMapsComplete()` on the mutator; call `markMainStarted` in its last hook before `main` and `finishForExit()` on every exit path; reach the `EcoJIT` as `linked.engine->jit()`; print `eco-run: lazy: off (platform)` and `pinned units` with `--verbose`; options `--eager`, `--jit-threads` (0..256); reuse `test/codegen/jit_lazy_late_failure.mlir` (M35b); print `pinned units` from `LinkedProgram::pinnedUnits` if it prints its own line; evaluate T-05, LZ-S and LZ-L, and contract 3.7's eco-run peak RSS on the compiler |
 | 10 | the legs of M35n (`ECO_JIT_UNIT_MAX_OPS=0` canonical); run `jit_lazy_late_failure.mlir` lazy and eager as the late-failure control |
-| 11 | implement Design 11's interface (`linkObject` with a `ResourceTracker` per link, removed on any failure including `addSection`'s, filling `ObjectRecord` from the graph, and the capacity check, `announceObject`, `defineAbsolute` mangled, ...) on JITLink with the same serialised one-object links; `linkObject` returns `JitObject` (11 assumed addresses; map them from `symbols`) |
-| 12 | add `jitInlineTls` to `ObjectLoweringOptions` and `--jit-inline-tls` to `eco-native-lower-check`; per unit through the object transform |
-| 13 | plug into `LazyEngineOptions::unitCache` between `buildUnitModule` and `lowerUnitModule` and after `linkAndPublish`; key per unit from `UnitRequest` (module name `eco-unit-<head>`) and `ECO_JIT_UNIT_MAX_OPS`; call `linkObject` and the listeners for a cached object; fill the unit log's `cache` column; no stub object to cache (it is bytes, M35j); relink after `LinkLeftNoTrace` (Design 9 step 6); key `objectLoweringOptionsFor` and `unitCodegenOptions` |
+| 11 | implement Design 11's interface (`linkObject` with a `ResourceTracker` per link, removed on any failure including `addSection`'s, filling `ObjectRecord` from the graph, and the capacity check, `announceObject`, `defineAbsolute` mangled, ...) on JITLink with the same serialised one-object links; `linkObject` returns `JitObject` (11 assumed addresses; map them from `symbols`); keep the packed code slab (code from the bottom, data from the top) and the lazy call forms; direct runtime calls (PLT/GOT relaxation within reach) are worth about 1 % on Bench at -O2 (levers round) |
+| 12 | add `jitInlineTls` to `ObjectLoweringOptions` and `--jit-inline-tls` to `eco-native-lower-check`; per unit through the object transform; this is the largest share of acceptance 6's -O2 residual (13.2 points of 24.5 on `bench/ep`, levers round) |
+| 13 | plug into `LazyEngineOptions::unitCache` between `buildUnitModule` and `lowerUnitModule` and after `linkAndPublish`; key per unit from `UnitRequest` (module name `eco-unit-<head>`) and `ECO_JIT_UNIT_MAX_OPS`; call `linkObject` and the listeners for a cached object; fill the unit log's `cache` column; no stub object to cache (it is bytes, M35j); relink after `LinkLeftNoTrace` (Design 9 step 6); key `objectLoweringOptionsFor` and `unitCodegenOptions`, and a version of the lazy-unit call forms (`applyLazyCallForms`: slot calls, GOT calls, hidden import copies), which are level-independent but change every unit object |
 | 14 | read the unit log of Design 18 (four files unchanged but for appended columns; ignore `objects.csv`) |
 | 15 | listeners through `EcoJITOptions::objectListeners`; threads through `CompileThreadHooks`; perf map entries for the stub object from its `JitObject`; crash reports step through the stub block's FDE and the resolver's frame record |
-| 08 | register the slab, the stub block and the resolver's range (`__eco_jit_resolver` to `__eco_jit_resolver_end`) with `JitCode` in `LazyEngine::start()` and remove them in `~LazyEngine()`; the resolver frame is never in a GC walk but must be steppable |
+| 08 | register the slab, the stub block and the resolver's range (`__eco_jit_resolver` to `__eco_jit_resolver_end`) with `JitCode` in `LazyEngine::start()` and remove them in `~LazyEngine()`; the resolver frame is never in a GC walk but must be steppable; replace the GC walk's per-FDE `__register_frame` lookup (libunwind's linear `DwarfFDECache` search: 5.2 % of the JIT mutator against 1.6 % in AOT on Bench at -O2, levers round) with a lookup by code range |
+## As built (2026-12-16)
+
+Implemented on this machine (`devbox-i5-12600h`, 12 cores, LLVM assertions ON). Evidence is in
+`/tmp/ecorun/05/` (one file per run, named in the report).
+
+### Deviations from the text above
+
+1. **No temporary `ECO_JIT_PATH=ir` switch** (steps 12-13). The IR path was deleted when the hosts
+   moved (step 12) instead of in step 14. The census compares against step 0's totals, which were
+   all green (codegen 516/516, elm 1933/1933, eco- 668/668, port 37, stress 115/115), so there was
+   no failure set to keep.
+2. **Plan typos in the unwind bytes.** Design 7's CIE row `0c 04 05` would say "CFA = rsi + 5"; the
+   bytes are `0c 07 08` (`DW_CFA_def_cfa rsp, 8`). The arm64 `DW_CFA_same_value x30` is `08 1e`,
+   not `05 1e`. `JitStub` parses the written bytes with `DWARFDebugFrame` and checks the program.
+3. **`.init_array`, not `.ctors`.** Design 5 says the backend emits no `.ctors`; with
+   `ECO_CALL_CENSUS` it does (LLVM's default `UseInitArray` is off), so `JitLazy/Initialisers`
+   failed at first with "the JIT does not run initialisers in .ctors". `EcoObjectCodegenOptions`
+   gained `useInitArray`, which `unitCodegenOptions()` sets off Apple. It is part of the JIT object
+   flavour (CGEN_103 says so); AOT objects keep LLVM's default.
+4. **Inline assembly** (needed by the late-failure fixture). Two latent defects showed: the MLIR
+   capacity-hoisting plan treated `llvm.inline_asm` as transparent while the backend's plan
+   verification treats it as a call (error "plan verification failed ... non-transparent call"),
+   and RS4GC wrapped inline assembly in a statepoint, which instruction selection cannot lower
+   (`LLVM ERROR: Can't get register for value!`). `EcoCapHoistPlan` now marks a function holding
+   inline assembly ⊤, and `runEcoBackend` marks inline-assembly call sites `gc-leaf-function`
+   first. The front end emits no inline assembly, so AOT objects are unchanged (hashes equal).
+   The loader also initialises the native asm parser, which emission needs to parse inline
+   assembly.
+5. **Split facts.** `SplitFacts` keeps the whole-module facts; the import closure of a unit is
+   walked sparsely from its owned functions when it is cloned (linear in the unit's closure)
+   instead of being precomputed per function. `std::default_delete<SplitFacts>` is specialised so
+   a `std::unique_ptr<SplitFacts>` can be destroyed where the type is incomplete. Helpers added to
+   `EcoSplit.h`: `splitFactsParamsForLevel`, `prepareSplitSource` (compact calls and the
+   translations, always compacting), `splitFactsNodes`, `referencedUnits` (the unit log's `refs`).
+6. **Names added to the plan's interfaces.** `IndexedFunction::mlirName`; `Unit::pinned`;
+   `LazyTotals::{unitsLoweredBeforeMain, functionsLoweredBeforeMain}`; `UnitScheduler::{state,
+   mainStarted, setPlanTotals, recordUnit, recordPause, currentThreadNumber}`;
+   `effectiveJitThreads`, `kNoRequester`, `kCompileThreadStackBytes`;
+   `LazyEngine::{request, pinnedUnits, lazy, plan, stubs, dataUnitId}`; `EcoJIT::stackMap()`;
+   `LazyEngineOptions::verbose`; `EcoJitResolver.h` (`ResolveTarget`, `setResolveTarget`,
+   `currentResolveTarget`, `onCompileThread`, `setOnCompileThread`,
+   `serializeInstructionStream`); `StubBlock::{describe, dump, layoutFor}` and the
+   `stublayout` byte writers. `UnitScheduler::runAll(units)` gives start-up, pinned and eager
+   units the requester `kNoRequester` (the engine names the head).
+7. **The data unit is made on a compile thread** (scheduler unit id = the number of plan units),
+   not on the loading thread, so no lowering ever runs on a thread that later becomes the mutator.
+8. **An initialiser that calls a stub ends the run before `main` too** (`failFromInitialiser`
+   prints the late-failure line and exits 125): it runs under the link lock, so it can neither wait
+   nor return an error. With a host `lateFailure` the default line is not printed; the engine
+   still flushes and `_Exit`s 125 if it returns.
+9. **Unit log.** `objects.csv`'s `link_s` is the time the link finished (seconds since the epoch),
+   not a duration; link durations come from `events.csv` (`published_s - lowered_s`).
+   `released_s` is when the compile thread released the mutator, written before the unit's
+   in-flight count drops. 01's `startup.py` reads the files unchanged (step 13.1).
+10. **Symbol addresses for listeners** come from RuntimeDyld's load notification (section load
+    addresses), recorded with the object's sections, never from ORC's listener timing.
+11. **`jit-scheduler-tsan`** is a custom target that configures and builds the standalone
+    `test/jit-scheduler-tsan/` project with g++: the clang here has no TSan runtime (as
+    `test/gc-heap-tsan`).
+12. **Fixtures.** The stub-cost fixture is `test/codegen/jit_lazy_stub_call.mlir` (the codegen
+    suite discovers `test/codegen` only); the `JitLazy` programs are strings in
+    `test/jit/JitLazyTest.cpp`, not `test/jit/lazy_*.mlir` files. `JitLazy` tests that observe
+    laziness load at -O0: above it a small GC-free callee in another unit is a leaf import copy and
+    may be inlined (EcoSplit's rule), so it is never called through its stub.
+13. **`RuntimeSymbolMapTest` changed with the engine** (a test change caused by the plan): its
+    probes are linked as objects; "registerRuntimeSymbols names a missing symbol", "a failed lookup
+    ..." and "a failed initialize ..." became "expectExternalNames names a missing symbol", "a
+    failed link names the missing symbol" and "the per-unit check names the missing symbol" (the
+    engine runs no ORC initialisers, so the initialize case has no object-mode equivalent). The
+    table test also checks the engine group (`eco_jit_resolve`, `__eco_jit_resolver`).
+14. `loadProgram` itself honours `ECO_JIT_EAGER=1`, for every host. `EcoJIT::initialize` is kept;
+    `registerSymbols` lost its module pre-check (object mode has no module; the loader's
+    `expectExternalNames` replaces it).
+15. Documentation beyond the plan's list: `docs/options.md` (ecoc options, the JIT's variables) and
+    the JIT section of `design_docs/theory/backend/native-drivers.md`, which described the deleted
+    whole-module engine. `test/jvm/fixtures-manifest.tsv` has rows for the new fixtures and
+    `test/scripts/jvm-fixtures/runlines.js` parses `not --status=N` as the C++ harness does.
+
+16. **The late-failure fixture is lazy whatever the environment** (`// UNSETENV: ECO_JIT_EAGER
+    ECO_RUNNER_FLAGS`): under `ECO_JIT_EAGER=1` its unit fails before `main`, which `ecoc` reports
+    as a load error (status 1, no output; Design 14's table), so the codegen leg with
+    `ECO_JIT_EAGER=1` failed on it until the fixture pinned lazy mode. 07 and 10 run it eager
+    through `eco-run`, where a failure before `main` is 125 too (3.3).
+17. **The exit premise (step 11.2) holds**: every `exit` in `runtime/src`, `system-kernel/src` and
+    `elm-kernel/src` runs on the mutator (`System.exit`'s task body on the scheduler's mutator;
+    `eco_terminate_process` from `eco_crash`, `Debug.todo` and the Crash kernel, all compiled code,
+    and from `eco_entry`'s main after `runProgram`), so 05 adds no before-exit hook.
+
+### Results (2026-12-16, LLVM assertions ON, `devbox-i5-12600h`)
+
+- **Step 0.** AOT object hashes of `Bench` and `HttpEcho` at -O0 and -O2, open and closed world,
+  plus `ECO_MLIR_SPLIT=0` and the `ECO_MLIR_SPLIT_OWNERS` census, before any change; equal after
+  steps 2, 4, 6, 12 and at the end (M33j). JIT E2E suite wall before the change `T0` = 111.32 s.
+- **Step 5.** Bench (8,102 functions): units 8,102 / 7,044 / 6,624 / 6,540 / 6,498 / 6,498 / 6,475
+  at caps 0 / 256 / 1024 / 2048 / 4096 / 16384 / none; 655 multi-function units at 4096 (the
+  spike: 6,524 and 656 on an older Bench of 8,129 functions).
+- **13.1** (session `20261216-193322-check05`): `startup.py`'s ecoc columns agree with the unit
+  log (dev lazy: 39 pauses = 39 `call:` rows; 41 units = 2 start + 39 calls).
+- **13.2** (stub cost, `jit_lazy_stub_call.mlir`, `-opt`): 2e8 calls in 0.08 s with the callee in
+  main's unit, 0.16 s with `ECO_JIT_UNIT_MAX_OPS=0` (RuntimeDyld's stub and eco's stub): +0.40 ns
+  per call (bar 1.0 ns).
+- **13.3** (eager Bench, one compile thread): the smallest units lower in 0.63 ms (-O0) and
+  1.53 ms (-O2) median; link and publish 0.16 / 0.20 ms median per unit; 594 units/s at -O0
+  (10.9 s for 6,498 units), 146 units/s at -O2 (44.5 s).
+- **13.4** (sessions `...-cap0` to `...-cap4294967295`): no cap is within 2 % of the best on every
+  probe (single runs, about 3 % noise), so the rule was applied to the total time (the four Bench
+  exits plus the JIT E2E suite wall): 116.96 / 114.02 / 112.78 / 111.46 / 110.92 / 111.25 s at
+  caps 0 / 256 / 1024 / 4096 / 16384 / none; the smallest within 2 % of the best is **1024**,
+  now `kDefaultUnitMaxOps`.
+- **13.5** (session `20261216-201056-l05`, `compare.py rules --lazy-engine=ecoc-lazy
+  --eager-engine=ecoc-eager`): LZ-S **PASS** on `bench/list` (dev 2.04 / 4.36 s = 0.47,
+  optimized 3.12 / 10.25 s = 0.30; bar 0.80). Recorded, not gated: LZ-S `hello/run` FAIL (dev
+  0.149 / 0.078 s, optimized 0.383 / 0.152 s: 32 and 23 serial first-call pauses against eight
+  threads lowering everything); LZ-L PASS on `bench/ep1` and `bench/ep` (0.42 to 0.95 of eager).
+  **Acceptance 6 FAILS**: eager steady state of `bench/ep` (exit - to main) is 173.3 s against
+  AOT's 112.3 s at -O0 (1.54) and 65.6 s against 36.4 s at -O2 (1.80); bar 1.10. A profile of
+  lazy -O2 expr-parser puts 18 % of the JIT-code samples on eco's stub jumps and 5 % of the
+  mutator in `eco_bump_state` calls (the TLS call form); the GC walk (libunwind) is 0.2 %.
+- **13.6** (peak RSS, Bench): `-jit-load-only` lazy 376 MB (-O0) / 380 MB (-O2); eager with 12
+  compile threads 594 MB / 621 MB against `eco-boot-native`'s closed-world lowering with 12
+  workers 611 MB / 594 MB (0.97 and 1.05; bar 1.3); eager with 8 threads 561 / 576 MB; a lazy
+  `--list` run 440 / 454 MB. Slab used: 113 MB (-O0) and 105 MB (-O2) for every unit, 0.5 MB lazy
+  before main.
+- **13.7** (the compiler): owed to a bootstrap (`build/compiler/build-kernel/bin/` is empty).
+- **13.8** (stack map cost, `stress-test -n 10` with `ECO_JIT_UNIT_MAX_OPS=0` and a 256 KiB
+  nursery, 115/115, `perf` over all processes): `StackMap::addSection` with its snapshot copy
+  about 0.09 % of the samples, the walk's lookups (`findInLevel`, `lookup`, `find`) about 0.34 %;
+  both below 1 %.
+
+### Acceptance 6: the gap and the levers (for the master)
+
+JIT code is the AOT backend's code (same worker, pinned CPU, same level), so the gap is in how
+units reach each other and the runtime, not in code generation. In the JIT every call to a
+function of another unit goes through two indirect jumps (RuntimeDyld's PLT stub, then eco's
+stub), every closure call through one (a closure holds the stub's address), every runtime call
+and runtime datum through RuntimeDyld's stub or GOT (an executable calls them directly), and every
+allocation calls `eco_bump_state` (the TLS call form, CGEN_103) where AOT reads the TLS slot
+inline. The profile above (lazy -O2, expr-parser) shows the stub jumps alone at 18 % of the
+JIT-code samples and `eco_bump_state` at 5 % of the mutator. The levers, each to be measured
+first (Risks row 2): cross-unit direct calls as `call *__eco_slot.n(%rip)` (one indirect call, no
+stub of either kind), rewritten at the renaming point; closure constants holding the body address
+once a unit is published (a second, data-side publication step); JITLink's PLT relaxation (11);
+the TLS fast paths (12); `available_externally` copies of constant globals in units at -O2; and
+merging small callees into their callers' units. 07's T-05 evaluates the same comparison on the
+host binary.
+
+### Levers round (2026-12-16, master ruling on acceptance 6)
+
+All experiment times are Bench `expr-parser=2000 --warmup 1 --runs 3`, fastest run in ms, eager
+JIT, one run each, load below 1.0 at the start, LLVM assertions ON. `aot-notls` is the executable
+built with `ECO_INLINE_BUMP_STATE=0 ECO_TLS_ROOT_STACK=0`, the TLS call form the JIT uses (CGEN_103),
+so JIT against `aot-notls` is the gap 05 owns and `aot-notls` against `aot` is 12's. Evidence:
+`/tmp/ecorun/05/levers/` (`results-exp.txt`, `attrib-*.txt`, `perfn-prod.txt`).
+
+**Lever 0: attribution.** `perf record -F 1999` over 5 runs, mutator thread only, buckets by the
+unit log's code ranges (`attrib.py`):
+
+| Bucket (share of mutator samples) | aot-notls | JIT before | JIT after levers 1+3 and packing |
+|---|---|---|---|
+| program code | 66.1 % | 55.3 % | 63.2 % (+12 % samples against aot-notls) |
+| runtime | 22.0 % | 11.6 % | 16.8 % |
+| `eco_bump_state` (TLS call form, 12) | 7.5 % | 8.7 % | 7.6 % |
+| eco stubs (closure calls; calls between units before lever 1) | - | 11.1 % | 1.3 % |
+| RuntimeDyld stubs and GOT jumps | - | 8.7 % | 0 |
+| libunwind + libc (the GC walk's FDE search, 08) | 1.6 % | (misfiled as stubs) | 5.2 % |
+| load phase (before `main`, outside the timer) | - | 3.5 % | 4.8 % |
+
+| Experiment (O2 unless said) | ms | Reading |
+|---|---|---|
+| aot / aot-notls | 1431 / 1624 | TLS call form costs 13.5 % (bench/ep: 36.39 / 41.19 s, 13.2 %); O0 4390 / 4683 (6.7 %) |
+| JIT base, cap 1024 / unlimited cap | 2581 / 2612 | one module per certain-call tree does not help: not inlining |
+| slot calls (lever 1) / GOT calls (lever 3) / both | 2232 / 2272 / 2003 | the two stub hops and RuntimeDyld's PLT stubs, about 22 % together |
+| packed slab only / with both levers | 2026 / 1829 | one page or more per unit cost about 10 % (code spread over 6,624 x 3 pages) |
+| + unlimited cap / + direct runtime calls (slab placed near the executable, no stubs) | 1813 / 1815 | inlining and GOT indirection left: about 1 % each |
+| aot-notls with `--split-codegen=8000` (about one function per partition) | 1634 (ref 1657) | partition granularity, foreign globals as declarations, costs AOT nothing |
+| O0: JIT base / all levers / aot-dev-notls | 6626 / 4972 / 4683 | |
+
+The remaining program-code difference (about 12 % of its samples) comes with nearly the same
+instructions (`ExprParser_productStep`: 28 calls each side, 19 more `movq` in the JIT for GOT and
+slot loads); it is the indirect call forms plus code placement, and no further 05 lever moved it by
+more than 1 %.
+
+**Lever 1 (built): calls between units through the slot.** `applyLazyCallForms` (EcoBackend.cpp),
+at the renaming point after optimisation: every callee use of a hidden declaration or a hidden
+`available_externally` import copy (a program function another unit owns) loads `__eco_slot.n`
+(volatile) and calls through it. The call site keeps its attributes (gc-leaf among them); a
+statepoint keeps its return address and record in the calling unit; the slot holds the lazy entry
+until the unit is published, so the resolver path and the frame-walk contract are unchanged.
+Lazy-unit import copies are hidden (`buildModuleFromRoles`, lazy only) so a copy the backend drops
+to a declaration is still recognisable. The per-unit symbol check admits `__eco_slot.n` only for
+`n` in the program index (the stub block defines it). CGEN_106 amended.
+
+**Lever 2 (measured, rejected): closure constants with body addresses.** After levers 1 and 3 the
+eco stubs are 1.3 % of the mutator (closure calls through the stub's address). A second,
+data-side publication step that patches closure constants would have to rewrite data the GC and
+other units read (M33e/M33f) for at most 1.3 %; not built.
+
+**Lever 3 (built): runtime calls through the GOT.** The same function marks every non-hidden
+declaration `nonlazybind` and sets `Module::setRtLibUseGOT`, so a runtime, kernel or libc call is
+`call *f@GOTPCREL(%rip)` and RuntimeDyld makes no PLT stub. Direct calls (`allowStubAllocation`
+false, slab placed within 2 GiB of the executable) measured 1 % better on top; that needs
+JITLink's or a placement guarantee RuntimeDyld does not give: recorded for 11 (about 1 %).
+
+**Packed slab (built; found by lever 0).** `CodeSlab` packs every object's code sections from the
+slab's bottom (`allocateCode`, at each section's alignment) and data from the top
+(`allocateData`); `EcoSectionMemoryManager` is now an `RTDyldMemoryManager` on these (no
+`SectionMemoryManager`, no per-object reservation), making code pages read-write from allocation
+to `finalizeMemory`. A link can therefore make a page holding published code briefly writable,
+which is sound only because JIT code runs on the mutator alone and a link runs before `main` or
+while the mutator waits for that unit (HEAP_102 amended). **06 must keep this true or give
+speculative links pages of their own (or a dual mapping).** The capacity pre-check (R08L-1) is
+unchanged: `slabBound` is still an upper bound of the packed use. Slab use for every Bench unit
+fell from 113 / 105 MB to 12.7 / 6.9 MB (-O0 / -O2). `JitObjects`' full-slab test links 64 KiB
+of data per object, since small packed objects need thousands of links to fill 1 MiB.
+
+**Lever 4 (measured, rejected): -O2 visibility.** The unlimited cap (all certain callees in one
+module) gains 0.9 %, and AOT cut to about one function per partition, with foreign constants as
+declarations exactly as in a unit, loses nothing. No `available_externally` constant copies or
+merging; nothing level-dependent was added to the flavour, so 13's cache key needs only the
+lazy-unit call-form version (the call forms are fixed for every level).
+
+**Lever 5 (12's, recorded): the TLS call form.** 13.5 % at -O2 and 6.7 % at -O0 on
+expr-parser-2000, 13.2 % on `bench/ep` at -O2 (aot 36.39 s, aot-notls 41.19 s).
+
+**08's share (recorded): the GC walk.** The JIT registers each FDE with `__register_frame`, which
+LLVM's libunwind keeps in `DwarfFDECache` and searches linearly; AOT code is found through the
+executable's `.eh_frame_hdr`. 5.2 % of the JIT mutator against 1.6 % in AOT (about 3.7 points).
+
+**Final rows** (session `20261216-214635-levers05`, `startup.py --programs=bench
+--probes=bench/list,bench/ep --modes=dev,optimized --engines=aot,ecoc-lazy,ecoc-eager`, one run):
+
+| | dev | optimized |
+|---|---|---|
+| aot `bench/ep` exit | 112.45 s | 36.63 s |
+| eager `exit - to_main` | 123.14 s: **1.095, PASS** (was 1.54) | 45.61 s: **1.245, FAIL** (was 1.80) |
+| lazy `exit - to_main` (incl. pauses) | 122.83 s (1.092) | 46.66 s (1.274) |
+| eager against aot-notls (bench/ep, 41.19 s) | - | 1.107 |
+| LZ-S `bench/list` | 1.787 / 3.597 s = 0.50 PASS | 2.897 / 9.820 s = 0.30 PASS |
+| LZ-L `bench/ep` (recorded) | 0.981 | 0.870 |
+
+The -O2 residual, 24.5 %, is by measurement 13.2 points TLS call form (12), about 3.7 points GC
+walk (08), about 1 point GOT indirection (11), 1.3 points closure stubs, and about 4 points of
+indirect-call and placement cost that no 05 lever moved. Stub call cost +0.60 ns (`stubcost.txt`,
+0.20 vs 0.08 s for 2e8 calls; now a slot call against a call within the unit; bar 1.0 ns). Eager
+peak RSS 522 / 620 MB at -O0 (0.84) and 536 / 594 MB at -O2 (0.90), 12 threads (`mem.txt`). The
+cap stays 1024 (the unlimited cap gains under 1 %, so 13.4 is not redone).
+JIT E2E wall, lazy: 98.79 s against T0 111.32 s (PASS). AOT objects hash-identical to step 0
+(`/tmp/ecorun/05/aot/levers`). Legs after the levers, each once (`/tmp/ecorun/05/levers/legs/`):
+elm 1933/1933 lazy, eager and cap 0; stress 115/115 lazy, eager, cap 0 and tiny nursery; codegen
+522/522 lazy and with `ECO_JIT_EAGER=1`; eco- 668/668; port 37/37; Jit 14/14; Unit 30/30.
+
+**Outcome.** Acceptance 6 passes at -O0 (1.095) and fails at -O2 (1.245). Every 05 lever is built
+or measured and rejected; the -O2 residual belongs by measurement to 12 (TLS fast paths, 13.2
+points on this probe; after them about 1.10), 08 (the GC walk's FDE search, about 3.7 points) and
+11 (direct runtime calls, about 1 point).
+
+### Review fixes (2026-12-16, carried out by sub-plan 06)
+
+An independent review of the engine (`/tmp/ecorun/05-review/REVIEW.md`, findings F1-F9) was
+taken into sub-plan 06 by the master. Each claim was checked against the code first; a failing test
+came first where a test can show the defect. Evidence: `/tmp/ecorun/06/` (`f1-before.txt`,
+`f1-after.txt`, `rv-*.txt`).
+
+1. **F1 (bug, confirmed): a link that failed after allocation left the tail page of published code
+   read-write and not executable.** `JitObjects: a failed link keeps earlier code executable`
+   (link A, fail B, more than a page of code calling an undefined name, after allocation, link C,
+   call A and C) ended its child by SIGSEGV before the fix. Fixed in `EcoSectionMemoryManager`
+   (`EcoJIT.cpp`): its destructor fills every range `finalizeMemory` did not seal with `int3` and
+   seals it; `finalizeMemory` seals every range even after one fails. And `CodeSlab::endLink`
+   (below) makes every page holding code executable again when a link ends, whatever happened.
+2. **F3 (hardening): an `mprotect` failure inside RuntimeDyld's allocation was a fatal error.**
+   `CodeSlab::prepareLink(need)` makes the pages an object can take (code above the code end, data
+   below the data top, bounded by `slabBound`) writable before the link, with an error instead of a
+   fatal; `allocateCode`/`allocateData` then change no protection. `endLink` closes the window:
+   every page from the one holding the code end at `prepareLink` to the new code end is made
+   read-execute, also for an object that allocates no code (the data unit) and after a failure.
+   Found on the way, before landing: a first version without `endLink` left the previous unit's
+   tail page writable after a data-only or code-free link and crashed `--eager` on
+   `many_units_2000.mlir` (`JitSpec/Off`); `endLink` is the fix. The failure path itself
+   (strict overcommit, the map count) cannot be provoked unprivileged here: not tested.
+3. **F2 (hardening): the packed slab's premise is checked.** `linkAndPublish` after `start`
+   returned requires a live `LazyEngine::MutatorParked` scope (`resolve` holds one around
+   `demand`), else it prints `<prefix>internal error: unit <u> would be linked while JIT code may
+   run (the mutator is not parked, HEAP_102)` and aborts. `JitLazy/LinkNeedsParkedMutator` checks
+   the refusal; `JitLazy/SlabFull`, which links from its test thread, states the premise with a
+   `MutatorParked` scope.
+4. **F4: the `__eco_body.*` exemption is gone.** No legitimate use: `externalNames` lists only
+   undefined names and a unit defines its own bodies. An undefined body name now fails the link
+   before anything is allocated (`LinkLeftNoTrace`, naming CGEN_106).
+5. **F7: `runAll`/`demand` after `finishForExit` no longer hang silently.** A demand of a unit
+   not in flight, or `runAll`, after `finishForExit` calls the scheduler's after-exit handler,
+   by default `eco JIT: a function was called after the JIT stopped for exit` and `_Exit(125)`
+   (`UnitScheduler: a demand after finishForExit ends with 125`; the TSan driver installs a
+   blocking handler for its racing demander). The LLVM fatal-error question: sub-plan 06 step 6
+   makes EcoRunner and `ecoc -emit=jit` install `installDefaultFatalHandlers`, so a fatal error on
+   a demand job ends by one line and 125 (`JitSpec/FatalOnDemandEnds125`) and one on a
+   speculative job is absorbed; `eco-run` installs its own (07).
+6. **F8: the shared `MLIRContext`.** `LazyEngine::create` refuses a context without
+   multithreading and loads every available dialect before the compile threads start.
+7. **F9:** `.cfi_restore %rbp` after the resolver's `popq %rbp`.
+8. **Test gaps closed:** `jit_lazy_initialiser_calls_stub.mlir` reaches `failFromInitialiser`
+   (status 125, `a unit initialiser called init through its stub`); `JitStub: rax and r10 survive
+   the resolver`; `JitStub: the arm64 stub, lazy entry and unwind bytes decode` (the CIE/FDE parse
+   with `DWARFDebugFrame` for aarch64; the instructions are decoded by hand because this LLVM has
+   no AArch64 target, `llvm-config --targets-built`: NVPTX AMDGPU X86).
+9. **Left as recorded limitations:** F5 (an initialiser could run Elm code on a compile thread
+   through a body or a published function: today the only initialiser is the call census's
+   registration) and F6 (unit data, including the borrowed stack map bytes and `.eh_frame`, stays
+   writable: the data side packs read-only and read-write sections of many objects into shared
+   pages, so page-granular read-only protection would need a separate read-only pool; not small).

@@ -1,0 +1,10 @@
+# Kernel families no corpus program's MLIR references (internal families), each with the reason
+# (plans/eco-run-jit-10-parity-gate.md, Design 10; read by eco-run-kernel-families.py census).
+# Format: <archive> <reason>. An emittable family listed here is a stale line, which fails the census.
+libEcoSystem_Core.a no Eco_Kernel_ entry symbol: the C++ helpers of the eco/system kernels (Eco::System::*), called from other kernels only
+libElmKernel_EffectRegistry.a no Elm_Kernel_ entry symbol: the effect-manager registry, eco_register_all_effect_managers, which the start sequence calls
+libElmKernel_Basics.a every Basics call the corpus makes is lowered to an eco op (Compiler.IR.Kernel.Intrinsics.basicsIntrinsic); the kernel serves only calls the intrinsics do not cover
+libElmKernel_Bitwise.a every Bitwise call is lowered to an eco op (Compiler.IR.Kernel.Intrinsics.bitwiseIntrinsic)
+libEcoSystem_Bitmap.a both functions, index and popCount32, are lowered to eco.int.bitmap_index and eco.int.popcount32 (Compiler.IR.Kernel.Intrinsics.bitmapIntrinsic); Kv and SeqDict are its only importers
+libElmKernel_Browser.a elm/browser's kernel: browser programs only, never a native E2E program
+libElmKernel_File.a elm/file's kernel (File.Select, File.Download): browser-only APIs, never a native E2E program

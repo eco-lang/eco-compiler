@@ -1,6 +1,6 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: done
+updated: 2026-12-16
 ---
 
 # `eco run` JIT 03: a generated symbol table, no `dlsym`
@@ -2496,6 +2496,49 @@ int main() {
     return 0;
 }
 ```
+
+## As built (2026-12-16)
+
+Implemented as written, steps 0-8, with these differences (evidence in `/tmp/ecorun/03/`):
+
+1. **`~EcoJIT` clears `tableNames_` before it destroys `jit_`.** The design keeps interned
+   `SymbolStringPtr`s in `tableNames_`, a member destroyed after `jit_.reset()` in `~EcoJIT`'s
+   body; with assertions on, the first engine destroyed after `registerRuntimeSymbols` aborted
+   in `~SymbolStringPool` ("Dangling references at pool destruction time"; seen in T2's first
+   run). The destructor now clears the set first; the header comment on `tableNames_` says so.
+   05's engine must keep the same order for any interned name it holds.
+2. **The session error reporter is installed right after `LLJITBuilder::create`**, on
+   `(*jit)->getExecutionSession()`, before `addIRModule`, instead of after
+   `engine->jit_ = std::move(*jit)`. Same behaviour; no error can be missed between the two.
+3. **`externalDeclarationNames` returns nothing for a module with an empty body region** (a
+   guard before `body.front()`).
+4. **The top-level `add_subdirectory(runtime/src/jit/symbols)` is guarded by
+   `ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME`**: a JVM-only configure (`jvm` preset)
+   has no kernel archives to read.
+5. **`collectExternalNames` is new**, not moved: `EcoJIT.cpp` had no such function before.
+6. **Counts:** the generator wrote 931 symbols (921 functions, 10 data; 02 added
+   `eco_set_guest_argv` and one more export), 816 strong; the libcall list has 31 entries on
+   Linux. Every one of the 581 hand-table names is in the generated table or the libcall list
+   (checked before the hand table was deleted).
+7. **Baselines:** step 0's `RuntimeSymbolMap`, `eco-` and `stress-test -n 10` files are
+   `/tmp/ecorun/03/base-{unit,eco,stress}.txt`; the `codegen` and `elm` baselines are 02's runs on
+   the same tree (`/tmp/ecorun/02/test-codegen.txt` 516/516, `test-elm.txt` 1933/1933), not run
+   again. Step 4's and step 5's runs: `/tmp/ecorun/03/step{4,5}-*.txt`, no failure anywhere.
+8. Extra documentation beyond step 6: `RuntimeSymbolMapTest.hpp`'s comment, CGEN_095's "listed in
+   RuntimeSymbols.cpp" (now the generated table), and the JIT paragraphs and file lists of
+   `design_docs/theory/backend/{native-drivers,backend,lowering-passes}.md`. Historical records
+   that mention `RuntimeSymbols.cpp` (`design_docs/elm_kernel_functions.csv`, investigation and
+   audit notes) are left as they were.
+9. Negative controls run by hand: the weak-shadow check on a host with a weak
+   `Eco_Kernel_register_all_gc_roots` reports it and fails; the guard with the `ByteSwapOp` line
+   removed names `LLVM::ByteSwapOp` and exits 1. The probe's own failure path was not re-run
+   (spike 4 did it).
+10. `ecoc -emit=jit` now resolves eco/system kernels: `EcoSystemProcessRun.mlir` (a stress
+    program) links and runs to its flags check, which fails because no flags are given.
+
+Unverified: macOS (Mach-O `llvm-nm` columns, ld64, the Apple libcall rows), Windows (COFF, the test
+link without kernel whole-archives, lld-link), static musl (`JitLibcSymbols.cpp`'s first musl
+compile is 07's Docker check).
 
 ## Errors found in the index's Part 1
 

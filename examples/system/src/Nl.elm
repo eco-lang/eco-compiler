@@ -3,6 +3,7 @@ module Nl exposing (main)
 {-| `nl`: number the lines read from stdin, one at a time with `Stream.readLine`.
 
     eco make src/Nl.elm --output=nl && printf 'one\ntwo\n' | ./nl
+    or: printf 'one\ntwo\n' | eco run src/Nl.elm
 
 -}
 

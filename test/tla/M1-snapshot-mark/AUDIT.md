@@ -982,3 +982,74 @@ Change: `elm-kernel-cpp/`, `eco-kernel-cpp/` and `system-kernel-cpp/` are now `e
 `system-kernel/`. The census lines of F.externalRoots are the same source lines in the same files; only the path prefix of
 each line, and the folder names in footprint-greps.txt, changed. No source line, atomic step, lock, shared location
 of a modelled protocol or memory order changes. **Verdict: no model change needed.**
+
+## 2026-12-16: the stack map holds several sections (plans/eco-run-jit-04-multi-section-stackmap.md) — census StackMap.cpp `7ef2ab3eeb70`
+
+Change: `StackMap` (runtime/src/allocator/StackMap.cpp) holds a set of sections. Each change
+(addSection, removeSection(s), parse) is made under a new writer lock and publishes an
+immutable snapshot through an atomic pointer; a snapshot of added sections is two immutable
+levels, built by the writer before the publishing store. A stack walk pins the snapshot it
+uses: an `entering` counter covers the three instructions from loading the pointer to
+incrementing the snapshot's pin count; a writer waits for `entering` to be 0 after each
+publish, and frees a retired snapshot only when its pins are 0. A parsed section's index is
+still built once, under call_once and a release-stored ready flag; an added section is
+indexed by the adding thread before it is published. None of this is collector state: the
+walk reads the same stack slots, in the same pauses, before any root is read (`root[r]`,
+`RootSlots`); no marker, sweeper, helper or gang reads the map; the new lock is a leaf no
+pause takes, and it is not a GCFork layer (HEAP_100). No atomic step, lock, shared location
+of a modelled protocol or memory order of the collector is added, removed or reordered.
+**Verdict: no model change needed.**
+
+## 2026-12-16: the guest argv override (plans/eco-run-jit-02-program-start.md, audited with sub-plan 04) — census RuntimeExports.cpp `c824a06ac459`
+
+Change: sub-plan 02 added `eco_set_guest_argv` and `eco::guestArgv` to RuntimeExports.cpp: a
+`std::mutex g_guest_argv_mu` guarding a copy of the guest's arguments, set by a JIT host before
+the program's thread starts and read by the System kernel on the mutator. The census lines are
+that mutex and its two `lock_guard`s. The lock is a leaf that guards no heap object and is never
+taken by a collection, a marker, a sweeper, a helper or a gang; the copy is plain `std::string`
+data. (02 landed without this entry; the canary reported the pin when 04 ran it.) No atomic
+step, lock, shared location of a modelled protocol or memory order of the collector is added,
+removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-16: stack map review fixes (plans/eco-run-jit-04-multi-section-stackmap.md, "Review fixes") — census StackMap.cpp `1b4b8657f024`
+
+Change: three census lines of `StackMap` (runtime/src/allocator/StackMap.cpp). (1) `removeSections`
+no longer holds the writer lock while it waits for the lookups that can still see a removed
+section: it publishes under the lock as before, then polls the retired snapshots' pin counts
+under a fresh `lock_guard` per poll and yields between polls (the new `lock_guard` line). The
+wait's condition, the pin loads (acquire) and the reclaim are unchanged; a pinned snapshot is
+never freed, so it stays in the retired list for the poll to see, and no later snapshot names a
+removed id (ids are never reused). It removes a deadlock between a removal and a thread that
+holds the awaited lookup and then adds a section. (2) `State::current` and `State::writer` are
+`alignas(64)`: `current` and `entering` now share a cache line apart from the writer's lock and
+bookkeeping. A layout change only; no access, order or memory order changes. (3) Not a census
+line: a lookup records its taking thread (the address of the thread-local count) and aborts when
+destroyed on another thread; a moved-from lookup's span is emptied. The stack map is still no
+collector state: the walk reads the same stack slots in the same pauses, no marker, sweeper,
+helper or gang reads the map, and the writer lock stays a leaf no pause takes and not a GCFork
+layer (HEAP_100). No atomic step, lock, shared location of a modelled protocol or memory order of
+the collector is added, removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-16: the before-exit hook (plans/eco-run-jit-06-speculative-lowering.md, step 1) — census RuntimeExports.cpp `b36f425d9b8b`
+
+Change: sub-plan 06 added `eco_set_before_exit_hook` and `eco_run_before_exit_hook` to
+RuntimeExports.cpp: an `std::atomic` function pointer (release store by the JIT engine when it
+starts and clears it, acquire load by the runner) and an `std::atomic<bool>` exchanged once
+(acq_rel) so the hook runs at most once per process. `eco_terminate_process` and `System.exit`
+call the runner first, on the mutator, before any flush or `std::exit`; the lazy JIT's hook
+stops its speculative compile threads (`finishForExit`), which never touch the heap, a collector
+structure or a lock a collection takes (HEAP_102, HEAP_103). The two atomics guard no heap object
+and are never read by a collection, a marker, a sweeper, a helper or a gang; an AOT executable
+never sets the hook. No atomic step, lock, shared location of a modelled protocol or memory order
+of the collector is added, removed or reordered. **Verdict: no model change needed.**
+
+## 2026-12-17: the before-exit hook waits for a concurrent run (06 review S9, carried out by plans/eco-run-jit-07-host-binary.md) — census RuntimeExports.cpp `e8081f50a107`
+
+Change: `eco_run_before_exit_hook`'s once-flag (`std::atomic<bool>` exchanged acq_rel) becomes a three-state
+`std::atomic<int>` (0 not started, 1 running, 2 done): the first caller moves it 0 to 1 with an acq_rel CAS, runs the
+hook and stores 2 (release) with `notify_all`; a concurrent caller waits (`wait(1)`, acquire loads) until it is 2, so
+its `std::exit` cannot overtake the hook that stops the JIT's speculative compile threads. A thread-local flag lets a
+nested call from the hook return at once. The atomic still guards no heap object and is never read by a collection,
+a marker, a sweeper, a helper or a gang; it runs on exiting threads only, before any flush or `std::exit`. No atomic
+step, lock, shared location of a modelled protocol or memory order of the collector is added, removed or reordered.
+**Verdict: no model change needed.**

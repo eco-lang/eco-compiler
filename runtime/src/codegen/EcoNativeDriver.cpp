@@ -106,33 +106,17 @@ OwningOpRef<ModuleOp> loadMLIRFromSourceMgr(MLIRContext &context,
 // `__eco_init_globals`, and asks for MLIR reachability.
 int runPipeline(ModuleOp module, eco::LoweringStats *stats,
                 bool capClosedWorld) {
-    PassManager pm(module->getName());
-
     // applyPassManagerCLOptions is not called: the pass-manager command-line
     // options are not registered in every program that links this library.
-
-#ifndef ECO_LOWERING_VALIDATION
-    // Release: skip the after-each-pass full-module verifier (O(module) per
-    // pass; the parser already verified the input). Validation builds keep it.
-    pm.enableVerifier(false);
-#endif
-
-    if (stats)
-        pm.addInstrumentation(stats->makePassInstrumentation());
-
-    // Capacity hoisting and reachability are rooted at
-    // the two symbols the standalone entry point calls. capClosedWorld must
-    // equal EcoBackendJob::capClosedWorld in pipelineFromMlirModule.
+    //
+    // Capacity hoisting and reachability are rooted at the two symbols the
+    // standalone entry point calls. capClosedWorld must equal
+    // EcoBackendJob::capClosedWorld in pipelineFromMlirModule.
     eco::EcoPipelineOptions pipeOpts;
-    pipeOpts.capClosedWorld = capClosedWorld;
     if (capClosedWorld)
-        pipeOpts.capRoots = {"main", "__eco_init_globals"};
-    pipeOpts.reachability = capClosedWorld;
-    eco::buildEcoToLLVMPipeline(pm, pipeOpts);
-
-    if (failed(pm.run(module)))
+        pipeOpts = eco::closedWorldPipelineOptions();
+    if (failed(eco::runEcoToLLVMPipeline(module, pipeOpts, stats)))
         return 1;
-
     return 0;
 }
 

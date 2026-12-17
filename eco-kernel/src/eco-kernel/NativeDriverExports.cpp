@@ -30,3 +30,20 @@ HPtr Eco_Kernel_NativeDriver_lowerToJar(HPtr mlirPath, HPtr jarPath, HPtr rootMo
             mlirPath.toBits(), jarPath.toBits(), rootModule.toBits()));
     )
 }
+
+HPtr Eco_Kernel_NativeDriver_runJit(int64_t optLevel, HPtr mlirPath, HPtr programName,
+                                    HPtr cacheDir, HPtr guestArgs) {
+    ECO_KERNEL_GUARD(
+        return HPtr::fromBits(NativeDriver::runJit(
+            optLevel, mlirPath.toBits(), programName.toBits(), cacheDir.toBits(),
+            guestArgs.toBits()));
+    )
+}
+
+HPtr Eco_Kernel_NativeDriver_processId() {
+    ECO_KERNEL_GUARD( return HPtr::fromBits(NativeDriver::processId()); )
+}
+
+HPtr Eco_Kernel_NativeDriver_runSupported() {
+    ECO_KERNEL_GUARD( return HPtr::fromBits(NativeDriver::runSupported()); )
+}

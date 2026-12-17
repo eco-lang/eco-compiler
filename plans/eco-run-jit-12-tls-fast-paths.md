@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "step 6 compiler-sized run (bootstrap), step 7 static musl Docker check (user), step 6 run-jit-run-e2e (user's go)"
 ---
 
 # `eco run` JIT 12: TLS fast paths in JIT code
@@ -1107,6 +1108,166 @@ this one after a line `---` and tell the user.
   check of the unit and data objects; tests and the invariant.
 - NO-GO: subject `Record sub-plan 12's NO-GO on JIT TLS fast paths`. One paragraph: the reason
   (11 NO-GO, or R-12's numbers with the run ids); no code changed.
+
+## Results (2026-12-17, `devbox-i5-12600h`, LLVM assertions ON)
+
+**Step 0.** Condition 1: 11 is **GO, provisional** (configuration B; Bench and Hello rows, LLVM
+assertions ON; JITLink is the Linux x86-64 default since 2026-12-17; 11's Step 0 record).
+Condition 2: R-12 is **GO** by 01's TLS probe `20261216-171317-tls-probe` (`peak.sh --set=all
+--engines=aot,aot-notls`): all-workload geomean `aot-notls / aot` **1.039** over 229 `ok`
+workloads (bar 1.03); per category (reported, not deciding) alloc 1.022, closure 1.079, kernel
+1.037, numeric 1.114; 28 workloads beyond 1.15. Self-build arm: no bootstrap (not evaluated; the
+suite arm decides). The two caveats of Goal stand: the JIT does a GOT load where `aot` has an
+immediate (over-estimate), and `aot-notls` calls `eco_bump_state` directly where the JIT called
+it through the GOT (under-estimate). Verdict: GO; steps 1-9 ran.
+
+**JIT-measured gain (step 6, for information; T-05's run-time arm).** Two `peak.sh
+--engines=eco-run,aot,aot-notls` sessions of the jit-core set (26 workloads, `--warmup 1 --runs
+5`), the same day, one each, `eco-run` first:
+
+| session | tree | eco-run / aot (T-05 run time, bar 1.10) | eco-run / aot-notls | aot-notls / aot | engine loads at start |
+|---|---|---|---|---|---|
+| before `20261217-063433-l12-before` (11's tree) | `30beccf3fb35b7cf` | **1.289** FAIL | 1.225 | 1.052 | eco-run 0.06, aot 3.31, aot-notls 3.12 |
+| after `20261217-070240-l12-after` (this plan) | `3e8844081962cd27` | **1.162** FAIL | 1.116 | 1.041 | eco-run 0.89, aot 3.91, aot-notls 3.61 |
+
+Per category after (before): alloc 1.146 (1.289), closure 1.162 (1.313), kernel 1.192 (1.248),
+numeric 1.150 (1.323). `eco-run` after against `eco-run` before (`compare.py peak <after> eco-run
+eco-run --base-run <before>`): geomean **0.917** (alloc 0.921, closure 0.900, kernel 0.970,
+numeric 0.858), so the JIT gained 9 % where step 0's proxy predicted 4-5 %; `aot` against `aot`
+across the two sessions is 1.017 (unchanged code: the AOT objects are hash-identical), the
+sessions' noise. The `aot` engines start at load above 2: the 1-minute average still carries the
+`eco-run` engine's own compile threads; both sessions have the same order and the same effect.
+T-05's run-time arm still fails (1.162 against 1.10); its lowering arm is not re-measured here
+(this plan does not change lowering work). Compiler rows: not evaluated (no bootstrapped `eco`).
+
+## As built (2026-12-17)
+
+Evidence in `/tmp/ecorun/12/` (`legs.log` and `legs/`, `s4-*.txt`, `s5-*.out`, `t123.txt`,
+`peak-before.txt`, `peak-after.txt`, `rules-t05.txt`).
+
+### Deviations from the text above
+
+1. **JITLink in this LLVM still rejects `GOTTPOFF`** (checked first: `llc` of an initial-exec load,
+   then `llvm-jitlink -noexec`: `Unsupported x86-64 relocation type R_X86_64_GOTTPOFF`), so the
+   rewrite design stands as written.
+2. **`jitInlineTls` is set in `objectLoweringOptionsFor`**, the one source of the lowering options
+   (05's header says so), not in `loadProgram`; `loadProgram` sets `hostTls` from the same
+   decision and makes the agreement check before `EcoJIT::create`. `eco-jit-link-bench emit`
+   forces `jitInlineTls = false` (its engines link without offsets; the call form keeps its
+   measurements comparable with 11's step 0).
+3. **The Linker flavour stays inline in `lowerUnitModule`:** `job.inlineTls = flavour == Linker
+   || jitInlineTls` (the plan's `= jitInlineTls` would have turned the Linker flavour to calls).
+4. **The rewriter also applies to `linkDataObjects`** (11's data slices go through the same
+   `objectTransform_`), refuses `SHF_TLS` sections and TLS references in `SHT_REL` sections, and
+   accepts only the REX bytes `0x48` and `0x4C` (the plan's mask `0xFA` also let `0x49`/`0x4D`
+   through). Relocation rules run before the symbol rules, so a refusal names the relocation type
+   where there is one (T2 (iv) names `R_X86_64_TPOFF32`); a definition reads `definition against
+   '<sym>' at <section>+0x<off>`. `linkObject`'s own prefix (`<id>: `) is added before the
+   rewriter's `object '<id>': ...` text.
+5. **`registerSymbols` refuses a symbol table that holds either name** only on an engine with
+   `hostTls` (as designed); `tableNames_` does not hold the two names, so 03's checks are
+   unchanged.
+6. **Tests live in `test/jit/`** (`TlsOffsetsTest.cpp`, `TlsRelocRewriteTest.cpp`,
+   `TlsJitLinkTest.cpp`, helpers `TlsTestSupport.hpp`, declared in `JitTests.hpp`), where 11's
+   JIT tests and `JitTestSupport.hpp` are, not `test/codegen/`. 17 cases (T1 4, T2 9, T3 4). The
+   `Jit` filter now also matches `TlsJitLink/*`: 63 cases (59 + 4).
+7. **`eco-run --verbose`** computes its line from the engine's actual linker (`EcoJITOptions` with
+   `linker = engine->jit().linker()`); same answer as `loadProgram`'s.
+8. **Invariants:** CGEN_104 added (text adapted: `objectLoweringOptionsFor`, the data slices,
+   SHF_TLS); CGEN_103 and HEAP_034 edited. HEAP_034 had 18 `;`-fields before this change (eleven
+   `;` inside its description); they are now `,`, so the row has six fields. The rest of the file
+   still has rows with other than six fields (601 by `awk -F';'`), not touched.
+9. **Docs:** `docs/options.md` (`ECO_JIT_TLS`, `ECO_JIT_TLS_MUSL`) and
+   `design_docs/theory/backend/native-drivers.md` (one sentence), beyond step 8's comments.
+
+### Acceptance (2026-12-17)
+
+- Step 0 recorded (above). PASS.
+- Step 1: AOT objects hash-identical to 11's (`/tmp/ecorun/05/aot-hash.sh`: Bench and HttpEcho,
+  open, closed, -O0, -O2, unsplit, owners; `AOT HASHES IDENTICAL`), which covers the plan's `cmp`.
+  PASS.
+- Step 4 (`eco-native-lower-check` on WebSocketSmokeTest, -O2, 858 units): inline TLS `gottpoff
+  1134 bump_state 0 other_gottpoff 0`; call form `gottpoff 0 bump_state 1239 other_gottpoff 0`;
+  `data.o` 0 and 0; `stubs.bin` not an object (`llvm-readelf` rc 1); root-stack calls 0 against 14.
+  `TlsJitLink/linkerFlavourRefused` passes. PASS.
+- T1, T2, T3: `test --filter Tls` 29/29 (17 new, 12 `eco-system/SocketTls*`). PASS.
+- Step 5: `TLS fast paths: on` (default and `ECO_JIT_LINKER=jitlink`), `off (ECO_JIT_TLS=0)`,
+  `off (linker is RuntimeDyld)`; each run printed the three `range` lines, rc 0. PASS.
+- M8 under JITLink with inline TLS (each once, `/tmp/ecorun/12/legs.log`): elm 1935/1935 (also
+  `ECO_GC_WALK_CHECK=1`, `ECO_JIT_EAGER=1`, `ECO_JIT_UNIT_MAX_OPS=0`, `ECO_JIT_UNIT_MAX_OPS=0
+  ECO_GC_WALK_CHECK=1`, `ECO_JIT_TLS=0`, `ECO_JIT_LINKER=rtdyld`); stress 115/115 (default, tiny
+  nursery, tiny nursery with walk check, rtdyld, rtdyld tiny nursery); codegen 527/527 (also
+  eager); eco- 670/670; port 38/38; Jit 63/63 (also rtdyld); Unit 46/46; StackMap 50/50;
+  StackUnwind 14/14; StackWalkCheck 6/6; EcoRunLaunch 18/18; late failure 125 lazy and eager;
+  `run-eco-run-tests` 68/68; `run-eco-run-front-tests` 11/11; `run-eco-run-controls` 9/9;
+  `TEST_FILTER=eco-divergence/ run-jit-run-e2e-quick` 6/6; TSan scheduler driver `ok`, 0 warnings;
+  `check-jit-symbols`, `check-private-unwind`, TLA canary, kernel licence check rc 0. No `stack
+  walk check` line. PASS. `run-jit-run-e2e` (Gate B2): not run, the user's go.
+- 08's A2 on the compiler-sized run: not evaluated (no bootstrap).
+- Static musl (step 7): the Docker block is written (`docker/static-build.Dockerfile`, last in
+  `eco-builder`); owed to the user's Docker build. Musl stays on calls.
+- Invariant rows: `;JitHostTls;` 1 row, 6 fields; CGEN_103 and HEAP_034 6 fields each; the
+  `EcoBackend.cpp` grep prints 0. PASS.
+
+### 12 review fixes (2026-12-17, carried out by sub-plan 13)
+
+An independent review (`/tmp/ecorun/12-review/REVIEW.md`, T1-T7) was taken into sub-plan 13 by
+the master as a separate final round. Each finding was checked against the code first and held as
+described. Evidence: `/tmp/ecorun/13/rv-before.txt` (the new tests on the code before the T2
+wiring: `TlsJitLink/withoutOffsetsRefused` failed, and `TlsJitLink/runtimeDyldRefusesInlineTlsObject`
+ended the test process with SIGSEGV: RuntimeDyld linked the GOTTPOFF object and it ran wrong),
+`/tmp/ecorun/13/rv-after-tls.txt` (`Tls` 46/46).
+
+1. **T2 (fixed):** an engine without `hostTls` (RuntimeDyld, macOS and Windows defaults,
+   `ECO_JIT_TLS=0`, any direct `EcoJIT::create` caller) runs `refuseInlineTlsRelocations` as its
+   object transform after the caller's: any relocation against the two names or a thread-local
+   symbol, any thread-local symbol or section is an error naming it, before the linker sees the
+   object. Tests `TlsJitLink/runtimeDyldRefusesInlineTlsObject`, `TlsRelocRewrite/refuseOnly`, and
+   13's E2E case `cache-wrong-tls-mode-entry` (an inline-TLS object at the key of a RuntimeDyld
+   run's unit is refused at the link, deleted from the cache and lowered afresh).
+   `TlsJitLink/withoutOffsetsRefused` now expects the engine's own refusal (it names
+   `R_X86_64_GOTTPOFF` and `eco_tl_bump_state`) instead of JITLink's graph-builder text: a test
+   expectation changed because the behaviour changed (the refusal comes earlier).
+2. **T1 (fixed):** the rewrite also accepts `addq foo@GOTTPOFF(%rip), %reg` (REX.W 03 /r), which LLVM
+   emits when the word's address is itself a value. `TlsRelocRewrite/otherInstructionRefused` now
+   patches the opcode to 0x2B (it patched 0x03, the add form, which is now accepted: a changed
+   expectation); new `TlsRelocRewrite/addFormAccepted` and `TlsJitLink/addFormRuns` (the review's
+   `@h`, which returns the fresh thread's `&eco_tl_bump_state`).
+3. **T3 (fixed):** `LazyEngine::stackMapsComplete()` (02's installStackMap hook, on the program
+   thread before any JIT code runs) re-checks the offsets with `checkHostTlsOffsets`; a mismatch
+   prints `<prefix>inline TLS: ... on the program thread (CGEN_104)` and exits 125. The form now
+   needs glibc or a checked static musl build (`ECO_JIT_TLS_STATIC_MUSL`, set by CMake with
+   `ECO_STATIC_MUSL` and `ECO_JIT_TLS_MUSL`): any other libc keeps the call form. Test
+   `TlsOffsets/wrongOffsetsFail` (wrong offsets fail on a second thread).
+4. **T4 (fixed):** `decideHostTls` reads `ECO_JIT_TLS` once per process; exactly `0` still turns the
+   form off (documented in `docs/options.md`).
+5. **T5 (fixed):** the patched section must be executable (`SHF_EXECINSTR`); prefix bytes before REX
+   are not checked (comment: harmless under the retyping). Test `TlsRelocRewrite/nonTextSectionRefused`.
+6. **T6 (tests):** `TlsRelocRewrite/{code4Refused, tlsdescRefused, generalAndLocalDynamicRefused,
+   relSectionRefused, threadLocalSectionRefused, undefinedOtherTlsSymbolRefused,
+   shortOffsetRefused}`, `TlsJitLink/{dataObjectsApplyTransform, registerSymbolsRefusesNames,
+   highRegisterRuns}` (an inline-assembly `movq eco_tl_bump_state@GOTTPOFF(%rip), %r9` executed under
+   JITLink on a fresh thread), `TlsOffsets/agreement` (loadProgram's check is now
+   `checkInlineTlsAgreement`).
+7. **T7 (recorded):** comment at the initialiser loop in `linkAndPublish`: with inline TLS an
+   initialiser that touched the heap would use the compile thread's null TLS words; the rule that
+   initialisers do not touch the Elm heap covers it.
+
+### Requirements on later plans
+
+- **13:** key `ObjectLoweringOptions::jitInlineTls` (one more field of the key; it changes every
+  unit object; `ECO_JIT_TLS` and the build option `ECO_JIT_TLS_MUSL` reach the objects only
+  through it). Cache the object as lowered (before `linkObject`): the rewrite runs inside
+  `linkObject` on every link, and the offsets are bound at link time through the absolute
+  symbols, so the offset values are not part of any object and need no key. Link cached objects
+  only through `linkObject`/`linkDataObjects`, never `lljit().addObjectFile`.
+- **15:** `docs/eco-run.md` lists `ECO_JIT_TLS`; keep step 7's Docker block last in `eco-builder`
+  (it rebuilds `eco-run` twice) or copy `eco-run` out before it.
+- **Any later re-lowering (14's design):** objects enter only through `linkObject`.
+- **13 (from the 11 review round done by this plan's agent):** `ObjectLoweringOptions::dataSliceGlobals`
+  can now come from `LoadOptions::dataSliceGlobals` (C++ only); 13 keys the resolved field, as 11
+  required. `linkDataObjects` returns the slices in input order and leaves out a slice that defines
+  nothing.
 
 ## Tests
 

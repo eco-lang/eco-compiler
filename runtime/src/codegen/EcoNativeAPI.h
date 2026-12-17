@@ -1,17 +1,18 @@
 //===- EcoNativeAPI.h - C ABI bridge for Elm-side kernel intrinsics ------===//
 //
 // A program can lower eco-dialect MLIR to a native binary in-process (the
-// final link still runs an external linker), or to a jar, and this header is
-// the C interface it does that through. It declares three functions with C
-// linkage, two native ones taking the MLIR in a file or in memory and a JVM
-// one, so that code outside the codegen library, such as the C++ kernel
+// final link still runs an external linker), or to a jar, or hand it to
+// eco-run, which runs it in memory, and this header is the C interface it
+// does that through. It declares four functions with C linkage, two native
+// ones taking the MLIR in a file or in memory, a JVM one, and the one behind
+// `eco run`, so that code outside the codegen library, such as the C++ kernel
 // functions behind the Elm module `Eco.NativeDriver`, can call them.
 //
 // Two definitions of each exist and the linker chooses.
 // `EcoNativeDriverStatic` defines the two native functions and
-// `EcoJvmDriverStatic` the JVM one, and they do the work.
-// `eco_native_stub.cpp`, which is linked into `EcoEntryStatic` and
-// `EcoEmbedStatic`, defines all three as weak symbols that return -1. A
+// `eco_native_run_jit`, and `EcoJvmDriverStatic` the JVM one, and they do the
+// work. `eco_native_stub.cpp`, which is linked into `EcoEntryStatic` and
+// `EcoEmbedStatic`, defines all four as weak symbols that return -1. A
 // binary that links a driver gets the driver's definitions; one that does not
 // still links, and a call returns -1 at run time. This header adds no linkage
 // attribute of its own.
@@ -73,6 +74,35 @@ int eco_native_lower_and_link_bytes(const char *mlirBytes, size_t mlirLen,
 int eco_jvm_lower_to_jar(const char *mlirPath, const char *jarPath,
                          const char *runtimeJar, char *errBuf,
                          size_t errBufLen);
+
+// Replaces the process with eco-run running the program in the MLIR file at
+// `mlirPath` (plans/eco-run-jit-09-cli.md, invariant ExecHandOver). eco-run is
+// found as `ECO_RUN`, then beside this executable, then at the build-tree path
+// when this executable is inside that build tree. Its command line is
+// `-O<optLevel> --program-name=<programName>`, then `--cache-dir=<cacheDir>`
+// when `cacheDir` is non-empty and `--no-cache` otherwise, then
+// `--delete-input <mlirPath> --` and the `guestArgCount` strings of
+// `guestArgs`; a negative level is left out and a level above 3 is 3. Nothing
+// else about lowering is passed: eco-run lowers each unit on first call, on
+// its automatic thread count. Before the hand-over it removes hand-off files
+// of the same root older than a day.
+//
+// POSIX: the process is replaced in place (execv; posix_spawn with
+// POSIX_SPAWN_SETEXEC on macOS) after the streams are flushed, with an empty
+// signal mask and SIGPIPE at SIG_DFL. Windows: refused (-3, "eco run is not
+// supported on Windows yet") when built with ECO_RUN_WINDOWS=OFF; with it ON
+// (the default), eco-run is spawned with the standard handles inherited,
+// waited for, and this process ends with its exit code.
+//
+// Returns only on failure: -1 when no native driver is linked (the stub), -2
+// when eco-run is not found, -3 when it cannot be started or is refused. A
+// message without a trailing newline is written to `errBuf` (truncated to
+// `errBufLen - 1` bytes and NUL-terminated) when that is non-null; the stub
+// writes nothing.
+int eco_native_run_jit(const char *mlirPath, const char *programName,
+                       const char *cacheDir, int optLevel,
+                       const char *const *guestArgs, size_t guestArgCount,
+                       char *errBuf, size_t errBufLen);
 
 #ifdef __cplusplus
 }

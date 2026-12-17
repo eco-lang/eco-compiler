@@ -27,6 +27,13 @@ is given, and a `.jar` file a runnable jar for the JVM. A null device gets
 nothing, and any other name is a native executable. With no `--output`, one root that defines `main` gives
 `index.html`, several give `elm.js`, and none give nothing.
 
+`eco run` (`Terminal.Run`) builds with the output `Run`: as for a native
+executable, but the MLIR is written to a per-run hand-off file
+`eco-run-<Root>-<pid>.mlir` and, once everything else of the command has
+finished, `run` hands it to `Eco.NativeDriver.runJit`, which replaces this
+process with eco-run (plans/eco-run-jit-09-cli.md). That output builds in the
+quiet reporting style, so standard output stays the program's.
+
 MLIR, jar and native output take the _typed path_: the front end keeps types
 through optimization, which the MLIR back end needs and JavaScript output does
 not. A native executable is made by writing MLIR to a temporary file inside the
@@ -112,7 +119,7 @@ import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
 import Compiler.IR.Typed.Optimized as TOpt
 import Data.NonEmptyList as NE
-import Eco.NativeDriver
+import Eco.NativeDriver exposing (Cache(..))
 import Maybe.Extra as Maybe
 import System.IO exposing (FilePath)
 import Task exposing (Task)
@@ -178,6 +185,10 @@ started by `java -jar`.
 
 `DevNull` builds and writes nothing.
 
+`Run` carries the arguments of the program `eco run` starts, those after its
+`--`. It builds as `ELF` does, in the same modes, and runs the program instead
+of writing an executable (see `run`).
+
 -}
 type Output
     = JS String
@@ -186,6 +197,14 @@ type Output
     | ELF String
     | Jar String
     | DevNull
+    | Run (List String)
+
+
+{-| What `eco run` hands to eco-run once the build is done: the driver
+settings (only the level is used) and the launch.
+-}
+type alias RunLaunch =
+    ( Eco.NativeDriver.Settings, Eco.NativeDriver.Launch )
 
 
 {-| A machine-readable style for reporting errors, chosen with `--report`.
@@ -205,22 +224,54 @@ type ReportType
 {-| Runs `eco make` on `paths` with `flags`, as the module docstring describes.
 An error is reported and ends the process with failure. When `--stats` is on,
 front-end statistics are printed once the build is done.
+
+For the output `Run` (`eco run`), the program is then handed to eco-run
+(`startProgram`), after the build has returned from its background-writer
+scope, so every cache write has finished, and after the statistics.
+
 -}
 run : List String -> Flags -> Task Never ()
 run paths ((Flags flagsData) as flags) =
     FEStats.init flagsData.stats
         |> Task.andThen
             (\stats ->
-                getStyle flagsData.report
-                    |> Task.andThen (runWithStyle paths flags stats)
-                    |> Task.andThen (\_ -> FEStats.finalize stats)
-                    |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                getStyle flagsData.report flagsData.output
+                    |> Task.andThen
+                        (\style ->
+                            runWithStyle paths flags stats style
+                                |> Task.andThen
+                                    (\maybeLaunch ->
+                                        FEStats.finalize stats
+                                            |> Task.andThen (\_ -> FEStats.prettyPrint stats)
+                                            |> Task.andThen (\_ -> startProgram style maybeLaunch)
+                                    )
+                        )
             )
+
+
+{-| Hands a built program to eco-run, which replaces this process; returns
+only to report that eco-run could not be started (`MakeCannotRun`, with the
+kept MLIR file). Does nothing without one.
+-}
+startProgram : Reporting.Style -> Maybe RunLaunch -> Task Never ()
+startProgram style maybeLaunch =
+    case maybeLaunch of
+        Just ( settings, launch ) ->
+            Reporting.attemptWithStyle style
+                Exit.makeToReport
+                (Eco.NativeDriver.runJit settings launch
+                    |> Task.mapError (Exit.MakeCannotRun launch.mlirPath)
+                    |> Task.map never
+                    |> Task.run
+                )
+
+        Nothing ->
+            Task.succeed ()
 
 
 {-| Finds the project root and runs the build from it.
 -}
-runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never ()
+runWithStyle : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Task Never (Maybe RunLaunch)
 runWithStyle paths flags stats style =
     Stuff.findRoot
         |> Task.andThen (runWithRoot paths flags stats style)
@@ -229,7 +280,7 @@ runWithStyle paths flags stats style =
 {-| Runs the build from `maybeRoot`, reporting `MakeNoOutline` when no project
 root was found, and reports any build error in `style`.
 -}
-runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never ()
+runWithRoot : List String -> Flags -> FEStats.Handle -> Reporting.Style -> Maybe FilePath -> Task Never (Maybe RunLaunch)
 runWithRoot paths flags stats style maybeRoot =
     Reporting.attemptWithStyle style Exit.makeToReport <|
         case maybeRoot of
@@ -259,8 +310,9 @@ type DesiredMode
 {-| Which defaults a build's settings start from, and which cache folder it
 uses.
 
-Native and MLIR output are in dev mode (`DevSettings`) without `--optimize`,
-and in optimized mode (`OptimizedSettings`) with it. Dev mode starts from
+Native and MLIR output, and `eco run`'s output `Run`, are in dev mode
+(`DevSettings`) without `--optimize`, and in optimized mode
+(`OptimizedSettings`) with it. Dev mode starts from
 `Config.devDefaults`, the settings that compile fastest, and keeps its build
 state in a `dev` folder inside the build dir (`modeBuildDir`), so that
 switching between the modes does not throw the other mode's cache away.
@@ -284,7 +336,8 @@ type SettingsMode
 
 
 {-| Everything about the build that the output step needs once the files are
-built.
+built. `paths` are the files as typed (the first is the guest's argv[0] under
+`eco run`), and `noCache` is `--no-cache`.
 -}
 type alias BuildContext =
     { root : FilePath
@@ -301,14 +354,18 @@ type alias BuildContext =
     , textMlir : Bool
     , ecoConfig : Config.EcoConfig
     , stats : FEStats.Handle
+    , paths : List String
+    , noCache : Bool
     }
 
 
 {-| Builds `paths` from the project at `root`, with each bundled package that is
 found and not already mapped added to the `--local-package` mappings, inside a
-background-writer scope.
+background-writer scope. The registry policy is `ForceRefresh` with
+`--refresh-registry`, `NormalQuiet` for `eco run`, whose standard output is the
+program's, and `Normal` otherwise.
 -}
-runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make ())
+runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make (Maybe RunLaunch))
 runHelp root paths style stats (Flags flagsData) =
     let
         registryPolicy =
@@ -316,7 +373,12 @@ runHelp root paths style stats (Flags flagsData) =
                 Registry.ForceRefresh
 
             else
-                Registry.Normal
+                case flagsData.output of
+                    Just (Run _) ->
+                        Registry.NormalQuiet
+
+                    _ ->
+                        Registry.Normal
 
         desiredMode =
             getMode flagsData.debug flagsData.optimize
@@ -352,7 +414,7 @@ buildDirFor maybeOutput maybeBuildDir =
 that `--debug` and `--optimize` are not both given for an output that is not
 native, MLIR or a jar (`checkOptimizeAndDebug`).
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make (Maybe RunLaunch))
 runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
@@ -368,7 +430,7 @@ runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps 
 output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
 project details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make ()
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make (Maybe RunLaunch)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
     (case maybeOutput of
         Just (Jar _) ->
@@ -389,17 +451,18 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
 {-| Builds the package's exposed modules when `paths` is empty, and otherwise
 builds `paths` and writes the output.
 -}
-buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make ()
+buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make (Maybe RunLaunch)
 buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats paths noCache
     in
     case paths of
         [] ->
             getExposed details
                 |> Task.andThen (buildExposed style root maybeBuildDir maybeKernelPackage details maybeDocs stats)
+                |> Task.map (\_ -> Nothing)
 
         p :: ps ->
             FEStats.withPhase stats FEStats.PhaseLocal (buildPaths noCache style root maybeBuildDir maybeKernelPackage details (shouldUseTypedOpt maybeOutput) stats (NE.Nonempty p ps))
@@ -407,7 +470,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
 
 
 {-| Tells whether the build takes the typed path, which it does for MLIR, jar
-and native output.
+and native output, and for `eco run`, which builds as native output does.
 -}
 shouldUseTypedOpt : Maybe Output -> Bool
 shouldUseTypedOpt maybeOutput =
@@ -416,6 +479,9 @@ shouldUseTypedOpt maybeOutput =
             True
 
         Just (ELF _) ->
+            True
+
+        Just (Run _) ->
             True
 
         Just (Jar _) ->
@@ -427,9 +493,9 @@ shouldUseTypedOpt maybeOutput =
 
 {-| Writes the `--exposed-types` file when one is asked for
 (`Builder.ExposedTypes.write`), then the output the context asks for from built
-`artifacts`.
+`artifacts` (`handleOutput`).
 -}
-handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make ()
+handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make (Maybe RunLaunch)
 handleArtifacts ctx artifacts =
     (case ctx.maybeExposedTypes of
         Just file ->
@@ -441,31 +507,35 @@ handleArtifacts ctx artifacts =
         |> Task.andThen (\() -> handleOutput ctx artifacts)
 
 
-{-| Writes the output the context asks for from built `artifacts`.
+{-| Writes the output the context asks for from built `artifacts`. Only `Run`
+gives a launch for `run` to start; every other output gives `Nothing`.
 -}
-handleOutput : BuildContext -> Build.Artifacts -> Task Exit.Make ()
+handleOutput : BuildContext -> Build.Artifacts -> Task Exit.Make (Maybe RunLaunch)
 handleOutput ctx artifacts =
     case ctx.maybeOutput of
         Nothing ->
-            handleDefaultOutput ctx artifacts
+            handleDefaultOutput ctx artifacts |> Task.map (\() -> Nothing)
 
         Just DevNull ->
-            Task.succeed ()
+            Task.succeed Nothing
 
         Just (JS target) ->
-            handleJsOutput ctx target artifacts
+            handleJsOutput ctx target artifacts |> Task.map (\() -> Nothing)
 
         Just (Html target) ->
-            handleHtmlOutput ctx target artifacts
+            handleHtmlOutput ctx target artifacts |> Task.map (\() -> Nothing)
 
         Just (MLIR target) ->
-            handleMlirOutput ctx target artifacts
+            handleMlirOutput ctx target artifacts |> Task.map (\() -> Nothing)
 
         Just (ELF target) ->
-            handleElfOutput ctx target artifacts
+            handleElfOutput ctx target artifacts |> Task.map (\() -> Nothing)
 
         Just (Jar target) ->
-            handleJarOutput ctx target artifacts
+            handleJarOutput ctx target artifacts |> Task.map (\() -> Nothing)
+
+        Just (Run guestArgs) ->
+            handleRunOutput ctx guestArgs artifacts
 
 
 {-| Writes the output for a build with no `--output`: `index.html` for one root
@@ -813,20 +883,93 @@ handleJarOutput ctx target artifacts =
 
 
 
+{-| Writes the program of `eco run` and returns what `run` hands to eco-run.
+Fails with `MakeRunNoMain` when the root does not define `main`.
+
+The program is written as MLIR bytecode to the hand-off file
+`eco-run-<Root>-<pid>.mlir` in the `build` directory of the build dir (the
+mode's, as for native output), `<pid>` being this process's id: the exec keeps
+the pid, so concurrent runs of one root never share a file, and eco-run deletes
+it once read (`--delete-input`). The launch names the guest's argv[0] (the
+first path as typed), the unit cache (`jit-cache` in the build dir, or none
+under `--no-cache`) and the guest's arguments. There is no pre-link collection:
+the process is replaced.
+
+-}
+handleRunOutput : BuildContext -> List String -> Build.Artifacts -> Task Exit.Make (Maybe RunLaunch)
+handleRunOutput ctx guestArgs artifacts =
+    case getNoMains artifacts of
+        [] ->
+            let
+                (NE.Nonempty rootModuleName _) =
+                    Build.getRootNames artifacts
+
+                stuff : FilePath
+                stuff =
+                    Stuff.stuffWithBuildDir ctx.root ctx.maybeBuildDir
+            in
+            Task.io Eco.NativeDriver.processId
+                |> Task.andThen
+                    (\pid ->
+                        let
+                            mlirPath : FilePath
+                            mlirPath =
+                                stuff ++ "/build/eco-run-" ++ rootModuleName ++ "-" ++ String.fromInt pid ++ ".mlir"
+
+                            launch : Eco.NativeDriver.Launch
+                            launch =
+                                { mlirPath = mlirPath
+                                , programName = List.head ctx.paths |> Maybe.withDefault mlirPath
+                                , cache =
+                                    if ctx.noCache then
+                                        NoCache
+
+                                    else
+                                        CacheIn (stuff ++ "/" ++ jitCacheFolder)
+                                , guestArgs = guestArgs
+                                }
+                        in
+                        Task.io (Utils.dirCreateDirectoryIfMissing True (stuff ++ "/build"))
+                            |> Task.andThen
+                                (\_ ->
+                                    Generate.writeMonoMlirStreamingBytecode
+                                        ctx.debugPolicy
+                                        ctx.ecoConfig
+                                        ctx.stats
+                                        ctx.root
+                                        ctx.maybeBuildDir
+                                        ctx.localPackage
+                                        ctx.details
+                                        artifacts
+                                        mlirPath
+                                        |> Task.mapError Exit.MakeBadGenerate
+                                )
+                            |> Task.map (\_ -> Just ( nativeSettings ctx.ecoConfig.native, launch ))
+                    )
+
+        name :: _ ->
+            Task.throw (Exit.MakeRunNoMain name)
+
+
+
 -- ====== GET INFORMATION ======
 
 
-{-| Returns the reporting style for `--report`: JSON for `Json`, and the
-terminal style when none is given.
+{-| Returns the reporting style for `--report` and the output: JSON for
+`Json`, the quiet style for `eco run` (which has no `--report`), and the
+terminal style otherwise.
 -}
-getStyle : Maybe ReportType -> Task Never Reporting.Style
-getStyle report =
-    case report of
-        Nothing ->
-            Reporting.terminal
-
-        Just Json ->
+getStyle : Maybe ReportType -> Maybe Output -> Task Never Reporting.Style
+getStyle report maybeOutput =
+    case ( report, maybeOutput ) of
+        ( Just Json, _ ) ->
             Task.succeed Reporting.json
+
+        ( Nothing, Just (Run _) ) ->
+            Reporting.quiet
+
+        ( Nothing, _ ) ->
+            Reporting.terminal
 
 
 {-| Fails with `MakeDocsWithFileNames` when `--docs` is given and files are
@@ -946,6 +1089,15 @@ modeBuildDir mode maybeBuildDir =
 devFolder : String
 devFolder =
     "dev"
+
+
+{-| The folder of `eco run`'s object cache inside the stuff dir (and inside each `--builddir`
+and `dev` folder); `eco-run` gets it as `--cache-dir`
+(plans/eco-run-jit-13-warm-start-cache.md).
+-}
+jitCacheFolder : String
+jitCacheFolder =
+    "jit-cache"
 
 
 {-| Whether the native path rejects the project's uses of `Debug`: it does for
@@ -1320,11 +1472,12 @@ buildDir =
 
 
 {-| Reads a `--builddir` value, accepting any non-empty name with no `/` or `\`
-other than `dev`, which is dev mode's own folder (`modeBuildDir`).
+other than `dev` and `jit-cache`, which are dev mode's folder (`modeBuildDir`) and the
+object cache of `eco run` (`jitCacheFolder`).
 -}
 parseBuildDir : String -> Maybe String
 parseBuildDir dir =
-    if String.isEmpty dir || dir == devFolder then
+    if String.isEmpty dir || dir == devFolder || dir == jitCacheFolder then
         Nothing
 
     else if String.contains "/" dir || String.contains "\\" dir then

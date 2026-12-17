@@ -4,6 +4,7 @@
 #include "StackMap.hpp"
 #include "StackUnwind.hpp"
 #include "StackUnwindCapture.hpp"
+#include "StackWalkCheck.hpp"
 #include "HeapChildWalk.hpp"
 #include "TlaTrace.hpp"   // compiled-out hooks (trace builds only)
 #include <unordered_set>
@@ -42,6 +43,23 @@ inline bool gcPhaseProfileEnabled() {
         return !(e[0] == '0' && e[1] == '\0');
     }();
     return enabled;
+}
+
+// Returns whether the GC stack walk runs in differential mode (HEAP_101): always in an ECO_HEAP_VALIDATE build,
+// otherwise when ECO_GC_WALK_CHECK is set to anything other than empty or "0", read once per process. Every
+// collection then walks its stack both in frame-record (Fast) mode and with the unwinder alone and aborts on a
+// difference, and the lazy resolver runs a check walk at every entry.
+inline bool walkCheckEnabled() {
+#if ECO_HEAP_VALIDATE
+    return true;
+#else
+    static const bool enabled = []{
+        const char* e = std::getenv("ECO_GC_WALK_CHECK");
+        if (e == nullptr || e[0] == '\0') return false;
+        return !(e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+#endif
 }
 
 // Returns the nanoseconds from `a` to `b`.
@@ -218,12 +236,13 @@ void ThreadLocalHeap::noteLargeAlloc(LargePlacement where, size_t size, uint32_t
 #endif
 #if ECO_HEAP_VALIDATE
     // The file is opened for appending so that forked test children, which _exit without printing statistics,
-    // can all write to it. A file that cannot be opened turns the trace off.
+    // can all write to it, and close-on-exec, so that it does not leak into eco-run when `eco run` replaces the
+    // process (invariant ExecHandOver). A file that cannot be opened turns the trace off.
     static const int trace_fd = [] {
         const char* e = std::getenv("ECO_LARGE_PTR_TRACE");
         if (e == nullptr || e[0] == '\0') return -1;
         if (e[0] == '1' && e[1] == '\0') return 2;
-        return ::open(e, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        return ::open(e, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     }();
     if (trace_fd >= 0) {
         static const char* kNames[] = {"nursery", "ylos", "region", "pointer-free"};
@@ -1470,10 +1489,91 @@ const std::unordered_set<HPointer*>& ThreadLocalHeap::collectRoots() {
     return nursery_.getRootSet().getRoots();
 }
 
+namespace {
+
+// The fatal ends of a GC or check walk (HEAP_101). `c` is the cursor at the frame the walk ended at; `kind` names
+// the walk ("frame-record" or "unwinder"); `where` is null for a GC walk, else the check walk's site.
+[[noreturn]] void failWalkEnd(StackWalkCheck::EndVerdict verdict, const StackUnwind::Cursor& c,
+                              const StackUnwind::WalkOptions& o, const char* kind, const char* where) {
+    const char* site = where != nullptr ? where : "a collection";
+    switch (verdict) {
+    case StackWalkCheck::EndVerdict::FatalCorrupt:
+        std::fprintf(stderr,
+                     "[gc] FATAL: stack walk: corrupt frame at fp=%p (sp=%p, ip=%p, stack [%p,%p)): an implausible "
+                     "frame record, or a step that did not raise sp within the stack, in %s (HEAP_101)\n",
+                     reinterpret_cast<void*>(c.fp()), reinterpret_cast<void*>(c.sp()),
+                     reinterpret_cast<void*>(c.ip()), reinterpret_cast<void*>(o.bounds.lo),
+                     reinterpret_cast<void*>(o.bounds.hi), site);
+        break;
+    case StackWalkCheck::EndVerdict::FatalEarly:
+        std::fprintf(stderr,
+                     "[gc] FATAL: stack walk ended early at ip=%p sp=%p, below the walk floor %p (%s walk) in %s "
+                     "(HEAP_101)\n",
+                     reinterpret_cast<void*>(c.ip()), reinterpret_cast<void*>(c.sp()),
+                     reinterpret_cast<void*>(o.floor), kind, site);
+        break;
+    case StackWalkCheck::EndVerdict::FatalForbidden: {
+        const bool stub = StackUnwind::JitCode::kindAt(c.ip() - 1) == StackUnwind::JitCode::Kind::Stubs;
+        std::fprintf(stderr,
+                     "[gc] FATAL: stack walk met a return address in %s code at ip=%p (%s walk) in %s "
+                     "(HEAP_101, HEAP_102)\n",
+                     stub ? "stub" : "resolver", reinterpret_cast<void*>(c.ip()), kind, site);
+        break;
+    }
+    case StackWalkCheck::EndVerdict::Accept:
+        std::fprintf(stderr, "[gc] FATAL: stack walk: an accepted end was reported as fatal (HEAP_101)\n");
+        break;
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+// Aborts on a difference `diff` between the Fast walk's trace and the unwinder walk's (HEAP_101).
+[[noreturn]] void failWalkDifference(const std::string& diff, const StackWalkCheck::Trace& fast,
+                                     const StackWalkCheck::Trace& unwinder, const char* where) {
+    if (where != nullptr)
+        std::fprintf(stderr, "[gc] FATAL: stack walk check at %s (HEAP_101): %s; fast: %s; unwinder: %s\n", where,
+                     diff.c_str(), StackWalkCheck::describeTrace(fast).c_str(),
+                     StackWalkCheck::describeTrace(unwinder).c_str());
+    else
+        std::fprintf(stderr, "[gc] FATAL: stack walk check (HEAP_101): %s; fast: %s; unwinder: %s\n", diff.c_str(),
+                     StackWalkCheck::describeTrace(fast).c_str(), StackWalkCheck::describeTrace(unwinder).c_str());
+    std::fflush(stderr);
+    std::abort();
+}
+
+// Checks one walk's end and aborts when it is not acceptable.
+void checkWalkEnd(StackUnwind::WalkEnd end, const StackUnwind::Cursor& c, const StackUnwind::WalkOptions& o,
+                  bool checking, const char* where) {
+    const StackWalkCheck::EndVerdict v = StackWalkCheck::classifyWalkEnd(end, o.floor != 0, c.fastMode(), checking);
+    if (v != StackWalkCheck::EndVerdict::Accept)
+        failWalkEnd(v, c, o, c.fastMode() ? "frame-record" : "unwinder", where);
+}
+
+}  // namespace
+
+const StackUnwind::StackBounds& ThreadLocalHeap::stackBoundsForWalk() {
+    if (!stack_bounds_known_) {
+        if (!StackUnwind::currentThreadStackBounds(stack_bounds_)) {
+            std::fprintf(stderr, "[gc] FATAL: cannot read this thread's stack bounds (HEAP_101)\n");
+            std::fflush(stderr);
+            std::abort();
+        }
+        stack_bounds_known_ = true;
+    }
+    return stack_bounds_;
+}
+
+// The GC stack walk (HEAP_020, HEAP_101). In a process with JIT code (`JitCode::any()`, Linux x86-64) the walk is a
+// Fast one: it leaves the JIT frames that have a stack-map record by their frame record and steps every other frame
+// with the private libunwind copy, so its cost does not depend on how many JIT FDEs are registered; it stops at the
+// walk floor that eco::runProgram sets around the program's main. Elsewhere it steps every frame with the unwinder,
+// as it always did. In check mode (`walkCheckEnabled`) the other walk runs too, from the same start, and the two
+// are compared.
 ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap() {
     StackWalkCounts counts;
-    // The one check per walk that the stack map is indexed (it is indexed on the first walk); the
-    // frames below query the lookup without repeating it (HEAP_098).
+    // The one check per walk that the stack map is indexed, and the one snapshot of its sections this
+    // walk pins (HEAP_098, HEAP_100); the frames below query it without repeating either.
     const StackMapLookup sm = globalStackMap().lookup();
     if (sm.empty()) {
 #if ECO_GC_DEBUG
@@ -1500,18 +1600,32 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     using namespace StackUnwind;
     Context local{NoCapture{}};
     captureHere(local);
-    Cursor cur(host_boundary_ != nullptr && !test_walk_ignores_boundary_ ? *host_boundary_ : local);
+    Context& start = host_boundary_ != nullptr && !test_walk_ignores_boundary_ ? *host_boundary_ : local;
+
+    // The production walk is a Fast one only in a process with JIT code (M27); check mode also runs the other one.
+    const bool jit = ECO_FP_WALK && JitCode::any();
+    const bool checking = walkCheckEnabled();
+    WalkOptions opts;
+    if (jit || checking) {
+        opts.floor = stack_walk_floor_;
+        if (ECO_FP_WALK) opts.bounds = stackBoundsForWalk();
+    }
 
     Allocator& alloc = Allocator::instance();
+    StackWalkCheck::Trace keptTrace;
 
-    do {
-        ++counts.frames_walked;
-        uintptr_t ip = cur.ip();
+    // Reads the roots of the frame at `c`: for a frame with a record, the slots of its `Indirect` locations that hold
+    // a heap pointer, pushed to the stack-map roots when `keep` (the production walk) and recorded in `trace` when
+    // it is not null (check mode). Returns whether the frame has a record.
+    auto readFrame = [&](Cursor& c, StackWalkCheck::Trace* trace, bool keep) -> bool {
+        if (keep) ++counts.frames_walked;
+        const uintptr_t ip = c.ip();
         const StackMapRecordRef rec = sm.find(ip + kIpToReturnAddressBias);
         if (!rec) {
-            continue;
+            return false;
         }
-        ++counts.frames_matched;
+        if (keep) ++counts.frames_matched;
+        if (trace != nullptr) trace->recordFrames.push_back(StackWalkCheck::Frame{ip, c.sp(), c.fp()});
 
         // Each location is read from the section where it lies (HEAP_098).
         for (const StackMapLocation loc : rec.locations()) {
@@ -1519,7 +1633,16 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
                 continue;
             }
             uintptr_t base = 0;
-            if (!cur.getRegister(loc.dwarfRegNum, base)) {
+            if (!c.getRegister(loc.dwarfRegNum, base)) {
+                // A Fast cursor knows only sp and fp, which is all eco's statepoint frames use (HEAP_101).
+                if (c.fastMode()) {
+                    std::fprintf(stderr,
+                                 "[gc] FATAL: stack-map location base register %u at ip %p is neither sp nor fp "
+                                 "(HEAP_101)\n",
+                                 static_cast<unsigned>(loc.dwarfRegNum), reinterpret_cast<void*>(ip));
+                    std::fflush(stderr);
+                    std::abort();
+                }
                 continue;
             }
             uintptr_t addr = base + static_cast<int32_t>(loc.offset);
@@ -1536,11 +1659,71 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
             }
             void* phys = alloc.resolve(potential);
             if (alloc.isInHeap(phys)) {
-                sm_roots.push(slot);
+                if (keep) sm_roots.push(slot);
+                if (trace != nullptr) trace->slots.push_back(slot);
             }
         }
-    } while (cur.step());
+        return true;
+    };
+
+    Cursor cur(start, jit ? Cursor::Walk::Fast : Cursor::Walk::Unwinder);
+#if ENABLE_GC_STATS
+    const auto walk_t0 = std::chrono::steady_clock::now();
+#endif
+    const WalkEnd end = walkFrames(cur, opts, [&](Cursor& c) {
+        return readFrame(c, checking ? &keptTrace : nullptr, true);
+    });
+#if ENABLE_GC_STATS
+    const uint64_t walk_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - walk_t0).count());
+#endif
+    checkWalkEnd(end, cur, opts, checking, nullptr);
     counts.slots = sm_roots.get().size();
+
+#if ENABLE_GC_STATS
+    StackWalkStats& ws = stats_.stack_walk;
+    ++ws.walks;
+    ws.ns += walk_ns;
+    if (walk_ns > ws.ns_max) ws.ns_max = walk_ns;
+    ws.frames += counts.frames_walked;
+    ws.record_frames += counts.frames_matched;
+    auto addCounters = [&ws](const Cursor& c) {
+        ws.fp_steps += c.counters().fpSteps;
+        ws.reseeds += c.counters().reseeds;
+        ws.public_lookups += c.counters().publicLookups;
+        ws.public_failures += c.counters().publicFailures;
+    };
+    if (cur.fastMode()) {
+        ++ws.fast_walks;
+        addCounters(cur);
+    }
+#endif
+
+    if (checking) {
+        // The other walk, from the same start, with the same floor and slot filter, writing only its own trace
+        // (HEAP_020). In a process without JIT code the Fast walk leaves every record frame by its frame record, so
+        // the native corpus exercises that path.
+        StackWalkCheck::Trace otherTrace;
+        WalkOptions otherOpts = opts;
+        otherOpts.fpStepAllRecords = !jit;
+        Cursor other(start, jit ? Cursor::Walk::Unwinder : Cursor::Walk::Fast);
+        const WalkEnd otherEnd = walkFrames(other, otherOpts, [&](Cursor& c) {
+            return readFrame(c, &otherTrace, false);
+        });
+        checkWalkEnd(otherEnd, other, otherOpts, true, nullptr);
+        keptTrace.end = end;
+        keptTrace.endIp = cur.ip();
+        otherTrace.end = otherEnd;
+        otherTrace.endIp = other.ip();
+        const StackWalkCheck::Trace& fastTrace = jit ? keptTrace : otherTrace;
+        const StackWalkCheck::Trace& unwinderTrace = jit ? otherTrace : keptTrace;
+        if (auto diff = StackWalkCheck::firstDifference(fastTrace, unwinderTrace))
+            failWalkDifference(*diff, fastTrace, unwinderTrace, nullptr);
+#if ENABLE_GC_STATS
+        ++ws.checked_walks;
+        if (other.fastMode()) addCounters(other);
+#endif
+    }
 
 #if ECO_GC_DEBUG
     fprintf(stderr, "[gc-stackmap-summary] stack roots pushed: %zu\n",
@@ -1567,6 +1750,50 @@ ThreadLocalHeap::StackWalkCounts ThreadLocalHeap::collectStackRootsFromStackMap(
     }
 #endif
     return counts;
+}
+
+void ThreadLocalHeap::checkStackWalkHere(const char* where) {
+    if (!walkCheckEnabled()) return;
+    // The same start and stack map snapshot a collection here would use (HEAP_096, HEAP_100); no slot is read.
+    const StackMapLookup sm = globalStackMap().lookup();
+    using namespace StackUnwind;
+    Context local{NoCapture{}};
+    captureHere(local);
+    Context& start = host_boundary_ != nullptr && !test_walk_ignores_boundary_ ? *host_boundary_ : local;
+
+    WalkOptions opts;
+    opts.gcWalk = false;
+    opts.floor = stack_walk_floor_;
+    if (ECO_FP_WALK) opts.bounds = stackBoundsForWalk();
+
+    auto recordOnly = [&sm](Cursor& c, StackWalkCheck::Trace& t) -> bool {
+        if (sm.empty()) return false;
+        const uintptr_t ip = c.ip();
+        if (!sm.find(ip)) return false;
+        t.recordFrames.push_back(StackWalkCheck::Frame{ip, c.sp(), c.fp()});
+        return true;
+    };
+    StackWalkCheck::Trace fastTrace, unwinderTrace;
+    Cursor fast(start, Cursor::Walk::Fast);
+    fastTrace.end = walkFrames(fast, opts, [&](Cursor& c) { return recordOnly(c, fastTrace); });
+    fastTrace.endIp = fast.ip();
+    checkWalkEnd(fastTrace.end, fast, opts, true, where);
+    Cursor unwinder(start, Cursor::Walk::Unwinder);
+    unwinderTrace.end = walkFrames(unwinder, opts, [&](Cursor& c) { return recordOnly(c, unwinderTrace); });
+    unwinderTrace.endIp = unwinder.ip();
+    checkWalkEnd(unwinderTrace.end, unwinder, opts, true, where);
+    if (auto diff = StackWalkCheck::firstDifference(fastTrace, unwinderTrace))
+        failWalkDifference(*diff, fastTrace, unwinderTrace, where);
+#if ENABLE_GC_STATS
+    ++stats_.stack_walk.resolver_checks;
+#endif
+}
+
+void checkStackWalkHereIfMutator(const char* where) {
+    if (!walkCheckEnabled())
+        return;
+    if (ThreadLocalHeap* h = Allocator::instance().getCurrentThreadHeap())
+        h->checkStackWalkHere(where);
 }
 
 } // namespace Elm

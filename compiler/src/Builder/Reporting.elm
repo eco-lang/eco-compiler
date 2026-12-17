@@ -1,5 +1,5 @@
 module Builder.Reporting exposing
-    ( Style, silent, json, terminal
+    ( Style, silent, json, terminal, quiet
     , Key, report, ignorer
     , trackDetails, DKey, DMsg(..)
     , trackBuild, BKey, BMsg(..)
@@ -11,9 +11,11 @@ module Builder.Reporting exposing
 {-| What the build tool prints while it works, and how a command that failed
 ends.
 
-Every command runs in one of three output styles, a `Style`. Only the terminal
+Every command runs in one of four output styles, a `Style`. Only the terminal
 style shows progress; the silent and JSON styles discard it and differ only in
-how a failure is reported.
+how a failure is reported. The quiet style, `eco run`'s, discards progress too,
+reports a failure as the terminal style does, and writes one line to standard
+error when packages are downloaded.
 
 Progress is reported through a _key_, a send-only handle that a long-running
 task is given and calls once per event. In the terminal style the key writes
@@ -34,7 +36,7 @@ exit, and `ask`, a yes/no prompt.
 
 # Output Styles
 
-@docs Style, silent, json, terminal
+@docs Style, silent, json, terminal, quiet
 
 
 # Progress Tracking
@@ -91,11 +93,18 @@ line of JSON.
 standard error, laid out for a terminal. Its `MVar ()` is the lock described in
 the module docstring; it is made full by `terminal`.
 
+`Quiet` is the style of `eco run`, whose standard output belongs to the program
+it runs: it shows no progress and no generated-files diagram, and writes a
+failure report to standard error in the terminal layout. Its `MVar Bool` holds
+whether the one line it prints when packages are downloaded,
+`eco: downloading packages...`, has been printed; it is made `False` by `quiet`.
+
 -}
 type Style
     = Silent
     | Json
     | Terminal (MVar ())
+    | Quiet (MVar Bool)
 
 
 {-| The style that prints no progress and no failure report.
@@ -118,6 +127,15 @@ json =
 terminal : Task Never Style
 terminal =
     Task.map Terminal (Utils.newMVar (\_ -> BE.bool True) ())
+
+
+{-| The style of `eco run`: no progress and no generated-files diagram, so
+that stdout is the program's; failures are reported on stderr in the terminal
+layout; the first package download writes one line to stderr.
+-}
+quiet : Task Never Style
+quiet =
+    Task.map Quiet (Utils.newMVar BE.bool False)
 
 
 
@@ -157,8 +175,10 @@ reportErrorAndExit helpReport =
 
 {-| Runs `work` and returns its `Ok` value. On `Err` it exits with failure,
 reporting the error as `style` dictates: nothing for `silent`, one line of JSON
-on standard error for `json`, and the terminal layout on standard error for the
-terminal style, printed once no progress worker holds the terminal lock.
+on standard error for `json`, the terminal layout on standard error for the
+terminal style, printed once no progress worker holds the terminal lock, and
+the terminal layout on standard error at once for the quiet style, which has no
+progress worker.
 -}
 attemptWithStyle : Style -> (x -> Help.Report) -> Task Never (Result x a) -> Task Never a
 attemptWithStyle style toReport work =
@@ -193,6 +213,9 @@ exitWithError style helpReport =
 
         Terminal mvar ->
             exitWithTerminalError mvar helpReport
+
+        Quiet _ ->
+            reportErrorAndExit helpReport
 
 
 {-| Writes `helpReport` to standard error as one line of JSON and exits with
@@ -367,7 +390,10 @@ In the terminal style a worker prints each download as it is reported and a
 once it is built, broken or failed to download. When `callback` finishes, the
 worker prints "Dependencies ready!" if every package was built, and
 "Dependency problem!" otherwise. A `DStart` message sets the total and resets
-every count. In the other styles the key discards every message.
+every count. In the quiet style the key discards every message but the first
+`DRequested`, the first package download, on which it writes
+`eco: downloading packages...` to standard error, once per style value. In the
+other styles the key discards every message.
 
 -}
 trackDetails : Style -> (DKey -> Task Never a) -> Task Never a
@@ -382,6 +408,33 @@ trackDetails style callback =
         Terminal mvar ->
             Utils.newChan Utils.mVarEncoder
                 |> Task.andThen (trackDetailsWithChan mvar callback)
+
+        Quiet printed ->
+            callback (Key (quietDetailsMessage printed))
+
+
+{-| The quiet style's handling of a dependency message: on a `DRequested`,
+writes `eco: downloading packages...` to standard error unless `printed` says
+it was written already, and records that it was; every other message is
+discarded.
+-}
+quietDetailsMessage : MVar Bool -> DMsg -> Task Never ()
+quietDetailsMessage printed msg =
+    case msg of
+        DRequested ->
+            Utils.takeMVar BD.bool printed
+                |> Task.andThen
+                    (\done ->
+                        if done then
+                            Task.succeed ()
+
+                        else
+                            IO.write IO.stderr "eco: downloading packages...\n"
+                    )
+                |> Task.andThen (\_ -> Utils.putMVar BE.bool printed True)
+
+        _ ->
+            Task.succeed ()
 
 
 {-| Starts the dependency progress worker reading `chan`, then runs `callback`
@@ -668,6 +721,9 @@ trackBuild style callback =
             Utils.newChan Utils.mVarEncoder
                 |> Task.andThen (trackBuildWithChan mvar callback)
 
+        Quiet _ ->
+            callback (Key (\_ -> Task.succeed ()))
+
 
 {-| Starts the compile progress worker reading `chan`, runs `callback` with a
 key that writes to `chan`, and then sends the worker the outcome.
@@ -819,6 +875,9 @@ reportGenerate style names output =
         Terminal mvar ->
             Utils.readMVar (Bytes.Decode.map (\_ -> ()) BD.bool) mvar
                 |> Task.andThen (\_ -> printGenerateDiagram names output)
+
+        Quiet _ ->
+            Task.succeed ()
 
 
 {-| As `reportGenerate`, for a runnable jar at `output`: in the terminal style

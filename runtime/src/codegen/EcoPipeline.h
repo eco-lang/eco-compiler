@@ -40,10 +40,13 @@
 #include <string>
 #include <vector>
 
+#include "llvm/Support/LogicalResult.h"
+
 namespace mlir {
 class PassManager;
 class MLIRContext;
 class DialectRegistry;
+class ModuleOp;
 } // namespace mlir
 
 namespace eco {
@@ -134,6 +137,25 @@ void buildEcoToOptPipeline(mlir::PassManager &pm,
 // it, so the planners see only live functions.
 void buildEcoToLLVMPipeline(mlir::PassManager &pm,
                             const EcoPipelineOptions &opts = {});
+
+class LoweringStats;
+
+// Returns the options of an executable's closed world: `capClosedWorld` on,
+// `capRoots` `main` and `__eco_init_globals`, and reachability on. The AOT
+// executable path and the JIT (`eco::jit::loadProgram`, which is closed world
+// too, CGEN_081) both use them.
+EcoPipelineOptions closedWorldPipelineOptions();
+
+// Runs `buildEcoToLLVMPipeline(opts)` on `module` in place. The pass
+// manager's command-line options are applied only when `applyCLOptions` is
+// set (a program that registered them); the verifier after each pass runs
+// only in `ECO_LOWERING_VALIDATION` builds (the parser already verified the
+// input); with `stats`, every pass is timed into it. Returns failure if the
+// command-line options or a pass fail.
+llvm::LogicalResult runEcoToLLVMPipeline(mlir::ModuleOp module,
+                                         const EcoPipelineOptions &opts,
+                                         LoweringStats *stats,
+                                         bool applyCLOptions = false);
 
 } // namespace eco
 

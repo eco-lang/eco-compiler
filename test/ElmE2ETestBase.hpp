@@ -1066,6 +1066,18 @@ inline std::string extractFlagsDirective(const std::string& elmContent) {
     return json.substr(b, e - b + 1);
 }
 
+// The runner options of every program the suite runs: `main` on the program's 64 MiB thread, as a
+// native executable runs it (EcoRunner::Options::programThread, plans/eco-run-jit-02-program-start.md),
+// and eager lowering when ECO_JIT_EAGER=1 asks for it. 05's loader reads ECO_JIT_EAGER as well; the
+// harness sets the same value so the mode it runs in is stated here (plans/eco-run-jit-10-parity-gate.md,
+// step 7, Design 9a).
+inline eco::EcoRunner::Options programRunOptions(eco::EcoRunner::Options opts) {
+    opts.programThread = true;
+    if (const char* e = std::getenv("ECO_JIT_EAGER"); e && std::string(e) == "1")
+        opts.eager = true;
+    return opts;
+}
+
 inline void runElmTestFromMlir(const std::string& mlirPath,
                                const std::string& elmPath,
                                const std::optional<ElmE2EBase::StressFlags>& flags = std::nullopt) {
@@ -1099,10 +1111,6 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
         }
     }
 
-    auto& runner = getRunner();
-    runner.reset();
-    eco_test::requireRegionNursery();
-
     // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
     // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
     // suite-level stress flags, else none.
@@ -1113,6 +1121,15 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
 
     // Wire the generic echo bounce for port E2E tests (echoOut -> echoIn).
     installPortEchoBounce();
+
+    // The reset comes after the host data above: setting the flags and the port hooks gives this thread a heap
+    // (PlatformRuntime and PortRuntime register their root scanners), which the reset destroys, so the program's
+    // thread is the process's only mutator (HEAP_007). The flags, the hooks and the subscriptions are host data
+    // and survive it; both runtimes register their scanners again on the program's heap (heap generation).
+    auto& runner = getRunner();
+    runner.reset();
+    eco_test::requireRegionNursery();
+    runner.setOptions(programRunOptions(runner.getOptions()));
 
     auto result = runner.runFile(mlirPath);
 
@@ -1219,15 +1236,6 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
         }
     }
 
-    auto& runner = getRunner();
-    runner.reset();
-    eco_test::requireRegionNursery();
-    // Capture into our own leaked stream instead of the runner's thread-local
-    // buffer, so the atexit hook can still read it.
-    eco::EcoRunner::Options opts = runner.getOptions();
-    opts.captureOutput = false;
-    runner.setOptions(opts);
-
     // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
     // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
     // suite-level stress flags, else none.
@@ -1236,6 +1244,16 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
         setRunFlags(!flagsDirective.empty() ? flagsDirective : flags.has_value() ? flags->toJson() : std::string());
     }
     installPortEchoBounce();
+
+    // After the host data, as in runElmTestFromMlir: the program's thread is the only mutator (HEAP_007).
+    auto& runner = getRunner();
+    runner.reset();
+    eco_test::requireRegionNursery();
+    // Capture into our own leaked stream instead of the runner's thread-local
+    // buffer, so the atexit hook can still read it.
+    eco::EcoRunner::Options opts = programRunOptions(runner.getOptions());
+    opts.captureOutput = false;
+    runner.setOptions(opts);
 
     auto& st = detail::processOutputState();
     st.shared = shared;

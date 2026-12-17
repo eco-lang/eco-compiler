@@ -13,6 +13,7 @@ after the first 64 MiB, so warming up is not counted.
 -- CHECK: read: 2147483648 bytes
 -- CHECK: rss growth under 512 MiB: True
 -- EXIT: 0
+-- PARITY-MASK: rss growth KiB: -?[0-9]+
 
 import Bytes
 import FileTestHelp exposing (file)

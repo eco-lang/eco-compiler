@@ -375,7 +375,7 @@ endforeach()
 if(NOT WIN32 AND TARGET EcoRuntimeStatic)
     # One file per eco/system area besides EcoSystemCoreTest.cpp (test/eco-system-core/EcoSystemCoreTest.hpp).
     set(_core_test_areas WebSocket HeapReset Stream ChildProcess Signal HttpServer Terminal Tls Watch
-        FileSystem CoreServices FdChannel Socket Zlib)
+        FileSystem CoreServices FdChannel Socket Zlib SystemArgs)
     set(_core_test_srcs ${CMAKE_CURRENT_SOURCE_DIR}/../test/eco-system-core/EcoSystemCoreTest.cpp)
     foreach(_area ${_core_test_areas})
         list(APPEND _core_test_srcs ${CMAKE_CURRENT_SOURCE_DIR}/../test/eco-system-core/${_area}Test.cpp)

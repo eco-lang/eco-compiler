@@ -928,7 +928,7 @@ loadRegistry policy cache mvar maybeRegistry =
             (\manager ->
                 case maybeRegistry of
                     Nothing ->
-                        fetchNewRegistry cache manager
+                        fetchNewRegistry policy cache manager
 
                     Just cachedRegistry ->
                         updateCachedRegistry policy cache manager cachedRegistry
@@ -936,11 +936,12 @@ loadRegistry policy cache mvar maybeRegistry =
 
 
 {-| Builds an `Online` environment from a freshly downloaded registry, or
-returns the download's error.
+returns the download's error. `policy` decides only whether the download prints
+its timing line (`Registry.NormalQuiet` does not).
 -}
-fetchNewRegistry : Stuff.PackageCache -> Http.Manager -> Task Never (Result Exit.RegistryProblem Env)
-fetchNewRegistry cache manager =
-    Registry.fetch manager cache
+fetchNewRegistry : Registry.RegistryPolicy -> Stuff.PackageCache -> Http.Manager -> Task Never (Result Exit.RegistryProblem Env)
+fetchNewRegistry policy cache manager =
+    Registry.fetch manager cache policy
         |> Task.map
             (\eitherRegistry ->
                 case eitherRegistry of

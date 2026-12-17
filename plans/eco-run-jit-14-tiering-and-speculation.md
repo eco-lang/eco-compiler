@@ -1,6 +1,6 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: done
+updated: 2026-12-17
 ---
 
 # `eco run` JIT 14: hot re-lowering, tiering (measurement and design)
@@ -852,6 +852,247 @@ r14_selftest.py checks the model and the unit-log reader on hand-made cases.
 
 Record the first session and the decision: <verdicts in one sentence each>.
 ```
+
+## Decision record (2026-12-17)
+
+All numbers below carry `llvm_assertions=OFF` and come from one session on `devbox-i5-12600h`. They
+are scratch data under `/tmp/ecorun/14/meas/` (the user's ruling of 2026-12-17: nothing under
+`local-dev/`). The way they were taken is in "As built", item "Method".
+
+### Inputs
+
+| input | value |
+|---|---|
+| session | `20261217-112802-r14-lazy`, `/tmp/ecorun/14/meas/hist/r14/devbox-i5-12600h/` (started 11:28:02, load 0.97; 12 of 12 runs `ok`) |
+| peak session (rule a1) | `20261217-111240-r14-peak-dev`, `/tmp/ecorun/14/meas/hist/peak/devbox-i5-12600h/` (engines `eco-run-dev-O0`, `eco-run-dev-O2`, set `jit-core`, 26 workloads; started at load 0.63) |
+| tree | 01's `tree-hash.sh` gives `b14d67567ec77bf7` for both sessions. The script's own hash, `72daee689580cef4`, sorts paths in byte order and so differs from 01's value; both describe the same tree |
+| `eco-run` | sha256 `fe2c9c871624d8a2…`, `eco-run 0.3.0-dev`, LLVM 24.0.0git, assertions OFF, JIT linker **JITLink** (inline TLS, plan 12) |
+| compiler MLIR | optimized: `eco-compiler-boot.mlir` (bootstrap of 2026-12-17 10:20, sha256 `6df292a9…`); dev: made at the start of the session (`5688a6dc…`) |
+| machine | i5-12600H, `nproc` 12, MemTotal 30,807,176 kB |
+| speculation | `plan`, `spec_threads=3` in every unit log (`EcoSpeculation.h:26`, `kDefaultSpeculatePolicy = SpeculatePolicy::Plan`); default compile threads (8) |
+| cache | every run `--no-cache` |
+
+### Tables
+
+Exit is the `eco-run` process's wall time (`/usr/bin/time`). Main is the unit log's `main` row.
+Pauses are the `call:` rows' `released_s - request_s`. RSS is the plain run's maximum.
+
+| run | exit s | main s | pauses: n / s / max | by `spec`: none / held / joined | units called | spec rows (held) | RSS GiB |
+|---|---|---|---|---|---|---|---|
+| dev `-O0` P_short | 34.10 | 15.33 | | | | | 2.99 |
+| dev `-O2` P_short | 84.79 | 15.35 | | | | | 3.04 |
+| opt `-O0` P_short | 33.62 | 17.13 | | | | | 3.37 |
+| opt `-O2` P_short | 78.09 | 17.26 | | | | | 3.06 |
+| dev `-O0` P_long | 180.98 | 15.61 | 23,327 / 18.04 / 0.204 | 15.96 / 2.01 / 0.07 s | 23,327 | 66,864 | 9.91 |
+| dev `-O2` P_long | 167.90 | 15.46 | 16,501 / 57.81 / 1.144 | 56.30 / 1.20 / 0.31 s | 16,501 | 67,499 | 9.88 |
+| opt `-O0` P_long | 153.30 | 17.52 | 17,860 / 17.28 / 0.218 | 15.69 / 1.52 / 0.07 s | 17,860 | 65,465 | 10.14 |
+| opt `-O2` P_long | 147.76 | 17.72 | 14,352 / 58.13 / 1.192 | 56.49 / 1.28 / 0.36 s | 14,352 | 61,284 (+3 cancelled) | 9.95 |
+
+| perf run | exit s (x plain) | mutator samples | unit / host / engine share | unit time in the top 10 / 100 / 1,000 units |
+|---|---|---|---|---|
+| dev `-O0` | 179.86 (0.994) | 144,842 | 0.660 / 0.334 / 0.006 | 0.213 / 0.530 / 0.901 |
+| dev `-O2` | 171.20 (1.020) | 93,660 | 0.474 / 0.517 / 0.009 | 0.189 / 0.510 / 0.900 |
+| opt `-O0` | 153.33 (1.000) | 117,207 | 0.722 / 0.276 / 0.002 | 0.217 / 0.585 / 0.919 |
+| opt `-O2` | 150.08 (1.016) | 70,771 | 0.539 / 0.458 / 0.003 | 0.185 / 0.549 / 0.911 |
+
+No perf run lost events. Every P_long run wrote the same MLIR: byte-identical to
+`eco-compiler-boot.mlir`, because the compiler made itself (the fixed point). The plan hashes agree
+within each mode, and the speculation headers agree across all twelve logs.
+
+**What the tables show.** Up front costs 15-18 s before `main` at either level, so the parse,
+the pipeline and the data unit dominate a short run at `-O0`. At `-O2` the shipped lazy engine
+spends 57-58 s of a self-build in on-demand pauses (`spec` `none`: about 9,400 units at about 6 ms
+each, longest 1.1-1.2 s). At `-O0` those pauses are 16 s. That cost eats most of `-O2`'s faster
+code: a long `-O2` run is only 7 % (dev) and 4 % (opt) faster than `-O0`. A short `-O2` run is
+2.3-2.5 x slower than `-O0`. Speculation (`plan`, 3 threads) already lowers about 65,000 units
+ahead in every run. Even so, at `-O2` most first calls come before speculation reaches their
+units: the last `-O2` speculative lowering ends about 132-135 s after `main`. The hot code is
+concentrated: about 1,000 units hold 90 % of the mutator's unit time.
+
+### Model A
+
+The rule's parameters are theta 10 ms, k = 2 and Lmax 0.25 s. Predicted exit is `main` + t_pred.
+
+| mode | samples / pauses (s) / residual (s) | units with `-O2` costs | called at `-O0` only | eligible share of unit time | switched | bg CPU s | late share | predicted exit s | perf P_long `-O0` / `-O2` s | Mpred GiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| dev | 144,842 / 17.90 / 1.27 | 16,501 | 6,826 | 0.896 | 880 | 20.17 | 0.716 | **143.60** | 179.86 / 171.20 | 9.92 |
+| opt | 117,207 / 17.31 / 1.17 | 14,352 | 3,508 | 0.959 | 828 | 19.50 | 0.770 | **116.77** | 153.33 / 150.08 | 10.14 |
+
+"Called at `-O0` only" counts units whose functions are first called through a stub at `-O0` and
+not at `-O2`. At `-O2`, EcoSplit's import copies inline small leaves into their callers. Such
+units have no measured `-O2` cost, so the model never re-lowers them, which errs towards NO-GO.
+
+**Held-back variants** (Design 3, information only). These start no tier job before speculation
+is idle. Taking the `-O2` log's last speculative lowering, as step 3.2 says (dev 135.0 s, opt 132.0 s
+after `main`), gives a predicted exit of 172.90 s for dev (switched 880) and 152.96 s for opt
+(switched 270). Both margins vanish: dev fails (a3)'s 152.9 s bar, and opt exceeds `-O2`'s 150.08 s.
+Taking the `-O0` log's, which is the tiered run's own speculation (dev 34.5 s, opt 35.0 s after
+`main`), gives 146.84 s for dev and 122.25 s for opt. Both GOs hold there.
+
+**Sweep** (`models.csv`, 27 parameter sets per mode: theta in {1, 10, 100} ms, k in {1, 2, 4},
+Lmax in {0.1, 0.25, 1.0} s). Predicted exit ranges over 137.5-157.9 s (dev) and 111.0-130.0 s
+(opt). Each end of the range:
+
+- theta 1 ms with k = 4 switches about 3,950 (dev) and 3,630 (opt) units for 56-65 s of background
+  CPU.
+- theta 100 ms switches about 160 units for 3-4 s of CPU and still predicts 157 s (dev) and
+  129 s (opt).
+
+k = 1 and k = 2 differ by less than 0.2 s at theta 10 ms. Lmax hardly matters.
+
+### Verdicts
+
+Pasted from `/tmp/ecorun/14/meas/rules.txt`:
+
+```
+R-14A-dev hot re-lowering in dev mode: (a1) geomean 2.07 >= 1.5 (26 workloads); (a2) +50.69 s >= 2.0 s; (a3) 143.6 s <= 0.85 x 179.9 s (152.9 s), saving 36.3 s >= 5.0 s; (a4) 9.9 GiB <= 12 GiB
+  => GO
+R-14A-opt hot re-lowering from -O0 in --optimize: (o1) 33.62 s <= 0.7 x 78.09 s (54.66 s), gain 44.47 s >= 1.0 s; (o2) 116.8 s <= 150.1 s; (o3) 10.1 GiB <= 12 GiB
+  => GO
+```
+
+Both GOs are **provisional** (Design 1): the model is optimistic.
+
+### Consequences and the design conclusion
+
+- **A later series builds tiering, both A-dev and A-opt, from Appendix A**, starting with its
+  "verify first" list (A.13). The prototype must beat (a3) and (o2) with real hot detection, real
+  thread competition and live tier-0 frames. On the compiler's self-build the model predicts
+  about 20 % (dev, 179.9 s to 143.6 s) and 24 % (opt, 153.3 s to 116.8 s). It does that by
+  re-lowering about 850 units at `-O2` for about 20 s of background CPU.
+- **A-opt is the stronger case.** In the shipped engine, `--optimize` (lazy `-O2`) pays 58 s of
+  on-demand `-O2` pauses on a self-build. A short run then takes 78 s instead of 34 s at `-O0`.
+  Starting at `-O0` and moving only the hot units to `-O2` wins on short runs (o1: 2.3 x) and on
+  long ones (o2: 117 s against 150 s). This also answers a question this plan did not pose: the
+  `-O2` first-call level is what makes `eco run --optimize` slow on compiler-sized programs. The
+  pauses, not the code, are the cost.
+- **Tier jobs must not queue behind speculation.** With tier jobs held back until speculation is
+  idle, the `-O2` variant loses both margins. The tiered run's own (`-O0`) speculation finishes
+  early, but the design must say so. Appendix A.7 ("tier jobs go after speculative jobs") is
+  therefore reversed: once a unit is hot, its tier job goes before further speculative jobs. Or
+  tiering gets its k threads beside speculation's S. The prototype measures both. Appendix A.7 is
+  amended below.
+- **Memory:** Mpred is 9.9 and 10.1 GiB against the 12 GiB bar (open decision 20). The plain
+  P_long runs already peak at 9.9-10.1 GiB. The margin is about 2 GiB.
+- **Not a question for the master from (a2):** (a2) holds (+50.7 s), so `-O2` everywhere is not
+  affordable in dev mode.
+
+## As built (2026-12-17)
+
+No product code changed: nothing under `runtime/`, `compiler/`, the kernel folders or
+`design_docs/`. Therefore no legs were run, and the AOT objects are untouched by construction.
+
+### Deviations from the text above
+
+1. **Where the scripts and records live.** The user removed `local-dev/bench-run-history` and
+   ruled that measurements are scratch under `/tmp/ecorun/` and never under `local-dev/`. Hence:
+   - `bin/r14.py` is `benchmarks/eco-run-r14.py`, and `bin/r14_selftest.py` is
+     `benchmarks/eco-run-r14-selftest.py`, which loads the script with `importlib` because of the
+     hyphenated name;
+   - the history folder is a required `--hist=DIR`, here `/tmp/ecorun/14/meas/hist`, with the
+     machine name read from `<hist>/machine-name`;
+   - 01's session lock is `<hist>/.session.lock`, taken with `fcntl.flock`;
+   - 01's `tree-hash.sh` is reimplemented in the script (`tree_hash()`, same directories and
+     prunes, paths sorted in byte order, so its value differs from 01's);
+   - the "README line" of "Invariants and documentation" has no README to go into.
+2. **01's peak session was taken again**, the one session rule (a1) needs: engines
+   `eco-run-dev-O0,eco-run-dev-O2` only. 01's history was gone, so 01's `peak.sh`,
+   `eco-run-wrap.sh`, `peak-to-csv.py`, `jit-core.txt`, `tree-hash.sh` and `llvm-assertions.sh`
+   (from 01's Appendix B, `/tmp/ecorun/01/ext/`) were copied to `/tmp/ecorun/14/meas/bin/` and
+   changed in two ways: the scratch folder `/tmp/ecorun/14/meas/tmp`, and the closing `compare.py`
+   calls dropped (`compare.py` is not needed; `peak_geomean` reads the CSV). 01's two later fixes,
+   stripping the GC statistics from the hashed stdout and a front-end warm-up, are in
+   `startup.py`, which this plan does not use.
+3. **P_long passes `--local-package eco/system=/work/system-kernel`.** Under `eco-run` the guest's
+   `System.applicationPath` is the `eco-run` binary (M6), so the compiler's look-up of the bundled
+   eco/system beside its executable fails (`BUNDLED PACKAGE NOT FOUND`). That first session,
+   `20261217-111834-r14-lazy`, was stopped at its first P_long run and withdrawn to
+   `/tmp/ecorun/14/meas/withdrawn/`; the recorded session ran all twelve runs afresh. The fix was
+   checked once before the session: an `-O2` self-build under `eco-run` wrote MLIR byte-identical
+   to `eco-compiler-boot.mlir`.
+4. **The environment refusal uses 01's pattern** (`ECO_(MONO|OPT|SPLIT|...|RUN_|RUNNER|JIT_)`)
+   rather than every `ECO_` name: the container sets `ECO_JDK_HOME` and `ECO_LLVM_COMMIT`. Every
+   run starts from `env -i` with `HOME`, `PATH`, `LANG` and `ECO_RUN_UNIT_LOG`, as Design 2 says.
+5. **`registry.dat` is touched before every run** (as `benchmarks/fe-loop-run.sh` does): the front
+   end otherwise asks the package server for news once the file is 30 minutes old
+   (`Registry.elm`, `update`), which put a network round trip into the first trial run.
+6. **Exit time.** `exit_s` is `/usr/bin/time -v`'s elapsed time of the `eco-run` process, for plain
+   and perf runs alike. That excludes `sudo`, `perf`'s start-up and its data-file teardown. The
+   script's own wall (`wall_s`) is kept beside it. Mutator samples are kept from `main` on, with
+   no upper bound: the process lifetime bounds them already.
+7. **Version check.** Only `plan.csv` and `events.csv` have a `# eco-run unit ... v1` first line.
+   `functions.csv` and `code.csv` start with their header, so they are read without one.
+8. **Model code:** `TierParams` gains `hold` (no tier job starts earlier), and
+   `simulate_tiering` also returns `switched_units` (Mpred needs their `-O2` `object_bytes`).
+   Design 3's held-back variant is printed twice: with the `-O2` log's last `spec` lowering (step
+   3.2's text) and with the `-O0` log's, the tiered run's own speculation.
+9. **`perf script` is streamed** into the reduction, not written to a text file first. Each
+   `perf.data` is deleted after its reduction.
+10. **The JIT linker** is read from one untimed `eco-run --verbose` run of the first P_short's
+    Hello MLIR (`eco-run: JIT linker: jitlink`).
+11. **Self-test cases added:** the code table (stub, body and host addresses), a refused `v2` first
+    line, and the two verdict functions on hand-made inputs (V1, V2).
+12. **Load.** Both sessions started below 1.0 (0.63 and 0.97). The per-run loads in `runs.csv`
+    (1.3-4.5) are the session's own previous run: 8 compile threads, 3 of them speculative.
+    Nothing else ran, so no run was discarded (01's As built item 9 records the same effect).
+13. **Machine.** 29.4 GiB, not Current state 9's 16 GB. The 12 GiB bar is kept as open decision 20
+    recommends.
+
+### Method (to repeat)
+
+```sh
+cd /work; M=/tmp/ecorun/14/meas      # scratch; <hist>/machine-name holds devbox-i5-12600h
+python3 -I benchmarks/eco-run-r14-selftest.py                             # ALL OK
+ECO_RUN=build/runtime/src/codegen/eco-run $M/bin/peak.sh --hist=$M/hist \
+    --engines=eco-run-dev-O0,eco-run-dev-O2 r14-peak-dev                  # rule (a1), ~4 min
+python3 -I benchmarks/eco-run-r14.py collect --hist=$M/hist --tmp-root=$M/tmp r14-lazy   # ~30 min
+python3 -I benchmarks/eco-run-r14.py rules --hist=$M/hist --run=<run id> --peak-dev=<peak id>
+```
+
+- **Peak (a1):** `examples/benchmarks/run.mjs --skip-elm --skip-js --warmup 1 --runs 5` on the 26
+  `jit-core` workloads at the native sizes. Each workload is one `eco-run` process on dev mode's
+  Bench MLIR (Stage 1 front end without `--optimize`) at `-O0` or `-O2`, uncached and lazy. The
+  timed quantity is run.mjs's median of 5 runs after one warm-up run.
+- **Collect:** 12 runs, each once, in this order: the four P_short runs (dev and opt, `-O0` then
+  `-O2`), then for each (mode, level) the plain P_long run and its perf twin. Each run is
+  `env -i HOME PATH LANG ECO_RUN_UNIT_LOG=<run dir>/<tag> /usr/bin/time -v eco-run --no-cache -O<l>
+  --program-name=eco <mlir> -- <probe>`, and the perf twin wraps the same command in
+  `sudo -n perf record -q -e cpu-clock -F 997 -k CLOCK_MONOTONIC -- setpriv --reuid --regid
+  --init-groups --`. The probes:
+  - P_short: in a fresh copy of `examples/system`, `make src/Hello.elm --optimize --local-package
+    eco/system=… --local-package eco/experimental=… --output=<tmp>`;
+  - P_long: in `build/compiler/build-kernel`, `make --optimize --kernel-package eco/compiler
+    --local-package eco/kernel=… --local-package eco/system=… --builddir=r14-<tag> --output=<tmp>
+    /work/compiler/src/Terminal/Main.elm`, with its build directory removed before and after.
+
+  The checks are status 0 and a non-empty output, and every P_long output carries the same sha256.
+- **Attribution:** the perf samples of the mutator thread (the `main` row's `requester_tid`) at or
+  after `main` are attributed through `code.csv`: to a unit for a body, to the engine for the stub
+  object, to the host for anything else. Body sizes sum exactly to the unit objects' code sizes,
+  checked on a trial log.
+- **Rules:** Design 6 and Design 7 as written. The model uses the `-O0` perf run's samples and
+  pauses, the `-O2` perf run's samples, and the `-O2` perf log's `call:` costs.
+
+Raw data: the session folder (`runs.csv`, `session.json`, `models.csv`, per run
+`.out/.err/.time`, gzipped unit logs, `*.samples.csv.gz`, `*.perfstats.txt`), the peak CSV, and
+`/tmp/ecorun/14/meas/{peak-session.txt,collect.txt,rules.txt}`.
+
+### Step and acceptance status
+
+| item | result |
+|---|---|
+| step 0 | the unit log and `kDefaultSpeculatePolicy` are present; `eco-run`, `eco` and `eco-compiler-boot.mlir` exist; `sudo -n perf` (6.1), `setpriv` and `/usr/bin/time` work. Plans 01 and 05-08 say `partial`, not `done`: their open items are bootstrap, full-gate and Mac items, none of which this measurement reads |
+| self-test | `ALL OK`; with A2's expected `t_pred` changed to 9.0 it prints `FAIL A2: t_pred = 9.999999999999897, expected 9.0` and exits 1 |
+| `collect` refusals | `ECO_RUN_UNIT_LOG=x` gives `unset these first ... ECO_RUN_UNIT_LOG`, exit 1; with no bootstrap (the build-kernel path patched to a missing folder in a copy) it prints `no bootstrap`, exit 1 |
+| `rules` negative paths (on a copy of the session) | `dev-O0-long-perf` set to `ok=false`: R-14A-dev `not evaluated (run dev-O0-long-perf missing or failed)`, R-14A-opt still GO, exit 1. `--peak-dev=nope`: R-14A-dev `not evaluated (no peak session)`. One `events.csv` header edited to `speculate=off`: both rules `not evaluated (speculation differs between runs (dev-O2-short))` |
+| session | 12 of 12 runs `ok`; both verdicts printed |
+| no product code changed | yes |
+
+### Appendix A.7 amended by the measurement
+
+Read A.7's sentence "tier jobs go after speculative jobs" with the decision record's held-back
+result: a hot unit's tier job goes before speculative jobs not yet started, or tiering has threads
+of its own. The prototype (A.13 item 2) measures which.
 
 ## Tests
 

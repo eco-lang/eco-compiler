@@ -57,6 +57,16 @@
 // `llvm::LLVMContext` and lowered by `runEcoBackend` as a partition worker,
 // with its own target machine. When this path is not taken, `runEcoBackend`
 // lowers the whole module and may split it later with `llvm::SplitModule`.
+// The split runs at every optimization level, -O0 included (CGEN_083); at
+// -O0 there are no import copies and no solo stamps.
+//
+// The split is built in two layers. `buildSplitFacts` computes the
+// whole-module facts once (the symbol graph, costs, solo callees, import
+// candidates). On top of them, `lowerMlirSplit` assigns owners and MOVES
+// each owned definition into its partition, while `cloneUnitModule` builds
+// one module for any set of functions, CLONING them and leaving the source
+// unchanged: the lazy JIT's units (plans/eco-run-jit-05-lazy-engine.md,
+// CGEN_106), built from one frozen module by several threads at once.
 //
 //===----------------------------------------------------------------------===//
 #ifndef ECO_SPLIT_H
@@ -65,7 +75,16 @@
 #include "EcoBackend.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace eco {
 
@@ -73,9 +92,10 @@ namespace eco {
 // `job`, where 1 means that the module should not be split in MLIR.
 //
 // The result is 1 when the environment variable `ECO_MLIR_SPLIT` is `0`, when
-// `job` is not an `EmitObjectFile` job at an optimization level above `None`
-// with `parallelOpt` `Cgu` or `Dev` and without `rs4gcAfterOpt`, or when the
-// module's MLIRContext has multithreading disabled. Otherwise it is what
+// `job` is not an `EmitObjectFile` job, asks for `rs4gcAfterOpt`, or is above
+// `None` with a `parallelOpt` other than `Cgu` or `Dev` (at `None` the split
+// runs whatever the tier, since PR 43), or when the module's MLIRContext has
+// multithreading disabled. Otherwise it is what
 // `choosePartitionCountForCount` gives for the module's defined functions,
 // `job.splitCodegen` and `job.splitEligible`.
 unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
@@ -109,6 +129,98 @@ unsigned mlirSplitPartitionCount(mlir::ModuleOp module,
 // `base.objectFilePath` is not.
 llvm::Error lowerMlirSplit(mlir::ModuleOp module, const EcoBackendJob &base,
                            unsigned numPartitions, EcoBackendResult *result);
+
+/**
+ * The whole-module facts of a split: symbol graph, op costs, solo callees,
+ * import candidates, the `$cap` and leaf import rules. Built once by
+ * `buildSplitFacts`; read-only afterwards; shared by threads. It holds
+ * pointers into its module, which must not change while it is used.
+ */
+struct SplitFacts;
+
+} // namespace eco
+
+// `SplitFacts` is complete only in EcoSplit.cpp, which defines its deleter, so
+// a `std::unique_ptr<SplitFacts>` can be destroyed anywhere.
+template <> struct std::default_delete<eco::SplitFacts> {
+    void operator()(eco::SplitFacts *facts) const;
+};
+
+namespace eco {
+
+/**
+ * The import settings `buildSplitFacts` takes, as a partition worker at one
+ * optimization level uses them.
+ */
+struct SplitFactsParams {
+    bool imports = false;          // `$cap` import copies
+    unsigned leafMaxOps = 0;       // leaf import copies of at most this many ops; 0 none
+    unsigned soloThreshold = 0;    // solo-callee inline threshold; 0 none
+};
+
+// Returns the settings `lowerMlirSplit` uses at `optLevel` (0..3) under the
+// drivers' default tier `cgu`: no imports and no solo stamps at 0; otherwise
+// `$cap` imports (unless `ECO_CAP_INLINE_MAX_INSTS` is 0), leaf imports
+// (`ECO_SPLIT_IMPORT_LEAF_MAX_OPS`) and solo stamps
+// (`ECO_SPLIT_SOLO_INLINE_THRESHOLD`).
+SplitFactsParams splitFactsParamsForLevel(unsigned optLevel);
+
+// Prepares a module for unit extraction as `lowerMlirSplit` prepares it:
+// registers the LLVM translations (including the compact-call one) on its
+// context and replaces plain calls to declared functions with compact calls.
+// Always compacts (`ECO_SPLIT_COMPACT_CALLS` is not read). After this the
+// module must not change while units are cloned from it.
+void prepareSplitSource(mlir::ModuleOp module);
+
+// Computes the split facts of `module` (see `SplitFacts`): `$cap` import
+// copies only when `imports` is set, leaf import copies of at most
+// `leafMaxOps` ops only when it is above 0, and solo-callee stamps with
+// `soloThreshold` only when it is above 0. Reads `module` without changing it.
+llvm::Expected<std::unique_ptr<SplitFacts>> buildSplitFacts(
+    mlir::ModuleOp module, bool imports, unsigned leafMaxOps,
+    unsigned soloThreshold);
+
+// Returns the graph node index of each name in `names`, or UINT32_MAX for a
+// name that is not a top-level symbol of the facts' module.
+std::vector<uint32_t> splitFactsNodes(const SplitFacts &facts,
+                                      llvm::ArrayRef<llvm::StringRef> names);
+
+// For each unit, given its members' MLIR names, returns the ascending ids of
+// the other units whose functions the members call or take the address of,
+// plus the units of functions named by the initialiser of any global the
+// members reference, transitively through globals named by such
+// initialisers (the unit log's `refs`, plans/eco-run-jit-05-lazy-engine.md
+// Design 18). `unitOf` gives a function's unit, or UINT32_MAX. Once `cancel`
+// is set it stops before the next unit (the units not reached stay empty).
+std::vector<std::vector<uint32_t>> referencedUnits(
+    const SplitFacts &facts, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
+    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf,
+    const std::atomic<bool> *cancel = nullptr);
+
+/**
+ * What `cloneUnitModule` builds.
+ */
+struct UnitModuleSpec {
+    llvm::ArrayRef<uint32_t> owned;   // graph node indices of the unit's functions
+    bool withGlobals = false;         // the data unit: every global definition, no function
+    bool hiddenProgramDecls = false;  // lazy units: program symbols declared hidden
+};
+
+// Builds one module holding `spec.owned` (cloned, never moved), their import
+// copies and the declarations they need, as `lowerMlirSplit` builds a
+// partition: the owned functions keep their linkage and get the solo stamp,
+// import copies are `available_externally` and fact-checked, everything else
+// they name is declared (hidden for symbols the source defines when
+// `spec.hiddenProgramDecls`, default otherwise), the module flags are copied.
+// With `spec.withGlobals` it also holds every global definition with its
+// initializer and the source's non-symbol operations (the data unit).
+// The members keep the source's order. Fills `info.exports` with every owned
+// function and empties `info.exportsLate`. Reads `module` and `facts` only,
+// so several threads may call it at once. Returns an error if `facts` are of
+// another module, a node is not a defined function, or the fact check fails.
+llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> cloneUnitModule(
+    mlir::ModuleOp module, const SplitFacts &facts, const UnitModuleSpec &spec,
+    PartitionWorkerInfo &info);
 
 } // namespace eco
 

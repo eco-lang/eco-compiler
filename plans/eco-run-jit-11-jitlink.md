@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "GO with configuration B is provisional (Bench and Hello, LLVM assertions ON): re-measure step 0 with eco-jit-link-bench on the compiler MLIR (bootstrap) and on the LLVM rebuilt without assertions (M31 U4); step 3 (compiler-sized run, A2 under JITLink: bootstrap); step 4 (the user's static musl Docker build); step 6 (Mac); step 7 (delete the POSIX RuntimeDyld code, after full and bootstrap on the user's go and step 6); Gate B2 legs and full under JITLink on the user's go"
 ---
 
 # `eco run` JIT 11: RuntimeDyld to JITLink, measured first
@@ -1373,6 +1374,143 @@ uncommitted work, append after a `---` line and tell the user.
 - NO-GO subject: `Measure JITLink against RuntimeDyld; add the JIT object transform`.
 - GO subject: `Link lazy JIT units with JITLink on the code slab`.
 
+## Step 0 record (2026-12-17)
+
+**Verdict: GO with configuration B, provisional** (Bench and Hello only; LLVM assertions ON). The
+plan's input, the compiler MLIR (0.2), does not exist without a bootstrap, so the rule was applied
+to the rows this machine can take, as the master ruled: Bench (6,653 objects) and Hello (66). Both
+give `GO with configuration B`. Configuration A fails only item 1 (up-front), at x2.95 / x2.79 on
+Bench: the data unit's link, quadratic in its 4,579 global definitions under JITLink's
+assertion-only duplicate-name check (spike 3's finding). B, the data unit in slices of at most
+2,000 globals (3 objects on Bench), passes all five items at both levels.
+
+What the missing compiler row could change: only item 1, in either direction. The units' items
+(sum x1.10-1.15, p99 x0.69-0.78, slab x0.98-0.99, RSS x1.05) are per-unit costs and scale with the
+unit count. Item 1 depends on the compiler's data unit (about 50,000 globals by 05's estimate
+would be about 25 slices) and its start-up units; under assertions each slice costs about
+2,000^2 x c, so B stays linear in the globals, as RuntimeDyld does, but the constant on the
+compiler is not measured. With assertions OFF (U4) the quadratic check is gone and A is expected
+to pass item 1 too (not measured). The decision is re-measured with `eco-jit-link-bench` on the
+compiler MLIR at the next bootstrap and on the LLVM rebuilt without assertions.
+
+- `s0-meta.txt`: assertions `ON`, `nproc` 12, input `bench-opt.mlir`, sha256
+  `88aecd0ab76abc626b08332461747e4ee8420b945e385cae79b15bbc56e50ca6`, 1,587,113 bytes (bytecode).
+  Built as 01 builds Bench: `node compiler/bin/index.js make src/Bench.elm --optimize
+  --local-package eco/system=... --local-package eco/experimental=...` in a copy of
+  `examples/benchmarks` (Stage 1). Hello: `examples/system/src/Hello.elm` the same way, sha256
+  `9a692642a8359eb407686d68971c865144d96215c66253baef3f7ea74d5732d5`.
+- Unit plan (05's cap `kDefaultUnitMaxOps` = 1024): Bench 6,652 units for 8,129 functions, 667
+  with more than one member; members per unit quartiles 1 / 1 / 1, max 14; ops per unit quartiles
+  7 / 14 / 50, max 20,646. Data unit: 4,579 defined globals, 3,806 undefined symbols (also the
+  largest undefined count of any object). B and C slice it into 2,000 / 2,000 / 579 globals, D into
+  4 x 1,000 + 579.
+- Emit (8 threads): -O0 3.1-3.2 s, 480-513 MB peak; -O2 9.4-9.6 s, 504-526 MB peak (all four
+  configurations, `s0-link.txt`).
+- Every link run started at a 1-minute load below 1.0 (0.93-0.95 on Bench, 0.32 on Hello); one
+  run per cell. Configurations B-D are measured under JITLink only: the rule compares them with
+  RuntimeDyld on A's objects. `jitlink` is the packed layout (the engine's, see As built 1);
+  `jitlink-pages` is Design 3's page-granular layout, information only.
+
+Bench (`/tmp/ecorun/11/s0-link.txt`):
+
+| tag | linker | upfront ms | data ms | unit sum ms | mean | p50 | p99 | max | slab bytes | RSS peak KiB | RSS link KiB | stack KiB | stack maps | eh sections |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| O0-A | rtdyld | 278.322 | 277.834 | 235.243 | 0.035 | 0.028 | 0.170 | 1.895 | 12760279 | 120820 | 26128 | 11.0 | 4924 | 0 |
+| O0-A | jitlink | 821.812 | 821.151 | 270.287 | 0.041 | 0.036 | 0.118 | 0.621 | 12610327 | 130164 | 36920 | 10.9 | 4924 | 6652 |
+| O0-A | jitlink-pages | 807.109 | 806.511 | 312.526 | 0.047 | 0.041 | 0.141 | 0.653 | 60977152 | 177512 | 83988 | 10.9 | 4924 | 6652 |
+| O0-B | jitlink | 252.034 | 251.389 | 268.091 | 0.040 | 0.036 | 0.116 | 0.640 | 12610327 | 126236 | 32836 | 10.7 | 4924 | 6652 |
+| O0-B | jitlink-pages | 251.648 | 251.015 | 307.692 | 0.046 | 0.041 | 0.136 | 0.666 | 60985344 | 173300 | 80064 | 10.7 | 4924 | 6652 |
+| O0-C | jitlink | 261.696 | 261.073 | 251.323 | 0.038 | 0.034 | 0.099 | 0.644 | 12610327 | 125792 | 32972 | 10.7 | 4924 | 6652 |
+| O0-C | jitlink-pages | 267.643 | 267.058 | 288.786 | 0.043 | 0.039 | 0.120 | 0.638 | 60985344 | 172968 | 80168 | 10.7 | 4924 | 6652 |
+| O0-D | jitlink | 125.198 | 124.675 | 249.189 | 0.037 | 0.034 | 0.097 | 0.636 | 12610343 | 120624 | 27776 | 20.2 | 4924 | 6652 |
+| O0-D | jitlink-pages | 136.452 | 135.945 | 287.319 | 0.043 | 0.039 | 0.111 | 0.624 | 61001728 | 167756 | 75060 | 20.2 | 4924 | 6652 |
+| O2-A | rtdyld | 291.636 | 291.186 | 229.489 | 0.035 | 0.029 | 0.145 | 1.901 | 6958129 | 112672 | 23224 | 11.0 | 4877 | 0 |
+| O2-A | jitlink | 812.700 | 812.041 | 252.579 | 0.038 | 0.036 | 0.105 | 0.652 | 6823169 | 121840 | 33868 | 10.9 | 4877 | 5081 |
+| O2-A | jitlink-pages | 797.458 | 796.856 | 285.923 | 0.043 | 0.041 | 0.122 | 0.610 | 50978816 | 165016 | 76980 | 10.9 | 4877 | 5081 |
+| O2-B | jitlink | 259.454 | 258.858 | 253.429 | 0.038 | 0.036 | 0.103 | 0.591 | 6823169 | 117764 | 29788 | 10.7 | 4877 | 5081 |
+| O2-B | jitlink-pages | 250.839 | 250.254 | 285.058 | 0.043 | 0.041 | 0.130 | 0.598 | 50987008 | 161128 | 73000 | 10.7 | 4877 | 5081 |
+| O2-C | jitlink | 257.363 | 256.717 | 235.167 | 0.035 | 0.034 | 0.086 | 0.625 | 6818465 | 117276 | 29972 | 10.7 | 4877 | 5081 |
+| O2-C | jitlink-pages | 270.275 | 269.644 | 273.715 | 0.041 | 0.040 | 0.109 | 0.626 | 50987008 | 160660 | 73080 | 10.7 | 4877 | 5081 |
+| O2-D | jitlink | 130.034 | 129.482 | 236.819 | 0.036 | 0.034 | 0.091 | 0.625 | 6818497 | 112196 | 24752 | 20.2 | 4877 | 5081 |
+| O2-D | jitlink-pages | 127.820 | 127.305 | 266.126 | 0.040 | 0.039 | 0.110 | 0.590 | 51003392 | 155356 | 68072 | 20.2 | 4877 | 5081 |
+
+Hello (`/tmp/ecorun/11/s0-link-hello.txt`):
+
+| tag | linker | upfront ms | data ms | unit sum ms | mean | p50 | p99 | max | slab bytes | RSS peak KiB | RSS link KiB | stack KiB | stack maps | eh sections |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| O0-A | rtdyld | 1.578 | 1.302 | 2.624 | 0.042 | 0.024 | 0.250 | 0.250 | 161042 | 65712 | 2080 | 10.9 | 55 | 0 |
+| O0-A | jitlink | 2.388 | 2.052 | 2.523 | 0.040 | 0.031 | 0.148 | 0.148 | 159442 | 64940 | 2492 | 10.9 | 55 | 65 |
+| O0-A | jitlink-pages | 1.769 | 1.448 | 2.854 | 0.045 | 0.038 | 0.143 | 0.143 | 638976 | 65544 | 2936 | 10.9 | 55 | 65 |
+| O0-B | jitlink | 1.725 | 1.396 | 2.518 | 0.040 | 0.031 | 0.140 | 0.140 | 159442 | 64772 | 2348 | 10.9 | 55 | 65 |
+| O0-B | jitlink-pages | 3.243 | 2.718 | 4.004 | 0.064 | 0.037 | 0.263 | 0.263 | 638976 | 65480 | 3008 | 10.9 | 55 | 65 |
+| O0-C | jitlink | 1.719 | 1.425 | 2.302 | 0.037 | 0.030 | 0.104 | 0.104 | 159442 | 64976 | 2508 | 10.9 | 55 | 65 |
+| O0-C | jitlink-pages | 2.248 | 1.937 | 2.561 | 0.041 | 0.035 | 0.113 | 0.113 | 638976 | 65276 | 2816 | 10.9 | 55 | 65 |
+| O0-D | jitlink | 1.846 | 1.504 | 2.290 | 0.036 | 0.030 | 0.105 | 0.105 | 159442 | 64984 | 2500 | 10.9 | 55 | 65 |
+| O0-D | jitlink-pages | 1.873 | 1.554 | 2.710 | 0.043 | 0.036 | 0.138 | 0.138 | 638976 | 65192 | 2888 | 10.9 | 55 | 65 |
+| O2-A | rtdyld | 2.680 | 2.342 | 2.397 | 0.038 | 0.023 | 0.251 | 0.251 | 89338 | 65476 | 1996 | 10.9 | 55 | 0 |
+| O2-A | jitlink | 3.235 | 2.715 | 3.040 | 0.048 | 0.031 | 0.202 | 0.202 | 87842 | 65052 | 2488 | 10.9 | 55 | 56 |
+| O2-A | jitlink-pages | 1.765 | 1.447 | 2.703 | 0.043 | 0.038 | 0.139 | 0.139 | 532480 | 65320 | 2916 | 10.9 | 55 | 56 |
+| O2-B | jitlink | 1.881 | 1.555 | 2.304 | 0.037 | 0.031 | 0.140 | 0.140 | 87842 | 64872 | 2480 | 10.9 | 55 | 56 |
+| O2-B | jitlink-pages | 2.730 | 2.397 | 2.624 | 0.042 | 0.037 | 0.134 | 0.134 | 532480 | 65464 | 2892 | 10.9 | 55 | 56 |
+| O2-C | jitlink | 1.752 | 1.446 | 2.152 | 0.034 | 0.029 | 0.100 | 0.100 | 87778 | 64860 | 2492 | 10.9 | 55 | 56 |
+| O2-C | jitlink-pages | 1.832 | 1.499 | 2.418 | 0.038 | 0.035 | 0.106 | 0.106 | 532480 | 65460 | 2900 | 10.9 | 55 | 56 |
+| O2-D | jitlink | 1.698 | 1.394 | 2.111 | 0.034 | 0.029 | 0.100 | 0.100 | 87778 | 64952 | 2532 | 10.9 | 55 | 56 |
+| O2-D | jitlink-pages | 1.718 | 1.416 | 2.519 | 0.040 | 0.035 | 0.107 | 0.107 | 532480 | 65344 | 2908 | 10.9 | 55 | 56 |
+
+Bench, shipped EcoJIT on JITLink (information) (`/tmp/ecorun/11/s0-ecojit.txt`):
+
+| tag | linker | upfront ms | data ms | unit sum ms | mean | p50 | p99 | max | slab bytes | RSS peak KiB | RSS link KiB | stack KiB | stack maps | eh sections |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| O0-A | jitlink-ecojit | 812.222 | 811.666 | 273.077 | 0.041 | 0.036 | 0.121 | 1.509 | 12610327 | 132644 | 38552 | 11.4 | 4924 | 6652 |
+| O0-B | jitlink-ecojit | 261.565 | 260.922 | 275.066 | 0.041 | 0.036 | 0.118 | 1.493 | 12610327 | 126560 | 32452 | 11.2 | 4924 | 6652 |
+| O2-A | jitlink-ecojit | 800.067 | 799.454 | 259.089 | 0.039 | 0.037 | 0.110 | 1.467 | 6823169 | 124304 | 35444 | 11.4 | 4877 | 5081 |
+| O2-B | jitlink-ecojit | 267.055 | 266.366 | 261.134 | 0.039 | 0.037 | 0.110 | 1.535 | 6823169 | 118260 | 29204 | 11.2 | 4877 | 5081 |
+
+Rule output (`s0-rule.txt`, Bench; `s0-rule-hello.txt`, Hello):
+
+```
+assertions: ON
+A O0: upfront=FAIL units=pass p99=pass slab=pass rss=pass stack=pass (time x1.15, upfront x2.95, slab x0.99)
+A O2: upfront=FAIL units=pass p99=pass slab=pass rss=pass stack=pass (time x1.10, upfront x2.79, slab x0.98)
+B O0: upfront=pass units=pass p99=pass slab=pass rss=pass stack=pass (time x1.14, upfront x0.91, slab x0.99)
+B O2: upfront=pass units=pass p99=pass slab=pass rss=pass stack=pass (time x1.10, upfront x0.89, slab x0.98)
+GO with configuration B
+
+(Hello)
+A O0: upfront=FAIL ... (time x0.96, upfront x1.51, slab x0.99)
+A O2: upfront=pass ... (time x1.27, upfront x1.21, slab x0.98)
+B O0: all pass (time x0.96, upfront x1.09, slab x0.99)
+B O2: all pass (time x0.96, upfront x0.70, slab x0.98)
+GO with configuration B
+```
+
+The shipped `EcoJIT` on JITLink (step 1), run on the same Bench objects (`--via=ecojit`,
+`s0-ecojit.txt`), is within 4 % of the measuring engine and gives the same verdict
+(`s0-ecojit-rule.txt`: B O0 upfront x0.94, units x1.17; B O2 x0.92, x1.14; A also fails RSS at
+-O2 there, x1.10+, which B passes).
+
+Findings beside the rule:
+
+- **The page-granular layout (Design 3) would fail item 4**: 61.0 MB / 51.0 MB of slab against
+  RuntimeDyld's packed 12.8 MB / 7.0 MB (x4.8 / x7.3), and RSS x1.47. 05's levers round had
+  already measured that one page or more per unit costs about 10 % of run time. The engine's
+  JITLink memory manager therefore packs like the RuntimeDyld one (As built 1).
+- **Stack**: 10.7-11.4 KiB per link under both linkers (20.2 KiB for D's batch of 5 data slices);
+  with `LD_BIND_NOW=1` 10.6 (RuntimeDyld) and 10.2 KiB (JITLink) on WebSocketSmokeTest, so the
+  shared 10.9 KiB of the default runs is the dynamic linker's lazy binding. One lookup of all
+  859 WebSocketSmokeTest objects (page layout) took 2,601.7 KiB: about 3 KiB per object, Julia's
+  recursion, which the engine never does.
+- **Packed code allows one graph with code in flight**: `--one-lookup` with the packed layout
+  crashed in `applyFixup` (a graph's finalisation sealed a page another graph was still fixing
+  up). Serialised one-object links (05) never do this; the data slices hold no code
+  (`linkDataObjects` refuses an object with code).
+- Information rows of 0.3 (`s0-info.txt`, -O0, configuration A): cap 0 (8,127 units) RuntimeDyld
+  unit sum 273.3 ms, JITLink 309.6 ms (x1.13); cap 4,096 (6,522 units) 236.1 against 286.5 ms
+  (x1.21); slab and stack as at 1,024. One lookup of all Bench objects (page layout) did not
+  complete: an ORC assertion (`Core.cpp:891`, `JITDylib::resolve`: "Symbol not found") in the
+  tool's add-everything-then-look-up path; the engine never batches units, so this was not
+  pursued. The compiler-sized estimate is `not evaluated` (no compiler input, no long probe).
+
 ## Tests
 
 Two suites, beside 05's in `test/jit/`: `JitObjectEvents` (`test/jit/JitObjectEventsTest.cpp`,
@@ -1514,6 +1652,190 @@ Requirements on plans that land after this one (M29):
   `eco-run: JIT linker: ...` line.
 - **06** (lands before this plan): nothing beyond its own text; `linkObject` accepts an object
   lowered on another thread (Design 8, test `JitObjectEvents/linkOnOtherThread`).
+
+## As built (2026-12-17)
+
+Implemented on `devbox-i5-12600h` (12 cores), `build` preset, LLVM assertions ON. Evidence in
+`/tmp/ecorun/11/`. Step 0 decided **GO with configuration B, provisional** (Step 0 record); steps
+0.1-0.7, 1, 2 and 5 are done, 4 is written for the user's Docker build, 3, 6 and 7 are owed.
+
+### Deviations from the text above
+
+1. **The JITLink memory manager packs; it is not Design 3's page mapper.** 05's levers round
+   replaced `CodeSlab::mapper()` by a packed two-ended slab (code from the bottom, data from the
+   top) and requires 11 to keep it (05 "Requirements on later plans"). Design 3's layout, one
+   page-aligned reservation per object, was measured too (`jitlink-pages`): it fails item 4 by
+   x4.8 / x7.3 (slab) and x1.47 (RSS). So `makeSlabJITLinkMemoryManager(slab, SlabLayout, LinkRecord *)`
+   is a `JITLinkMemoryManager` (not a `MemoryMapper`): `BasicLayout` segments go to
+   `CodeSlab::allocateCode` (executable) or `allocateData` (the rest); finalisation seals the code
+   with `CodeSlab::sealCode` (read-execute, instruction cache coherent), leaves data read-write as
+   the RuntimeDyld manager does (05 review F6), then runs the allocation actions; an abandoned
+   allocation fills its code with `int3` and reseals it (05 review F1's property: the tests
+   `JitObjects: a failed link keeps earlier code executable` and `... relinks after a failed link`
+   pass under JITLink); deallocation runs the deallocation actions and gives no memory back (the
+   slab never frees). `SlabLayout::Pages` is the measuring tool's information row only. There is
+   no `SlabJITLinkMapper`, `reservationCount` or `abandonedCount`. `linkObject` calls
+   `CodeSlab::prepareLink`/`endLink` around a JITLink link exactly as around a RuntimeDyld one.
+   Consequence (CGEN_105): **two graphs with code must never be in flight at once**, since one
+   graph's finalisation seals pages another may still be fixing up; `--one-lookup` with the packed
+   layout crashed in `applyFixup` and the tool now refuses it.
+2. **The data unit's slices are one link of several graphs.** Configuration B slices the data unit
+   into objects of at most 2,000 globals that refer to each other's globals, so linking them one by
+   one fails with `Symbols not found` (a slice looked up before the slice defining its targets).
+   `EcoJIT::linkDataObjects` adds every slice under one tracker and makes one lookup of every
+   global they define: one link of several graphs (`LinkRecord::checkComplete(n)`), refused for an
+   object with code (deviation 1's hazard). Under JITLink `objectLoweringOptionsFor` sets
+   `ObjectLoweringOptions::dataSliceGlobals = kJITLinkDataSliceGlobals` (2000), the engine's
+   `produceDataSlices` lowers the slices (`eco-data.<k>`; slice 0 is `LoweredUnit::object`, the
+   others `LoweredUnit::moreObjects`), and `linkAndPublish` links them with `linkDataObjects`; each
+   slice is its own listener event and unit-log object row. `buildDataUnitModuleFor` and
+   `LazyEngine::buildDataUnitModule` gained `(maxGlobalsPerObject, part)` (0: the whole unit); a
+   slice keeps its run of definitions and turns the others it references into hidden
+   declarations. On Bench the 3 slices link in one batch with 10.7 KiB of stack (D's 5: 20.2 KiB).
+   Every unit is still one object per link.
+3. **`LinkRecord` is per graph** (`LinkRecord::Graph {name, record, symbols}`) for the batch; the
+   memory manager marks a graph finalised (by its name), and `linkObject` sets
+   `ObjectRecord::unwindRegistered` from `ehFrameRegistrationCounts()` (an object with `.eh_frame`
+   whose registration count did not grow fails the link, as under RuntimeDyld).
+4. **Configurations C and D need `functionSections`:** `EcoObjectCodegenOptions::functionSections`
+   and `ObjectLoweringOptions::functionSections` (default true; AOT objects unchanged, hashes below).
+   Only `eco-jit-link-bench --function-sections=0` turns it off.
+5. **Steps 2 and 5 are one run.** `defaultJITLinker()` returns `JITLink` on Linux x86-64 from this
+   change on; the step 2 list was run once with the new default (the same engine as
+   `ECO_JIT_LINKER=jitlink`), and the RuntimeDyld legs (`ECO_JIT_LINKER=rtdyld`) keep the old
+   linker green until step 7. Step 5's precondition holds by the plan's own clause: step 3 is `not
+   evaluated` (no bootstrap) and step 4 is owed.
+6. **Calls between units are slot loads, not `PLT32` to stubs** (05's lever 1), so Design 7's first
+   row no longer occurs in eco objects. `JitLink/stubCallsRelaxed` links a direct call to an
+   absolute symbol in the slab: JITLink relaxes it to a direct `call` (printed `relaxed`).
+   Runtime calls go through the GOT (`nonlazybind`, 05's lever 3); the slab is not within 2 GiB of
+   the executable, so they are not relaxed: 05's "about 1 %" for direct runtime calls is not
+   gained by JITLink alone.
+7. **Tests, as built** (`test/jit/JitLinkTest.cpp`, 19 cases; `JitObjectEventsTest.cpp`, 5 cases,
+   the first four run once per linker): `slabMapperUnit` checks the packed manager through an
+   engine on a 4 MiB slab (two units' code adjacent, data from the top, `JIT code slab full`
+   naming `ECO_RUN_CODE_SLAB_MB`, one finalize and one deallocation action per graph);
+   `ehFrameRegisterLookup` and `teardownDeregisters` are one case, as are `unwindCrossesJit` and
+   `exceptionCrossesJit`, which walk with the public libunwind (`unw_step`), not
+   `Elm::StackUnwind::Cursor`; `crossObjectHiddenData`'s negative control is a bare session whose
+   memory manager places graphs 3 GiB apart; `debugPluginNoHang` asserts only that the run ends
+   within 30 s (the plugin's own outcome is printed); `farCallThroughStub` runs on Linux with a
+   130 MiB sealed filler; `appleUnwindApi` is not written (step 6, a Mac). The event tests accept
+   the data unit as `eco-data` or `eco-data.<k>`. `test` links `LLVMOrcDebugging` for
+   `ELFDebugObjectPlugin`.
+8. **macOS keeps RuntimeDyld:** Design 5's Apple branch (`UnwindInfoRegistrationPlugin`) is not
+   written; `selectJITLinker` refuses `jitlink` there with a message naming step 6, and
+   `addEcoLinkPlugins` is Linux only. Windows refuses `jitlink` as designed.
+9. **The bench tool** (`runtime/src/jit/eco_jit_link_bench.cpp`) is built from `EcoProgramLoader`
+   (which now holds `EcoJITLink.cpp`, `LLVMJITLink` and `eco::llvm_libunwind`), and gained
+   `--memory=packed|pages`, `--via=bench|ecojit` (the shipped `EcoJIT` on JITLink) and the batch
+   link of `--split-data` slices. `emit` sets `dataSliceGlobals = 0` and slices itself.
+10. **`EcoRunner::Options() = default;` is gone** (designated initialisers); `Options::linker` added.
+11. **`eco-run --verbose` prints `eco-run: JIT linker: <rtdyld|jitlink>`** after the speculation
+    line; `run-eco-run-tests`' `verbose` case now also requires it (a stronger check, not a
+    weaker one). A bad `ECO_JIT_LINKER` fails `loadProgram` before any work (stage `pipeline`):
+    `eco-run: lowering failed: ECO_JIT_LINKER is 'bogus'; expected 'rtdyld' or 'jitlink'`, 125
+    (`s1-bogus.txt`).
+12. **`0.1`'s `nm` absence check does not apply on GO** (JITLink is product code now).
+
+### Gates (2026-12-17, each once, `/tmp/ecorun/11/legs.log`, logs in `/tmp/ecorun/11/legs/`)
+
+Default linker JITLink (steps 2 and 5): `test --filter elm` 1935/1935; `ECO_GC_WALK_CHECK=1`
+1935/1935; `ECO_JIT_EAGER=1` 1935/1935; `ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1` 1935/1935;
+`stress-test -n 10` 115/115, tiny nursery 115/115; codegen 527/527 (also `ECO_JIT_EAGER=1`);
+`eco-` 670/670; port 38/38; `--filter Jit` 59/59 (35 before + JitObjectEvents 5 + JitLink 19);
+Unit 46/46 and StackMap 50/50 (one new JitLink case each matches the filter); StackUnwind
+14/14; StackWalkCheck 6/6; EcoRunLaunch 18/18; the late-failure fixture under `eco-run` lazy and
+`--eager`: status 125, one `eco-run: ` line each; `eco-run --verbose`: `eco-run: JIT linker:
+jitlink`; `run-eco-run-tests` 68/68; `run-eco-run-front-tests` 11/11; `run-eco-run-controls` 9/9;
+`TEST_FILTER=eco-divergence/ run-jit-run-e2e-quick` 6/6; `jit-scheduler-tsan` ok, 0 warnings;
+`check-jit-symbols` 0 shadowed (ecoc, test, stress-test, eco-run), 16 intrinsics probed;
+`check-private-unwind` ok; TLA canary rc 0; kernel licence check rc 0; AOT objects of Bench and
+HttpEcho (open, closed, -O0, -O2, unsplit, owners) hash-identical to 09's; no stack map `parse`
+in the JIT (`s2-noparse.txt` empty). RuntimeDyld (`ECO_JIT_LINKER=rtdyld`): elm 1935/1935, Jit
+59/59, stress 115/115. Not run (the user's go): `full`, Gate B2 (`run-jit-run-e2e` and its legs),
+the whole quick leg, `run-aot-e2e`, a bootstrap.
+
+### Contract changes (for the index)
+
+- 3.1.5: the one exception to "one object per lookup": the data unit's slices under JITLink
+  (written into the index).
+- M33f under JITLink: code sealed (read-execute, instruction cache coherent) inside the memory
+  manager's finalisation, then the unwind registration action, then after the lookup the stack
+  map section, the listeners, the slots (`JitLink/publishOrder` checks unwind, then stack map,
+  then events). This is contract change 1 above.
+
+### 11 review fixes (2026-12-17, carried out by sub-plan 12)
+
+An independent review of this plan's JITLink code (`/tmp/ecorun/11-review/REVIEW.md`, L1-L11) was
+taken into sub-plan 12 by the master. Each finding was checked against the code first; it held as
+described. Failing tests came first for L1, L2, L4 (`/tmp/ecorun/12/rv/prefix-tests.txt`,
+`prefix-prioritisedInitArray.txt`: built with the three fixes reverted): `initSectionKeepsCodeRunning`
+ended its child by SIGSEGV, `twoCodeGraphsRefused` saw the second code graph allocated, and
+`prioritisedInitArrayRefused` saw the object link. All pass after the fixes
+(`/tmp/ecorun/12/rv/fixed-tests.txt`, `JitLink` 31/31).
+
+1. **L1 (fixed):** `linkObject` refuses `.ctors`, `.preinit_array` and `__mod_init_func` before
+   `prepareLink`, so no return lies between `prepareLink` and `endLink`. Test
+   `JitLink/initSectionKeepsCodeRunning`: a unit whose code ends inside a page, then an object with
+   `.ctors` and one with `.preinit_array` refused, then the unit still runs.
+2. **L2 (fixed):** the slab memory manager counts allocations with code between `allocate` and
+   `finalize`/`abandon` and fails a second one: `graph <g>: another graph with code is still being
+   linked (two graphs with code in flight, CGEN_105)`. Test `JitLink/twoCodeGraphsRefused` (two
+   hand-built link graphs on the manager directly; the next graph is accepted after finalize and
+   after abandon).
+3. **L3 (fixed):** `LoadOptions::dataSliceGlobals` (C++ only, `std::optional<unsigned>`; empty:
+   `kJITLinkDataSliceGlobals`; 0 or a value under RuntimeDyld fails the load) sets the slicing.
+   Tests: `JitLink/dataSlicesCrossRefs` (slices referring to each other, both input orders),
+   `dataSliceFailureLeavesNothing` (a missing global: error, no event, nothing defined, the good
+   slices relink), `dataSliceRefusals` (a slice with code, a slice with a stack map section, a slice
+   that defines nothing), `lazyDataSlices` (a lazy run with one global per slice: the program's
+   result, one event and one `objects.csv` row with its own hash per slice; the RuntimeDyld
+   refusal). `JitObjectEvents`' `data == 1` stays right (default slicing), unchanged.
+4. **L4 (fixed):** `refusedInitSection` refuses `.init_array.<n>` (and `.preinit_array.<n>`): the
+   engine runs only `.init_array`. Test `JitLink/prioritisedInitArrayRefused`.
+5. **L5, L6 (recorded for step 6):** comments at the section-name sites in `EcoJIT.cpp`
+   (`isStackMapSection`, the `.eh_frame` test, `.init_array`) and at the process-wide unwind
+   counters. Requirements for step 6 below.
+6. **L7 (fixed):** `linkDataObjects` returns the slices (and sends their events) in input order;
+   the unit log pairs each `objects.csv` row with the hash of the object of that name.
+7. **L8 (made impossible):** `linkDataObjects` refuses a data object whose graph holds a stack map
+   section before anything is published (`<name>: a data object holds a stack map section`).
+8. **L9 (fixed):** the number of slices comes from the definitions the slicer indexes (the clone,
+   `buildDataUnitModuleFor(..., definitions)`), and `linkDataObjects` leaves out an object that
+   defines no global (as `linkObject` does) instead of failing with "n of them were not linked".
+9. **L10 (test):** `JitLink/managerExhaustion`: on a 1 MiB slab, a graph whose code fits and whose
+   data does not fails in the manager naming `ECO_RUN_CODE_SLAB_MB`; its placed code is all `int3`;
+   earlier code still runs; the next code graph is accepted.
+10. **L11:** `debugPluginNoHang` now requires the run's result (20). `oneEhRegistrationPerObject`
+    is not strengthened: the layer exposes no plugin list, and interposing `__register_frame` in
+    the test binary is not cheap; the property still rests on the custom layer creator.
+
+Requirements for step 6 (macOS on JITLink), from L5 and L6:
+- Share one `isStackMapSection` and one init-array predicate between `EcoJIT.cpp` and
+  `EcoJITLink.cpp`, matching JITLink's Mach-O names (`__LLVM_STACKMAPS,__llvm_stackmaps`,
+  `__TEXT,__eh_frame`, `__DATA,__mod_init_func`); unit-test them; check `stackMapSectionCount()`
+  against the linked units.
+- Record unwind registration per link (in the `LinkRecord` graph, from the registration action),
+  not by comparing process-wide counters, before two engines can link concurrently.
+
+Re-run once after the fixes (`/tmp/ecorun/12/legs-rv.log`): `Jit` 71/71 (63 + the 8 new JitLink
+cases), `Tls` 29/29, `Unit` 46/46, `StackMap` 50/50, codegen 527/527, elm 1935/1935 and with
+`ECO_JIT_LINKER=rtdyld` 1935/1935, stress 115/115 and tiny nursery 115/115, `run-eco-run-tests`
+68/68, `run-eco-run-controls` 9/9 (rc 0), TSan scheduler driver `ok`; AOT objects hash-identical.
+
+### Requirements on later plans, as built
+
+- **12:** compose the TLS rewrite into `EcoJITOptions::objectTransform`; `linkObject` and
+  `linkDataObjects` apply it to every object (the data slices have no TLS reference). JITLink is
+  the default on Linux x86-64, so 12's chain condition 1 holds, provisionally (Step 0 record).
+- **13:** key `ECO_JIT_LINKER` (the linker `selectJITLinker` returns) and
+  `ObjectLoweringOptions::{dataSliceGlobals, functionSections}`; under JITLink the data unit is
+  several objects (`LoweredUnit::object` plus `moreObjects`), cached and linked together
+  (`linkDataObjects`).
+- **15:** plugins through `EcoJITOptions::linkPlugins` (JITLink only); `JitLink/debugPluginNoHang`
+  shows `ELFDebugObjectPlugin` does not hang on the synchronous packed manager, but its copies would
+  go into the slab, so 15's own registration stands as planned.
 
 ## Open questions for the master
 

@@ -113,7 +113,7 @@ Parent: [compiler.md](compiler.md).
 
 Code:
 
-- `compiler/src/Terminal/Main.elm`, `compiler/src/Terminal/Make.elm`: the command line, flags, output dispatch and the native handoff through `Eco.NativeDriver.lowerAndLink`. `compiler/src/API/Main.elm`: the JSON entry point.
+- `compiler/src/Terminal/Main.elm`, `compiler/src/Terminal/Make.elm`: the command line, flags, output dispatch and the native handoff through `Eco.NativeDriver.lowerAndLink`. `compiler/src/Terminal/Run.elm`: the command line of `eco run` (split at the first `--`); `Terminal/Make.elm`'s output `Run` writes the program to a per-run hand-off file and, after the cache writes and `--stats`, hands it to eco-run through `Eco.NativeDriver.runJit`, which replaces the process (`plans/eco-run-jit-09-cli.md`, SYS_010 `ExecHandOver`). `compiler/src/API/Main.elm`: the JSON entry point.
 - `compiler/src/Builder/Deps/Details.elm`: project details, dependency solving, package builds and cache validity (`needsTypedOpt`).
 - `compiler/src/Builder/Build.elm`: crawl (`crawlWithTime`), parallel compile, the reuse checks (`checkDepsHelp`, `handleCachedWithArtifactCheck`), early cutoff (`RSame`, `RNew`), `fromExposed`, `fromPaths`, `OneShot`.
 - `compiler/src/Builder/Generate.elm`: typed artifact loading, the call into `Compiler.Pipeline.Steps`, streaming MLIR output, and the JavaScript drivers.

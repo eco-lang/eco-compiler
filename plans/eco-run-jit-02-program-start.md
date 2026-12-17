@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-16
+remaining: "the full gate (full, whole run-aot-e2e, --target bootstrap) on the user's go"
 ---
 
 # `eco run` JIT 02: one program start sequence, and the guest argv override
@@ -26,7 +27,7 @@ core-serialising instruction on the calling thread, so it must run on the mutato
 `installStackMap` does (D3); the stubs of `eco_main` and `__eco_init_globals` are
 `LinkedProgram::entry` and `LinkedProgram::initGlobals`, valid when `loadProgram` returns; a
 unit's initialisers run on a compile thread under the engine's link lock, after the unit's link
-and before its slots are written (05 Design 5 "Initialisers", Design 9 step 6). HEAP_099's text
+and before its slots are written (05 Design 5 "Initialisers", Design 9 step 6). HEAP_104's text
 is aligned with 05's HEAP_102.
 
 ## Goal
@@ -1402,7 +1403,7 @@ TLS added); the JIT `ArgsTest` passes (no override set: unchanged behaviour).
 
 ### Step 7. Documentation and invariants
 
-- `design_docs/invariants.csv`: append the HEAP_099 row after HEAP_098 (the SYS_009 id belongs to
+- `design_docs/invariants.csv`: append the HEAP_104 row after HEAP_099 (renumbered from HEAP_099 on rebasing onto the elm-explorations work, whose TensorObject row took that id; the SYS_009 id belongs to
   sub-plan 07, M1; this plan adds no SYS row).
 - `design_docs/theory/runtime/runtime.md:122`, `scheduler-and-services.md:240`,
   `design_docs/theory/backend/native-drivers.md:125`, `THEORY.md:132`,
@@ -1413,7 +1414,7 @@ TLS added); the JIT `ArgsTest` passes (no override set: unchanged behaviour).
   `eco::runProgram`.
 
 Check: `grep -c ';ProgramStartOrder;' design_docs/invariants.csv` prints `1`;
-`awk -F';' 'NR>1 && $1=="HEAP_099" {print NF}' design_docs/invariants.csv` prints `6`.
+`awk -F';' 'NR>1 && $1=="HEAP_104" {print NF}' design_docs/invariants.csv` prints `6`.
 
 ### Step 8. Record the plan's status
 
@@ -1454,7 +1455,7 @@ program thread and carries the caller's print destination onto it.
 
 Add eco_set_guest_argv: System returns the copied override as env.args when one is set, for
 eco-run's guests. Correct eco_embed.h, which claimed embedded programs read eco_app_start's
-argv. Record the order as HEAP_099 (ProgramStartOrder).
+argv. Record the order as HEAP_104 (ProgramStartOrder).
 ```
 
 Check: `grep -ciE 'co-authored-by|claude|generated with' /work/commit.txt` prints `0`.
@@ -1601,18 +1602,18 @@ installs the production configuration; `runProgram` must not reinitialise a conf
 `initialize` is idempotent), HEAP_098 (parse before any lookup; `eco_entry.cpp` and
 `eco_embed.cpp` still borrow the section in place, so its text stays true). No CGEN_* or REP_*
 row is touched. Planned rows of later plans that the JIT hosts' hooks must respect from 05 on:
-HEAP_100 (`StackMapSections`, 04) and HEAP_102 (`JitLazyResolve`, 05). HEAP_099's text below
+HEAP_100 (`StackMapSections`, 04) and HEAP_102 (`JitLazyResolve`, 05). HEAP_104's text below
 already states the lazy case in 05's final terms, and agrees with HEAP_102: the up-front units are
 covered by the serialising instruction of `stackMapsComplete`, initialisers run after the link
 and before the slot stores, and later units add their sections before any slot points into
-them. 05's planned HEAP_099 sentence ("in the JIT, the units of `__eco_init_globals` and
+them. 05's planned HEAP_104 sentence ("in the JIT, the units of `__eco_init_globals` and
 `eco_main` are linked, and their stack map sections added, before `installStackMap` returns") is
 contained in it, so 05's step 14 checks the row rather than appending to it.
 
 Row to add (id and name assigned by the master, M1; acceptance greps the name):
 
 ```
-HEAP_099;Runtime_Heap;ProgramStartOrder;enforced;EVERY ELM PROGRAM STARTS THROUGH eco::runProgram (runtime/src/platform/ProgramStart.cpp, plans/eco-run-jit-02-program-start.md): native executables (eco_entry.cpp), embedded programs (eco_embed.cpp), eco-run, EcoRunner and ecoc -emit=jit. On the mutator thread, in this order: Allocator::initialize, initThread, the kernels' GC root scanners, the program's stack maps into Elm::globalStackMap (installed, or confirmed when the host added sections earlier), __eco_init_globals if present, the effect managers, eco_set_exit_code(0), the host's beforeMain, main, afterMain, the ECO_GC_EXIT_MAJOR major collection where the host honours it, cleanupThread, then the exit code. The stack maps of all code that can run are in place before any compiled Elm code runs, so no collection inside a compiled frame can see a missing map (HEAP_098). A JIT host therefore lowers and links before calling runProgram whatever runs first. The eager EcoJIT (until plans/eco-run-jit-05-lazy-engine.md lands) lowers the whole module through its main lookup. The lazy engine (eco::jit::loadProgram, HEAP_102) writes the stub block and links the data unit, the units of __eco_init_globals and eco_main and the pinned units before runProgram, and every unit under --eager. For such a host the stack-map hook is the engine's ready check (LinkedProgram::stackMapsComplete), which means the engine is ready, not that every map is present: it is true once every unit linked so far has added its section, and it executes a core-serialising instruction on the mutator before the first compiled code runs. Each unit lowered later adds its section (StackMap::addSection, HEAP_100) before any of its code can be reached, and no host parses once a section was added. initGlobals and main are reached through their stubs (LinkedProgram::initGlobals and entry). JIT module initializers of the objects linked before runProgram run inside loadProgram before the heap exists, and those of a unit linked later run on its compile thread under the engine's link lock after the unit's link and before its slots are written, and none may touch the heap or call through a stub (the only one the backend emits is the call-census registration, under ECO_CALL_CENSUS). runProgram references no kernel symbol: the root and effect-manager registrars are hook fields. Process setup is separate: eco::initProgramProcess (unbuffered stdio, SIGPIPE ignored, recorded main thread) first in a host's main, and eco::installExitStatistics (GC-statistics exit and signal handlers) just before runProgram. Executables and eco-run run the program on a new thread of eco::kProgramStackSize (64 MiB), as does EcoRunner with Options::programThread (one mutator, HEAP_007).;runtime/src/platform/ProgramStart.cpp, runtime/src/codegen/eco_entry.cpp, runtime/src/codegen/EcoRunner.cpp, runtime/src/embed/eco_embed.cpp, test/platform/ProgramStartTest.cpp
+HEAP_104;Runtime_Heap;ProgramStartOrder;enforced;EVERY ELM PROGRAM STARTS THROUGH eco::runProgram (runtime/src/platform/ProgramStart.cpp, plans/eco-run-jit-02-program-start.md): native executables (eco_entry.cpp), embedded programs (eco_embed.cpp), eco-run, EcoRunner and ecoc -emit=jit. On the mutator thread, in this order: Allocator::initialize, initThread, the kernels' GC root scanners, the program's stack maps into Elm::globalStackMap (installed, or confirmed when the host added sections earlier), __eco_init_globals if present, the effect managers, eco_set_exit_code(0), the host's beforeMain, main, afterMain, the ECO_GC_EXIT_MAJOR major collection where the host honours it, cleanupThread, then the exit code. The stack maps of all code that can run are in place before any compiled Elm code runs, so no collection inside a compiled frame can see a missing map (HEAP_098). A JIT host therefore lowers and links before calling runProgram whatever runs first. The eager EcoJIT (until plans/eco-run-jit-05-lazy-engine.md lands) lowers the whole module through its main lookup. The lazy engine (eco::jit::loadProgram, HEAP_102) writes the stub block and links the data unit, the units of __eco_init_globals and eco_main and the pinned units before runProgram, and every unit under --eager. For such a host the stack-map hook is the engine's ready check (LinkedProgram::stackMapsComplete), which means the engine is ready, not that every map is present: it is true once every unit linked so far has added its section, and it executes a core-serialising instruction on the mutator before the first compiled code runs. Each unit lowered later adds its section (StackMap::addSection, HEAP_100) before any of its code can be reached, and no host parses once a section was added. initGlobals and main are reached through their stubs (LinkedProgram::initGlobals and entry). JIT module initializers of the objects linked before runProgram run inside loadProgram before the heap exists, and those of a unit linked later run on its compile thread under the engine's link lock after the unit's link and before its slots are written, and none may touch the heap or call through a stub (the only one the backend emits is the call-census registration, under ECO_CALL_CENSUS). runProgram references no kernel symbol: the root and effect-manager registrars are hook fields. Process setup is separate: eco::initProgramProcess (unbuffered stdio, SIGPIPE ignored, recorded main thread) first in a host's main, and eco::installExitStatistics (GC-statistics exit and signal handlers) just before runProgram. Executables and eco-run run the program on a new thread of eco::kProgramStackSize (64 MiB), as does EcoRunner with Options::programThread (one mutator, HEAP_007).;runtime/src/platform/ProgramStart.cpp, runtime/src/codegen/eco_entry.cpp, runtime/src/codegen/EcoRunner.cpp, runtime/src/embed/eco_embed.cpp, test/platform/ProgramStartTest.cpp
 ```
 
 The guest-argv rule is part of sub-plan 07's `SYS_009` (`EcoRunHostContract`, M1); this plan
@@ -1640,7 +1641,7 @@ comments in `ecoc.cpp` (step 4), `System.hpp`, `System.cpp`, `System.elm`, `eco_
 - **R8. A host reads "ready" as "complete".** Under the lazy engine the hook's true means only that
   the up-front units have their sections. A later plan that reads `Elm::globalStackMap()` at
   `beforeMain` as the whole program's maps (a count, a dump) would be wrong; it would show as
-  counts that grow during the run. The contract item 3 text and HEAP_099 say "ready". Nothing in this
+  counts that grow during the run. The contract item 3 text and HEAP_104 say "ready". Nothing in this
   plan reads the map's size; `ecoc`'s `Stack map: N bytes` line (step 4) reads the engine's
   bytes after `main`, no fixture checks it (a grep of `test/codegen` and `test/span-codegen` for
   `Stack map:` finds nothing). Under the lazy engine `ecoc` prints `Stack map: <k> sections`
@@ -1667,7 +1668,7 @@ comments in `ecoc.cpp` (step 4), `System.hpp`, `System.cpp`, `System.elm`, `eco_
 
 None to the Final API. The lazy rewrite changes only text that describes the JIT hosts (contract
 items 1, 3 and 4 with 07, the contract with 04/08, "What later sub-plans change", D3 steps 4, 7
-and 8, D6's `eco-run` column, D10, R3, R8 and HEAP_099's text), and it placed four requirements
+and 8, D6's `eco-run` column, D10, R3, R8 and HEAP_104's text), and it placed four requirements
 on 05. 05's final text (2026-12-15) meets each:
 
 | requirement | where 05 meets it |
@@ -1677,7 +1678,7 @@ on 05. 05's final text (2026-12-15) meets each:
 | a lazily linked unit's initialisers run one at a time, before the unit is published | on the linking compile thread under `linkMutex_`, after the link and before the slot stores (05 Design 5 "Initialisers", Design 9 step 6); objects linked inside `loadProgram` the same way, before the heap exists |
 | what `EcoRunner` and `ecoc -emit=jit` do on a lowering failure after `main` started | one line `<fatalPrefix>cannot lower or link <function>: <error>`, a stdio flush, `std::_Exit(125)`; `EcoRunner`'s prefix `EcoRunner: `, `ecoc`'s `eco-run: ` (05 Design 14) |
 
-One request on 05 remains (M29 allows it, 05 lands later): 05's step 14 checks HEAP_099 instead
+One request on 05 remains (M29 allows it, 05 lands later): 05's step 14 checks HEAP_104 instead
 of appending its sentence, which the row already contains ("Invariants and documentation").
 
 The index (rewritten 2026-12-15) already carries this plan's names in 3.5: the signature
@@ -1686,6 +1687,47 @@ The index (rewritten 2026-12-15) already carries this plan's names in 3.5: the s
 `kProgramStackSize`, `eco::guestArgv`, `EcoRunner::Options::programThread`, and the files
 `runtime/src/platform/ProgramStart.{hpp,cpp}`. The `installStackMap` hook is required; a host
 that added its sections before `runProgram` passes a hook that only confirms them.
+
+## As built (2026-12-16)
+
+Steps 1-7 are implemented as written; the Final API is unchanged. Differences and how each step
+was checked (the run-aot-e2e target and the bootstrap were not run: the series runs full gates only
+on the user's go, and `eco-boot-2.js`, which `run-aot-e2e` needs, is absent from this tree):
+
+- **`_beginthreadex`'s stack size** is passed as `static_cast<unsigned>(kProgramStackSize)` in
+  `ProgramStart.cpp` and `eco_embed.cpp` (the parameter is `unsigned`; the old code converted
+  implicitly). Windows unverified.
+- **EcoRunner keeps its own `SIGPIPE` ignore** in `Impl()`: it is a library, not a process, so it
+  does not call `initProgramProcess` (as D6 and R5 say).
+- **`docs/options.md`:** besides the two `ECO_GC_EXIT_MAJOR` rows, the "Struct defaults" row
+  (`eco_entry.cpp:103`) and the stale "Generated program `argv`" row (it named
+  `Eco.Kernel.Env.rawArgs` and a file that no longer exists) now point at `ProgramStart.cpp` and
+  `System.cpp`'s `processArgs`.
+- **The docs package.** `system-kernel/docs.json` and `.docs-package/` are git-ignored here
+  (`system-kernel/.gitignore`), so they are not part of the change. They were regenerated
+  locally with `make-docs-package.js` and `compiler/node_modules/.bin/elm-doc-preview`, with
+  stock Elm 0.19.1 from `build/toolchain/bin` on `PATH` (no `elm` is on `PATH` and
+  `system-kernel/node_modules` is not installed); the new `args` text is in the result.
+- **Step 2 check (native executables).** In place of `TEST_FILTER=eco-system run-aot-e2e`:
+  `test/eco-system/src/ArgsTest.elm` built with Stage 1 (`--optimize`) and the tree's
+  `eco-boot-native` against the new `libEcoEntryStatic.a`/`libEcoRuntimeStatic.a`; the
+  executable contains `eco::runProgram`; the four by-hand checks pass (three `True` lines and 0;
+  one `[gc-stats] normal exit`; `ECO_GC_EXIT_MAJOR=1` gives `Major GC cycles: 1` against 0;
+  `| head -c0` gives status 0). The `eco` compiler itself was not relinked (needs a bootstrap).
+- **Step 3 check.** `--filter elm` matches every `.elm` test, `eco-system/` included (300 of the
+  1,933 cases, among them `ArgsTest`, `SystemEnvironmentWorkerTest` and the stdin programs), so
+  the separate `--filter eco-system` run was not repeated.
+- **Step 5 check (embedding).** `run-node-addon-tests` passed (the `.node` addons and the three
+  C++ embedding examples, freshly linked, contain `eco::runProgram`). In place of the
+  `run-aot-e2e` port runs: nine port-host programs built to `.so` with Stage 1 and
+  `eco-boot-native` and run under `build/test/aot-port-host`, CHECK lines compared in order
+  (script `/tmp/ecorun/02/port/run.sh`): `PortEchoTest`, `PortEchoIntTest`,
+  `PortEchoStringTest`, `PortEchoJsonValueTest`, `PortEchoTuple3Test`, `NullableMaybePortTest`,
+  `CmdBatchOrderTest`, `MsgIntSubMapTest` pass; `WorkerIntModelTest` is `SKIP-AOT` (it needs
+  `-- FLAGS:`), and without flags it fails as expected with `eco_app_start` error 4.
+- **PS-9's premise re-checked:** the PS-9 module at depth 10,000 under the new `ecoc -emit=jit`
+  (main thread) dies with SIGSEGV; at 1,000 it prints `[eco.dbg] 1000`.
+- `ProgramStart.cpp` also compiles with `ENABLE_GC_STATS=0` (checked by hand).
 
 ## Open questions for the master
 

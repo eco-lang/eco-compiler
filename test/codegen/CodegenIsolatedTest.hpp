@@ -6,13 +6,14 @@
 // There is no lit config: this driver interprets the fixtures' `// RUN:` lines itself, and runs
 // EVERY one of them. A RUN line has the form
 //
-//   // RUN: [not [--crash]] [env NAME=VALUE...] %ecoc %s [-emit=MODE] [ARGS...] [2>&1]
+//   // RUN: [not [--crash | --status=N]] [env NAME=VALUE...] %ecoc %s [-emit=MODE] [ARGS...] [2>&1]
 //   //        | %FileCheck %s [--check-prefix=P | --check-prefixes=P,Q]
 //
 // and anything else is a hard error, so a RUN line cannot silently assert less than it says.
 // ARGS are passed to ecoc verbatim. The exit status is checked as lit does (SD-21): without
 // `not` ecoc must exit 0; `not` needs a non-zero exit (a crash does not count); `not --crash`
-// needs a crash (a fatal signal, e.g. the SIGABRT of LLVM's report_fatal_error). The output
+// needs a crash (a fatal signal, e.g. the SIGABRT of LLVM's report_fatal_error); `not --status=N`
+// needs a normal exit with status N (the lazy JIT's late failure exits 125). The output
 // (stdout + stderr) must satisfy the directives of the line's FileCheck prefixes (default CHECK),
 // matched by test/CheckPatterns.hpp in FileCheck order, not by FileCheck itself; a prefix with no
 // directive in the file is an error, as in FileCheck.
@@ -128,6 +129,7 @@ struct RunLine {
     std::string text;                   ///< the line as written, for diagnostics
     bool expectFail = false;            ///< `not`: ecoc must exit non-zero (no crash)
     bool expectCrash = false;           ///< `not --crash`: ecoc must die from a signal
+    int expectStatus = -1;              ///< `not --status=N`: ecoc must exit with status N
     std::vector<std::string> env;       ///< NAME=VALUE pairs of a leading `env`
     std::string emitMode;               ///< the `-emit=` mode
     std::vector<std::string> ecocArgs;  ///< further ecoc arguments, verbatim
@@ -172,6 +174,13 @@ inline std::vector<RunLine> parseRunLines(const std::string& content) {
             ++i;
             if (i < toks.size() && toks[i] == "--crash") {
                 run.expectCrash = true;
+                ++i;
+            } else if (i < toks.size() && toks[i].rfind("--status=", 0) == 0) {
+                const std::string n = toks[i].substr(9);
+                if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos ||
+                    std::stoi(n) == 0 || std::stoi(n) > 255)
+                    fail("`not --status=N` needs N from 1 to 255");
+                run.expectStatus = std::stoi(n);
                 ++i;
             }
         }
@@ -409,6 +418,10 @@ inline void runSubprocessTest(const std::string& testPath, const std::string& co
     std::string exitError;
     if (run.expectCrash) {
         if (!r.signal) exitError = "`not --crash` expects ecoc to crash";
+    } else if (run.expectStatus >= 0) {
+        if (r.signal || r.exitCode != run.expectStatus)
+            exitError = "`not --status=" + std::to_string(run.expectStatus) +
+                        "` expects ecoc to exit with that status";
     } else if (r.signal) {
         exitError = run.expectFail
             ? "`not` expects a non-zero exit, not a crash (use `not --crash` if a crash is "

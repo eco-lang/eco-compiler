@@ -1,0 +1,92 @@
+//===- EcoRunCacheEnv.def - Classes of ECO_* variables for the cache key --===//
+//
+// Every environment variable whose name starts with ECO_ falls into exactly
+// one class for the eco-run object cache's engine key
+// (plans/eco-run-jit-13-warm-start-cache.md, Design 4.5, JITC_002):
+//
+//   RUN_ONLY_PREFIX(p)     a name starting with p never changes an object: ignored
+//   RUN_ONLY(n)            the name n never changes an object: ignored
+//   RUN_ONLY_AUDITED(n, r) lowering code names n, but only to write a report (r): ignored
+//   BYPASS(n)              a lowering diagnostic or debugging input: when n is present
+//                          (any value, empty included) the cache is off for the run
+//   KEYED(n, r)            keyed; listed only so that the archive check accepts it in a
+//                          loader archive (r says where it is read)
+//
+// Every other ECO_* name, known or not, is keyed (`env:NAME=value`): an
+// unknown name can only cause misses, never a wrong hit. Every ECO_JIT_* name
+// except ECO_JIT_EAGER changes objects or linking and is keyed (M23).
+// test/scripts/check-run-cache-env.py checks this table against the names the
+// built archives contain.
+//
+// No include guard: each user defines the five macros, includes this file and
+// undefines them.
+//
+//===----------------------------------------------------------------------===//
+
+// Run-only: eco-run's own settings (M23), the heap configuration (HEAP_082: no
+// lowering code reads it), the harnesses.
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_RUN_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_GC_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_HEAP_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_NURSERY_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_TENURE_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_E2E_")
+ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_AOT_")
+
+// Run-only, exact names: the binary to start (index 3.4), the home folder, the
+// runtime's census outputs, EcoRunner's and ecoc's flags (M30), and the eager
+// mode, which changes when units are lowered, never their objects (CGEN_106).
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_RUN")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_HOME")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_BOX_CENSUS_OUT")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_CTOR_CENSUS_OUT")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_ALLOC_CENSUS")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_PERSITE_ZERO")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_RUNNER_FLAGS")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_JIT_EAGER")
+
+// Run-only although lowering code names them: report outputs (M12).
+ECO_RUN_CACHE_ENV_RUN_ONLY_AUDITED("ECO_LOWERING_STATS_CSV", "LoweringStats::print writes the totals as CSV")
+ECO_RUN_CACHE_ENV_RUN_ONLY_AUDITED("ECO_LOWERING_TIMELINE", "LoweringStats writes timeline marks on stderr")
+
+// Bypass: lowering diagnostics (dumps, statistics, censuses, debug and trace
+// output, validations, timings). Present in the environment: the cache is off.
+ECO_RUN_CACHE_ENV_BYPASS("ECO_DUMP_LOWERED_MLIR")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CALL_CENSUS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_PAP_HISTO")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_FCA_SCAN")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_VERIFY_AFTER_PAPSIMPLIFY")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_MLIR_SPLIT_OWNERS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCLEAF_MARK_REPORT")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAP_GCLEAF_REPORT")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_SPAN_TEMPLATE_REPORT")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_ALLOC_HOIST_DUMP")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAPHOIST_FULL_DUMP")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_ALL_DUMP")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_LEAF_DUMP")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAPHOIST_PLAN_STATS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_PLAN_STATS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_ECO2LLVM_STATS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_MLIR_SPLIT_STATS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_REACH_STATS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_CENSUS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_CENSUS_OPS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCPREPARE_CENSUS")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAP_INLINE_DEBUG")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_LIST_CURSOR_DEBUG")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_LIST_TEMPLATE_DEBUG")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_LIST_CURSOR_TRACE")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAPHOIST_VALIDATE")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_VALIDATE")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_REACH_VALIDATE")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_SYMREF_VALIDATE")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_OPT_PASS_TIMES")
+
+// Bypass: a debugging input. The backend reads the file it names at every
+// unit's lowering, so an edit during a run would reach objects stored under
+// the old contents; its only use is bisecting a crashing marked set, which
+// needs no warm start (13 review K3).
+ECO_RUN_CACHE_ENV_BYPASS("ECO_CAP_INLINE_LIST")
+
+// Keyed, listed for the archive check's loader rule.
+ECO_RUN_CACHE_ENV_KEYED("ECO_INLINE_ALLOC", "allocator headers (GCStats.hpp), EcoPasses")

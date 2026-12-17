@@ -3,6 +3,7 @@ module TcpEcho exposing (main)
 {-| A TCP echo server: every connection gets back what it sends.
 
     eco make src/TcpEcho.elm --output=tcp-echo && ./tcp-echo 7000
+    or: eco run src/TcpEcho.elm -- 7000
     echo hello | nc -N 127.0.0.1 7000
 
 The port is the first argument (default 7000). The server runs until the process is stopped.

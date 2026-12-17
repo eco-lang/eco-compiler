@@ -1,4 +1,4 @@
-module Terminal.Terminal.Error exposing (exitWithError, exitWithHelp, exitWithOverview, exitWithUnknown)
+module Terminal.Terminal.Error exposing (exitWithError, exitWithErrorNote, exitWithHelp, exitWithOverview, exitWithUnknown)
 
 {-| The messages the command-line framework ends a run with when it shows help
 or reports a bad command line, and the exit that follows each.
@@ -8,7 +8,9 @@ user asked for help with one command, asked for the overview of all commands,
 named a command that does not exist, or gave a command arguments or flags that
 do not fit it. Each `exitWith...` function builds the message for one of these
 from the descriptions in `Terminal.Terminal.Internal`, writes it, and exits the
-process, so none of them returns. Help and the overview exit with code 0; the
+process, so none of them returns. The last case has two functions:
+`exitWithError`, and `exitWithErrorNote`, which adds a command's own notes
+after the message (`eco run` points at `--` with it). Help and the overview exit with code 0; the
 two errors exit with code 1.
 
 Every message goes to stderr, the successful help and overview included. A
@@ -26,7 +28,7 @@ token: the name in angle brackets, with each space turned into a hyphen, as in
 
 # Exit Functions
 
-@docs exitWithError, exitWithHelp, exitWithOverview, exitWithUnknown
+@docs exitWithError, exitWithErrorNote, exitWithHelp, exitWithOverview, exitWithUnknown
 
 -}
 
@@ -414,6 +416,14 @@ its name is under 3, or every flag when none is that close, nearest first.
 -}
 exitWithError : Error -> Task Never a
 exitWithError err =
+    exitWithErrorNote err []
+
+
+{-| Reports `err` as `exitWithError` does, then each of `notes` as a reflowed
+paragraph, and exits with code 1. `eco run` uses it to point at `--`.
+-}
+exitWithErrorNote : Error -> List String -> Task Never a
+exitWithErrorNote err notes =
     (case err of
         BadFlag flagError ->
             flagErrorToDocs flagError
@@ -432,7 +442,7 @@ exitWithError err =
                 _ :: _ :: _ ->
                     List.sortBy toArgErrorRank argErrors |> Prelude.head |> argErrorToDocs
     )
-        |> Task.andThen exitFailure
+        |> Task.andThen (\docs -> exitFailure (docs ++ List.map reflow notes))
 
 
 {-| Returns an argument error's rank for showing, where lower is shown first: a

@@ -3,6 +3,7 @@ module HttpEcho exposing (main)
 {-| An HTTP echo server: answers every request with its method, URL and body.
 
     eco make src/HttpEcho.elm --output=http-echo && ./http-echo 8080
+    or: eco run src/HttpEcho.elm -- 8080
     curl -d hello http://127.0.0.1:8080/some/path
 
 The port is the first argument (default 8080). The server runs until the process is stopped.

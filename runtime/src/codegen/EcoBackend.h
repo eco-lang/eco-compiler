@@ -5,7 +5,8 @@
 // statepoint, a call whose live heap pointers are recorded so the collector
 // can find and relocate them. This component is the one place that turns an
 // LLVM module produced from Eco's MLIR into that form and then into an
-// optimized object file or JIT-ready IR. Its entry point is `runEcoBackend`.
+// optimized object file (on disk, or in memory for the JIT). Its entry point
+// is `runEcoBackend`.
 //
 // The lowering leaves some operations as markers: calls to declaration-only
 // `__eco_*` functions such as `__eco_alloc_inline`, `__eco_resolve_fwd` and
@@ -42,11 +43,13 @@
 #ifndef ECO_BACKEND_H
 #define ECO_BACKEND_H
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Error.h"
@@ -82,6 +85,27 @@ inline constexpr const char *kEcoTargetCPU = "x86-64-v3";
 // added.
 inline constexpr const char *kEcoTargetFeatures = "";
 
+/**
+ * Code generation options of an object that are not part of `EcoBackendJob`
+ * (the object flavour of CGEN_103 that lives in the target machine).
+ */
+struct EcoObjectCodegenOptions {
+    // Emit a DWARF FDE for every function, even where the target would use
+    // compact unwind (Apple). A JIT needs it: RuntimeDyld registers only
+    // `__eh_frame`, and the collector's stack walk needs every JIT frame's
+    // unwind information.
+    bool dwarfUnwindAlways = false;
+    // Put static initialisers in `.init_array` rather than `.ctors` (ELF). A
+    // JIT needs it: the engine runs `.init_array` entries itself and refuses
+    // `.ctors`. A system linker accepts either, so AOT objects keep LLVM's
+    // default.
+    bool useInitArray = false;
+    // Each function in its own section (the default, as AOT objects have it).
+    // Off only where a JIT object's per-section link cost is measured
+    // (plans/eco-run-jit-11-jitlink.md, step 0, configurations C and D).
+    bool functionSections = true;
+};
+
 // Creates the target machine for AOT object emission, for the host's default
 // triple with `kEcoTargetCPU` and `kEcoTargetFeatures`, position-independent
 // code, the small code model, and each function and data object in its own
@@ -90,10 +114,26 @@ inline constexpr const char *kEcoTargetFeatures = "";
 //
 // Sets `module`'s target triple, and its data layout on success. On Apple
 // platforms built with `ECO_MACOS_MIN`, the triple names that minimum macOS
-// version. Returns null after printing a message to `llvm::errs()` if the
-// target or the machine cannot be created.
+// version. `codegen` adds the options of `EcoObjectCodegenOptions`; the
+// default changes nothing. Returns null after printing a message to
+// `llvm::errs()` if the target or the machine cannot be created.
 std::unique_ptr<llvm::TargetMachine>
-createEcoTargetMachine(llvm::Module &module, unsigned optLevel);
+createEcoTargetMachine(llvm::Module &module, unsigned optLevel,
+                       const EcoObjectCodegenOptions &codegen = {});
+
+/**
+ * The target a JIT unit is lowered for: what the eco-run object cache keys
+ * (plans/eco-run-jit-13-warm-start-cache.md, Design 4.8).
+ */
+struct EcoTargetIdentity {
+    std::string triple, cpu, features;
+};
+
+// The triple, CPU and feature string of the target machine
+// `createEcoTargetMachine` makes with `codegen`, on a scratch module, so the
+// cache key and the lowering cannot drift apart. The native target must be
+// initialised. All three empty if no target machine can be made.
+EcoTargetIdentity ecoTargetIdentity(const EcoObjectCodegenOptions &codegen = {});
 
 // Returns eco's default LLVM code generation options that have no
 // `TargetOptions` field, as command-line arguments: innermost loops aligned to
@@ -144,6 +184,14 @@ struct RS4GCOptions {
 void runRS4GCAndMaybeFramePointers(llvm::Module &m,
                                    const RS4GCOptions &opts);
 
+// CGEN_073, HEAP_101: returns an error naming the first defined function of
+// `m` that contains a `gc.statepoint` but lacks `"frame-pointer"="all"`, so a
+// stack walk may leave every frame with a stack-map record by its frame
+// record. Runs after the last IR pass, first in every function that calls
+// `TargetMachine::addPassesToEmitFile` (`emitObjectTo`, which writes every AOT
+// object and every JIT unit). Read-only: emits and changes nothing.
+llvm::Error checkStatepointFramePointers(const llvm::Module &m);
+
 /**
  * What `runEcoBackend` produces after the common work of marker expansion
  * and RS4GC.
@@ -153,14 +201,11 @@ enum class BackendKind {
     // caller to optimize or print.
     DumpLLVMText,
 
-    // One or more optimized object files. Linking stays with the caller.
-    // Inline TLS access to the bump state and the root stack is used only
-    // for this kind.
+    // One or more optimized object files, in files or in memory (a JIT
+    // unit). Linking stays with the caller. Inline TLS access to the bump
+    // state and the root stack is used only for this kind, and only with
+    // `EcoBackendJob::inlineTls`.
     EmitObjectFile,
-
-    // A module optimized by `mlir::makeOptimizingTransformer`, for a JIT.
-    // On Windows the optimization is skipped.
-    JITInvokePacked,
 };
 
 /**
@@ -223,6 +268,25 @@ struct PartitionWorkerInfo {
 };
 
 /**
+ * What a partition worker that lowers one lazy JIT unit
+ * (plans/eco-run-jit-05-lazy-engine.md, CGEN_106) renames, and what it
+ * reports back.
+ *
+ * After optimisation and before emission, each owned definition `n` becomes
+ * `__eco_body.n`, and a new hidden declaration `n` takes every use that is
+ * not the callee of a call, so every address of `n` is the function's stub.
+ */
+struct LazyUnitNames {
+    // The unit's functions, by their LLVM names (`main` is `eco_main`).
+    std::vector<std::string> owned;
+    // Output: `__eco_body.<n>` for each of `owned`, in the same order.
+    std::vector<std::string> bodies;
+    // Output: the names the final module uses but does not define
+    // (`collectExternalNames`), for the JIT's per-unit symbol check.
+    std::vector<std::string> externalNames;
+};
+
+/**
  * The settings for one `runEcoBackend` call: what to produce, and how.
  */
 struct EcoBackendJob {
@@ -249,9 +313,35 @@ struct EcoBackendJob {
     std::string postRS4GCDumpPath;
 
     // For `EmitObjectFile`, the object file to write, or the first of the
-    // files when the module is split. When it is empty nothing is emitted,
-    // and a split is an error.
+    // files when the module is split. When it is empty and `objectBuffer` is
+    // null nothing is emitted, and a split is an error.
     std::string objectFilePath;
+
+    // For a single `EmitObjectFile` object: where to write it in memory
+    // instead of a file (a JIT unit). Null: `objectFilePath` decides.
+    llvm::SmallVectorImpl<char> *objectBuffer = nullptr;
+
+    // Whether an `EmitObjectFile` job reaches the bump state and the
+    // root-stack cursor by inline initial-exec TLS (HEAP_034). True for
+    // objects a system linker links. False for JIT objects (the object
+    // flavour, CGEN_103), which reach them by calls because RuntimeDyld
+    // mis-links initial-exec TLS relocations, unless the engine links with
+    // JITLink and has the host's thread-pointer offsets (CGEN_104 JitHostTls,
+    // `ObjectLoweringOptions::jitInlineTls`).
+    bool inlineTls = true;
+
+    // For a partition worker lowering one lazy JIT unit: the renaming of
+    // `LazyUnitNames`, done after optimisation and before emission. Null for
+    // every other job.
+    LazyUnitNames *lazyUnit = nullptr;
+
+    // For a speculative lazy JIT unit (plans/eco-run-jit-06-speculative-lowering.md): a flag
+    // checked by the single-object path before RS4GC, between the optimiser's passes, before
+    // emission and after it. Once it is set the job stops at the next check and returns
+    // `LoweringCancelled` with the object buffer cleared, so a cancelled job never yields an
+    // object. While it is clear the job runs exactly the passes it would run without it. Null for
+    // every other job (AOT passes null).
+    const std::atomic<bool> *cancel = nullptr;
 
     // The requested number of emission partitions: 0 for automatic, 1 for
     // none, or an explicit count. A module with fewer defined functions than

@@ -81,6 +81,7 @@ unified `eco` binary — a drop-in replacement for `elm make`:
 cd examples
 eco make src/Hello.elm --output=hello   # → native ELF executable
 ./hello                                  # → Hello World!
+eco run src/Hello.elm                    # compile and run in memory, no executable
 ```
 
 ## Acknowledgements and Lineage

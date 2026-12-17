@@ -10,6 +10,9 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#if defined(__APPLE__)
+#include <fcntl.h>
+#endif
 #include "Allocator.hpp"
 #include "GCStats.hpp"
 #include "PermanentSpace.hpp"
@@ -824,6 +827,7 @@ void GCStats::combine(const GCStats& other) {
     im.combine(other.im);
     pm.combine(other.pm);
     cm.combine(other.cm);
+    stack_walk.combine(other.stack_walk);
 
     total_oldgen_alloc_in_mutator_ns  += other.total_oldgen_alloc_in_mutator_ns;
     total_post_sweep_shrink_ns        += other.total_post_sweep_shrink_ns;
@@ -1311,6 +1315,8 @@ void GCStats::print() const {
                   << "  bytes requested" << std::endl;
     }
 
+    printStackWalkBlock();
+
     // ========== Sub-record blocks; each prints only when it has data ==========
 #if ENABLE_GC_PHASE_TIMERS
     printThreadedGcBlocks();
@@ -1705,6 +1711,7 @@ void GCStats::reset() {
     im = IncrMarkStats{};
     pm = ParMarkStats{};
     cm = ConcMarkStats{};
+    stack_walk = StackWalkStats{};
     total_oldgen_alloc_in_mutator_ns  = 0;
     total_post_sweep_shrink_ns        = 0;
     total_maybe_shrink_heavy_ns       = 0;
@@ -2485,7 +2492,16 @@ private:
         if (!path_) return false;
         if (file_) return true;
         if (failed_) return false;
+        // Close-on-exec, so the log does not leak into eco-run when `eco run` replaces the process
+        // (invariant ExecHandOver). glibc and musl take the `e` mode; macOS does not.
+#if defined(__linux__)
+        file_ = std::fopen(path_, "we");
+#else
         file_ = std::fopen(path_, "w");
+#if defined(__APPLE__)
+        if (file_) (void)::fcntl(fileno(file_), F_SETFD, FD_CLOEXEC);
+#endif
+#endif
         if (!file_) { failed_ = true; return false; }
         std::atexit([] { GCEventLogImpl::instance().flush(); });
         for (size_t i = 0; names && i < n_names; ++i) ext_cols_.push_back(names[i] ? names[i] : "unnamed");
@@ -2670,6 +2686,34 @@ void GCStats::printPageSupplyBlock() const {
     std::cout << buf << std::endl;
     std::snprintf(buf, sizeof buf, "  pending peak:          %14s", fmtMB3(p.pending_peak_bytes).c_str());
     std::cout << buf << std::endl;
+}
+
+void GCStats::printStackWalkBlock() const {
+    const StackWalkStats& w = stack_walk;
+    if (w.walks == 0 && w.resolver_checks == 0) return;
+    const double walks = w.walks != 0 ? static_cast<double>(w.walks) : 1.0;
+    char buf[200];
+    std::cout << "\nStack walk (HEAP_101):" << std::endl;
+    std::snprintf(buf, sizeof buf, "  walks:                 %llu (frame-record %llu, checked %llu)",
+                  (unsigned long long)w.walks, (unsigned long long)w.fast_walks,
+                  (unsigned long long)w.checked_walks);
+    std::cout << buf << std::endl;
+    std::snprintf(buf, sizeof buf, "  time per walk:         mean %.3f us, max %.3f us",
+                  static_cast<double>(w.ns) / walks / 1000.0, static_cast<double>(w.ns_max) / 1000.0);
+    std::cout << buf << std::endl;
+    std::snprintf(buf, sizeof buf, "  frames per walk:       mean %.3f; record frames %llu; frame-record steps %llu",
+                  static_cast<double>(w.frames) / walks, (unsigned long long)w.record_frames,
+                  (unsigned long long)w.fp_steps);
+    std::cout << buf << std::endl;
+    std::snprintf(buf, sizeof buf, "  host unwinder re-seeds:  %llu", (unsigned long long)w.reseeds);
+    std::cout << buf << std::endl;
+    std::snprintf(buf, sizeof buf, "  public unwinder lookups: %llu (failed %llu)",
+                  (unsigned long long)w.public_lookups, (unsigned long long)w.public_failures);
+    std::cout << buf << std::endl;
+    if (w.resolver_checks > 0) {
+        std::snprintf(buf, sizeof buf, "  resolver walk checks:    %llu", (unsigned long long)w.resolver_checks);
+        std::cout << buf << std::endl;
+    }
 }
 
 void GCStats::printLargePtrBlock() const {

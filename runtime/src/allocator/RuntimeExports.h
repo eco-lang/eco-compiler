@@ -45,6 +45,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "Heap.hpp"
 
@@ -101,6 +103,16 @@ void eco_set_process_main_thread(pthread_t thread);
 // recorded.
 pthread_t eco_process_main_thread();
 #endif
+
+// Sets the guest argv: the command line `System`'s `args` returns instead of the operating system's.
+//
+//   argc >= 0: the override becomes a copy of argv[0..argc); a null argv or argv[i] gives "". argc == 0 is an
+//              override with no arguments. The caller need not keep argv alive.
+//   argc <  0: clears the override; `System` reads the operating system's command line again.
+//
+// Process-wide. A host that runs a program on someone else's behalf (`eco-run`) sets it before
+// `eco::runProgram`; it must not change while a program runs. `System`'s `applicationPath` is not affected.
+void eco_set_guest_argv(int argc, const char *const *argv);
 
 //===----------------------------------------------------------------------===//
 // Allocation Functions
@@ -765,11 +777,24 @@ void eco_closure_call_saturated_eval(
 // way the runtime and the kernels end a program that has not returned from `main` (a crash, `Debug.todo`,
 // `Eco.Crash.crash`).
 //
-// On POSIX it calls `std::exit(code)`, so `atexit` handlers (statistics, the GC gang shutdown) still run. On
+// It records `code` with `eco_set_exit_code` first, so `eco_get_exit_code` gives the status during the exit. On
+// POSIX it calls `std::exit(code)`, so `atexit` handlers (statistics, the GC gang shutdown) still run. On
 // Windows it calls `TerminateProcess` and never returns: the scheduler's detached service threads are never told
 // to stop, and `exit`'s `ExitProcess` would kill them, possibly while one holds a lock that DLL detach or a
 // static destructor then needs, so the process could hang (CRASH-01). `atexit` handlers do not run there.
 [[noreturn]] void eco_terminate_process(int code);
+
+// Sets the function the runtime calls, on the calling thread, right before it ends the process through
+// `std::exit` (`eco_terminate_process`, and `System.exit` outside embed mode): before any flush, `atexit` handler
+// or static destructor. One hook per process; null clears it. The lazy JIT sets it to stop its speculative
+// compile threads first (HEAP_103 JitSpeculativeLowering, plans/eco-run-jit-06-speculative-lowering.md); an AOT
+// executable never sets it.
+void eco_set_before_exit_hook(void (*hook)(void));
+
+// Calls the hook `eco_set_before_exit_hook` set, once per process. A call from another thread while the hook
+// runs waits until it has finished; later calls, a nested call from the hook itself, and calls when no hook is set
+// do nothing.
+void eco_run_before_exit_hook(void);
 
 // The print functions below write to the calling thread's print destination (`eco_set_output_stream`).
 // The untyped printer renders a value from its heap representation alone: Ints, Floats, Chars and Strings
@@ -1059,6 +1084,12 @@ void eco_array_builder_finish(HPtr array_hptr, int64_t length);
 void eco_array_fill(HPtr array_hptr, int64_t pos, int64_t count, int64_t word);
 
 } // extern "C"
+
+namespace eco {
+// Copies the guest argv that `eco_set_guest_argv` set into `out` and returns true, or returns false, leaving `out`
+// untouched, when no override is set.
+bool guestArgv(std::vector<std::string> &out);
+}
 
 namespace Elm {
 // Returns an `EvalParamLayout` of `n` parameters, all boxed, with result kind `K` (a `K` above 3 is taken

@@ -14,8 +14,9 @@ file names.
 
 What the tests establish:
 
-  - Every row of the flag table, for native, `.mlir`, `.js` and `.html` output
-    and for no `--output`: the `DesiredMode`, whether the pair is refused, and
+  - Every row of the flag table, for native, `.mlir`, `.js` and `.html` output,
+    for `eco run`'s output `Run` (plans/eco-run-jit-09-cli.md), and for no
+    `--output`: the `DesiredMode`, whether the pair is refused, and
     the `SettingsMode`.
   - Dev mode starts from `Config.devDefaults` and optimized mode from
     `Config.default`.
@@ -39,15 +40,17 @@ outputs =
     , ( "mlir", Make.parseOutput "app.mlir" )
     , ( "js", Make.parseOutput "app.js" )
     , ( "html", Make.parseOutput "app.html" )
+    , ( "run", Just (Make.Run []) )
     , ( "none", Nothing )
     ]
 
 
-{-| Whether an output of the named kind is native code or MLIR.
+{-| Whether an output of the named kind is native code or MLIR, or `eco run`'s
+`Run`, which builds as native code does.
 -}
 isNative : String -> Bool
 isNative kind =
-    kind == "native" || kind == "mlir"
+    kind == "native" || kind == "mlir" || kind == "run"
 
 
 {-| One row of the flag table: `--debug`, `--optimize`, and the mode they give.
@@ -137,6 +140,8 @@ suite =
                 \_ -> Make.parseBuildDir "dev" |> Expect.equal Nothing
             , test "--builddir devx is accepted" <|
                 \_ -> Make.parseBuildDir "devx" |> Expect.equal (Just "devx")
+            , test "--builddir jit-cache is refused" <|
+                \_ -> Make.parseBuildDir "jit-cache" |> Expect.equal Nothing
             ]
         ]
 

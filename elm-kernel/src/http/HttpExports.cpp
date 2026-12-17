@@ -845,7 +845,7 @@ HPointer httpMakeTask(HPointer routerHP, HPointer rttHP, HPointer reqHP, uint64_
 
 // The compiler binds an Elm `Elm.Kernel.Http.<fn>` reference to the C symbol
 // `Elm_Kernel_Http_<fn>` (`canonicalToMLIRName`), so these exports keep that
-// exact spelling. Each `Elm.Kernel.Http` export is also registered for the JIT in `RuntimeSymbols.cpp`.
+// exact spelling. Each `Elm.Kernel.Http` export is in the generated JIT symbol table (`cmake/EcoGenJitSymbols.cmake`).
 extern "C" {
 
 // `emptyBody : Body`.

@@ -3,6 +3,7 @@ module Hello exposing (main)
 {-| Hello world: print a greeting to stdout.
 
     eco make src/Hello.elm --output=hello && ./hello
+    or: eco run src/Hello.elm
 
 -}
 

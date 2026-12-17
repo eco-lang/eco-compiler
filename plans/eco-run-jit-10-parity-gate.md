@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-15
+status: partial
+updated: 2026-12-17
+remaining: "Every corpus-sized run waits for the user's go: the whole quick leg inside `full` (its 2-minute budget is unmeasured), Stage 3 (`eco-boot-verify`) and then steps 11 (self-parity over the corpus; the static pre-pass is done only for printed RSS values), 12 (Gate B2 and the census), 12a.2-5 (eager, units0, spec-off, spec-plan legs), 13.3 (filtered and whole GC leg, the latter at the series end with ECO_HEAP_VALIDATE), 14 (dev mode), the whole JIT suite lazy and with ECO_JIT_EAGER=1, and `run-aot-e2e` to show the aot engine's verdicts unchanged."
 ---
 
 # `eco run` JIT 10: the parity gate
@@ -784,8 +785,9 @@ unwalkable aborts with a HEAP_101 message. The native child of the parity engine
 variables: it ignores the cap (M33j) and runs the check walk too, which only slows it. Step 12a
 checks once that the cap really gives one function per unit.
 
-Speculation. The default leg runs 06's default policy (`plan`, provisional, M35s) at the
-automatic thread count. `spec-off` is the pure lazy engine (every unit lowered on demand);
+Speculation. The default leg runs 06's default policy (`plan`, provisional, M35s; `refs` since
+2026-12-17, the user's decision U10, so `plan` at the default unit cap is no longer in a
+whole-corpus leg: `spec-plan` runs it at cap 0) at the automatic thread count. `spec-off` is the pure lazy engine (every unit lowered on demand);
 `spec-plan` is 06's forced aggressive setting (06 Design 11): `--speculate=plan` with
 `--jit-threads=$(nproc)` (06 then uses at most `Elm::gc::availableCpus() - 1` speculative threads)
 and `ECO_JIT_UNIT_MAX_OPS=0`, so every function is its own unit and is speculated in plan order
@@ -1912,7 +1914,7 @@ Constraining rows (read before step 13 and before any change that follows a fail
 - HEAP_020, HEAP_035: stack-map roots and CAF slots, which the GC leg and the deep-recursion test
   exercise in JIT code.
 - HEAP_034: inline nursery allocation; the GC leg drives its slow path (`InlineAllocConsTest`).
-- HEAP_099 (02, `ProgramStartOrder`): the program thread `programThread` selects in the JIT suite.
+- HEAP_104 (02, `ProgramStartOrder`): the program thread `programThread` selects in the JIT suite.
 - CGEN_106 (`JitLazyUnits`) and HEAP_102 (`JitLazyResolve`), both 05's: the unit plan, stubs and
   the resolver, which the smallest-unit leg and the late-failure control exercise; HEAP_100
   (`StackMapSections`, 04): one stack map section per unit.
@@ -2021,6 +2023,106 @@ in the parent before it spawns children (Linux only; macOS fixes the main-thread
 time), with `DeepRecursion64MiBStackTest` marked `LINUX-ONLY`; that is a decision for the
 implementer to record, not a contract change.
 
+## As built (2026-12-17)
+
+Implemented on `devbox-i5-12600h` (12 cores), `build` preset, LLVM assertions ON. Evidence in
+`/tmp/ecorun/10/`. No bootstrap exists in this tree and Stage 3 is not built, so every step that
+runs the corpus with Stage 3 MLIR (11, 12, 12a.2-5, 13.3, 14), the whole quick leg inside `full`
+and the whole JIT suite (lazy and eager) are not run: they wait for the user's go. Everything was
+validated on samples through `--mlir-from=jit` (Stage 1 MLIR of the JIT suite), which needs no
+Stage 3.
+
+### What was built
+
+Steps 1-10 in full, step 13.1-13.2 and 13.4, step 12a.1, step 15: `ParitySpec` and
+`parityDirectives` in `test/CheckPatterns.hpp`; `ChildExit::maxRssKiB` through `wait4`; a timeout
+and the peak RSS in `runCaptured`; `test/ParityCompare.hpp`; the engines `aot`, `eco-run` and
+`parity`, `--mlir-from=jit`, every runner flag and variable of "Provides", the ready-file
+classification of Design 3, the results files, the lock and `--self-test` in
+`test/aot_e2e_main.cpp`; `programThread` and `ECO_JIT_EAGER` in the JIT suite's harness;
+`ExitCode125Test` and `DeepRecursion64MiBStackTest`; `eco-run-kernel-families.py`, the checked-in
+`test/eco-run-quick.txt` (140 tests) and its allowlist; the six CMake targets, the `eco-run-e2e`
+shadow tree and the quick leg in `full` (after `test`); the probes, `check-eco-run-process.sh`,
+the four wrappers and `check-eco-run-controls.sh`; `test/support/heap-tiny-nursery.json`;
+JIT_PARITY_001; `guides/bootstrap.md` (Gate A sentence, Gate B2 section, the sequence line) and
+`docs/build-targets.md`.
+
+### Deviations from the text above
+
+1. **The harness reset moves after the host data (step 7).** With `programThread` every JIT-suite
+   program aborted (`a second mutator thread called initThread while another ThreadLocalHeap is
+   live`, HEAP_007): `setRunFlags` and `installPortEchoBounce` reach `PlatformRuntime::instance()`
+   and the port registry, whose constructors register root scanners through `getRootSetSlow()`,
+   which gives the harness child's main thread a heap before `runFile`. `runElmTestFromMlir` and
+   `runElmProgramForProcessCheck` now set the flags and the port hooks first, then `reset()` the
+   runner (which destroys that heap and starts a new heap generation), then set the options. The
+   flags, the hooks and the port subscriptions are host data and survive the reset; both runtimes
+   register their scanners again on the program thread's heap (`syncHeapGeneration`,
+   `PortRuntime` generation check). Not a defect of 02: native executables and `eco-run` first
+   touch both runtimes on the program thread. No slowdown: `--filter elm` 98.0 s against 09's
+   99.2 s, `--filter eco-` 66.9 s against 65.8 s.
+2. **`LATE_OUT` is on stderr.** 05's fixture prints `[eco.dbg] 1` through `eco.dbg`, which writes
+   to stderr, so `late-direct-lazy` finds `LATE_OUT` in stderr and requires exactly one line
+   starting `eco-run: ` (stderr has two lines), not "stdout contains LATE_OUT; stderr exactly one
+   line". `spec-called` keeps the exact one-line stderr check (its fixture prints nothing else).
+3. **The garble control's reason text is `Missing pattern`**, the CHECK oracle's message
+   (`verifyPatterns`), not `CHECK`.
+4. **The control of the controls (`real`)** is three filtered runner runs (one per test), printed
+   as one `PASS eco-run-control/real`, so no control run replaces a corpus run's
+   `results-last.tsv`. The runner cases pass `--eco-run=<eco-run>` themselves; `ECO_RUN` overrides
+   it for the wrapper cases.
+5. **`dfl` is a command, not a shell function**, in the process script: a function started with
+   `&` runs in a subshell, so `$!` was the subshell, SIGINT (ignored in a background job) never
+   reached the program and SIGTERM orphaned it (found on the first run: `sigint` saw status 0).
+6. **The self-test prints 16 PASS lines**: cases 4-7 and 9 have two parts each, and case 11 checks
+   the directive parser (modes, the required reason, a bad regex, two `-- PARITY:` lines).
+7. **Four `-- PARITY-MASK:` directives** (step 11's work, for printed measurements only): the sample
+   found `eco-system/LargeBytesChurnTest` differing in `rss growth KiB: <n>` (8416 against 9080);
+   `--parity-self` showed two native runs differ the same way (8352 against 8544). Masks were added
+   there and, by reading the sources for the same kind of value, to `LargeBytesHoldChurnTest`
+   (`rss growth KiB`), `WebSocketStreamedMemoryTest` and `WebSocketDeflateBombTest` (the KiB values
+   in parentheses). All four pass the parity engine on JIT-suite MLIR. The CHECK lines are
+   unchanged. The rest of step 11's static pre-pass and the corpus `--parity-self` run are not done.
+8. **The JVM runner knows the new directives**: `test/scripts/jvm-e2e/directives.js` rejects an
+   unknown `-- X:` line, so `PARITY` and `PARITY-MASK` are added to its `KNOWN` table ("ignored").
+9. **Usage errors** (`--engine`, `--mlir-from`, `--checks`, `--parity-self` or
+   `--checks=parity-only` without `--engine=parity`, a refused forwarded word, a bad `ECO_RUN`)
+   exit 2 before any test; `--list` needs no toolchain in every engine.
+10. **A malformed parity directive** fails the test in every engine, the `aot` one included
+    (`bad test directive: ...`, never XFAIL); no corpus test has one.
+11. **Output after the GC-statistics header is never compared** (Design 5 rule 1 cuts from the
+    header to the end). Only a wrapper can print there (a real run prints the statistics last); a
+    scratch wrapper that printed an extra line after eco-run exited passed, the same wrapper
+    printing it first failed with `PARITY: output differs`.
+12. **Counts today**: `--list` finds 1,667 tests (1,664 on 2026-12-14), 12 skipped by directive,
+    33 `PORT-HOST` under `--engine=eco-run`.
+13. **Step 13.2's ratio**: `InlineAllocConsTest` has 0 minor collections with the default heap and
+    172 with the tiny file (`Maximum nursery size: 0.25 MB`), natively and under `eco-run`: the
+    keys do shrink the region nursery; no `nursery_region_bytes` needed.
+
+### Validation on samples (none of it is the gate itself)
+
+| check | result | evidence |
+|---|---|---|
+| `aot-e2e-runner --self-test` | 16 PASS, exit 0 | `self-test.txt` |
+| step 4 checks | `--list` 1667 tests without Stage 3 (= `ls` of the 21 packages' `*Test.elm` with `main`); 33 `PORT-HOST`; `--engine=aot --mlir-from=jit` exit 2; `ECO_RUN_EXTRA_FLAGS=x`, `--ready-file=` forwarded, `--eco-run-flag=--delete-input`, a bad `ECO_RUN` and a bad engine each exit 2 with the message | `step4.txt` |
+| step 5, eco-run engine, `--filter elm-regex/` | 7 PASS, exit 0 | `step5-elm-regex.txt` |
+| step 6, parity engine, `--filter elm-regex/` | 7 PASS, `aot-bin/` empty afterwards | `step6-elm-regex.txt` |
+| sample of 14 (`/tmp/ecorun/10/sample.txt`: EXIT 125, deep recursion, EXIT 7, STDIN, ENV, the one wrapped test with ENV and the HTTP proxy, `applicationPath` read, argv, a C++ exception through compiled frames, inline allocation, large bytes, ECO_TEST_PORT, a port-host test, the widest closure) | eco-run engine 13 PASS + 1 SKIP (PORT-HOST), 6.0 s; parity 13 PASS + 1 real parity difference (item 7), then 14 PASS after the masks, 13.3 s | `sample-eco-run.txt`, `sample-parity.txt`, `sample-parity-final.txt` |
+| the four mode legs on the sample (parity, JIT MLIR) | `--eager`, `ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1`, `--speculate=off`, `--speculate=plan --jit-threads=12` with cap 0: 14/14 each, no `FATAL`/HEAP_101 line; the summary's command line shows the forwarded flags; separate `results-parity-sample-<tag>.tsv`; the check walk reached eco-run (`checked 2`, `resolver walk checks: 7` in a units0 run) | `leg-*.txt` |
+| deliberate mismatches | the controls below; a scratch wrapper printing one extra line first: `PARITY: output differs`, line 1 | `mismatch-extra-line.txt` |
+| runner edge cases | missing JIT MLIR: SKIP with `--filter`, FAIL with a list file; stale MLIR: FAIL; an unknown listed name: FAIL; a second runner on one tree: exit 2 naming the lock; `ECO_RUN_REPORT_LOWERING=1` removed with the note | `missing-*.txt`, `stale.txt`, `badlist.txt`, `lock-*.txt`, `report-lowering.txt` |
+| `run-eco-run-controls` (`--spec-cases`, eco-run engine on JIT MLIR) | 9 PASS, exit 0, 3.6 s; the same script with `--engine=parity --mlir-from=jit`: 9 PASS | `controls.txt`, `controls-parity-jit.txt` |
+| `run-eco-run-process-tests` | 5 PASS, exit 0, 6.9 s | `process.txt` |
+| `TEST_FILTER=eco-divergence/ run-jit-run-e2e-quick` | self-test, quick-check skipped, 6 PASS, 11.9 s | `quick-target-sample.txt` |
+| `quick-write`, `quick-check` | 1,614 eligible, 140 chosen, 44 families, 7 internal (the prototype's seven); quick-check ok; with a bogus and a port-host line in a copied list: 2 problems, exit 1 | `quick-write.txt`, `quick-check.txt` |
+| census on the sample's results | 15 families covered, 22 reported, exit 1 (as it must be for 14 tests); the 7 internal ones read from the allowlist | `census-sample.txt` |
+| step 7.4 | frames 96 B (-O2), 272 B (-O0); 2 minor GCs at both levels, 0 without the burst; the 200,000-deep copy passes in the JIT suite and under `eco-run -O0` and `-O2` (2 minors each); both copies deleted | `margin-*.txt`, `noburst-jit.txt` |
+| step 7.5 | both new tests pass in the JIT suite, the eco-run and parity engines, and `run-js-e2e` (ExitCode125) | `step7-*.txt` |
+| eager JIT suite sample | `ECO_JIT_EAGER=1 build/test/test --filter eco-divergence`: 51/51 | `jit-eager-eco-divergence.txt` |
+| step 12a.1 | `ECO_JIT_UNIT_MAX_OPS=0 ecoc ... -emit=unit-plan` on `InlineAllocConsTest`: 15 units, each with one member (default: 3 units) | `units0-plan.txt`, `default-plan.txt` |
+| step 13.2, 13.4 | 0 against 172 minors; tiny-nursery `stress-test -n 10` 115/115 in 15.6 s | `step13-*.txt`, `legs.log` |
+
 ## Measurements (appendix)
 
 Recorded 2026-12-14 (scratch spike, `jit-series/06/deep/`, under the series build lock):
@@ -2047,4 +2149,20 @@ To fill in: counts per engine and mode (lazy, `eager`, `units0`, `spec-off`, `sp
 suite lazy and eager); the quick leg's wall time with the default speculation policy; wall times of every target and of `eco-boot-verify`; the
 largest `eco-run` peak RSS and its test; the job count; PARITY directives added; the allowlist; the
 tiny-nursery minor counts; the BOTH-FAIL triage; the tiny-nursery `stress-test` result.
+
+Recorded 2026-12-17 (sub-plan 10's samples, LLVM assertions ON, 8 jobs, not on an unloaded machine:
+information, not measurements against a bar):
+
+| item | figure |
+|---|---|
+| per-test `eco-run` time to exit, eco-run engine, 13 sample tests | 0.21-2.12 s; `WideClosureArity2047Test` 5.80 s |
+| sample wall, 14 tests | eco-run engine 6.0 s, parity 13.3 s |
+| largest `eco-run` peak RSS in the sample | 592 MB (`SystemEnvironmentWorkerTest`); `WideCtor1100Test` 496 MB |
+| process script; controls with `--spec-cases` | 6.9 s; 3.6 s |
+| JIT suite with `programThread` | `--filter elm` 1935/1935 in 98.0 s, `--filter eco-` 670/670 in 66.9 s (09: 99.2 s, 65.8 s) |
+| quick list | 140 tests; 7 internal families (`libEcoSystem_Bitmap.a`, `libEcoSystem_Core.a`, `libElmKernel_Basics.a`, `libElmKernel_Bitwise.a`, `libElmKernel_Browser.a`, `libElmKernel_EffectRegistry.a`, `libElmKernel_File.a`), reasons in the allowlist (Bitmap: its two functions are intrinsics, not "only Kv/SeqDict internals") |
+| PARITY directives added | 4 `-- PARITY-MASK:` (printed RSS values, deviation 7); no `-- PARITY:` |
+
+Not measured (the user's go): the quick leg's wall time inside `full`, Gate B2 and its legs, the
+GC leg, dev mode, the Stage 2-4 build time.
 

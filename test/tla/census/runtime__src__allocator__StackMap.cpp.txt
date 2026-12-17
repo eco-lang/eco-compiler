@@ -1,4 +1,23 @@
 #include <mutex>
-if (!lz.ready.load(std::memory_order_acquire)) {
-lz.ready.store(true, std::memory_order_release);
+Snapshot* s = st.current.load(std::memory_order_seq_cst);
+alignas(64) std::atomic<Snapshot*> current{nullptr};
+alignas(64) std::mutex writer;
+if (r->pins.load(std::memory_order_acquire) != 0 && names(*r)) {
+if (s.ready.load(std::memory_order_acquire))
+return s->pins.load(std::memory_order_acquire) == 0;
+s->pins.fetch_add(1, std::memory_order_relaxed);
+s.ready.store(true, std::memory_order_release);
+s_->pins.fetch_sub(1, std::memory_order_release);
+sec->ready.store(true, std::memory_order_release);
+snap_->pins.fetch_sub(1, std::memory_order_release);
+st.current.store(st.live.get(), std::memory_order_seq_cst);
+st.entering.fetch_add(1, std::memory_order_seq_cst);
+st.entering.fetch_sub(1, std::memory_order_release);
 std::atomic<bool> ready{false};
+std::atomic<uint64_t> entering{0};
+std::atomic<uint64_t> pins{0};
+std::lock_guard<std::mutex> g(st.writer);
+std::lock_guard<std::mutex> g(st.writer);
+std::lock_guard<std::mutex> g(st.writer);
+std::lock_guard<std::mutex> g(st.writer);
+while (st.entering.load(std::memory_order_seq_cst) != 0)

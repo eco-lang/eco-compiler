@@ -7,6 +7,9 @@ case DispatchKind::Generic: entry.gen.fetch_add(1, std::memory_order_relaxed); b
 case DispatchKind::Generic: g_dispatch_gen_total.fetch_add(1, std::memory_order_relaxed); break;
 case DispatchKind::Sat: entry.sat.fetch_add(1, std::memory_order_relaxed); break;
 case DispatchKind::Sat: g_dispatch_sat_total.fetch_add(1, std::memory_order_relaxed); break;
+gBeforeExitHook.store(hook, std::memory_order_release);
+gBeforeExitState.store(2, std::memory_order_release);
+gBeforeExitState.wait(1, std::memory_order_acquire);
 g_closure_creates_total.fetch_add(1, std::memory_order_relaxed);
 g_closure_creates_total.load(std::memory_order_relaxed)),
 g_closure_extends_total.fetch_add(1, std::memory_order_relaxed);
@@ -24,6 +27,8 @@ g_eco_main_thread_recorded.store(true, std::memory_order_release);
 g_gencall_counts[static_cast<uint32_t>(reason) & (kGencallReasons - 1)].fetch_add(
 if (!entry.fp.compare_exchange_strong(expected, fp,
 if (!entry.fp.compare_exchange_strong(expected, fp,
+if (!gBeforeExitState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+if (auto *hook = gBeforeExitHook.load(std::memory_order_acquire))
 if (g_call_census_dumped.exchange(true)) return;
 if (g_closure_stats_dumped.exchange(true)) return;
 if (g_dispatch_stats_dumped.exchange(true)) return;
@@ -35,6 +40,7 @@ std::atomic<bool> g_call_census_dumped{false};
 std::atomic<bool> g_closure_stats_dumped{false};
 std::atomic<bool> g_dispatch_stats_dumped{false};
 std::atomic<bool> g_eco_main_thread_recorded{false};
+std::atomic<int> gBeforeExitState{0};
 std::atomic<int> g_eco_exit_code{0};
 std::atomic<uint64_t> creates{0};
 std::atomic<uint64_t> extends{0};
@@ -51,14 +57,18 @@ std::atomic<uint64_t> g_dispatch_stats_overflow{0};
 std::atomic<uint64_t> g_gencall_counts[kGencallReasons] = {};
 std::atomic<uint64_t> gen{0};
 std::atomic<uint64_t> sat{0};
+std::atomic<void (*)(void)> gBeforeExitHook{nullptr};
 std::lock_guard<std::mutex> l(g_consSiteMu);
 std::lock_guard<std::mutex> l(g_consSiteMu);
 std::lock_guard<std::mutex> l(g_consSiteMu);
+std::lock_guard<std::mutex> lock(g_guest_argv_mu);
+std::lock_guard<std::mutex> lock(g_guest_argv_mu);
 std::lock_guard<std::mutex> lock(g_kernel_desc_mutex);
 std::lock_guard<std::mutex> lock(g_wide_boxed_layout_mutex);
 std::memory_order_relaxed)) {
 std::memory_order_relaxed)) {
 std::mutex g_consSiteMu;
+std::mutex g_guest_argv_mu;
 std::mutex g_kernel_desc_mutex;
 std::mutex g_wide_boxed_layout_mutex;
 uint64_t cur = entry.fp.load(std::memory_order_relaxed);
@@ -68,3 +78,4 @@ uint64_t fp = g_dispatch_stats_table[i].fp.load(std::memory_order_relaxed);
 uint64_t gen_total = g_dispatch_gen_total.load(std::memory_order_relaxed);
 uint64_t n = g_gencall_counts[i].load(std::memory_order_relaxed);
 uint64_t sat_total = g_dispatch_sat_total.load(std::memory_order_relaxed);
+while (gBeforeExitState.load(std::memory_order_acquire) != 2)
