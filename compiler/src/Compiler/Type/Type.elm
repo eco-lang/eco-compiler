@@ -8,6 +8,7 @@ module Compiler.Type.Type exposing
     , unnamedFlexVar, unnamedFlexSuper
     , noRank, outermostRank, noMark, nextMark
     , toAnnotation, toErrorType, toCanTypeBatch
+    , isIntVariable
     )
 
 {-| Constraint generation and the solver need one vocabulary for what must be
@@ -88,6 +89,7 @@ never takes off, so a later conversion's collecting walk skips those classes and
 does not see their names.
 
 @docs toAnnotation, toErrorType, toCanTypeBatch
+@docs isIntVariable
 
 -}
 
@@ -1428,3 +1430,23 @@ addName reserved index givenName var makeContent takenNames =
 
         Just _ ->
             addName reserved (index + 1) givenName var makeContent takenNames
+
+
+{-| Whether the solved type of `variable` is `Int`, directly or through type
+aliases. A variable still flexible (such as an unresolved `number`) is not.
+-}
+isIntVariable : Variable -> IO Bool
+isIntVariable variable =
+    UF.get variable
+        |> IO.andThen
+            (\descProps ->
+                case descProps.content of
+                    Structure (App1 home name []) ->
+                        IO.pure (home == ModuleName.basics && name == "Int")
+
+                    Alias _ _ _ realVariable ->
+                        isIntVariable realVariable
+
+                    _ ->
+                        IO.pure False
+            )

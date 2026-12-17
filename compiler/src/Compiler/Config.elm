@@ -592,15 +592,19 @@ top-level value that takes no arguments.
 
 With `enabled`, on by default, a CAF that qualifies caches its value in a
 global slot, so that later references reuse it; which CAFs qualify is decided
-by `Compiler.GenerateMlir.Functions`. `dedupe` merges structurally identical
-nullary specializations into one. `hoist` holds the settings of CAF hoisting.
-`census` prints a census of CAF opportunities on stderr.
+by `Compiler.GenerateMlir.Functions`. `scalars`, on by default, extends it to a
+CAF of type `Int`, `Float` or `Char` whose body makes a call (CGEN_068); it has
+no effect without `enabled`. `dedupe` merges structurally identical nullary
+specializations into one. `hoist` holds the settings of CAF hoisting. `census`
+prints a census of CAF opportunities on stderr.
 
-`enabled` and `dedupe` each have a token in `hash` when on; `census` has none.
+`enabled` and `dedupe` each have a token in `hash` when on, and `scalars` one
+when it is on together with `enabled`; `census` has none.
 
 -}
 type alias CafMemoConfig =
     { enabled : Bool
+    , scalars : Bool
     , census : Bool
     , dedupe : Bool
     , hoist : CafHoistConfig
@@ -772,7 +776,7 @@ default =
     , gc = { preLink = True, report = False }
     , bytesFusion = { enabled = True, decode = True }
     , logicalTypes = { customMaxFields = 8 }
-    , cafMemo = { enabled = True, census = False, dedupe = False, hoist = { enabled = False, constData = True, minNodes = 3, maxHoists = 8192 } }
+    , cafMemo = { enabled = True, scalars = True, census = False, dedupe = False, hoist = { enabled = False, constData = True, minNodes = 3, maxHoists = 8192 } }
     , mono = { engine = EngineSolver, diffDump = False, validate = False, stagingReport = False, lss = defaultLss, limits = defaultLimits }
     , borrow = { enabled = False, reify = ROff, report = False, validate = False }
     , list = { chunks = True, consIntrinsic = True, report = False }
@@ -1172,6 +1176,7 @@ cafMemoDecoder : CafMemoConfig -> D.Decoder x CafMemoConfig
 cafMemoDecoder base =
     D.pure CafMemoConfig
         |> D.apply (D.optionalField "enabled" D.bool base.enabled)
+        |> D.apply (D.optionalField "scalars" D.bool base.scalars)
         |> D.apply (D.optionalField "census" D.bool base.census)
         |> D.apply (D.optionalField "dedupe" D.bool base.dedupe)
         |> D.apply (D.optionalField "hoist" (cafHoistDecoder base.hoist) base.hoist)
@@ -1596,6 +1601,12 @@ hash cfg =
          ]
             ++ (if cfg.cafMemo.enabled then
                     [ "cafm=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.cafMemo.enabled && cfg.cafMemo.scalars then
+                    [ "cafs=1" ]
 
                 else
                     []

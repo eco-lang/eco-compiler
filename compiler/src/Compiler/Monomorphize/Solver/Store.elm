@@ -79,6 +79,7 @@ import Compiler.Type.State.IO as IO
 import Compiler.Type.Type as Type
 import Compiler.Type.Unify as Unify
 import Compiler.Type.UnionFind as UF
+import Data.BitSet as BitSet exposing (BitSet)
 import Dict
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
@@ -96,7 +97,9 @@ and extends. The load entries build one from `S` and write it back once.
 `memo` maps a type variable's `MVarId` key to its Point. `revMemo` is indexed by
 Point key and holds the first `MVarId` that minted each Point, which zonk uses
 to name a residual. An arrow is identified, in `arrowMemo` and `arrowOfSlot`, by
-the key of its `Arrow` id plus one.
+the key of its `Arrow` id plus one. `isolatedVarPoints` is `Just` the item's
+`ItemAux.isolatedVarPoints` in an isolated load, which adds the key of every
+Point it mints for a type variable, and `Nothing` in a shared load.
 
 -}
 type alias LoadCtx =
@@ -111,6 +114,7 @@ type alias LoadCtx =
     , arrowOfSlot : Dict.Dict Int Int -- set slot Point key -> arrow key, for the census
     , groundLoads : Kv Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
     , aliasMemo : Kv Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
+    , isolatedVarPoints : Maybe BitSet
     }
 
 
@@ -131,6 +135,7 @@ sharedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
+    , isolatedVarPoints = Nothing
     }
 
 
@@ -141,7 +146,8 @@ The arrow memo must start empty because every call site of an annotated function
 loads the same annotation, with the same arrow ids; sharing the item's arrow
 memo would give all those call sites one lambda set. The census map and the
 ground-alias memo are the item's, since neither can join two call sites'
-variables or set slots.
+variables or set slots. The Points minted for type variables are added to the
+item's `isolatedVarPoints`.
 
 -}
 isolatedLoadCtx : Engine.S -> LoadCtx
@@ -157,6 +163,7 @@ isolatedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
+    , isolatedVarPoints = Just s.itemAux.isolatedVarPoints
     }
 
 
@@ -185,24 +192,37 @@ writeBackShared c s =
     { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot } }
 
 
-{-| Writes an isolated load's context back into `S`: the store, the reverse memo
-and the ground-alias memo, and adds the slots it minted to
+{-| Writes an isolated load's context back into `S`: the store, the reverse memo,
+the ground-alias memo and the Points minted for type variables
+(`ItemAux.isolatedVarPoints`), and adds the slots it minted to
 `lssStats.slotsMinted`. Neither the variable memo nor the arrow memo is written
 back. The census map is written back when the census is on.
 -}
 writeBackIsolated : LoadCtx -> Engine.S -> Engine.S
 writeBackIsolated c s =
     let
+        s0 =
+            case c.isolatedVarPoints of
+                Just points ->
+                    let
+                        aux0 =
+                            s.itemAux
+                    in
+                    { s | itemAux = { aux0 | isolatedVarPoints = points } }
+
+                Nothing ->
+                    s
+
         s1 =
             if c.slotsMinted == 0 then
-                { s | store = c.store, revMemo = c.revMemo }
+                { s0 | store = c.store, revMemo = c.revMemo }
 
             else
                 let
                     stats =
-                        s.lssStats
+                        s0.lssStats
                 in
-                { s | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
+                { s0 | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
     in
     if c.censusOn then
         let
@@ -571,7 +591,8 @@ loadVarC superStatic mvarId c =
 
 
 {-| Records `pt` as the memo's Point for `key`, and `mvarId` as the reverse
-memo's entry for `pt`. `pt` has just been minted by `freshVarC`, so it has no
+memo's entry for `pt`, and in an isolated load adds `pt` to
+`isolatedVarPoints`. `pt` has just been minted by `freshVarC`, so it has no
 entry yet.
 -}
 recordVarC : Int -> TypeIds.MVarId -> Vars.Variable -> LoadCtx -> LoadCtx
@@ -580,6 +601,7 @@ recordVarC key mvarId pt c =
         | memo = Dict.insert key pt c.memo
         , revMemo =
             revMemoAppend (Engine.pointKey pt) mvarId c.revMemo
+        , isolatedVarPoints = Maybe.map (BitSet.insertGrowing (Engine.pointKey pt)) c.isolatedVarPoints
     }
 
 

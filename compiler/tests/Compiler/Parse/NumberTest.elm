@@ -32,6 +32,13 @@ What the tests establish:
     significant bits, which the JavaScript-hosted compiler (the one these tests
     run on) cannot hold, so it is a `NumberInexactOnHost` error; natively it
     would read exactly.
+  - `expressionNumber`, the parser of an expression's literal, accepts such a
+    literal with the nearest double (2^63 for `0x7FFFFFFFFFFFFFFF`, 2^53 + 4 for
+    `9007199254740995`) and keeps its exact text; an expression's literal may be
+    a `Float`, whose value is read from the text
+    (plans/eco-0.3.0-elm-exp-issue-fixes.md F3). It wraps as `number` does.
+    `number` (patterns) still rejects 2^53 + 1, which its fast path used to take
+    as 2^53.
 
 Among what is not tested: lower-case hexadecimal digits, a leading zero
 (`NumberNoLeadingZero`), a `.` with no digit after it (`NumberDot`), an
@@ -172,6 +179,33 @@ suite =
               )
                 |> Test.test "Hex digits then a name character 0xFG"
             ]
+        , Test.describe "expressionNumber"
+            [ (\_ ->
+                singleExpressionNumber "0x7FFFFFFFFFFFFFFF"
+                    |> Expect.equal (Ok (N.Int (4611686018427387904 * 2) "0x7FFFFFFFFFFFFFFF"))
+              )
+                |> Test.test "63 significant bits accepted with the nearest double 0x7FFFFFFFFFFFFFFF"
+            , (\_ ->
+                singleExpressionNumber "9007199254740995"
+                    |> Expect.equal (Ok (N.Int 9007199254740996 "9007199254740995"))
+              )
+                |> Test.test "54 significant bits accepted 9007199254740995"
+            , (\_ ->
+                singleExpressionNumber "9223372036854775808"
+                    |> Expect.equal (Ok (N.Int (-4611686018427387904 * 2) "9223372036854775808"))
+              )
+                |> Test.test "2^63 wraps to -2^63 as number does 9223372036854775808"
+            , (\_ ->
+                singleExpressionNumber "0xFFFFFFFFFFFFFFFF"
+                    |> Expect.equal (Ok (N.Int -1 "0xFFFFFFFFFFFFFFFF"))
+              )
+                |> Test.test "All ones is -1 as number gives 0xFFFFFFFFFFFFFFFF"
+            , (\_ ->
+                singleNumber "9007199254740993"
+                    |> Expect.equal (Err (NumberError E.NumberInexactOnHost))
+              )
+                |> Test.test "number still rejects 2^53 + 1, whose accumulator rounds to 2^53"
+            ]
         ]
 
 
@@ -192,3 +226,11 @@ reads, or why it failed. The row and column of every error are dropped.
 singleNumber : String -> Result SingleError N.Number
 singleNumber =
     P.fromByteString (N.number (\_ _ -> NotANumber) (\x _ _ -> NumberError x)) (\_ _ -> LeftOver)
+
+
+{-| `singleNumber` with `expressionNumber`, the parser of an expression's
+literal.
+-}
+singleExpressionNumber : String -> Result SingleError N.Number
+singleExpressionNumber =
+    P.fromByteString (N.expressionNumber (\_ _ -> NotANumber) (\x _ _ -> NumberError x)) (\_ _ -> LeftOver)

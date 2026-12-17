@@ -211,7 +211,8 @@ All reads go through `Utils.envLookupEnv`, which reads eco/system's `System.envi
 | `inline.kernelCost{Inline,GcLeaf,Alloc,Hof}` | 1 / 4 / 8 / 20 | Kernel call cost vector | compiler/src/Compiler/Config.elm:812-815 |
 | `bytesFusion.enabled` | bool; true (false in dev mode) | **JSON-only (no env var).** Bytes encoder/decoder fusion in MLIR codegen | compiler/src/Compiler/Config.elm:822; compiler/src/Compiler/GenerateMlir/Expr.elm:3279 |
 | `logicalTypes.customMaxFields` | int; 8, clamped to [1,24] with a stderr warning | **JSON-only.** Maximum fields for unboxed-aggregate single-ctor custom types | compiler/src/Compiler/Config.elm:845,963 |
-| `cafMemo.{enabled,census,dedupe}` | true / false / false | CAF memoization | compiler/src/Compiler/Config.elm:828-830 |
+| `cafMemo.{enabled,census,dedupe}` | true / false / false | CAF memoization | compiler/src/Compiler/Config.elm (`CafMemoConfig`) |
+| `cafMemo.scalars` | true | CAF memoization of `Int`, `Float` and `Char` values whose body makes a call (CGEN_068 scalar slots); no effect without `cafMemo.enabled` | compiler/src/Compiler/Config.elm (`CafMemoConfig`), compiler/src/Compiler/GenerateMlir/Functions.elm (`cafMemoQualifies`) |
 | `cafMemo.hoist.{enabled,minNodes,maxHoists}` | false / 3 / 8192 | CAF hoisting | compiler/src/Compiler/Config.elm (`CafHoistConfig`) |
 | `cafMemo.hoist.constData` | true (false in dev mode) | CAF hoisting of closed constant data only (lists, tuples, records and constructors of literals, holding a list, tuple or record) while `enabled` is off; moves no computation | compiler/src/Compiler/Config.elm (`CafHoistConfig`), compiler/src/Compiler/MonoOpt/CafHoist.elm |
 | `mono.engine` | `subst\|solver\|diff`; `solver` | Engine. A missing or unknown string gives the default | compiler/src/Compiler/Config.elm |

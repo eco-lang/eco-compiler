@@ -539,7 +539,7 @@ trivial expr =
         TOpt.Chr _ _ _ ->
             True
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             True
 
         TOpt.Float _ _ _ ->

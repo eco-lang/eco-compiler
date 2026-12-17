@@ -597,6 +597,17 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     return result;
 }
 
+// The compiler command a `-- COMPILE-ERROR:` test runs: Stage 1 (`compiler/bin/index.js` under node,
+// as every other E2E compile) by default, or the executable that `ECO_E2E_COMPILER` names, such as the
+// bootstrapped native `eco` (target `native-compile-errors`). The run tests' compiles always use Stage 1:
+// their MLIR cache is keyed on mtimes only and would mix the two compilers' output.
+inline std::string compileErrorCompilerCommand() {
+    if (const char* c = std::getenv("ECO_E2E_COMPILER"); c && *c) {
+        return "\"" + std::string(c) + "\"";
+    }
+    return getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + getGuidaPath() + "\"";
+}
+
 // A `-- COMPILE-ERROR:` test (CheckPatterns.hpp): compile it, expecting the compiler to reject
 // it, and match its CHECK lines against the compiler's output (order-insensitive, as the other
 // fixtures and the JS runners; CHECK-NEXT pins adjacent lines). Returns the failure
@@ -613,8 +624,8 @@ inline std::string runCompileErrorTest(const std::string& testDir, const std::st
         return "a COMPILE-ERROR test needs CHECK lines describing the error report";
     }
     const std::string out = testDir + "/eco-stuff/mlir/" + buildDir + ".compile-error.mlir";
-    std::string cmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + getGuidaPath() +
-                      "\" make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + e2eModeFlags() + extraFlags;
+    std::string cmd = "cd \"" + testDir + "\" && " + compileErrorCompilerCommand() +
+                      " make \"" + elmPath + "\" --output=\"" + out + "\" --builddir=\"" + buildDir + "\"" + e2eModeFlags() + extraFlags;
     auto [exitCode, output] = executeCommand(cmd);
     const bool produced = std::filesystem::exists(out);
     std::filesystem::remove(out);

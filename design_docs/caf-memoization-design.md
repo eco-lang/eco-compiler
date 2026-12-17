@@ -168,6 +168,18 @@ Int (e.g. 42 → ptr_ind 0 → "heap pointer at address 40") as a traceable
 pointer. This hazard is recorded as part of HEAP_035 (§9) so a future v2
 cannot trip it.
 
+*Scalar CAFs (v2, 2026-12-17, plans/eco-0.3.0-elm-exp-issue-fixes.md F6).*
+A thunk returning `i64`, `f64` or `i32` (Char is `i32` at the ABI) is
+memoized when `cafMemo.scalars` is on (the default) and its body makes a
+call; a literal, folded arithmetic or a spec whose references CGEN_082
+inlines is not. Its slot is the `eco.global @__eco_cafs$<name>` (the
+distinct prefix keeps it out of `createGlobalRootInitFunction` and
+`eco_caf_promote`), holding the value's bits as an i64; the lowering adds
+an i8 flag `__eco_cafs_init$<name>`, which the guard and the caller fast
+path test instead of the slot. On the JVM the thunk gets a primitive
+static field and a boolean flag field. See CGEN_068, HEAP_035 and
+JVM_CGEN_006.
+
 **DS6 — Rooting rides the existing `eco.global` machinery unchanged.**
 Slots become internal i64 LLVM globals initialized to 0; the existing
 `createGlobalRootInitFunction` walk picks them up and `__eco_init_globals`

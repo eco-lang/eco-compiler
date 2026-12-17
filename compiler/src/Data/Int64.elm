@@ -1,4 +1,4 @@
-module Data.Int64 exposing (hostIs64, toWords, fromWords, fromLiteral)
+module Data.Int64 exposing (hostIs64, toWords, fromWords, fromLiteral, fromLiteralNearest, literalToFloat)
 
 {-| Exact 64-bit two's-complement arithmetic for Int literals, on both hosts of
 the compiler.
@@ -13,7 +13,12 @@ This module works on the value as two unsigned 32-bit words `( hi, lo )`, which
 both hosts hold exactly, and converts to and from an `Int` only where the host
 can hold the result exactly.
 
-@docs hostIs64, toWords, fromWords, fromLiteral
+A literal also has a meaning at type `Float`: its exact value, however large,
+rounded once to the nearest Float (`literalToFloat`). That value is not
+`toFloat` of the wrapped `Int` when the literal is 2^63 or more
+(plans/eco-0.3.0-elm-exp-issue-fixes.md F3).
+
+@docs hostIs64, toWords, fromWords, fromLiteral, fromLiteralNearest, literalToFloat
 
 -}
 
@@ -97,13 +102,169 @@ fromLiteral : String -> Maybe Int
 fromLiteral text =
     let
         ( hi, lo ) =
-            if String.startsWith "0x" text then
-                String.foldl (\c acc -> mulAdd 16 (hexValue c) acc) ( 0, 0 ) (String.dropLeft 2 text)
-
-            else
-                String.foldl (\c acc -> mulAdd 10 (Char.toCode c - 48) acc) ( 0, 0 ) text
+            literalWords text
     in
     fromWords hi lo
+
+
+{-| Returns the value `fromLiteral` describes, or, when the host cannot hold it
+exactly, the `Int` nearest to it that the host holds (under JavaScript, the
+double nearest to it). Natively it is always the exact value. The text is
+assumed well formed.
+-}
+fromLiteralNearest : String -> Int
+fromLiteralNearest text =
+    let
+        ( hi, lo ) =
+            literalWords text
+    in
+    case fromWords hi lo of
+        Just exact ->
+            exact
+
+        Nothing ->
+            let
+                hiSigned =
+                    if hi >= 0x80000000 then
+                        hi - two32
+
+                    else
+                        hi
+            in
+            -- The product is exact; the one addition rounds to the nearest double.
+            hiSigned * two32 + lo
+
+
+{-| The literal's digits modulo 2^64, as unsigned 32-bit words `( hi, lo )`.
+-}
+literalWords : String -> ( Int, Int )
+literalWords text =
+    if String.startsWith "0x" text then
+        String.foldl (\c acc -> mulAdd 16 (hexValue c) acc) ( 0, 0 ) (String.dropLeft 2 text)
+
+    else
+        String.foldl (\c acc -> mulAdd 10 (Char.toCode c - 48) acc) ( 0, 0 ) text
+
+
+
+-- ====== THE VALUE AT TYPE FLOAT ======
+
+
+{-| Returns the exact value of an integer literal's source text, decimal or `0x`
+hexadecimal, with no wrap, rounded once to the nearest Float (ties to even):
+`"9223372036854775808"` is 2^63, `"0xFFFFFFFFFFFFFFFF"` is 2^64 and
+`"9007199254740995"` is 2^53 + 4. A value beyond the Float range is
+`Infinity`. The text is assumed well formed.
+
+The digits are accumulated exactly into a natural number held in 24-bit limbs
+(every intermediate is below 2^29, exact on both hosts), and the rounding is
+done on its bits, so the result is the same on both hosts and does not depend
+on `String.toFloat`, which does not read hexadecimal.
+
+-}
+literalToFloat : String -> Float
+literalToFloat text =
+    let
+        ( base, digits ) =
+            if String.startsWith "0x" text then
+                ( 16, List.map hexValue (String.toList (String.dropLeft 2 text)) )
+
+            else
+                ( 10, List.map (\c -> Char.toCode c - 48) (String.toList text) )
+    in
+    List.foldl (bigMulAdd base) [] digits
+        |> List.foldl (\limb acc -> limbBits limb ++ acc) []
+        |> dropLeadingZeros
+        |> roundBits
+
+
+limbBase : Int
+limbBase =
+    16777216
+
+
+{-| `limbs * m + d`, for limbs held least significant first, each below 2^24.
+-}
+bigMulAdd : Int -> Int -> List Int -> List Int
+bigMulAdd m d limbs =
+    let
+        step limb ( carry, acc ) =
+            let
+                v =
+                    limb * m + carry
+            in
+            ( v // limbBase, modBy limbBase v :: acc )
+
+        ( lastCarry, reversed ) =
+            List.foldl step ( d, [] ) limbs
+    in
+    if lastCarry > 0 then
+        List.reverse (lastCarry :: reversed)
+
+    else
+        List.reverse reversed
+
+
+{-| The 24 bits of a limb, most significant first.
+-}
+limbBits : Int -> List Int
+limbBits limb =
+    List.map (\i -> Bitwise.and (Bitwise.shiftRightZfBy i limb) 1) (List.range 0 23 |> List.reverse)
+
+
+dropLeadingZeros : List Int -> List Int
+dropLeadingZeros bits =
+    case bits of
+        0 :: rest ->
+            dropLeadingZeros rest
+
+        _ ->
+            bits
+
+
+{-| The Float nearest to the natural number whose bits, most significant first
+and starting with a 1 (or empty, for 0), are given: the first 53 bits are the
+significand, the next one the rounding bit, and any 1 after it makes the
+rounding bit's tie a value above the halfway point.
+-}
+roundBits : List Int -> Float
+roundBits bits =
+    let
+        width =
+            List.length bits
+
+        bitsToFloat =
+            List.foldl (\b acc -> acc * 2 + toFloat b) 0
+    in
+    if width <= 53 then
+        bitsToFloat bits
+
+    else
+        let
+            significand =
+                bitsToFloat (List.take 53 bits)
+
+            rest =
+                List.drop 53 bits
+
+            roundBit =
+                List.head rest == Just 1
+
+            sticky =
+                List.any (\b -> b == 1) (List.drop 1 rest)
+
+            lastBitOdd =
+                List.drop 52 bits |> List.head |> (==) (Just 1)
+
+            rounded =
+                if roundBit && (sticky || lastBitOdd) then
+                    significand + 1
+
+                else
+                    significand
+        in
+        -- Both factors are exact, so the product rounds only by overflowing to Infinity.
+        rounded * (2 ^ toFloat (width - 53))
 
 
 {-| `( hi, lo ) * m + d` modulo 2^64, for `m` and `d` below 2^5. Every

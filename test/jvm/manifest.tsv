@@ -1012,12 +1012,14 @@ elm	JoinThreadTest		e2e	run
 elm	JoinpointABI23Majority3FlatTest	G1	e2e	run		
 elm	JsonEncodeBigStringTest		e2e	run		
 elm	KernelCallOverAppliedTest	G1	e2e	run		
+elm	KernelCallbackGlobalRefLambdaSetTest		e2e	run		
 elm	KnownCtorCaseTest	G1	e2e	run		
 elm	LambdaBoundaryCaptureTest	G1	e2e	run		
 elm	LambdaCaseBoundaryTest	G1	e2e	run		
 elm	LambdaLetBoundaryTest	G1	e2e	run		
 elm	LambdaPatternArgTest	G1	e2e	run		
 elm	LargeDispatchCaseTest	G1	e2e	run		
+elm	LargeIntLiteralIntAndFloatTest		e2e	run		
 elm	LetBasicTest	G1	e2e	run		
 elm	LetBoundLambdaCallTest	G1	e2e	run		
 elm	LetBoundaryShareTest	G1	e2e	run		
@@ -1323,6 +1325,7 @@ elm	StringUnicodeTest	G1	e2e	run
 elm	TaggedUnionConstantPayloadTest	G1	e2e	run		
 elm	TaggedUnionDerefExtTest	G1	e2e	run		
 elm	TaggedUnionTest	G1	e2e	run		
+elm	TailCallFunctionArgLambdaSetTest		e2e	run		
 elm	TailLoopMutualRecMutualRecursionInsideATailLoopTest	G1	e2e	run		
 elm	TailRecBoolCarryTest	G1	e2e	run		
 elm	TailRecCaseDestructTest	G1	e2e	run		
@@ -1344,7 +1347,10 @@ elm	TaskSucceedAsArgTest	G2	e2e	run
 elm	TemplateCallbackFunctionValueTest	G1	e2e	run		
 elm	TimerEffectTest	G2	e2e	run		
 elm	ToFloatTest	G1	e2e	run		
+elm	TopLevelCharComputedOnceTest		e2e	run		
+elm	TopLevelFloatComputedOnceTest		e2e	run		
 elm	TopLevelFunctionValueOnceTest	G1	e2e	run		
+elm	TopLevelIntComputedOnceTest		e2e	run		
 elm	TruncateToIntTest	G1	e2e	run		
 elm	TupleCharFieldTest	G1	e2e	run		
 elm	TupleFirstTest	G1	e2e	run		
@@ -1618,7 +1624,10 @@ elm-compile-errors	ErrorMessagesIssue188TypeAnnotationJuxtapositionTest		e2e	com
 elm-compile-errors	ErrorMessagesIssue203ListWithoutArgumentTest		e2e	compile-error		
 elm-compile-errors	ErrorMessagesIssue234DivTooManyArgsTest		e2e	compile-error		
 elm-compile-errors	ErrorMessagesIssue34UnexposedQualifiedTypeTest		e2e	compile-error		
+elm-compile-errors	InfiniteTypeListOfItselfTest		e2e	compile-error		
+elm-compile-errors	InfiniteTypeSelfApplicationTest		e2e	compile-error		
 elm-compile-errors	InfiniteTypeSelfAppliedArgumentOnBothSidesTest		e2e	compile-error		
+elm-compile-errors	InfiniteTypeUnusedLocalSelfApplicationTest		e2e	compile-error		
 elm-compile-errors	MissingPatternsAMissingListLengthTest		e2e	compile-error		
 elm-compile-errors	MissingPatternsAMissingTupleShapeTest		e2e	compile-error		
 elm-compile-errors	NameClashARecordFieldGivenTwiceTest		e2e	compile-error		
@@ -1853,6 +1862,7 @@ elm-conformance	JsonValueEqualityTest		e2e	run
 elm-conformance	JsonValueFormsTest		e2e	run		
 elm-conformance	KernelBuiltFieldsTest		e2e	run		
 elm-conformance	KernelValueCallbackTest		e2e	run		
+elm-conformance	LargeIntLiteralAtFloatTest		e2e	run		
 elm-conformance	ListAppendShapesTest	G2	e2e	run		
 elm-conformance	ListLiteralDebugLogKindTest	G2	e2e	run		
 elm-conformance	ListTemplatesTest	G2	e2e	run		
@@ -2013,7 +2023,9 @@ elm-explorations	LinearAlgebraVector4Test		e2e	run
 elm-explorations	MarkdownBuildsTest		e2e	run		
 elm-explorations	ShaderLiteralTest		e2e	run		
 elm-explorations	TestFuzzSmokeTest		e2e	run		
+elm-explorations	TestHtmlEventMapPrimitiveHandlerTest		e2e	run		
 elm-explorations	TestHtmlEventMixedMsgTest		e2e	run		
+elm-explorations	TestHtmlEventMsgKindsTest		e2e	run		
 elm-explorations	TestHtmlEventPrimitiveMsgTest		e2e	run		
 elm-explorations	TestHtmlEventTest		e2e	run		
 elm-explorations	TestHtmlQueryTest		e2e	run		

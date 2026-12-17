@@ -554,7 +554,7 @@ collectExprNodeKinds (A.At _ exprInfo) acc =
                 Can.Str _ ->
                     ( KOther, acc )
 
-                Can.Int _ ->
+                Can.Int _ _ ->
                     ( KOther, acc )
 
                 Can.Float _ ->

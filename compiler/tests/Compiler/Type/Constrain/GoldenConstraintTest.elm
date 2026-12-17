@@ -99,6 +99,13 @@ B3 of plans/sourceir-catalogue-test-logic.md, `recDefsHelpWithIds`): the
 argument and result variables of `evenish` moved from `oddish`'s own `CLet` to
 the group's, next to `oddish`'s, and nothing else in the output changed.
 
+`access-update-accessor` was re-recorded when `Can.Int` gained its
+`Maybe Can.WideInt` (plans/eco-0.3.0-elm-exp-issue-fixes.md F3): its record
+update's constraint carries the update's fields as canonical expressions
+(`RecordUpdateKeys`), and the literal `2` there now prints as `Int 2 Nothing`.
+It is the one entry whose output holds a canonical expression, and no other
+entry moved.
+
 When a fingerprint moves, the hashes do not say where. Comparing the two
 `Debug.toString` strings that `fingerprints` hashes, from before and after the
 change, does.
@@ -505,7 +512,7 @@ suite : Test
 suite =
     Test.describe "Golden constraint fingerprints (byte-identity gate)"
         [ goldenSrc "literals-containers" ( 2785153012, 226311435 ) literalsContainers
-        , goldenSrc "access-update-accessor" ( 197418878, 2964110639 ) accessUpdateAccessor
+        , goldenSrc "access-update-accessor" ( 392308890, 3613733724 ) accessUpdateAccessor
         , goldenSrc "binop-chains" ( 1220042971, 4258320805 ) binopChains
         , goldenSrc "pipe-chains" ( 556199974, 608307051 ) pipeChains
         , goldenSrc "call-shapes" ( 1027021834, 2380110479 ) callShapes

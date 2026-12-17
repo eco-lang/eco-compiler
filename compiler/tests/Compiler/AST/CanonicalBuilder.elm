@@ -231,7 +231,7 @@ makeExpr id node =
 -}
 intExpr : Int -> Int -> Can.Expr
 intExpr id n =
-    makeExpr id (Can.Int n)
+    makeExpr id (Can.Int n Nothing)
 
 
 {-| Builds a list literal holding `elements`.

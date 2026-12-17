@@ -457,7 +457,7 @@ exprKindName node =
         Can.Str _ ->
             "Str"
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             "Int"
 
         Can.Float _ ->
@@ -598,7 +598,7 @@ walkChildren funcName annotations nodeTypesPre nodeTypesPost env node =
         Can.Str _ ->
             []
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             []
 
         Can.Float _ ->

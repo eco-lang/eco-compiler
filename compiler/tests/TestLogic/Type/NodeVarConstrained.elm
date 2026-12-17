@@ -249,7 +249,7 @@ checkExpr funcName binders (A.At _ exprInfo) nodeTypes =
 
         thisViolations =
             case exprInfo.node of
-                Can.Int _ ->
+                Can.Int _ _ ->
                     checkNodeType funcName binders nodeId "Int" nodeTypes
 
                 Can.Negate _ ->
@@ -475,7 +475,7 @@ walkChildren funcName binders node nodeTypes =
         Can.Str _ ->
             []
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             []
 
         Can.Float _ ->

@@ -203,8 +203,8 @@ renameExpr env expr =
         TOpt.Str region value meta ->
             TOpt.Str region value meta
 
-        TOpt.Int region value meta ->
-            TOpt.Int region value meta
+        TOpt.Int region value wide meta ->
+            TOpt.Int region value wide meta
 
         TOpt.Float region value meta ->
             TOpt.Float region value meta
@@ -826,7 +826,7 @@ isCheapExpr expr =
         TOpt.Str _ _ _ ->
             True
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             True
 
         TOpt.Float _ _ _ ->

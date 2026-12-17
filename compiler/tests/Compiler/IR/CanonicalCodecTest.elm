@@ -24,7 +24,7 @@ import Test exposing (Test)
 
 intE : Int -> Can.Expr
 intE n =
-    A.At A.zero { id = n, node = Can.Int n }
+    A.At A.zero { id = n, node = Can.Int n Nothing }
 
 
 recordLiteral : Can.Expr

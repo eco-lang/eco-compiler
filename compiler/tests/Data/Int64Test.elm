@@ -10,6 +10,11 @@ bits (2^63 - 1, 2^53 + 1) cannot be held by a double, so it is `Nothing`.
 `toWords` splits a value into unsigned 32-bit words, and `fromWords` inverts
 it. `hostIs64` is `False` here.
 
+`fromLiteralNearest` gives the double nearest to a value `fromLiteral` cannot
+hold. `literalToFloat` gives a literal's exact value, with no wrap, correctly
+rounded (ties to even), in decimal and hexadecimal, up to Infinity beyond the
+Float range (plans/eco-0.3.0-elm-exp-issue-fixes.md F3).
+
 -}
 
 import Data.Int64 as Int64
@@ -52,4 +57,50 @@ suite =
             \_ -> Int64.fromWords 0x7FFFFFFF 0xFFFFFFFF |> Expect.equal Nothing
         , Test.test "the host is JavaScript here" <|
             \_ -> Int64.hostIs64 |> Expect.equal False
+        , nearest "9007199254740993" 9007199254740992
+        , nearest "0x7FFFFFFFFFFFFFFF" (4611686018427387904 * 2)
+        , nearest "0xFFFFFFFFFFFFFFFF" -1
+        , nearest "5000000000" 5000000000
+        , asFloat "0" 0
+        , asFloat "42" 42
+        , asFloat "9007199254740992" 9007199254740992
+        , asFloat "9007199254740993" 9007199254740992
+        , asFloat "9007199254740995" 9007199254740996
+        , asFloat "9223372036854775807" 9.223372036854775808e18
+        , asFloat "9223372036854775808" 9.223372036854775808e18
+        , asFloat "9223372036854776832" 9.223372036854775808e18
+        , asFloat "9223372036854776833" 9.223372036854777856e18
+        , asFloat "18446744073709551615" 1.8446744073709551616e19
+        , asFloat "18446744073709551616" 1.8446744073709551616e19
+        , asFloat "36893488147419103232" 3.6893488147419103232e19
+        , asFloat "0xFFFFFFFFFFFFFFFF" 1.8446744073709551616e19
+        , asFloat "0x10000000000000000" 1.8446744073709551616e19
+        , asFloat "0x20000000000001" 9007199254740992
+        , asFloat "0x20000000000003" 9007199254740996
+        , asFloat "0x1F" 31
+        , asFloat ("1" ++ String.repeat 400 "0") (1 / 0)
+        , asFloat ("17976931348623157" ++ String.repeat 292 "0") 1.7976931348623157e308
         ]
+
+
+{-| `fromLiteralNearest` of `text` is `expected`: exact where `fromLiteral` is,
+else the double nearest to the 64-bit value.
+-}
+nearest : String -> Int -> Test
+nearest text expected =
+    Test.test ("fromLiteralNearest " ++ text) <|
+        \_ -> Int64.fromLiteralNearest text |> Expect.equal expected
+
+
+{-| `literalToFloat` of `text` is `expected`, exactly: the literal's value with no
+wrap, rounded once to the nearest Float, ties to even (2^53 + 1 and 2^63 + 1024
+are ties and round down to the even neighbour; 2^63 + 1025 rounds up).
+-}
+asFloat : String -> Float -> Test
+asFloat text expected =
+    Test.test ("literalToFloat " ++ String.left 40 text) <|
+        \_ ->
+            -- Compared with == because Expect.equal refuses Floats.
+            (Int64.literalToFloat text == expected)
+                |> Expect.equal True
+                |> Expect.onFail (String.fromFloat (Int64.literalToFloat text) ++ " /= " ++ String.fromFloat expected)

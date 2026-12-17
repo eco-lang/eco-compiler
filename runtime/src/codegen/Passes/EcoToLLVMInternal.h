@@ -1824,8 +1824,10 @@ void emitShadowRootEpilogues(
 
 // Adds the function `__eco_init_globals`, with external linkage, at the end of
 // the module. It registers `__eco_type_graph`, if the module has one, and
-// registers as a root each internal i64 global, except the `__eco_caf$` and
-// `__eco_strlit$` slots. Adds nothing if there is neither.
+// registers as a root each internal i64 global, except the CAF slots
+// (`__eco_caf$`, and the scalar `__eco_cafs$` ones with their flags, see
+// `isScalarCafGlobalName`) and the `__eco_strlit$` slots. Adds nothing if there
+// is neither.
 void createGlobalRootInitFunction(
     mlir::ModuleOp module,
     EcoRuntime &runtime);
@@ -1838,27 +1840,58 @@ void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType);
 // Declares the runtime function `eco_caf_promote`, gc-leaf, at the end of
 // `module`, unless the module already has it.
 void declareCafPromote(mlir::ModuleOp module, mlir::Location loc);
+
+// Returns whether `t` is the result type of a scalar CAF (CGEN_068): `i64`
+// (Int), `f64` (Float) or `i32` (Char).
+bool isScalarCafType(mlir::Type t);
+
+// Returns whether `name` is the value slot (`__eco_cafs$<thunk>`) or the
+// initialized flag (`__eco_cafs_init$<thunk>`) of a scalar CAF. Neither is ever
+// a GC root: the slot holds raw scalar bits (HEAP_035).
+bool isScalarCafGlobalName(llvm::StringRef name);
+
+// Adds, at the end of `module`, the initialized flag of each scalar CAF named
+// in `cafMemoFuncs` (a defined function returning a type `isScalarCafType`
+// accepts): a zero-initialised internal i8 global `__eco_cafs_init$<name>`,
+// unless the module has it. Its value slot `__eco_cafs$<name>` is the lowered
+// `eco.global` the Elm backend emits. Must run before `installCafMemoGuard` and
+// `rewriteCafCallSitesFast`, which read the flags and may run in parallel.
+void materializeScalarCafFlags(mlir::ModuleOp module,
+                               const llvm::DenseSet<llvm::StringRef> &cafMemoFuncs);
+
 // Makes the body of `func`, a CAF (a constant defined at top level, compiled as
-// a function of no arguments), run at most once, keeping its value in the
-// global `__eco_caf$<name>`.
+// a function of no arguments), run at most once, keeping its value in a
+// global.
 //
-// On entry the function returns the slot's value if the slot is not 0.
-// Otherwise its body runs, and each return passes the result through
-// `eco_caf_promote`, stores what that returns in the slot, and returns it. No
-// valid value is the word 0.
+// A CAF returning `ptr addrspace(1)` keeps it in `__eco_caf$<name>`. On entry
+// the function returns the slot's value if the slot is not 0. Otherwise its
+// body runs, and each return passes the result through `eco_caf_promote`,
+// stores what that returns in the slot, and returns it. No valid value is the
+// word 0.
 //
-// Returns failure, with an error on `func`, if `func` takes arguments or does
-// not return `ptr addrspace(1)`; succeeds without change if it is a
-// declaration. Unless `promoteDeclared` is true, this declares
-// `eco_caf_promote` first (see `declareCafPromote`), and it sets
-// `promoteDeclared` to true. Declaring it changes the module, so callers on
-// several threads must declare it beforehand and pass true.
+// A scalar CAF (`isScalarCafType`) keeps its bits in the i64 global
+// `__eco_cafs$<name>` and has a separate flag, `__eco_cafs_init$<name>`
+// (`materializeScalarCafFlags`), because every bit pattern, 0 included, is a
+// valid scalar. On entry the function returns the slot's value, converted back
+// to its type, if the flag is not 0. Otherwise its body runs, and each return
+// stores the result's bits in the slot and then 1 in the flag. Neither global
+// is a root and `eco_caf_promote` is not called.
+//
+// Returns failure, with an error on `func`, if `func` takes arguments or
+// returns another type; succeeds without change if it is a declaration. Unless
+// `promoteDeclared` is true, a pointer CAF declares `eco_caf_promote` first (see
+// `declareCafPromote`), and sets `promoteDeclared` to true. Declaring it
+// changes the module, so callers on several threads must declare it beforehand
+// and pass true.
 mlir::LogicalResult installCafMemoGuard(mlir::LLVM::LLVMFuncOp func,
                                         bool &promoteDeclared);
 
 // Rewrites each call in `func` to a function named in `cafMemoFuncs` that
-// takes no arguments and returns `ptr addrspace(1)`, so that it reads the
-// callee's `__eco_caf$` slot first and makes the call only if the slot is 0.
+// takes no arguments, so that it reads the callee's cache first and makes the
+// call only if the cache is empty. For a callee returning `ptr addrspace(1)`
+// the cache is its `__eco_caf$` slot, empty when 0; for a scalar callee
+// (`isScalarCafType`), the `__eco_cafs$` slot, empty while its
+// `__eco_cafs_init$` flag is 0.
 //
 // The test is an `scf.if`, not new blocks, so it may sit in a single-block
 // region. The callees must be guarded by `installCafMemoGuard`, which fills the

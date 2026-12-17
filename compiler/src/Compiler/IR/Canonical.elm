@@ -2,6 +2,7 @@ module Compiler.IR.Canonical exposing
     ( Module(..), ModuleData, Exports(..), Export(..), Effects(..), Manager(..), Port(..)
     , Payload(..), payloadType
     , Expr, ExprInfo, Expr_(..), CaseBranch(..), FieldUpdate(..)
+    , WideInt, intLiteralAsFloat, intLiteralIsExact, inexactIntLiteralMessage, wideIntEncoder, wideIntDecoder
     , Def(..), Decls(..)
     , Pattern, PatternInfo, Pattern_(..), PatternCtorArg(..)
     , Type(..), Annotation(..), FreeVars, AliasType(..), FieldType(..), fieldsToList
@@ -68,6 +69,7 @@ plain codec, reached through `fieldUpdateEncoder`.
 # Expressions
 
 @docs Expr, ExprInfo, Expr_, CaseBranch, FieldUpdate
+@docs WideInt, intLiteralAsFloat, intLiteralIsExact, inexactIntLiteralMessage, wideIntEncoder, wideIntDecoder
 
 
 # Definitions
@@ -170,7 +172,9 @@ written, then the home and name of the function it stands for, and its
 annotation.
 
 `Chr` and `Str` hold the literal in escaped form, not the value it denotes;
-`Compiler.Parse.String` produces that form. `Negate` is a unary
+`Compiler.Parse.String` produces that form. `Int` holds an integer literal's
+value at type `Int` (its digits modulo 2^64, `Data.Int64`) and, when that value
+does not also give its meaning at type `Float`, a `WideInt`. `Negate` is a unary
 minus.
 
 `If` holds the `if` and `else if` conditions, each paired with its branch, in
@@ -200,7 +204,7 @@ type Expr_
     | VarOperator Name ModuleName.Canonical Name (Annotation Name)
     | Chr String
     | Str String
-    | Int Int
+    | Int Int (Maybe WideInt)
     | Float Float
     | List (List Expr)
     | Negate Expr
@@ -1193,6 +1197,91 @@ fieldUpdateDecoder =
         exprDecoder
 
 
+{-| What an integer literal means beyond the `Int` beside it, for a literal
+whose `Int` does not tell it all (plans/eco-0.3.0-elm-exp-issue-fixes.md F3).
+
+An integer literal (no `.`, no exponent) has type `number`, so it can be used
+at `Int` or at `Float`; which one is known only once its type is, after type
+checking or at monomorphization. At `Int` it means its digits modulo 2^64 as
+two's complement (decision D1). At `Float` it means its exact value, rounded once
+to the nearest Float. The two differ from `toFloat` of the `Int` only for a
+literal of 2^63 or more, and the JavaScript-hosted compiler also cannot hold
+every `Int`. So a literal has a `WideInt` exactly when
+
+  - `float`, its value at `Float` (`Data.Int64.literalToFloat`), is not
+    `toFloat` of its `Int`, or
+  - `intExact` is `False`: the host could not hold its `Int` value exactly
+    (under JavaScript, more than 53 significant bits), so the `Int` beside it
+    is only the nearest the host holds. Its use at type `Int` is then an error,
+    reported at monomorphization; JavaScript output has no exact `Int` to lose.
+
+A literal below 2^53 never has one.
+
+-}
+type alias WideInt =
+    { float : Float
+    , intExact : Bool
+    }
+
+
+{-| The value at type `Float` of an integer literal with the given `Int` and
+`WideInt`.
+-}
+intLiteralAsFloat : Int -> Maybe WideInt -> Float
+intLiteralAsFloat int wide =
+    case wide of
+        Just w ->
+            w.float
+
+        Nothing ->
+            toFloat int
+
+
+{-| Whether the `Int` of an integer literal with the given `WideInt` is its
+exact value at type `Int`: false only for a literal the JavaScript-hosted
+compiler could not hold, whose use at `Int` monomorphization reports.
+-}
+intLiteralIsExact : Maybe WideInt -> Bool
+intLiteralIsExact wide =
+    case wide of
+        Just w ->
+            w.intExact
+
+        Nothing ->
+            True
+
+
+{-| The message with which monomorphization stops at a use at type `Int` of an
+integer literal whose `Int` is not exact (`intLiteralIsExact`), at `region`.
+-}
+inexactIntLiteralMessage : A.Region -> String
+inexactIntLiteralMessage (A.Region (A.Position row col) _) =
+    "INEXACT INTEGER: the integer literal at line "
+        ++ String.fromInt row
+        ++ ", column "
+        ++ String.fromInt col
+        ++ " is used as an Int, and its 64-bit value needs more than 53 significant bits,"
+        ++ " which the JavaScript-hosted compiler cannot hold exactly. Compile this module with"
+        ++ " the native eco compiler, or write the value another way (for example with Bitwise)."
+
+
+{-| Encodes a `WideInt`: its Float, then whether its `Int` is exact.
+-}
+wideIntEncoder : WideInt -> Bytes.Encode.Encoder
+wideIntEncoder wide =
+    Bytes.Encode.sequence
+        [ BE.float wide.float
+        , BE.bool wide.intExact
+        ]
+
+
+{-| A decoder for a `WideInt` written by `wideIntEncoder`.
+-}
+wideIntDecoder : Bytes.Decode.Decoder WideInt
+wideIntDecoder =
+    Bytes.Decode.map2 WideInt BD.float BD.bool
+
+
 {-| Encodes an expression: its region, then its node id and node.
 -}
 exprEncoder : Expr -> Bytes.Encode.Encoder
@@ -1305,10 +1394,11 @@ expr_Encoder expr_ =
                 , BE.string str
                 ]
 
-        Int int ->
+        Int int wide ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 9
-                , BE.int int
+                , BE.int64 int
+                , BE.maybe wideIntEncoder wide
                 ]
 
         Float float ->
@@ -1491,7 +1581,7 @@ expr_Decoder =
                         Bytes.Decode.map Str BD.string
 
                     9 ->
-                        Bytes.Decode.map Int BD.int
+                        Bytes.Decode.map2 Int BD.int64 (BD.maybe wideIntDecoder)
 
                     10 ->
                         Bytes.Decode.map Float BD.float

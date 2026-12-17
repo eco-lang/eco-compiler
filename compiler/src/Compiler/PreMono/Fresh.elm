@@ -443,8 +443,8 @@ copyExpr env expr =
         TOpt.Str region v meta ->
             withMeta (TOpt.Str region v) meta
 
-        TOpt.Int region i meta ->
-            withMeta (TOpt.Int region i) meta
+        TOpt.Int region i wide meta ->
+            withMeta (TOpt.Int region i wide) meta
 
         TOpt.Float region f meta ->
             withMeta (TOpt.Float region f) meta
@@ -1046,8 +1046,8 @@ mintExpr state expr =
         TOpt.Str region v meta ->
             simple (TOpt.Str region v) meta
 
-        TOpt.Int region i meta ->
-            simple (TOpt.Int region i) meta
+        TOpt.Int region i wide meta ->
+            simple (TOpt.Int region i wide) meta
 
         TOpt.Float region f meta ->
             simple (TOpt.Float region f) meta

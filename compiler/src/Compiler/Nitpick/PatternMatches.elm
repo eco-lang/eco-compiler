@@ -417,7 +417,7 @@ checkExpr (A.At region exprInfo) errors =
         Can.Str _ ->
             errors
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             errors
 
         Can.Float _ ->

@@ -257,7 +257,7 @@ checkExpr env context expr =
         TOpt.Bool _ _ meta ->
             checkLiteralType context "Bool" meta.tipe (Can.TType ModuleName.basics "Bool" [])
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             []
 
         TOpt.Float _ _ meta ->

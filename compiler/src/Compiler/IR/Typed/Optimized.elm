@@ -183,7 +183,9 @@ keeping source regions the plain one drops: `VarLocal` and `TrackedVarLocal`,
 `Record` and `TrackedRecord` (whose field names are located).
 
 `Chr` holds its character as a `String`; `Chr` and `Str` keep the escaped
-source text of the literal. A constructor of a type whose constructors all take
+source text of the literal. `Int` holds an integer literal's value at type
+`Int` and its `Can.WideInt`, if any, which gives its value at type `Float`
+(`Can.intLiteralAsFloat`). A constructor of a type whose constructors all take
 no arguments is `VarEnum`, carrying its index, and the constructor of a type
 with one constructor of one argument is `VarBox`.
 
@@ -212,7 +214,7 @@ type Expr id
     = Bool A.Region Bool (Meta id)
     | Chr A.Region String (Meta id)
     | Str A.Region String (Meta id)
-    | Int A.Region Int (Meta id)
+    | Int A.Region Int (Maybe Can.WideInt) (Meta id)
     | Float A.Region Float (Meta id)
     | VarLocal Name (Meta id)
     | TrackedVarLocal A.Region Name (Meta id)
@@ -262,7 +264,7 @@ metaOf expr =
         Str _ _ meta ->
             meta
 
-        Int _ _ meta ->
+        Int _ _ _ meta ->
             meta
 
         Float _ _ meta ->
@@ -841,9 +843,10 @@ exprDecoderS st tdt =
                             (metaDecoderS tdt)
 
                     3 ->
-                        Bytes.Decode.map3 Int
+                        Bytes.Decode.map4 Int
                             A.regionDecoderV
                             BD.int64
+                            (BD.maybe Can.wideIntDecoder)
                             (metaDecoderS tdt)
 
                     4 ->
@@ -1512,7 +1515,8 @@ leafExprD tag fields meta tb =
 
 {-| Prepares an expression's encoding: a tag byte, its fields, and its type
 last. A solver variable and a lambda id are not written. An `Int` is written as
-an exact 64-bit integer, not as a float. A `VarDebug`'s home and
+an exact 64-bit integer, not as a float, followed by its `Can.WideInt`, if any
+(`Can.wideIntEncoder`, since format version 9). A `VarDebug`'s home and
 unhandled-value name are not written.
 
 Types are interned in a fixed order, mostly children first and the
@@ -1535,8 +1539,8 @@ exprEncoderD expr tb =
         Str region value meta ->
             leafExprD 2 (\st -> [ A.regionEncoderV region, StringTable.string st value ]) meta tb
 
-        Int region value meta ->
-            leafExprD 3 (\_ -> [ A.regionEncoderV region, BE.int64 value ]) meta tb
+        Int region value wide meta ->
+            leafExprD 3 (\_ -> [ A.regionEncoderV region, BE.int64 value, BE.maybe Can.wideIntEncoder wide ]) meta tb
 
         Float region value meta ->
             leafExprD 4 (\_ -> [ A.regionEncoderV region, BE.float value ]) meta tb
@@ -2092,7 +2096,7 @@ older layout fails to decode rather than decoding into the wrong values.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    8
+    9
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2428,7 +2432,7 @@ collectStringsFromExpr expr acc =
         Str _ value _ ->
             acc |> StringTable.add value
 
-        Int _ _ _ ->
+        Int _ _ _ _ ->
             acc
 
         Float _ _ _ ->

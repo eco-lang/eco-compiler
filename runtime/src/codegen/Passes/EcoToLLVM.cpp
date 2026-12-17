@@ -706,9 +706,9 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
             }
         }
 
-        // The epilogue over the function definitions. The string-literal slots, and eco_caf_promote when a
-        // guard needs it, are created first and serially, because the per-function work below runs in
-        // parallel and must not add to the module.
+        // The epilogue over the function definitions. The string-literal slots, eco_caf_promote when a guard
+        // needs it, and the scalar CAFs' initialized flags are created first and serially, because the
+        // per-function work below runs in parallel and must not add to the module.
         llvm::StringSet<> strLitSlots;
         materializeStringLiteralSlots(module, strLitSlots);
 
@@ -721,11 +721,13 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
                    cafMemoFuncs.contains(func.getSymName()) &&
                    !shadowRootFuncs.contains(func.getSymName());
         };
+        // Only a CAF returning a pointer calls eco_caf_promote; a scalar CAF needs its initialized flag instead.
         for (LLVM::LLVMFuncOp func : epiFuncs)
-            if (wantsCafGuard(func)) {
+            if (wantsCafGuard(func) && !isScalarCafType(func.getFunctionType().getReturnType())) {
                 declareCafPromote(module, func.getLoc());
                 break;
             }
+        materializeScalarCafFlags(module, cafMemoFuncs);
         std::atomic<bool> epiFailed{false};
         auto epilogue = [&](LLVM::LLVMFuncOp func) {
             if (!func.getGarbageCollector())

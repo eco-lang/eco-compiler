@@ -86,6 +86,50 @@ leaves a zero alone), `negate 0` and `0 * -1`. `-0` prints as `0` and `== 0` is 
 only through a Float: `1 / toFloat n` is `-Infinity` in Elm and `Infinity` in eco. Pinned by
 `test/eco-divergence/src/IntNegativeZeroTest.elm`.
 
+### Integer literals of 2^63 or more
+
+An integer literal (written without `.` or an exponent) has type `number`, so it is an `Int` or a
+`Float` depending on its use.
+
+**Elm 0.19.1** reads the digits into a 64-bit Haskell `Int`, which wraps, and prints that value
+into the JavaScript at either type: `9223372036854775808` used as a `Float` is
+`-9223372036854775808` (checked 2026-12-17 with the toolchain's `elm` 0.19.1; `18446744073709551616`
+is `0`).
+
+**eco** (plans/eco-0.3.0-elm-exp-issue-fixes.md F3, decision D1):
+
+- At type `Int` a literal is its digits modulo 2^64, read as two's complement, in decimal and
+  hexadecimal, on every backend: `9223372036854775808` is `-9223372036854775808`,
+  `0xFFFFFFFFFFFFFFFF` is `-1`, `18446744073709551616` is `0` (`compiler/src/Data/Int64.elm`;
+  pinned by `compiler/tests/Compiler/Parse/NumberTest.elm` and
+  `test/eco-divergence/src/HexLiteralNegativeI64Test.elm`).
+- At type `Float` a literal is its exact value, however large, rounded once to the nearest Float
+  (ties to even), natively, on the JVM and in JavaScript output: `9223372036854775808` is 2^63
+  (`String.fromFloat` gives `"9223372036854776000"`), `0xFFFFFFFFFFFFFFFF` is 2^64 and
+  `9007199254740995` is 2^53 + 4. The parser keeps the literal's text, canonicalization keeps what
+  the `Int` loses (`Can.WideInt`, `Data.Int64.literalToFloat`), and the value is chosen where the
+  literal's type is known.
+- Natively and on the JVM that is at monomorphization, per specialisation (MONO_038): a
+  `number`-typed definition used at both types is the wrapped Int in its `Int` specialisation and
+  the exact value in its `Float` one, and a literal nothing fixes defaults to `Int` (MONO_028).
+- JavaScript output has one value per definition, so it uses the type the type checker finds: the
+  wrapped Int only where the literal's type is `Int`; otherwise its exact value, also where the
+  type stays a `number` variable. So in JavaScript a `number`-typed definition used at `Int` is the
+  exact value too, and `Debug.log "x" 9223372036854775808`, whose literal nothing fixes, prints
+  `9223372036854776000` there and `-9223372036854775808` natively. (In JavaScript an `Int` beyond
+  2^53 is inexact anyway.)
+- The JavaScript-hosted compiler (Stage 1) cannot hold an `Int` that needs more than 53 significant
+  bits. It accepts such a literal in an expression and gives it its exact value at `Float`; a use at
+  `Int` stops monomorphization (native or JVM output) with `INEXACT INTEGER`, and JavaScript output
+  gets the nearest double. In a pattern, which is always an `Int`, it is still the parse error
+  `NumberInexactOnHost`. The native compiler holds every such literal exactly.
+
+Pinned by `test/elm-conformance/src/LargeIntLiteralAtFloatTest.elm` (native, JVM, JavaScript),
+`test/elm/src/LargeIntLiteralIntAndFloatTest.elm` (native, JVM: both types in one program), and the
+unit tests `compiler/tests/Data/Int64Test.elm`,
+`compiler/tests/Compiler/Monomorphize/LargeIntLiteralAtFloatTest.elm` (both engines) and
+`compiler/tests/Compiler/LocalOpt/Erased/LargeIntLiteralTest.elm`.
+
 ---
 
 ## 2. Char: one code point, simple case mapping
@@ -462,6 +506,32 @@ image. Natively and on the JVM there is no GPU and no DOM, so eco builds the val
 - `Debug.toString` or `==` of a `Shader` or an `Entity` sees eco's fields (the source and names, the
   entity's arguments), not the JavaScript objects Elm prints.
 
+### 4.15 elm-explorations/test: `Html.map` of a primitive message over a tuple or record handler
+
+`Test.Html.Event` decodes an event through `Test.Html.Internal.Inert.taggedEventDecoder`, which maps each
+`Html.map` tagger over the handler with `Inert.mapHandler`: `Json.Decode.map f` for a `Normal` handler,
+`Json.Decode.map (Tuple.mapFirst f)` for a `MayStopPropagation` / `MayPreventDefault` handler (from
+`stopPropagationOn` / `preventDefaultOn`, a `( msg, Bool )` tuple), and a record lambda for a `Custom` handler
+(from `Html.Events.custom`, `{ message, stopPropagation, preventDefault }`). The kernels make up the message
+type there (`taggerFunction : Tagger -> (a -> msg)`), so `mapHandler` is compiled at an erased message
+type: `Tuple.mapFirst` at the layout `tuple2:v:v`, the record lambda at `record:3:v:v:v`. The decoder,
+though, built the tuple or record at its real type, `( Int, Bool )` with the Int unboxed. Compiled readers
+use the static layout only (HEAP_046, MONO_029), so the Int is read as a pointer. In JavaScript every field
+is a value and the test passes.
+
+So `Html.map f` over a `stopPropagationOn`, `preventDefaultOn` or `custom` handler whose own message (the decoder's,
+before the map) is an `Int`, `Float` or `Char` fails: natively a SIGSEGV (the tuple case) or an assertion in
+`spliceArgsForSaturatedCall`, which is handed the raw Int as a closure argument (the record case); on the
+JVM a `ClassCastException` (the tuple's shape class `Tuple2JO`, or the record's `RecordJO2`, cast to the
+all-`Object` `Tuple2OO` / `RecordO3` the reader expects). A custom-type, `String` or other boxed message
+works, as does `Html.Attributes.map` over the same handlers (HtmlAsJson's kernel composes those taggers
+and reads each value's kind), and `Html.map` over an ordinary `on` / `onClick` handler of any message
+type (the Json kernel applies the tagger itself, at the message's own kind; plans/eco-0.3.0-elm-exp-issue-fixes.md
+F5). The real fix, forwarding `Inert.mapHandler` to HtmlAsJson's kind-aware mapping, needs a
+package-definition-to-kernel override that eco does not have; it is an open defect (D2, plans/eco-0.3.0-elm-explorations.md
+Part 6). Pinned by `test/elm-explorations/src/TestHtmlEventMapPrimitiveHandlerTest.elm` (`-- XFAIL-NATIVE:`,
+`-- SKIP-JVM:`; it passes in JavaScript).
+
 ---
 
 ## 5. Suspected divergences (not yet checked)
@@ -560,6 +630,7 @@ what eco guarantees.*
 | `(\x -> x) == (\x -> x)` | runtime error | `False` |
 | `Debug.log` with `--optimize` | compile error | allowed, output kept |
 | `String.toInt "9007199254740993"` | rounded | exact |
+| `9223372036854775808` used as a `Float` | `-9223372036854775808` (the literal wraps) | `9223372036854775808` (exact, rounded once); as an `Int`, `-9223372036854775808` in both (1) |
 | `Json.Decode.int` on `9223372036854775808` / `1e300` | `Ok` (a double in an Int) | `Err` (outside 64 bits) |
 | `Parser.number` on `0xFFFFFFFFFFFFFFFF` | `Ok 18446744073709552000` (rounded) | `Ok -1` (low 64 bits) |
 | `Regex` case-insensitive `s` against U+017F | no match | match (Unicode case folding) |
@@ -569,6 +640,7 @@ what eco guarantees.*
 | `Debug.todo` or a crash inside the function `Benchmark.LowLevel.sample` measures | the Task fails with `UnknownError` (`StackOverflow` for a `RangeError`) | the program ends (native and JVM) |
 | `Markdown.toHtml` | a widget rendering `marked`'s markup into `innerHTML` (empty `div` in `htmlToString`) | native and JVM: a node tree from a CommonMark parse, raw HTML escaped (4.13) |
 | `WebGL.toHtml` | a live WebGL canvas (an "Enable WebGL" link without a context) | native and JVM: an empty `canvas` with the attributes; `Texture.load` fails with `LoadError` (4.14) |
+| `Html.map` of an `Int`, `Float` or `Char` message over a `stopPropagationOn`, `preventDefaultOn` or `custom` handler, in elm-explorations/test | works | native: SIGSEGV or an assertion; JVM: `ClassCastException` (4.15, open defect) |
 | `Bitwise` width | 32-bit | *TODO* |
 | `Random` sequences for a seed | reference | *TODO* (may differ) |
 | Deep recursion | `RangeError` at ~10k frames | larger limit, SIGSEGV |

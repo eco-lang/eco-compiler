@@ -24,6 +24,7 @@ import Compiler.AST.SourceBuilder exposing (makeModule, unitExpr)
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
 import Compiler.LocalOpt.Erased.Module as ErasedOptimize
+import Compiler.LocalOpt.Erased.Names as ErasedNames
 import Compiler.Parse.Module as M
 import Compiler.Reporting.Result as RResult
 import Data.Map
@@ -118,7 +119,7 @@ expectTailCall source =
             Expect.fail msg
 
         Ok { canonical, annotations } ->
-            case RResult.run (ErasedOptimize.optimize annotations canonical) of
+            case RResult.run (ErasedOptimize.optimize annotations ErasedNames.emptyEnv canonical) of
                 Err _ ->
                     Expect.fail "erased optimization failed"
 

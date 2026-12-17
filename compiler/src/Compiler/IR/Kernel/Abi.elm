@@ -1,5 +1,6 @@
 module Compiler.IR.Kernel.Abi exposing
     ( suffixSelectingKernels, boxedAbiKernels, alwaysPolymorphicModules, comparePair
+    , coercionKernels, isCoercionKernel
     , debugArity
     , hasAnyFreeVar
     )
@@ -19,6 +20,11 @@ be forwarded.
 # Kernel Tables
 
 @docs suffixSelectingKernels, boxedAbiKernels, alwaysPolymorphicModules, comparePair
+
+
+# Coercion Kernels
+
+@docs coercionKernels, isCoercionKernel
 
 
 # Kernel Arity
@@ -118,6 +124,42 @@ boxedAbiKernels =
         , ( "List", "map4" )
         , ( "List", "map5" )
         ]
+
+
+{-| The _coercion kernels_, as `( home, name )` pairs (MONO\_037's exception,
+plans/eco-0.3.0-elm-exp-issue-fixes.md F5): a kernel of declared arity 2 whose
+first argument already is the Elm closure it stands for, so that the kernel
+applied to that one argument is that closure, and applied to two it is the
+closure applied to the second. `HtmlAsJson.taggerFunction tagger` is the tagger
+of an `Html.map` (a `Tagger`, which is the Elm function itself on every backend:
+JS returns `tagger.a`, the function).
+
+Such a kernel applied to exactly one argument is not eta-expanded by
+`Compiler.PreMono.TypedKernelValues`, and code generation lowers the call to the
+argument's value (`Compiler.GenerateMlir.Expr.generateCoercionKernelCall`): in
+SSA the value is unchanged (a closure is always `!eco.value`), only its Elm type
+changes, from `Tagger` to `a -> msg`. Whoever applies the closure then applies
+the real one, whose parameter kinds are its own: the Json kernel's callback
+application passes the message in its own kind, so a message type that the
+kernel's signature makes up (`a`) is never consulted there. A saturated call,
+or the kernel used as a value, is an ordinary kernel call.
+
+A kernel belongs here only if its first argument is the closure on every backend
+(native, JVM and JS) and the call with one argument has no effect.
+-}
+coercionKernels : EverySet (List String) ( String, String )
+coercionKernels =
+    EverySet.fromList comparePair
+        [ ( "HtmlAsJson", "taggerFunction" )
+        ]
+
+
+{-| Returns whether the kernel `home.name` is a coercion kernel
+(`coercionKernels`).
+-}
+isCoercionKernel : String -> String -> Bool
+isCoercionKernel home name =
+    EverySet.member comparePair ( home, name ) coercionKernels
 
 
 {-| The modules whose kernels always get `PreserveVars`, even when the kernel's

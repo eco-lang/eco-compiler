@@ -1,6 +1,7 @@
 module Compiler.Compile exposing
     ( compile, compileTyped
     , Artifacts(..), TypedArtifacts(..), TypedArtifactsData
+    , typeCheck
     )
 
 {-| Turns one parsed module into the per-module results the rest of the
@@ -43,6 +44,11 @@ in `E.BadMains`.
 
 @docs Artifacts, TypedArtifacts, TypedArtifactsData
 
+
+# Phases
+
+@docs typeCheck
+
 -}
 
 import Array
@@ -62,6 +68,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Erased.Module as Optimize
+import Compiler.LocalOpt.Erased.Names as ErasedNames
 import Compiler.LocalOpt.Typed.Module as TypedOptimize
 import Compiler.Nitpick.PatternMatches as PatternMatches
 import Compiler.Reporting.Render.Type.Localizer as Localizer
@@ -73,7 +80,9 @@ import Compiler.Type.PostSolve as PostSolve
 import Compiler.Type.Solve as Type
 import Compiler.Type.SolverRoots as SolverRoots
 import Compiler.Type.State.IO as TypeCheck
+import Compiler.Type.Type as TypeType
 import Compiler.Type.TypedCanonical as TCanBuild
+import Data.Set as EverySet
 import Dict
 import System.IO
 import Task exposing (Task)
@@ -144,12 +153,12 @@ compile pkg ifaces modul =
                                         |> Task.map (\_ -> nitpick canonical)
                                         |> Task.andThen
                                             (\nitpickResult ->
-                                                case Result.map2 (\annotations () -> annotations) tcResult nitpickResult of
-                                                    Ok annotations ->
+                                                case Result.map2 (\annotationsAndEnv () -> annotationsAndEnv) tcResult nitpickResult of
+                                                    Ok ( annotations, env ) ->
                                                         phase
                                                             |> Task.map
                                                                 (\_ ->
-                                                                    optimize modul annotations canonical
+                                                                    optimize modul annotations env canonical
                                                                         |> Result.map (\objects -> Artifacts canonical annotations objects)
                                                                 )
 
@@ -270,16 +279,62 @@ canonicalize target pkg ifaces modul =
 
 
 {-| Type checks `canonical` along the erased path, returning the annotation of
-each top-level definition, or the type errors in `E.BadTypes`.
+each top-level definition, or the type errors in `E.BadTypes`. Exposed for
+tests (`compiler/tests/Compiler/LocalOpt/Erased/LargeIntLiteralTest.elm`).
+
+With the annotations it returns the optimizer's environment: the node ids of
+the integer literals with a `Can.WideInt` whose solved type is `Int`, whose
+JavaScript value is then their `Int` rather than their exact value
+(`Compiler.LocalOpt.Erased.Names.Env`).
+
 -}
-typeCheck : Src.Module -> Can.Module -> Result E.Error (Dict.Dict Name (Can.Annotation Name))
+typeCheck : Src.Module -> Can.Module -> Result E.Error ( Dict.Dict Name (Can.Annotation Name), ErasedNames.Env )
 typeCheck modul canonical =
-    case TypeErased.constrain canonical |> TypeCheck.andThen Type.run |> TypeCheck.unsafePerformIO of
-        Ok annotations ->
-            Ok annotations
+    let
+        solved =
+            TypeErased.constrainWithWideInts canonical
+                |> TypeCheck.andThen
+                    (\( constraint, wideInts ) ->
+                        Type.run constraint
+                            |> TypeCheck.andThen
+                                (\result ->
+                                    case result of
+                                        Ok annotations ->
+                                            wideIntsAtInt wideInts
+                                                |> TypeCheck.map (\atInt -> Ok ( annotations, { wideIntsAtInt = atInt } ))
+
+                                        Err errors ->
+                                            TypeCheck.pure (Err errors)
+                                )
+                    )
+    in
+    case TypeCheck.unsafePerformIO solved of
+        Ok annotationsAndEnv ->
+            Ok annotationsAndEnv
 
         Err errors ->
             Err (E.BadTypes (Localizer.fromModule modul) errors)
+
+
+{-| The node ids of those of `wideInts`, integer literals with their solver
+variables, whose solved type is `Int`.
+-}
+wideIntsAtInt : List ( Int, Vars.Variable ) -> TypeCheck.IO (EverySet.EverySet Int Int)
+wideIntsAtInt wideInts =
+    TypeCheck.foldM
+        (\acc ( id, var ) ->
+            TypeType.isIntVariable var
+                |> TypeCheck.map
+                    (\isInt ->
+                        if isInt then
+                            EverySet.insert (\i -> i) id acc
+
+                        else
+                            acc
+                    )
+        )
+        EverySet.empty
+        wideInts
 
 
 {-| Type checks `canonical` along the typed path and copies out of the solver
@@ -515,9 +570,9 @@ nitpick canonical =
 {-| Runs the erased optimizer over `canonical`, wrapping any errors in
 `E.BadMains`.
 -}
-optimize : Src.Module -> Dict.Dict Name.Name (Can.Annotation Name) -> Can.Module -> Result E.Error Opt.LocalGraph
-optimize modul annotations canonical =
-    case ReportingResult.run (Optimize.optimize annotations canonical) of
+optimize : Src.Module -> Dict.Dict Name.Name (Can.Annotation Name) -> ErasedNames.Env -> Can.Module -> Result E.Error Opt.LocalGraph
+optimize modul annotations env canonical =
+    case ReportingResult.run (Optimize.optimize annotations env canonical) of
         Ok localGraph ->
             Ok localGraph
 

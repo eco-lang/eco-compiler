@@ -576,13 +576,15 @@ void eco::detail::createGlobalRootInitFunction(
     // CAF slots are left out because `eco_caf_promote` roots a slot itself, at
     // its first evaluation, when the value stays in the collected heap; rooting
     // every slot up front would keep slots that are never evaluated in the
-    // root set. String-literal slots hold only PermanentSpace words and need no
+    // root set. A scalar CAF's slot holds raw Int, Float or Char bits and is
+    // never a root (HEAP_035). String-literal slots hold only PermanentSpace words and need no
     // root. Globals are top-level, so only the module body is scanned.
     SmallVector<LLVM::GlobalOp> ecoGlobals;
     llvm::for_each(module.getOps<LLVM::GlobalOp>(), [&](LLVM::GlobalOp globalOp) {
         if (globalOp.getLinkage() == LLVM::Linkage::Internal &&
             globalOp.getGlobalType().isInteger(64) &&
             !globalOp.getSymName().starts_with("__eco_caf$") &&
+            !isScalarCafGlobalName(globalOp.getSymName()) &&
             !globalOp.getSymName().starts_with("__eco_strlit$")) {
             ecoGlobals.push_back(globalOp);
         }
@@ -675,6 +677,138 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
 // statepoint.
 //===----------------------------------------------------------------------===//
 
+//===----------------------------------------------------------------------===//
+// Scalar CAFs (CGEN_068, HEAP_035)
+//
+// A thunk returning i64, f64 or i32 keeps its value's bits in the i64 global
+// `__eco_cafs$<name>` (the lowered eco.global) and whether it has one in the
+// i8 global `__eco_cafs_init$<name>`. The guarded thunk:
+//
+//   entry:  %set = load i8 from @__eco_cafs_init$<name>
+//           cond_br (%set != 0), ^hit, ^body
+//   ^hit:   return fromSlotBits(load i64 from @__eco_cafs$<name>)
+//   ^body:  <original body>, where every `llvm.return %r` becomes
+//           store toSlotBits(%r), @__eco_cafs$<name>
+//           store 1 : i8, @__eco_cafs_init$<name>
+//           return %r
+//
+// No GC pointer is involved, so there is no barrier, no promotion and no root.
+//===----------------------------------------------------------------------===//
+
+static constexpr llvm::StringLiteral kScalarCafSlotPrefix = "__eco_cafs$";
+static constexpr llvm::StringLiteral kScalarCafFlagPrefix = "__eco_cafs_init$";
+
+bool eco::detail::isScalarCafType(Type t) {
+    if (auto it = dyn_cast<IntegerType>(t))
+        return it.getWidth() == 64 || it.getWidth() == 32;
+    return t.isF64();
+}
+
+bool eco::detail::isScalarCafGlobalName(llvm::StringRef name) {
+    return name.starts_with(kScalarCafSlotPrefix) ||
+           name.starts_with(kScalarCafFlagPrefix);
+}
+
+// The i64 that `v`, of a type `isScalarCafType` accepts, is kept as in its
+// slot: the value itself, its bits (f64), or its zero extension (i32).
+static Value toScalarSlotBits(OpBuilder &b, Location loc, Value v) {
+    auto i64Ty = b.getI64Type();
+    Type t = v.getType();
+    if (t == i64Ty)
+        return v;
+    if (t.isF64())
+        return LLVM::BitcastOp::create(b, loc, i64Ty, v);
+    return LLVM::ZExtOp::create(b, loc, i64Ty, v);
+}
+
+// The value of type `t` whose slot bits are `bits`: the inverse of
+// `toScalarSlotBits`.
+static Value fromScalarSlotBits(OpBuilder &b, Location loc, Value bits, Type t) {
+    if (t == bits.getType())
+        return bits;
+    if (t.isF64())
+        return LLVM::BitcastOp::create(b, loc, t, bits);
+    return LLVM::TruncOp::create(b, loc, t, bits);
+}
+
+void eco::detail::materializeScalarCafFlags(
+    ModuleOp module, const llvm::DenseSet<llvm::StringRef> &cafMemoFuncs) {
+    if (cafMemoFuncs.empty())
+        return;
+    auto *ctx = module.getContext();
+    auto i8Ty = IntegerType::get(ctx, 8);
+    SmallVector<std::string> names;
+    for (LLVM::LLVMFuncOp func : module.getOps<LLVM::LLVMFuncOp>()) {
+        if (func.isExternal() || !cafMemoFuncs.contains(func.getSymName()))
+            continue;
+        auto fnTy = func.getFunctionType();
+        if (fnTy.getNumParams() != 0 || !isScalarCafType(fnTy.getReturnType()))
+            continue;
+        names.push_back((kScalarCafFlagPrefix + func.getSymName()).str());
+    }
+    OpBuilder mb = OpBuilder::atBlockEnd(module.getBody());
+    for (const std::string &name : names) {
+        if (module.lookupSymbol(name))
+            continue;
+        LLVM::GlobalOp::create(mb, module.getLoc(), i8Ty, /*isConstant=*/false,
+                               LLVM::Linkage::Internal, name,
+                               mb.getIntegerAttr(i8Ty, 0));
+    }
+}
+
+static LogicalResult installScalarCafMemoGuard(LLVM::LLVMFuncOp func) {
+    auto *ctx = func.getContext();
+    auto loc = func.getLoc();
+    Region &body = func.getBody();
+    Block *oldEntry = &body.front();
+
+    auto i8Ty = IntegerType::get(ctx, 8);
+    auto i64Ty = IntegerType::get(ctx, 64);
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    Type resultTy = func.getFunctionType().getReturnType();
+
+    std::string slotName = (kScalarCafSlotPrefix + func.getSymName()).str();
+    std::string flagName = (kScalarCafFlagPrefix + func.getSymName()).str();
+
+    OpBuilder builder(ctx);
+
+    // The existing returns are rewritten before the hit block is made, so its
+    // return is not. The value is stored before the flag is set.
+    SmallVector<LLVM::ReturnOp> rets;
+    body.walk([&](LLVM::ReturnOp r) { rets.push_back(r); });
+    for (LLVM::ReturnOp r : rets) {
+        builder.setInsertionPoint(r);
+        auto slot = LLVM::AddressOfOp::create(builder, loc, ptrTy, slotName);
+        Value bits = toScalarSlotBits(builder, loc, r.getOperand(0));
+        LLVM::StoreOp::create(builder, loc, bits, slot);
+        auto flag = LLVM::AddressOfOp::create(builder, loc, ptrTy, flagName);
+        auto one = LLVM::ConstantOp::create(builder, loc, i8Ty, 1);
+        LLVM::StoreOp::create(builder, loc, one, flag);
+    }
+
+    // The thunk has no parameters, so the new entry block has no arguments.
+    Block *entry = new Block();
+    body.push_front(entry);
+    Block *hit = new Block();
+    body.push_back(hit);
+
+    builder.setInsertionPointToEnd(entry);
+    auto flag = LLVM::AddressOfOp::create(builder, loc, ptrTy, flagName);
+    auto set = LLVM::LoadOp::create(builder, loc, i8Ty, flag);
+    auto zero = LLVM::ConstantOp::create(builder, loc, i8Ty, 0);
+    auto isSet = LLVM::ICmpOp::create(builder, loc, LLVM::ICmpPredicate::ne,
+                                      set, zero);
+    LLVM::CondBrOp::create(builder, loc, isSet, hit, oldEntry);
+
+    builder.setInsertionPointToEnd(hit);
+    auto slot = LLVM::AddressOfOp::create(builder, loc, ptrTy, slotName);
+    auto bits = LLVM::LoadOp::create(builder, loc, i64Ty, slot);
+    Value cached = fromScalarSlotBits(builder, loc, bits, resultTy);
+    LLVM::ReturnOp::create(builder, loc, ValueRange{cached});
+
+    return success();
+}
+
 void eco::detail::declareCafPromote(ModuleOp module, Location loc) {
     if (module.lookupSymbol<LLVM::LLVMFuncOp>("eco_caf_promote"))
         return;
@@ -703,9 +837,12 @@ LogicalResult eco::detail::installCafMemoGuard(LLVM::LLVMFuncOp func,
     auto hptrTy = LLVM::LLVMPointerType::get(ctx, /*addressSpace=*/1);
 
     auto fnTy = func.getFunctionType();
+    if (fnTy.getNumParams() == 0 && isScalarCafType(fnTy.getReturnType()))
+        return installScalarCafMemoGuard(func);
     if (fnTy.getNumParams() != 0 || fnTy.getReturnType() != hptrTy)
         return func.emitError(
-            "eco.caf_memo on a non-thunk or non-!eco.value function");
+            "eco.caf_memo on a function that is not a thunk returning "
+            "!eco.value, i64, f64 or i32");
 
     std::string slotName = ("__eco_caf$" + func.getSymName()).str();
 
@@ -770,6 +907,10 @@ LogicalResult eco::detail::installCafMemoGuard(LLVM::LLVMFuncOp func,
 //
 // so a call that hits the cache makes no call, and has no statepoint. The
 // load and test carry no GC pointer, and `%v` is an ordinary `ptr<1>` value.
+//
+// A call of a scalar CAF tests the callee's `__eco_cafs_init$` flag instead,
+// and its hit arm yields the `__eco_cafs$` slot's bits converted back to the
+// call's result type.
 //===----------------------------------------------------------------------===//
 
 void eco::detail::rewriteCafCallSitesFast(
@@ -791,13 +932,45 @@ void eco::detail::rewriteCafCallSitesFast(
             return;
         if (call.getNumOperands() != 0 || call->getNumResults() != 1)
             return;
-        if (call->getResult(0).getType() != hptrTy)
+        Type t = call->getResult(0).getType();
+        if (t != hptrTy && !isScalarCafType(t))
             return;
         sites.push_back(call);
     });
 
     for (LLVM::CallOp call : sites) {
         auto loc = call.getLoc();
+        Type resultTy = call->getResult(0).getType();
+
+        if (resultTy != hptrTy) {
+            // A scalar CAF: the flag says whether the slot holds the value.
+            auto i8Ty = IntegerType::get(ctx, 8);
+            std::string slotName = (kScalarCafSlotPrefix + *call.getCallee()).str();
+            std::string flagName = (kScalarCafFlagPrefix + *call.getCallee()).str();
+            OpBuilder bb(call);
+            auto flag = LLVM::AddressOfOp::create(bb, loc, ptrTy, flagName);
+            auto set = LLVM::LoadOp::create(bb, loc, i8Ty, flag);
+            auto zero = LLVM::ConstantOp::create(bb, loc, i8Ty, 0);
+            auto isSet =
+                LLVM::ICmpOp::create(bb, loc, LLVM::ICmpPredicate::ne, set, zero);
+            auto ifOp = scf::IfOp::create(bb, loc, TypeRange{resultTy}, isSet,
+                                          /*withElseRegion=*/true);
+            {
+                OpBuilder hb = OpBuilder::atBlockBegin(ifOp.thenBlock());
+                auto slot = LLVM::AddressOfOp::create(hb, loc, ptrTy, slotName);
+                auto bits = LLVM::LoadOp::create(hb, loc, i64Ty, slot);
+                Value cached = fromScalarSlotBits(hb, loc, bits, resultTy);
+                scf::YieldOp::create(hb, loc, ValueRange{cached});
+            }
+            call->getResult(0).replaceAllUsesWith(ifOp.getResult(0));
+            call->moveBefore(ifOp.elseBlock(), ifOp.elseBlock()->end());
+            {
+                OpBuilder mb = OpBuilder::atBlockEnd(ifOp.elseBlock());
+                scf::YieldOp::create(mb, loc, ValueRange{call->getResult(0)});
+            }
+            continue;
+        }
+
         std::string slotName = ("__eco_caf$" + *call.getCallee()).str();
 
         OpBuilder bb(call);

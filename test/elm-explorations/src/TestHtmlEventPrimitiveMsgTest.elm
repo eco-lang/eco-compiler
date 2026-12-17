@@ -5,9 +5,13 @@ module TestHtmlEventPrimitiveMsgTest exposing (main)
 step 5, Design 4): the kernel's tuple and record mappers pass the message in its
 own kind. A program that also has a custom-type message is
 `TestHtmlEventMixedMsgTest`.
--}
 
--- XFAIL-NATIVE: Test.Html.Internal.Inert.taggerFunction (Tagger -> (a -> msg), both variables phantom) is a polymorphic kernel with the boxed ABI (REP_ABI_001) and no _Int/_Float variants, so an Int or Float message is boxed to cross it and ECO_FORBID_PRIMITIVE_BOXES aborts (REP_BOX_002); the JVM and JS pass. plans/eco-0.3.0-elm-explorations-05-test-kernels.md, Implementation notes
+Until plans/eco-0.3.0-elm-exp-issue-fixes.md F5 the `Html.map` case aborted
+natively: `Test.Html.Internal.Inert.taggerFunction tagger` was eta-expanded into a
+lambda whose parameter had the kernel-made-up `a`'s boxed kind, so the Json
+kernel boxed the Int to apply it (REP_BOX_002). `taggerFunction` is now a coercion
+kernel (MONO_037's exception): the call is the tagger itself.
+-}
 
 -- CHECK: primitive message / Int message: ["pass"]
 -- CHECK: primitive message / Int Attributes.map tuple: ["pass"]

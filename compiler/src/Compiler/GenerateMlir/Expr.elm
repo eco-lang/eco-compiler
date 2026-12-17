@@ -112,6 +112,7 @@ import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.DecisionTree.Test as Test
+import Compiler.IR.Kernel.Abi as KernelAbiTable
 import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
@@ -1730,6 +1731,63 @@ generically (`generateStagedFastDispatchCall`). Without a usable stamp:
 -}
 generateCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
 generateCall ctx func args resultType callInfo =
+    case coercionKernelClosure func args of
+        Just closure ->
+            generateCoercionKernelCall ctx closure resultType
+
+        Nothing ->
+            generateCallByKind ctx func args resultType callInfo
+
+
+{-| The closure argument of a coercion kernel applied to it alone
+(`Compiler.IR.Kernel.Abi.coercionKernels`, MONO\_037's exception:
+`Elm.Kernel.HtmlAsJson.taggerFunction tagger`), else `Nothing`.
+-}
+coercionKernelClosure : Mono.MonoExpr -> List Mono.MonoExpr -> Maybe Mono.MonoExpr
+coercionKernelClosure func args =
+    case ( func, args ) of
+        ( Mono.MonoVarKernel _ _ home name _, [ closure ] ) ->
+            if KernelAbiTable.isCoercionKernel home name then
+                Just closure
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Generates a coercion kernel applied to its closure alone as that closure's
+value (plans/eco-0.3.0-elm-exp-issue-fixes.md F5): no kernel call and no
+partial application. The argument already is the Elm closure the call stands
+for, so only its Elm type changes (`Tagger` to `a -> msg`); in SSA both are
+`!eco.value`, and the value is coerced to the ABI of `resultType` in case the
+argument's generated type differs. Whoever applies the closure applies the real
+one, at its own parameter kinds.
+-}
+generateCoercionKernelCall : Ctx.Context -> Mono.MonoExpr -> Mono.MonoType -> ExprResult
+generateCoercionKernelCall ctx closure resultType =
+    let
+        res =
+            generateExpr ctx closure
+
+        expectedType =
+            Types.monoTypeToAbi resultType
+
+        ( coerceOps, finalVar, finalCtx ) =
+            coerceResultToType res.ctx res.resultVar res.resultType expectedType
+    in
+    { ops = res.ops ++ coerceOps
+    , resultVar = finalVar
+    , resultType = expectedType
+    , ctx = finalCtx
+    }
+
+
+{-| `generateCall` for every call but a coercion kernel's: by the call's kind.
+-}
+generateCallByKind : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
+generateCallByKind ctx func args resultType callInfo =
     case callInfo.callKind of
         Mono.CallGenericApply ->
             case fastDispatchStamp callInfo args of

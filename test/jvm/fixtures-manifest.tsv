@@ -52,6 +52,7 @@ codegen	caf_memo_caller_fast.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT par
 codegen	caf_memo_constant.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
 codegen	caf_memo_enum.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
 codegen	caf_memo_gc.mlir	A	jit	d-llvm	out	llvm-dialect	-	jit	hand-written llvm.func (eco-jvmc does not register the LLVM dialect)
+codegen	caf_memo_scalar.mlir	A	jit+ir	b1-pass	run	-	2	mlir-llvm,jit	JIT part only: RUN 1 (-emit=mlir-llvm) not run (native IR shape)
 codegen	call_direct.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	call_direct_many_args.mlir	A	jit	b1-pass	run	-	1	jit	
 codegen	call_direct_void.mlir	A	jit	b1-pass	run	-	1	jit	
@@ -520,6 +521,7 @@ span-codegen	span_write_utf8_ascii.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM
 span-codegen	span_write_utf8_empty.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
 span-codegen	span_write_utf8_multibyte.mlir	A	jit	b3-span	out	span	-	jit	needs a JVM model of !eco.span.cursor and the eco.span.* ops
 jvm/lowering	caf.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
+jvm/lowering	caf-scalar.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	case-dispatch.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	closure-layout-stamp.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	
 jvm/lowering	closure-sites.mlir	D	jvm-lowering	own-runner	out	own-runner	-	none	

@@ -199,7 +199,7 @@ collectExprNodeIssues node =
         Can.Str _ ->
             []
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             []
 
         Can.Float _ ->

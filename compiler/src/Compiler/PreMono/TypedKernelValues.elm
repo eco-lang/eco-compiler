@@ -47,6 +47,12 @@ The rules, applied bottom-up in every expression of every node:
 
 Saturated calls are left alone, and so is an alias node itself (a node whose
 whole body is a kernel reference): later passes treat such a node as the kernel.
+So is a coercion kernel applied to its closure alone
+(`KernelAbi.coercionKernels`, `Elm.Kernel.HtmlAsJson.taggerFunction tagger`,
+MONO\_037's exception): that call is the closure itself, which code generation
+lowers to the argument, and a lambda around the saturated call would give the
+closure the parameter kind of the call's static type, which the kernel makes
+up, instead of the tagger's own (plans/eco-0.3.0-elm-exp-issue-fixes.md F5).
 
 The lambda's parameters and result take the reference's type at the use with
 new arrow slots but the same variables (`Fresh.freshenArrows`), as in
@@ -434,6 +440,30 @@ reference becomes a lambda over the missing arguments (`partialLambda`).
 -}
 rewriteCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteCall ctx region func args meta =
+    if isCoercionCall func args then
+        ( TOpt.Call region func args meta, ctx )
+
+    else
+        rewriteKernelCall ctx region func args meta
+
+
+{-| Whether `func` applied to `args` is a coercion kernel applied to its closure
+alone (`KernelAbi.coercionKernels`, MONO\_037's exception): the call is the
+closure, and code generation lowers it to its argument, so it is not made a
+lambda around a saturated call.
+-}
+isCoercionCall : TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Bool
+isCoercionCall func args =
+    case ( func, args ) of
+        ( TOpt.VarKernel _ _ home name _, [ _ ] ) ->
+            KernelAbi.isCoercionKernel home name
+
+        _ ->
+            False
+
+
+rewriteKernelCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
+rewriteKernelCall ctx region func args meta =
     case kernelRef ctx func of
         Just ref ->
             if List.length args < ref.arity then
@@ -750,7 +780,7 @@ trivial expr =
         TOpt.Chr _ _ _ ->
             True
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             True
 
         TOpt.Float _ _ _ ->

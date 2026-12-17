@@ -1045,7 +1045,7 @@ cost expr =
         TOpt.Str _ _ _ ->
             1
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             1
 
         TOpt.Float _ _ _ ->
@@ -1897,8 +1897,8 @@ suffixExpr sfx expr =
         TOpt.Str region v meta ->
             TOpt.Str region v meta
 
-        TOpt.Int region i meta ->
-            TOpt.Int region i meta
+        TOpt.Int region i wide meta ->
+            TOpt.Int region i wide meta
 
         TOpt.Float region f meta ->
             TOpt.Float region f meta

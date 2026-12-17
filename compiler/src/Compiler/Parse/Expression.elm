@@ -103,7 +103,7 @@ the source text of the number alongside its value.
 -}
 number : A.Position -> P.Parser E.Expr Src.Expr
 number start =
-    Number.number E.Start E.Number
+    Number.expressionNumber E.Start E.Number
         |> P.andThen
             (\nmbr ->
                 P.addEnd start <|

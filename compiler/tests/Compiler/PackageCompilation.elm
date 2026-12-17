@@ -104,6 +104,7 @@ import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Erased.Module as Optimize
+import Compiler.LocalOpt.Erased.Names as ErasedNames
 import Compiler.LocalOpt.Error as MainError
 import Compiler.LocalOpt.Typed.Module as TypedOptimize
 import Compiler.Nitpick.PatternMatches as PatternMatches
@@ -556,7 +557,7 @@ nitpick canonical =
 -}
 optimizeErased : Dict Name.Name (Can.Annotation Name) -> Can.Module -> Result (OneOrMore.OneOrMore MainError.Error) Opt.LocalGraph
 optimizeErased annotations canonical =
-    RResult.run (Optimize.optimize annotations canonical)
+    RResult.run (Optimize.optimize annotations ErasedNames.emptyEnv canonical)
 
 
 {-| Optimizes a typed canonical module on the typed pathway, as

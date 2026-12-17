@@ -1,4 +1,4 @@
-module Compiler.Type.Constrain.Typed.Module exposing (constrainWithIds, constrainWithIdsDetailed, constrainErased)
+module Compiler.Type.Constrain.Typed.Module exposing (constrainWithIds, constrainWithIdsDetailed, constrainErased, constrainErasedWithWideInts)
 
 {-| The type checker needs one constraint for a whole module, and this module
 builds it, optionally recording which solver variable stands for each
@@ -25,7 +25,7 @@ and `subscription` are bound outside the declarations.
 
 # Constraint Generation with ID Tracking
 
-@docs constrainWithIds, constrainWithIdsDetailed, constrainErased
+@docs constrainWithIds, constrainWithIdsDetailed, constrainErased, constrainErasedWithWideInts
 
 -}
 
@@ -91,6 +91,16 @@ constrainErased : Can.Module -> IO Constraint
 constrainErased canonical =
     constrainWithIdsDetailedFrom NodeIds.erasedNodeIdState canonical
         |> IO.map Tuple.first
+
+
+{-| Returns what `constrainErased` returns together with the node id and solver
+variable of each integer literal with a `Can.WideInt`, the one record kept with
+recording off (`NodeIds.recordWideIntLiteral`).
+-}
+constrainErasedWithWideInts : Can.Module -> IO ( Constraint, List ( Int, Vars.Variable ) )
+constrainErasedWithWideInts canonical =
+    constrainWithIdsDetailedFrom NodeIds.erasedNodeIdState canonical
+        |> IO.map (\( con, state ) -> ( con, state.wideIntLiterals ))
 
 
 {-| Runs the generator on `canonical` starting from the node-id record

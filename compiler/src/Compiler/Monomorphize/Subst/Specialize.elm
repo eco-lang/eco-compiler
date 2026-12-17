@@ -2537,7 +2537,7 @@ specializeExpr expr subst state =
         TOpt.Str _ value _ ->
             ( Mono.MonoLiteral (Mono.LStr value) Mono.MString, state )
 
-        TOpt.Int _ value meta ->
+        TOpt.Int region value wide meta ->
             let
                 canType =
                     meta.tipe
@@ -2545,12 +2545,17 @@ specializeExpr expr subst state =
                 ( monoType, stateI ) =
                     applySubstFV state subst canType
             in
+            -- An integer literal at Float is its exact value, not toFloat of its wrapped Int (Can.WideInt).
             case monoType of
                 Mono.MFloat ->
-                    ( Mono.MonoLiteral (Mono.LFloat (toFloat value)) monoType, stateI )
+                    ( Mono.MonoLiteral (Mono.LFloat (Can.intLiteralAsFloat value wide)) monoType, stateI )
 
                 _ ->
-                    ( Mono.MonoLiteral (Mono.LInt value) monoType, stateI )
+                    if Can.intLiteralIsExact wide then
+                        ( Mono.MonoLiteral (Mono.LInt value) monoType, stateI )
+
+                    else
+                        System.Crash.crash (Can.inexactIntLiteralMessage region)
 
         TOpt.Float _ value meta ->
             let

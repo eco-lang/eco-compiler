@@ -219,7 +219,7 @@ walkExpr scope (A.At _ exprInfo) acc =
                 Can.Str _ ->
                     acc
 
-                Can.Int _ ->
+                Can.Int _ _ ->
                     acc
 
                 Can.Float _ ->

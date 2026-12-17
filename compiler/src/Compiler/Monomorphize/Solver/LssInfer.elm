@@ -3089,7 +3089,7 @@ directChildren expr =
         TOpt.Str _ _ _ ->
             []
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             []
 
         TOpt.Float _ _ _ ->

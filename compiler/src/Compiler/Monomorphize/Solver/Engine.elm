@@ -2106,7 +2106,8 @@ type QPre
 
 The store-scoped fields are the ones `clearedAux` empties, which hold Points or
 Point indices of the item's store: `ecoResidualReads`, `ecoResidualKeyReads`,
-`arrowMemo`, `groundLoads`, `arrowOfSlot`, `zonkLog`, `qLog` and `qSigRoot`.
+`arrowMemo`, `groundLoads`, `arrowOfSlot`, `zonkLog`, `qLog`, `qSigRoot` and
+`isolatedVarPoints`.
 `withScratchStore` clears them for the scratch store and restores them
 afterwards (`clearedAux`, `restoredAux`). A Point leaking across that swap names
 an unrelated Point of the other store, and can end up in a signature, which is
@@ -2127,7 +2128,9 @@ is the instance tag of the code being translated, 0 outside any instance.
 re-translated, with its lambda id and arity. `arrowMemo` maps an arrow's id to
 its lambda-set slot. `arrowOfSlot`, `zonkLog`, `qLog` and `qSigRoot` are census
 logs, filled only when their census is on. `pendingFailure` is a spec watchdog
-failure waiting for the driver.
+failure waiting for the driver. `isolatedVarPoints` holds the keys of the Points
+an isolated load (`Store.loadTypeIsolated`, a fresh instantiation) minted for a
+type variable; `harvestSuperTableExcept` leaves them out.
 
 -}
 type alias ItemAux =
@@ -2146,6 +2149,7 @@ type alias ItemAux =
     , qLog : List QEntry -- newest first
     , qSigRoot : Maybe Vars.Variable -- the definition's root type, unified with the demand
     , pendingFailure : Maybe Failure
+    , isolatedVarPoints : BitSet
     }
 
 
@@ -2153,7 +2157,7 @@ type alias ItemAux =
 -}
 emptyItemAux : ItemAux
 emptyItemAux =
-    { lssRootAnn = Nothing, ecoResidualReads = [], ecoResidualKeyReads = [], loopParams = Nothing, currentSpecId = Nothing, demandQualified = CoreDict.empty, currentLocalInstance = 0, retranslating = Nothing, arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing, pendingFailure = Nothing }
+    { lssRootAnn = Nothing, ecoResidualReads = [], ecoResidualKeyReads = [], loopParams = Nothing, currentSpecId = Nothing, demandQualified = CoreDict.empty, currentLocalInstance = 0, retranslating = Nothing, arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing, pendingFailure = Nothing, isolatedVarPoints = BitSet.empty }
 
 
 {-| Returns `aux` with every store-scoped field emptied (see `ItemAux`), for
@@ -2166,7 +2170,7 @@ also holds a Point but is kept. A field emptied here must also be restored in
 -}
 clearedAux : ItemAux -> ItemAux
 clearedAux aux =
-    { aux | ecoResidualReads = [], ecoResidualKeyReads = [], arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing }
+    { aux | ecoResidualReads = [], ecoResidualKeyReads = [], arrowMemo = CoreDict.empty, groundLoads = Kv.empty, arrowOfSlot = CoreDict.empty, zonkLog = [], qLog = [], qSigRoot = Nothing, isolatedVarPoints = BitSet.empty }
 
 
 {-| Returns the `ItemAux` to continue with on leaving a scratch store: `inner`,
@@ -2177,7 +2181,7 @@ with every store-scoped field, and also `currentLocalInstance` and
 -}
 restoredAux : ItemAux -> ItemAux -> ItemAux
 restoredAux outer inner =
-    { inner | ecoResidualReads = outer.ecoResidualReads, ecoResidualKeyReads = outer.ecoResidualKeyReads, arrowMemo = outer.arrowMemo, groundLoads = outer.groundLoads, arrowOfSlot = outer.arrowOfSlot, zonkLog = outer.zonkLog, qLog = outer.qLog, qSigRoot = outer.qSigRoot, currentLocalInstance = outer.currentLocalInstance, retranslating = outer.retranslating }
+    { inner | ecoResidualReads = outer.ecoResidualReads, ecoResidualKeyReads = outer.ecoResidualKeyReads, arrowMemo = outer.arrowMemo, groundLoads = outer.groundLoads, arrowOfSlot = outer.arrowOfSlot, zonkLog = outer.zonkLog, qLog = outer.qLog, qSigRoot = outer.qSigRoot, isolatedVarPoints = outer.isolatedVarPoints, currentLocalInstance = outer.currentLocalInstance, retranslating = outer.retranslating }
 
 
 {-| Empties the recorded residual reads, before an item is translated again
@@ -3099,6 +3103,7 @@ freshStore =
         , schemeBinderVars = CoreDict.empty
         , recording = False
         , trackSynthetic = False
+        , wideIntLiterals = []
         }
     }
 
@@ -3315,7 +3320,8 @@ scoped step s0 =
 
 
 {-| Adds to `superTable` a `number` constraint for every MVarId whose Point in
-the item's store is constrained to `number`, except the MVarIds in `excluded`.
+the item's store is constrained to `number`, except the MVarIds in `excluded`
+and the Points an isolated load minted (`ItemAux.isolatedVarPoints`).
 Only the first MVarId to mint each Point (`revMemo`) is considered.
 
 The caller excludes the annotation variables of the item's own global. Each
@@ -3323,6 +3329,15 @@ spec of that global instantiates them at a different type, so a `number`
 constraint learnt in one spec does not hold in another, and recording it would
 make another spec's unresolved variables default to `Int` at a call site that
 expects a boxed value.
+
+A Point an isolated load minted is a fresh instantiation, such as a callee's
+annotation variable at one call (`Translate.instantiate`). A `number` learnt for
+it holds for that instantiation only, and the variable it is named after
+belongs to the callee's scheme, so it is never recorded either: it would make
+the callee's variable a `number` in every later spec that leaves it erased
+(plans/eco-0.3.0-elm-exp-issue-fixes.md F4: `taggerFunction`'s free `a`, made a
+`number` by a call at an `Int` message, became `Int` at a custom-type message's
+call).
 
 -}
 harvestSuperTableExcept : EverySet.EverySet Int Int -> S -> S
@@ -3336,7 +3351,7 @@ harvestSuperTableExcept excluded s =
                     ( store, super )
 
                 Just mvarId ->
-                    if EverySet.member identity (mvarIdKey mvarId) excluded then
+                    if EverySet.member identity (mvarIdKey mvarId) excluded || BitSet.member pointIdx s.itemAux.isolatedVarPoints then
                         ( store, super )
 
                     else

@@ -1,6 +1,6 @@
 module Compiler.Parse.Number exposing
     ( Number(..), Outcome
-    , number, precedence
+    , number, expressionNumber, precedence
     , chompHex
     )
 
@@ -39,7 +39,7 @@ because it is the one other parser that reads a digit.
 
 # Parsing Numbers
 
-@docs number, precedence
+@docs number, expressionNumber, precedence
 
 
 # Hexadecimal Parsing
@@ -91,8 +91,14 @@ The value of an `Int` is its digits taken modulo 2^64 and read as two's
 complement, so `0xFFFFFFFFFFFFFFFF` and `18446744073709551615` are both `-1`
 (`Data.Int64`). Under the JavaScript-hosted compiler a value that needs
 more than 53 significant bits cannot be held exactly, and `number` reports it as
-a `NumberInexactOnHost` error rather than rounding it. The value of a `Float` is
+a `NumberInexactOnHost` error rather than rounding it; `expressionNumber`
+accepts it, with the nearest value the host holds. The value of a `Float` is
 `String.toFloat` of the text.
+
+The `Int` value is only the literal's meaning at type `Int`. At type `Float` an
+integer literal means its exact value, read from the text
+(`Data.Int64.literalToFloat`); the text goes on to `Compiler.IR.Source.Int`, and
+canonicalization keeps what the `Int` loses (`Compiler.IR.Canonical.WideInt`).
 
 -}
 type Number
@@ -116,7 +122,34 @@ rather than at its start.
 
 -}
 number : (Row -> Col -> x) -> (E.Number -> Row -> Col -> x) -> P.Parser x Number
-number toExpectation toError =
+number =
+    numberWith False
+
+
+{-| Produces a parser for one numeric literal in an expression: `number`, except
+that an integer literal the host cannot hold exactly as an `Int` (under the
+JavaScript-hosted compiler, one whose 64-bit value needs more than 53
+significant bits) is accepted rather than reported as `NumberInexactOnHost`. Its
+`Int` is then the nearest value the host holds (`Data.Int64.fromLiteralNearest`)
+and its text is exact.
+
+An expression's literal may be used at type `Float`, where its exact value is
+wanted and is read from the text, so the parser cannot reject it; a use at type
+`Int` of such a literal is reported where the type is known, at
+monomorphization (`Compiler.IR.Canonical.WideInt`). A pattern's literal is
+always an `Int`, so patterns keep `number`.
+
+-}
+expressionNumber : (Row -> Col -> x) -> (E.Number -> Row -> Col -> x) -> P.Parser x Number
+expressionNumber =
+    numberWith True
+
+
+{-| The parser of `number` (`acceptInexact` false) and `expressionNumber`
+(`acceptInexact` true).
+-}
+numberWith : Bool -> (Row -> Col -> x) -> (E.Number -> Row -> Col -> x) -> P.Parser x Number
+numberWith acceptInexact toExpectation toError =
     P.Parser <|
         \(P.State st) ->
             if st.pos >= st.end then
@@ -164,8 +197,9 @@ number toExpectation toError =
                                 newState =
                                     P.State { st | pos = newPos, col = newCol }
                             in
-                            -- Fast path: an accumulator in [0, 2^53] is exact on both hosts.
-                            if n >= 0 && n <= 0x0020000000000000 then
+                            -- Fast path: an accumulator in [0, 2^53) is exact on both hosts. Not 2^53
+                            -- itself: under JavaScript the accumulator of 2^53 + 1 rounds to 2^53.
+                            if n >= 0 && n < 0x0020000000000000 then
                                 P.Cok (Int n text) newState
 
                             else
@@ -174,7 +208,11 @@ number toExpectation toError =
                                         P.Cok (Int exact text) newState
 
                                     Nothing ->
-                                        P.Cerr st.row st.col (toError E.NumberInexactOnHost)
+                                        if acceptInexact then
+                                            P.Cok (Int (Int64.fromLiteralNearest text) text) newState
+
+                                        else
+                                            P.Cerr st.row st.col (toError E.NumberInexactOnHost)
 
                         OkFloat newPos ->
                             let
@@ -220,7 +258,7 @@ by the end of the input it is the end.
 
 `OkInt` is an integer literal, and its second `Int` is the value as
 accumulated, with no overflow check; `number` rereads the text when it is not in
-[0, 2^53].
+[0, 2^53).
 
 `OkFloat` is a float literal. It carries no value; `number` reads that from the
 text.

@@ -92,9 +92,17 @@ bool convertClasses(const SymbolMap &syms, const closures::ClosurePlan &plan, co
         for (size_t idx : it->second) {
             const FuncSym &f = syms.funcs[idx];
             if (f.caf) {
-                if (Status s = cw.addField(Acc::Private | Acc::Static, f.caf_field, rt::ObjDesc); !s) {
+                // A scalar CAF's field has its result's type, with a boolean flag beside it.
+                const char *desc = f.caf_scalar ? descOf(f.results[0]) : rt::ObjDesc;
+                if (Status s = cw.addField(Acc::Private | Acc::Static, f.caf_field, desc); !s) {
                     errors.push_back("@" + f.name + ": " + s.error().message);
                     ok = false;
+                }
+                if (f.caf_scalar) {
+                    if (Status s = cw.addField(Acc::Private | Acc::Static, f.caf_flag, "Z"); !s) {
+                        errors.push_back("@" + f.name + ": " + s.error().message);
+                        ok = false;
+                    }
                 }
             }
             // Template outlining (JVM_CGEN_014): converted with its templates inline; when that method is

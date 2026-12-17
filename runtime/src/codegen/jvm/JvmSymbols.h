@@ -21,7 +21,9 @@
 //   * A function whose parameters take more than 255 JVM slots is "wide": its
 //     descriptor is (Object[]) -> R, every argument boxed (D4 heap form).
 //   * An eco.caf_memo thunk memoises its value in a private static field
-//     beside it (CGEN_068).
+//     beside it (CGEN_068): an Object field for a () -> !eco.value thunk
+//     (slot __eco_caf$), a long, double or int field plus a boolean flag
+//     field for a scalar thunk returning i64, f64 or i32 (slot __eco_cafs$).
 //   * Any other eco.global (hand-written fixtures) is a public static Object
 //     field of the class <pkg>G, null at start as natively every global is 0
 //     (EcoToLLVMGlobals.cpp); an `initializer` is ignored, as natively.
@@ -65,6 +67,8 @@ struct FuncSym {
     bool wide = false;              // Parameters passed as one Object[] (over 255 slots).
     bool caf = false;               // eco.caf_memo thunk.
     std::string caf_field;          // CAF: the static field (in `owner`) caching its value.
+    bool caf_scalar = false;        // CAF returning i64, f64 or i32: caf_field has that type.
+    std::string caf_flag;           // Scalar CAF: the static boolean field set once caf_field holds the value.
     mlir::func::FuncOp op;          // The function.
     size_t size_estimate = 0;       // Ops in the body (defined functions), for partitioning.
 };

@@ -482,7 +482,10 @@ compiled modules.
 
 `pkg` is a placeholder name for an application that is not a kernel
 application. `modules` holds the project's modules and the outside roots, not
-foreign or kernel modules.
+foreign or kernel modules. `kernels` holds the kernel modules of the project's
+own source directories (only a kernel project has any) with their parsed code,
+which only the JavaScript backend needs: `Builder.Generate` adds them to the
+graph it links, as `Builder.Deps.Details` does for a package's kernel modules.
 
 -}
 type alias ArtifactsData =
@@ -490,6 +493,7 @@ type alias ArtifactsData =
     , deps : Dependencies
     , roots : NE.Nonempty Root
     , modules : List Module
+    , kernels : List ( ModuleName.Raw, List Chunk.Chunk )
     }
 
 
@@ -817,7 +821,7 @@ text.
 `SForeign` is a module that one direct dependency exposes, the one named.
 
 `SKernel` is a kernel module whose `.js` file a source directory of a kernel
-project has.
+project has, with the file's code parsed into chunks.
 
 -}
 type Status
@@ -826,7 +830,7 @@ type Status
     | SBadImport Import.Problem
     | SBadSyntax FilePath File.Time String Syntax.Error
     | SForeign Pkg.Name
-    | SKernel
+    | SKernel (List Chunk.Chunk)
 
 
 {-| Forks a crawler for each of `deps` that no crawler has yet taken on, waits
@@ -982,10 +986,15 @@ crawlNoLocalPath name projectType foreigns srcDirs =
                 SBadImport Import.NotFound |> Task.succeed
 
 
-{-| Returns `SKernel` when one of `srcDirs` has the kernel module's `.js` file
-and it parses (`Compiler.Parse.Kernel.fromByteString`), `SBadSyntax` with the
-file's problem when it does not, and a not-found import when no source
-directory has it.
+{-| Returns `SKernel` with the parsed code when one of `srcDirs` has the kernel
+module's `.js` file and it parses (`Compiler.Parse.Kernel.fromByteString`, which
+`Builder.Deps.Details` also parses a package's kernel modules with),
+`SBadSyntax` with the file's problem when it does not, and a not-found import
+when no source directory has it.
+
+The file is read on every build: a kernel module has no details entry, so it is
+never `SCached`.
+
 -}
 checkKernelExistsInDirs : ModuleName.Raw -> Pkg.Name -> Dict ModuleName.Raw Pkg.Name -> List AbsoluteSrcDir -> Task Never Status
 checkKernelExistsInDirs name pkg foreignHomes srcDirs =
@@ -1006,8 +1015,8 @@ checkKernelExistsInDirs name pkg foreignHomes srcDirs =
                                 |> Task.andThen
                                     (\bytes ->
                                         case Kernel.fromByteString pkg foreignHomes bytes of
-                                            Ok _ ->
-                                                Task.succeed SKernel
+                                            Ok (Chunk.Content _ chunks) ->
+                                                Task.succeed (SKernel chunks)
 
                                             Err problem ->
                                                 File.getTime jsPath
@@ -1107,10 +1116,9 @@ that cannot be found does not block a module but gives it an error.
 
 `RForeign` is a module a direct dependency provides, with its interface.
 
-`RKernel` is a kernel module.
-
-`RKernelLocal` is never produced by this module; it is only encoded and
-decoded.
+`RKernelLocal` is a kernel module of the project's own source directories (a
+kernel application's or a kernel package's), with its parsed code, which the
+JavaScript backend links (`Artifacts`' `kernels`).
 
 -}
 type BResult
@@ -1121,7 +1129,6 @@ type BResult
     | RProblem ModuleError.Module
     | RBlocked
     | RForeign I.Interface
-    | RKernel
     | RKernelLocal (List Chunk.Chunk)
 
 
@@ -1172,8 +1179,8 @@ checkModule ((Env envData) as env) foreigns resultsMVar name status =
                     I.Private _ _ _ ->
                         ("mistakenly seeing private interface for " ++ Pkg.toChars home ++ " " ++ name) |> crash
 
-            SKernel ->
-                Task.succeed RKernel
+            SKernel chunks ->
+                Task.succeed (RKernelLocal chunks)
 
 
 {-| Returns the result for a module whose file has not changed: reused if its
@@ -1543,9 +1550,6 @@ checkDepsHelp root maybeBuildDir results deps new same cached importProblems isB
                             RForeign iface ->
                                 checkDepsHelp root maybeBuildDir results otherDeps new (( dep, iface ) :: same) cached importProblems isBlocked lastDepChange lastCompile
 
-                            RKernel ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems isBlocked lastDepChange lastCompile
-
                             RKernelLocal _ ->
                                 checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems isBlocked lastDepChange lastCompile
                     )
@@ -1812,7 +1816,7 @@ addToGraph name status graph =
                 SForeign _ ->
                     []
 
-                SKernel ->
+                SKernel _ ->
                     []
     in
     ( name, name, dependencies ) :: graph
@@ -1938,7 +1942,7 @@ checkInside name p1 status =
         SForeign _ ->
             Ok ()
 
-        SKernel ->
+        SKernel _ ->
             Ok ()
 
 
@@ -2318,9 +2322,6 @@ addNewLocal name result locals =
         RForeign _ ->
             locals
 
-        RKernel ->
-            locals
-
         RKernelLocal _ ->
             locals
 
@@ -2380,9 +2381,6 @@ addErrors result errors =
         RForeign _ ->
             errors
 
-        RKernel ->
-            errors
-
         RKernelLocal _ ->
             errors
 
@@ -2412,9 +2410,6 @@ addImportProblems results name problems =
             problems
 
         RForeign _ ->
-            problems
-
-        RKernel ->
             problems
 
         RKernelLocal _ ->
@@ -2541,9 +2536,6 @@ toDocs result =
             Nothing
 
         RForeign _ ->
-            Nothing
-
-        RKernel ->
             Nothing
 
         RKernelLocal _ ->
@@ -2977,18 +2969,20 @@ toArtifacts : Env -> Dependencies -> Dict ModuleName.Raw BResult -> NE.Nonempty 
 toArtifacts (Env envData) foreigns results rootResults =
     gatherProblemsOrMains envData.root results rootResults
         |> Result.map
-            (\( roots, modules ) ->
+            (\( roots, modules, kernels ) ->
                 Artifacts
                     { pkg = projectTypeToPkg envData.projectType
                     , deps = foreigns
                     , roots = roots
                     , modules = modules
+                    , kernels = kernels
                     }
             )
 
 
-{-| Returns the roots, in the order given, and the modules of the build (as
-`gatherModule` collects them, then the outside roots that compiled), when no
+{-| Returns the roots, in the order given, the modules of the build (as
+`gatherModule` collects them, then the outside roots that compiled) and its
+local kernel modules with their code, when no
 module and no root has errors and none is blocked. Otherwise it returns
 `BuildBadModules` with the errors of every module and root that has them, the
 first root's first, or, when nothing has errors but a module or an outside root
@@ -2998,7 +2992,7 @@ A module that was not found and gave no other module an error crashes the
 compiler, which expects such a module to have failed the build already.
 
 -}
-gatherProblemsOrMains : FilePath -> Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Result Exit.BuildProblem ( NE.Nonempty Root, List Module )
+gatherProblemsOrMains : FilePath -> Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Result Exit.BuildProblem ( NE.Nonempty Root, List Module, List ( ModuleName.Raw, List Chunk.Chunk ) )
 gatherProblemsOrMains root results rootResults =
     let
         addResult : RootResult -> ( List ModuleError.Module, List Root ) -> ( List ModuleError.Module, List Root )
@@ -3018,7 +3012,7 @@ gatherProblemsOrMains root results rootResults =
 
         gathered : Gathered
         gathered =
-            Dict.foldr gatherModule { errors = [], modules = NE.foldr addOutside [] rootResults, notFound = [] } results
+            Dict.foldr gatherModule { errors = [], modules = NE.foldr addOutside [] rootResults, kernels = [], notFound = [] } results
     in
     case List.foldr addResult ( gathered.errors, [] ) (NE.toList rootResults) of
         ( e :: es, _ ) ->
@@ -3036,7 +3030,7 @@ gatherProblemsOrMains root results rootResults =
                                 crash ("Error from `" ++ name ++ "` should have been reported already.")
 
                             [] ->
-                                Ok ( NE.Nonempty r rs, gathered.modules )
+                                Ok ( NE.Nonempty r rs, gathered.modules, gathered.kernels )
 
                 [] ->
                     -- Every root is a blocked outside root.
@@ -3082,12 +3076,14 @@ isBlockedModule result =
 
 {-| What `gatherProblemsOrMains` collects from the module results in one pass:
 the errors of the modules that have them, the project modules (`Fresh` when
-compiled in this build, `Cached` when reused; foreign and kernel modules are
-skipped) and the names of the modules that were not found.
+compiled in this build, `Cached` when reused; foreign modules are skipped), the
+project's own kernel modules with their code, and the names of the modules
+that were not found.
 -}
 type alias Gathered =
     { errors : List ModuleError.Module
     , modules : List Module
+    , kernels : List ( ModuleName.Raw, List Chunk.Chunk )
     , notFound : List ModuleName.Raw
     }
 
@@ -3119,11 +3115,8 @@ gatherModule name result gathered =
         RForeign _ ->
             gathered
 
-        RKernel ->
-            gathered
-
-        RKernelLocal _ ->
-            gathered
+        RKernelLocal chunks ->
+            { gathered | kernels = ( name, chunks ) :: gathered.kernels }
 
 
 {-| Adds an outside root that compiled to `modules`, as `Fresh`.
@@ -3155,7 +3148,7 @@ dictRawMVarBResultEncoder =
     BE.stdDict ModuleName.rawEncoder Utils.mVarEncoder
 
 
-{-| Encodes a module result, tagged 0 to 8 in constructor order.
+{-| Encodes a module result, tagged 0 to 7 in constructor order.
 -}
 bResultEncoder : BResult -> Bytes.Encode.Encoder
 bResultEncoder bResult =
@@ -3209,12 +3202,9 @@ bResultEncoder bResult =
                 , I.interfaceEncoder iface
                 ]
 
-        RKernel ->
-            Bytes.Encode.unsignedInt8 7
-
         RKernelLocal chunks ->
             Bytes.Encode.sequence
-                [ Bytes.Encode.unsignedInt8 8
+                [ Bytes.Encode.unsignedInt8 7
                 , BE.list Chunk.chunkEncoder chunks
                 ]
 
@@ -3262,9 +3252,6 @@ bResultDecoder =
                         Bytes.Decode.map RForeign I.interfaceDecoder
 
                     7 ->
-                        Bytes.Decode.succeed RKernel
-
-                    8 ->
                         Bytes.Decode.map RKernelLocal (BD.list Chunk.chunkDecoder)
 
                     _ ->
@@ -3327,8 +3314,11 @@ statusEncoder status =
                 , Pkg.nameEncoder home
                 ]
 
-        SKernel ->
-            Bytes.Encode.unsignedInt8 5
+        SKernel chunks ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 5
+                , BE.list Chunk.chunkEncoder chunks
+                ]
 
 
 {-| A decoder for what `statusEncoder` writes.
@@ -3363,7 +3353,7 @@ statusDecoder =
                         Bytes.Decode.map SForeign Pkg.nameDecoder
 
                     5 ->
-                        Bytes.Decode.succeed SKernel
+                        Bytes.Decode.map SKernel (BD.list Chunk.chunkDecoder)
 
                     _ ->
                         Bytes.Decode.fail

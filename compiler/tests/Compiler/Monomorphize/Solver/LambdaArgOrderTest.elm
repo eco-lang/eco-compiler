@@ -21,7 +21,7 @@ optimization stamped `ma s` as a direct call to the step lambda, and the
 first iteration ran the step lambda's code on `pure ()`'s closure, which
 crashed (test/eco-elm/src/FoldPureAccumulatorTest.elm is the program). Lambda
 literals are now translated after the call's other arguments
-(`Translate.traverseLambdasLast`).
+(`Translate.traverseByTier`).
 
 The test establishes that every specialization of `andThen` has a `ma`
 parameter whose lambda set is not a set of exactly one member.

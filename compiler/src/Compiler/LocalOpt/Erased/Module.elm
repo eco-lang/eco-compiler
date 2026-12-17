@@ -87,7 +87,8 @@ type alias Annotations =
 
 {-| Builds the graph of the module from its aliases, custom types, effects and
 declarations, using `annotations` for the types of `main` and of unannotated
-definitions.
+definitions, and `env` for which integer literals are used at type `Int`
+(`Compiler.LocalOpt.Erased.Names.Env`).
 
 The result is an error when
 `main` has a type other than `VirtualDom.Node msg` or `Platform.Program flags
@@ -95,9 +96,9 @@ model msg` (after dealiasing), when its flags (other than `System.Environment`)
 cannot come from JavaScript, or when it is part of a recursive group.
 
 -}
-optimize : Annotations -> Can.Module -> MResult i w Opt.LocalGraph
-optimize annotations (Can.Module canData) =
-    Opt.LocalGraph Nothing Data.Map.empty Dict.empty |> addAliases canData.name canData.aliases |> addUnions canData.name canData.unions |> addEffects canData.name canData.effects |> addDecls canData.name annotations canData.decls
+optimize : Annotations -> Names.Env -> Can.Module -> MResult i w Opt.LocalGraph
+optimize annotations env (Can.Module canData) =
+    Opt.LocalGraph Nothing Data.Map.empty Dict.empty |> addAliases canData.name canData.aliases |> addUnions canData.name canData.unions |> addEffects canData.name canData.effects |> addDecls canData.name annotations env canData.decls
 
 
 
@@ -300,9 +301,9 @@ mergeFieldCounts a b =
 
 {-| Adds every declaration in `decls` to the graph, stopping at the first error.
 -}
-addDecls : ModuleName.Canonical -> Annotations -> Can.Decls -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
-addDecls home annotations decls graph =
-    ReportingResult.loop (addDeclsHelp home annotations) ( decls, graph )
+addDecls : ModuleName.Canonical -> Annotations -> Names.Env -> Can.Decls -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
+addDecls home annotations env decls graph =
+    ReportingResult.loop (addDeclsHelp home annotations env) ( decls, graph )
 
 
 {-| Adds the first declaration in `decls` and returns the rest to continue with,
@@ -311,11 +312,11 @@ or the finished graph when none remain.
 A recursive group that contains `main` is a `BadCycle` error.
 
 -}
-addDeclsHelp : ModuleName.Canonical -> Annotations -> ( Can.Decls, Opt.LocalGraph ) -> MResult i w (ReportingResult.Step ( Can.Decls, Opt.LocalGraph ) Opt.LocalGraph)
-addDeclsHelp home annotations ( decls, graph ) =
+addDeclsHelp : ModuleName.Canonical -> Annotations -> Names.Env -> ( Can.Decls, Opt.LocalGraph ) -> MResult i w (ReportingResult.Step ( Can.Decls, Opt.LocalGraph ) Opt.LocalGraph)
+addDeclsHelp home annotations env ( decls, graph ) =
     case decls of
         Can.Declare def subDecls ->
-            addDef home annotations def graph
+            addDef home annotations env def graph
                 |> ReportingResult.map (ReportingResult.Loop << Tuple.pair subDecls)
 
         Can.DeclareRec d ds subDecls ->
@@ -326,7 +327,7 @@ addDeclsHelp home annotations ( decls, graph ) =
             in
             case findMain defs of
                 Nothing ->
-                    ReportingResult.ok (ReportingResult.Loop ( subDecls, addRecDefs home defs graph ))
+                    ReportingResult.ok (ReportingResult.Loop ( subDecls, addRecDefs home env defs graph ))
 
                 Just region ->
                     E.BadCycle region (defToName d) (List.map defToName ds) |> ReportingResult.throw
@@ -379,14 +380,14 @@ defToName def =
 
 {-| Adds one definition that is not part of a recursive group.
 -}
-addDef : ModuleName.Canonical -> Annotations -> Can.Def -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
-addDef home annotations def graph =
+addDef : ModuleName.Canonical -> Annotations -> Names.Env -> Can.Def -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
+addDef home annotations env def graph =
     case def of
         Can.Def (A.At region name) args body ->
-            addDefHelp region annotations home name args body graph
+            addDefHelp region annotations env home name args body graph
 
         Can.TypedDef (A.At region name) _ typedArgs body _ ->
-            addDefHelp region annotations home name (List.map Tuple.first typedArgs) body graph
+            addDefHelp region annotations env home name (List.map Tuple.first typedArgs) body graph
 
 
 {-| Adds the definition `name`, and for `main` also sets the graph's main.
@@ -399,10 +400,10 @@ the flags are not checked. Any other type of `main` is a `BadType` error, and
 flags that cannot come from JavaScript are a `BadFlags` error.
 
 -}
-addDefHelp : A.Region -> Annotations -> ModuleName.Canonical -> Name.Name -> List Can.Pattern -> Can.Expr -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
-addDefHelp region annotations home name args body ((Opt.LocalGraph _ nodes fieldCounts) as graph) =
+addDefHelp : A.Region -> Annotations -> Names.Env -> ModuleName.Canonical -> Name.Name -> List Can.Pattern -> Can.Expr -> Opt.LocalGraph -> MResult i w Opt.LocalGraph
+addDefHelp region annotations env home name args body ((Opt.LocalGraph _ nodes fieldCounts) as graph) =
     if name /= Name.main_ then
-        ReportingResult.ok (addDefNode home region name args body EverySet.empty graph)
+        ReportingResult.ok (addDefNode home env region name args body EverySet.empty graph)
 
     else
         let
@@ -411,7 +412,7 @@ addDefHelp region annotations home name args body ((Opt.LocalGraph _ nodes field
 
             addMain : ( EverySet String Opt.Global, Dict Name.Name Int, Opt.Main ) -> Opt.LocalGraph
             addMain ( deps, fields, main ) =
-                Opt.LocalGraph (Just main) nodes (mergeFieldCounts fields fieldCounts) |> addDefNode home region name args body deps
+                Opt.LocalGraph (Just main) nodes (mergeFieldCounts fields fieldCounts) |> addDefNode home env region name args body deps
         in
         case Type.deepDealias tipe of
             Can.TType hm nm [ _ ] ->
@@ -453,11 +454,11 @@ With arguments, the node holds a function whose arguments that are patterns
 are destructured at the start of the body.
 
 -}
-addDefNode : ModuleName.Canonical -> A.Region -> Name.Name -> List Can.Pattern -> Can.Expr -> EverySet String Opt.Global -> Opt.LocalGraph -> Opt.LocalGraph
-addDefNode home region name args body mainDeps graph =
+addDefNode : ModuleName.Canonical -> Names.Env -> A.Region -> Name.Name -> List Can.Pattern -> Can.Expr -> EverySet String Opt.Global -> Opt.LocalGraph -> Opt.LocalGraph
+addDefNode home env region name args body mainDeps graph =
     let
         ( deps, fields, def ) =
-            Names.run <|
+            Names.runWith env <|
                 case args of
                     [] ->
                         Expr.optimize EverySet.empty body
@@ -498,8 +499,8 @@ References to the zero-argument members inside the group are compiled as
 cycle references; references to the function members stay global references.
 
 -}
-addRecDefs : ModuleName.Canonical -> List Can.Def -> Opt.LocalGraph -> Opt.LocalGraph
-addRecDefs home defs (Opt.LocalGraph main nodes fieldCounts) =
+addRecDefs : ModuleName.Canonical -> Names.Env -> List Can.Def -> Opt.LocalGraph -> Opt.LocalGraph
+addRecDefs home env defs (Opt.LocalGraph main nodes fieldCounts) =
     let
         names : List Name.Name
         names =
@@ -518,7 +519,7 @@ addRecDefs home defs (Opt.LocalGraph main nodes fieldCounts) =
             List.foldr (addLink home (Opt.Link cycleName)) Data.Map.empty defs
 
         ( deps, fields, State { values, functions } ) =
-            Names.run <|
+            Names.runWith env <|
                 List.foldl (\def -> Names.andThen (\state -> addRecDef cycle state def))
                     (Names.pure (State { values = [], functions = [] }))
                     defs

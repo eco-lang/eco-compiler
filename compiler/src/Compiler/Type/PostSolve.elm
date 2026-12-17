@@ -415,7 +415,7 @@ postSolveExpr annotations (A.At _ exprInfo) nodeTypes0 kernel0 =
             exprInfo.id
     in
     case exprInfo.node of
-        Can.Int _ ->
+        Can.Int _ _ ->
             ( nodeTypes0, kernel0 )
 
         Can.Negate subExpr ->

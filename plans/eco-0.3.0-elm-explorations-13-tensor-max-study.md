@@ -355,7 +355,9 @@ except the probe, run three times to see MAX's on-disk cache; details in `plans/
    `Eco crash: Map.!: given key is not an element in the map`; a stub with no imports crashes the same;
    the same project compiles to JS when the program does not import `Tensor.Graph`). A compiler defect
    outside this plan, logged in the index's "Found during implementation" list. A production kernel in
-   eco/experimental (a package) is not affected.
+   eco/experimental (a package) is not affected. Fixed 2026-12-17 by plans/eco-0.3.0-elm-exp-issue-fixes.md F7:
+   with Stage 1 the spike now compiles to JS (development mode; `--optimize --debug` is refused on JS
+   output) and its stub runs, printing `MaxUnavailable "native only"`.
 7. The hand link omits the native driver's temporary `-T` text-placement script (layout only).
 
 **Unverified.** Integer overflow semantics on MAX (si32/ui8/si64); whether MAX's matmul uses FMA; MAX on

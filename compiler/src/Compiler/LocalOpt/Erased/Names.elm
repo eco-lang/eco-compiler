@@ -1,6 +1,6 @@
 module Compiler.LocalOpt.Erased.Names exposing
     ( Tracker
-    , run
+    , run, runWith, Env, emptyEnv, isWideIntAtInt
     , generate
     , registerGlobal, registerKernel, registerCtor, registerDebug
     , registerField, registerFieldDict, registerFieldList
@@ -20,8 +20,11 @@ of state from one step to the next:
     registered.
   - A counter from which fresh temporary names are made.
 
+A computation also reads an environment it cannot change (`Env`): which
+integer literals the type checker found used at type `Int`.
+
 `run` starts a computation with all three empty and returns the first two with
-the result. The counter starts at 0 on every `run`, so a generated name is
+the result; `runWith` does the same with a given environment. The counter starts at 0 on every `run`, so a generated name is
 unique only within one `run`.
 
 The `register*` functions are where state is added; `pure`, `map`, `andThen`,
@@ -36,7 +39,7 @@ in order.
 
 # Running
 
-@docs run
+@docs run, runWith, Env, emptyEnv, isWideIntAtInt
 
 
 # Name Generation
@@ -79,7 +82,8 @@ by `run`.
 -}
 type Tracker a
     = Tracker
-        (Int
+        (Env
+         -> Int
          -> EverySet String Opt.Global
          -> Dict Name Int
          -> TResult a
@@ -118,10 +122,47 @@ name counter of 0, and returns the dependency set, the field counts and the
 value it produced.
 -}
 run : Tracker a -> ( EverySet String Opt.Global, Dict Name Int, a )
-run (Tracker k) =
-    case k 0 EverySet.empty Dict.empty of
+run =
+    runWith emptyEnv
+
+
+{-| Runs a computation as `run` does, with `env` as its environment.
+-}
+runWith : Env -> Tracker a -> ( EverySet String Opt.Global, Dict Name Int, a )
+runWith env (Tracker k) =
+    case k env 0 EverySet.empty Dict.empty of
         TResult props value ->
             ( props.deps, props.fields, value )
+
+
+
+-- ====== ENVIRONMENT ======
+
+
+{-| What a computation may read but not change: `wideIntsAtInt`, the node ids of
+the module's integer literals with a `Can.WideInt` that the type checker found
+used at type `Int` (`Compiler.Compile.typeCheck`).
+-}
+type alias Env =
+    { wideIntsAtInt : EverySet Int Int
+    }
+
+
+{-| The environment `run` uses: no literal known to be used at `Int`.
+-}
+emptyEnv : Env
+emptyEnv =
+    { wideIntsAtInt = EverySet.empty }
+
+
+{-| Whether the integer literal with node id `id` is one the environment lists
+as used at type `Int`.
+-}
+isWideIntAtInt : Int -> Tracker Bool
+isWideIntAtInt id =
+    Tracker <|
+        \env uid deps fields ->
+            tResult uid deps fields (EverySet.member (\i -> i) id env.wideIntsAtInt)
 
 
 
@@ -137,7 +178,7 @@ runs. None can clash with a name from source, as `Name.fromVarIndex` describes.
 generate : Tracker Name
 generate =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             tResult (uid + 1) deps fields (Name.fromVarIndex uid)
 
 
@@ -154,7 +195,7 @@ dependency is the global `Opt.toKernelGlobal` makes from them.
 registerKernel : Name -> Name -> a -> Tracker a
 registerKernel kernelPrefix home value =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             tResult uid (EverySet.insert Opt.toComparableGlobal (Opt.toKernelGlobal kernelPrefix home) deps) fields value
 
 
@@ -164,7 +205,7 @@ registerKernel kernelPrefix home value =
 registerGlobal : A.Region -> ModuleName.Canonical -> Name -> Tracker Opt.Expr
 registerGlobal region home name =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             let
                 global : Opt.Global
                 global =
@@ -182,7 +223,7 @@ the `VarDebug`. The `VarDebug` is built with no unhandled-value name.
 registerDebug : Name -> ModuleName.Canonical -> A.Region -> Tracker Opt.Expr
 registerDebug name home region =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             let
                 global : Opt.Global
                 global =
@@ -203,7 +244,7 @@ and a dependency on `Basics.identity` is added as well.
 registerCtor : A.Region -> ModuleName.Canonical -> A.Located Name -> Index.ZeroBased -> Can.CtorOpts -> Tracker Opt.Expr
 registerCtor region home (A.At _ name) index opts =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             let
                 global : Opt.Global
                 global =
@@ -253,7 +294,7 @@ identity =
 registerField : Name -> a -> Tracker a
 registerField name value =
     Tracker <|
-        \uid d fields ->
+        \_ uid d fields ->
             tResult uid d (insertWith (+) name 1 fields) value
 
 
@@ -263,7 +304,7 @@ values are ignored, and returns `value` unchanged.
 registerFieldDict : Dict Name v -> a -> Tracker a
 registerFieldDict newFields value =
     Tracker <|
-        \uid d fields ->
+        \_ uid d fields ->
             tResult uid
                 d
                 (unionWith (+) fields (Dict.map (\_ _ -> 1) newFields))
@@ -276,7 +317,7 @@ returns `value` unchanged.
 registerFieldList : List Name -> a -> Tracker a
 registerFieldList names value =
     Tracker <|
-        \uid deps fields ->
+        \_ uid deps fields ->
             tResult uid deps (List.foldr addOne fields names) value
 
 
@@ -312,8 +353,8 @@ unionWith f a b =
 map : (a -> b) -> Tracker a -> Tracker b
 map func (Tracker kv) =
     Tracker <|
-        \n d f ->
-            case kv n d f of
+        \env n d f ->
+            case kv env n d f of
                 TResult props value ->
                     tResult props.uid props.deps props.fields (func value)
 
@@ -322,7 +363,7 @@ map func (Tracker kv) =
 -}
 pure : a -> Tracker a
 pure value =
-    Tracker (\n d f -> tResult n d f value)
+    Tracker (\_ n d f -> tResult n d f value)
 
 
 {-| Returns the computation that runs the given one, passes its value to
@@ -332,12 +373,12 @@ left.
 andThen : (a -> Tracker b) -> Tracker a -> Tracker b
 andThen callback (Tracker k) =
     Tracker <|
-        \n d f ->
-            case k n d f of
+        \env n d f ->
+            case k env n d f of
                 TResult props a ->
                     case callback a of
                         Tracker kb ->
-                            kb props.uid props.deps props.fields
+                            kb env props.uid props.deps props.fields
 
 
 {-| Returns a computation that runs `callback` from `loopState`, again on each
@@ -346,8 +387,8 @@ andThen callback (Tracker k) =
 loop : (state -> Tracker (Step state a)) -> state -> Tracker a
 loop callback loopState =
     Tracker
-        (\n d f ->
-            loopHelper callback loopState n d f
+        (\env n d f ->
+            loopHelper callback loopState env n d f
         )
 
 
@@ -357,16 +398,17 @@ position, so a long loop does not grow the stack.
 loopHelper :
     (state -> Tracker (Step state a))
     -> state
+    -> Env
     -> Int
     -> EverySet String Opt.Global
     -> Dict Name Int
     -> TResult a
-loopHelper callback loopState n d f =
+loopHelper callback loopState env n d f =
     case callback loopState of
         Tracker k ->
-            case k n d f of
+            case k env n d f of
                 TResult props (Loop newState) ->
-                    loopHelper callback newState props.uid props.deps props.fields
+                    loopHelper callback newState env props.uid props.deps props.fields
 
                 TResult props (Done a) ->
                     TResult props a

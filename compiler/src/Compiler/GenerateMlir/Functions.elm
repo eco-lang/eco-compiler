@@ -57,6 +57,7 @@ import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.Core.Index as Index
 import Compiler.GenerateMlir.Patterns as Patterns
@@ -573,15 +574,15 @@ generateNodeInner ctx funcName specId node =
                 ( Just info, Mono.MonoClosure closureInfo _ _ ) ->
                     -- The original body is still generated, and its ops dropped, so that the lambdas nested in it
                     -- are emitted: specs it alone called may still be emitted and refer to them.
-                    case generateListTemplateBody (Tuple.second (generateDefine ctx funcName True expr monoType Nothing Nothing)) funcName info closureInfo.params monoType of
+                    case generateListTemplateBody (Tuple.second (generateDefine ctx funcName (Just specId) expr monoType Nothing Nothing)) funcName info closureInfo.params monoType of
                         Just result ->
                             result
 
                         Nothing ->
-                            generateDefine ctx funcName True expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                            generateDefine ctx funcName (Just specId) expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
 
                 _ ->
-                    generateDefine ctx funcName True expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                    generateDefine ctx funcName (Just specId) expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
 
         Mono.MonoTailFunc params expr monoType ->
             case listTemplateOf ctx specId of
@@ -628,10 +629,10 @@ generateNodeInner ctx funcName specId node =
             ( [ op ], ctx1 )
 
         Mono.MonoPortIncoming expr monoType ->
-            generateDefine ctx funcName False expr monoType Nothing Nothing
+            generateDefine ctx funcName Nothing expr monoType Nothing Nothing
 
         Mono.MonoPortOutgoing expr monoType ->
-            generateDefine ctx funcName False expr monoType Nothing Nothing
+            generateDefine ctx funcName Nothing expr monoType Nothing Nothing
 
 
 {-| Returns the function name of the specialization `specId`:
@@ -665,27 +666,46 @@ addShadowRootsAttr op =
 contains its SpecId, so each specialization of one source value has its own
 slot. Lowering derives the slot from the thunk's name the same way, so the two
 must agree.
--}
-cafSlotName : String -> String
-cafSlotName funcName =
-    "__eco_caf$" ++ funcName
 
-
-{-| Returns whether the thunk for the value `expr` of type `monoType` is
-memoised: CAF memoisation must be enabled, the value's ABI type must be
-`!eco.value`, and `expr` must not be a literal or `unit`. It is asked only
-for a value that is not a closure.
-
-A slot is only ever given to a value whose ABI type is `!eco.value`, because a
-rooted slot holding a raw scalar would be scanned as a pointer. A literal or
-`unit` costs less to produce than the check of a slot would.
+A thunk returning `!eco.value` has its slot under `__eco_caf$`; one returning
+an Int, Float or Char (`i64`, `f64`, `i32`) under `__eco_cafs$`. The scalar
+prefix keeps those slots out of everything that treats a CAF slot as a GC root
+(`createGlobalRootInitFunction`, `eco_caf_promote`): a raw scalar read as a
+pointer would be followed (HEAP\_035).
 
 -}
-cafMemoQualifies : Ctx.Context -> Mono.MonoExpr -> Mono.MonoType -> Bool
-cafMemoQualifies ctx expr monoType =
-    ctx.ecoConfig.cafMemo.enabled
-        && (Types.monoTypeToAbi monoType == Types.ecoValue)
-        && (case expr of
+cafSlotName : MlirType -> String -> String
+cafSlotName abiType funcName =
+    if abiType == Types.ecoValue then
+        "__eco_caf$" ++ funcName
+
+    else
+        "__eco_cafs$" ++ funcName
+
+
+{-| Returns whether the thunk of the spec `specId`, for the value `expr` of type
+`monoType`, is memoised. CAF memoisation must be enabled, and `expr` must not
+be a literal or `unit`. It is asked only for a value that is not a closure.
+
+  - A value whose ABI type is `!eco.value` qualifies.
+  - A value whose ABI type is a scalar (`i64`, `f64` or `i32`: Int, Float or
+    Char) qualifies only with `cafMemo.scalars`, only when `expr` makes a call,
+    and only when references to the spec call its thunk, which they do not for
+    a spec in `arity0BySpec` (a CGEN\_082 constant thunk: each reference
+    computes the body in place). A scalar costs nothing to keep, so only a call
+    is worth a slot check; a literal or folded arithmetic is not (CGEN\_068).
+
+A literal or `unit` costs less to produce than the check of a slot would.
+
+-}
+cafMemoQualifies : Ctx.Context -> Mono.SpecId -> Mono.MonoExpr -> Mono.MonoType -> Bool
+cafMemoQualifies ctx specId expr monoType =
+    let
+        abi =
+            Types.monoTypeToAbi monoType
+
+        notTrivial =
+            case expr of
                 Mono.MonoLiteral _ _ ->
                     False
 
@@ -694,20 +714,59 @@ cafMemoQualifies ctx expr monoType =
 
                 _ ->
                     True
+    in
+    ctx.ecoConfig.cafMemo.enabled
+        && notTrivial
+        && (if abi == Types.ecoValue then
+                True
+
+            else
+                ctx.ecoConfig.cafMemo.scalars
+                    && isScalarCafAbi abi
+                    && makesCall expr
+                    && not (Kv.member specId ctx.arity0BySpec)
            )
+
+
+{-| Returns whether a thunk of ABI result type `abi` can have a scalar CAF slot:
+`i64` (Int), `f64` (Float) or `i32` (Char).
+-}
+isScalarCafAbi : MlirType -> Bool
+isScalarCafAbi abi =
+    abi == Types.ecoInt || abi == Types.ecoFloat || abi == Types.ecoChar
+
+
+{-| Returns whether `expr` contains a call anywhere in it.
+-}
+makesCall : Mono.MonoExpr -> Bool
+makesCall expr =
+    Traverse.foldExprAccFirst
+        (\found e ->
+            found
+                || (case e of
+                        Mono.MonoCall _ _ _ _ _ ->
+                            True
+
+                        _ ->
+                            False
+                   )
+        )
+        False
+        expr
 
 
 {-| Builds the functions of the definition `funcName` with body `expr`.
 
 A closure is compiled by `generateClosureFunc`, with its promotions. Any other
-value becomes a thunk; when `cafEligible` is `True` and `cafMemoQualifies`
-holds, the thunk is marked `eco.caf_memo` and preceded by its CAF slot. Values
-of type `Task`, `Cmd` and `Sub` are memoised like any other: a `Task` is a
-description of work, not the work, so sharing one value is safe.
+value becomes a thunk; when `cafSpec` is the definition's spec and
+`cafMemoQualifies` holds, the thunk is marked `eco.caf_memo` and preceded by
+its CAF slot (`cafSlotName`). Ports pass `Nothing`. Values of type `Task`,
+`Cmd` and `Sub` are memoised like any other: a `Task` is a description of
+work, not the work, so sharing one value is safe.
 
 -}
-generateDefine : Ctx.Context -> String -> Bool -> Mono.MonoExpr -> Mono.MonoType -> Maybe Ctx.SretInfo -> Maybe Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
-generateDefine ctx funcName cafEligible expr monoType maybeSret maybePsplit =
+generateDefine : Ctx.Context -> String -> Maybe Mono.SpecId -> Mono.MonoExpr -> Mono.MonoType -> Maybe Ctx.SretInfo -> Maybe Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
+generateDefine ctx funcName cafSpec expr monoType maybeSret maybePsplit =
     case expr of
         Mono.MonoClosure closureInfo body _ ->
             generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
@@ -737,16 +796,36 @@ generateDefine ctx funcName cafEligible expr monoType maybeSret maybePsplit =
 
                 ( ctx2, funcOp ) =
                     Ops.funcFunc exprResult.ctx funcName [] retTy region
+
+                memoised =
+                    case cafSpec of
+                        Just specId ->
+                            cafMemoQualifies ctx specId expr monoType
+
+                        Nothing ->
+                            False
             in
-            if cafEligible && cafMemoQualifies ctx expr monoType then
+            if memoised then
                 let
                     ( ctx3, globalOp ) =
-                        Ops.ecoGlobal ctx2 (cafSlotName funcName)
+                        Ops.ecoGlobal ctx2 (cafSlotName retTy funcName)
+
+                    -- A scalar slot hands back the context from before it: an op's id is read by neither
+                    -- MLIR writer, and leaving the counter alone keeps every later fresh name (lambdas,
+                    -- `_tail_*` loops) what it was without the slot. Otherwise memoising one scalar renames
+                    -- unrelated functions, which moved their code's layout and partitions enough to change
+                    -- benchmark times by up to 19 % (plans/eco-0.3.0-elm-exp-issue-fixes.md F6).
+                    ctxAfter =
+                        if retTy == Types.ecoValue then
+                            ctx3
+
+                        else
+                            ctx2
 
                     funcOpTagged =
                         { funcOp | attrs = Dict.insert "eco.caf_memo" UnitAttr funcOp.attrs }
                 in
-                ( [ globalOp, funcOpTagged ], ctx3 )
+                ( [ globalOp, funcOpTagged ], ctxAfter )
 
             else
                 ( [ funcOp ], ctx2 )

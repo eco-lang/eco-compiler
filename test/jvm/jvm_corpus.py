@@ -632,7 +632,8 @@ def write_census(label, progs):
             if o.name == 'eco.global':
                 globals_n += 1
                 sym = (o.attrs.get('sym_name') or o.props.get('sym_name') or '').strip('"')
-                target = sym.replace('__eco_caf$', '', 1)
+                # A pointer CAF's slot is __eco_caf$<thunk>, a scalar (i64/f64/i32) CAF's __eco_cafs$<thunk>.
+                target = sym.replace('__eco_cafs$', '', 1) if sym.startswith('__eco_cafs$') else sym.replace('__eco_caf$', '', 1)
                 if target not in fnames or 'eco.caf_memo' not in fnames[target]['attrs']:
                     globals_unmatched.append((tname, sym))
             if o.name == 'eco.type_table':

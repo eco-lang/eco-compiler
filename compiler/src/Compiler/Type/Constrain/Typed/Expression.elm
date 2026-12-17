@@ -415,8 +415,8 @@ annotation; one without a row contributes no constraint of its own.
 constrainWithIds : RigidTypeVar -> Can.Expr -> E.Expected Type -> IO Constraint
 constrainWithIds rtv ((A.At region exprInfo) as expr) expected =
     case exprInfo.node of
-        Can.Int _ ->
-            constrainIntWithIds region exprInfo.id expected
+        Can.Int _ wide ->
+            constrainIntWithIds region exprInfo.id (wide /= Nothing) expected
 
         Can.Negate subExpr ->
             constrainNegateWithIds rtv region exprInfo.id subExpr expected
@@ -551,14 +551,24 @@ constrainGenericWithIds region exprId expected nodeCon =
 
 
 {-| Builds the constraint for an integer literal: a fresh `number` variable,
-recorded for the node and equated with `expected`.
+recorded for the node and equated with `expected`. For a literal with a
+`Can.WideInt` (`wide`) the variable is also recorded with
+`NodeIds.recordWideIntLiteral`.
 -}
-constrainIntWithIds : A.Region -> Int -> E.Expected Type -> IO Constraint
-constrainIntWithIds region exprId expected =
+constrainIntWithIds : A.Region -> Int -> Bool -> E.Expected Type -> IO Constraint
+constrainIntWithIds region exprId wide expected =
     Type.mkFlexNumber
         |> IO.andThen
             (\var ->
                 NodeIds.recordNodeVar exprId var
+                    |> IO.andThen
+                        (\() ->
+                            if wide then
+                                NodeIds.recordWideIntLiteral exprId var
+
+                            else
+                                IO.pure ()
+                        )
                     |> IO.map
                         (\() ->
                             Type.exists [ var ] (CEqual region E.Number (VarN var) expected)

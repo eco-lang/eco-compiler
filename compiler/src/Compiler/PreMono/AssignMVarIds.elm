@@ -616,12 +616,12 @@ rewriteExpr ctx expr =
             in
             ( TOpt.Str region val newMeta, ctx1 )
 
-        TOpt.Int region val meta ->
+        TOpt.Int region val wide meta ->
             let
                 ( newMeta, ctx1 ) =
                     rewriteMeta ctx meta
             in
-            ( TOpt.Int region val newMeta, ctx1 )
+            ( TOpt.Int region val wide newMeta, ctx1 )
 
         TOpt.Float region val meta ->
             let

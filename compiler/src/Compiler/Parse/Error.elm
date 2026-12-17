@@ -943,7 +943,9 @@ by a letter. `NumberDot` carries the integer written before a `.` that no digit
 follows. `NumberHexDigit` is a bad digit in a hexadecimal literal, and
 `NumberNoLeadingZero` a `0` followed by another digit. `NumberInexactOnHost` is an integer literal whose 64-bit value the
 JavaScript-hosted compiler cannot hold exactly (more than 53 significant bits);
-it is reported at the start of the literal.
+it is reported at the start of the literal. Only a pattern's literal gets it: an
+expression's literal is accepted (`Compiler.Parse.Number.expressionNumber`), and
+its use at type `Int` is reported at monomorphization instead.
 
 Every report of a `Number` error highlights the single column at its position.
 

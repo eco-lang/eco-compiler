@@ -204,7 +204,10 @@ filled only when `trackSynthetic` is on.
 `schemeBinderVars` maps an annotated definition's name to the type variables
 its annotation introduces, those not already bound by an enclosing annotation,
 each by its name. `recording` says whether records are to be made at all; this
-module only stores it, and it is off in `emptyState`.
+module only stores it, and it is off in `emptyState`. `wideIntLiterals` holds,
+whatever `recording` says, the id and variable of each integer literal with a
+`Can.WideInt`, latest first, so that the erased path can read back which of
+them are used at type `Int` (`Compiler.Compile.typeCheck`).
 
 -}
 type alias NodeIdState =
@@ -213,6 +216,7 @@ type alias NodeIdState =
     , schemeBinderVars : CoreDict.Dict String (CoreDict.Dict String Variable)
     , recording : Bool
     , trackSynthetic : Bool
+    , wideIntLiterals : List ( Int, Variable )
     }
 
 
@@ -226,6 +230,7 @@ emptyNodeIds =
     , schemeBinderVars = CoreDict.empty
     , recording = False
     , trackSynthetic = False
+    , wideIntLiterals = []
     }
 
 

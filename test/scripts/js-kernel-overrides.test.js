@@ -51,7 +51,8 @@ function privateEcoHome(elmJson) {
 const ecoHomes = new Map();
 
 // Compiles `main` (the text of src/Main.elm) with `elmJson` and returns the generated JavaScript.
-function compile(main, extraArgs = [], elmJson = ELM_JSON) {
+// `files` maps further paths below the project directory (such as src/Eco/Kernel/X.js) to their text.
+function compile(main, extraArgs = [], elmJson = ELM_JSON, files = {}) {
   const key = JSON.stringify(elmJson.dependencies);
   if (!ecoHomes.has(key)) ecoHomes.set(key, privateEcoHome(elmJson));
   const ecoHome = ecoHomes.get(key);
@@ -59,6 +60,10 @@ function compile(main, extraArgs = [], elmJson = ELM_JSON) {
   fs.writeFileSync(path.join(dir, "elm.json"), JSON.stringify(elmJson, null, 4));
   fs.mkdirSync(path.join(dir, "src"));
   fs.writeFileSync(path.join(dir, "src/Main.elm"), main);
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  }
   const env = Object.assign({}, process.env, { ECO_HOME: ecoHome });
   const make = spawnSync(process.execPath, [ECO, "make", "src/Main.elm", "--output=o.js", ...extraArgs],
     { cwd: dir, env, encoding: "utf8", timeout: 300000 });
@@ -216,6 +221,63 @@ test("a program without the Bytes kernel gets no _Bytes_read_string override", (
   assert.strictEqual(count(js, "\nvar _Json_decodeBytes = "), 1, "the Json kernel is in every program, so BytesForPorts.js is");
   load(js).Main.init();
 });
+
+// ====== A kernel in a kernel application's own source directory ======
+
+// plans/eco-0.3.0-elm-exp-issue-fixes.md F7 (reduced from spikes/tensor-max): a kernel application
+// (`--kernel-package`) whose src/ holds Eco/Kernel/Probe.js and a module calling it. The JS backend
+// crashed with "Map.!: given key is not an element in the map": Builder.Build parsed the kernel file
+// only to check it, so the generated graph had no node for it.
+const LOCAL_KERNEL_FILES = {
+  "src/Eco/Kernel/Probe.js": `/*
+
+import Elm.Kernel.Utils exposing (Tuple2)
+
+*/
+
+var _Probe_scale = F2(function(k, n)
+{
+	return __Utils_Tuple2(k * n + 1, 'local kernel');
+});
+`,
+  "src/Probe.elm": `module Probe exposing (scale)
+
+import Eco.Kernel.Probe
+
+
+scale : Int -> Int -> ( Int, String )
+scale k n =
+    Eco.Kernel.Probe.scale k n
+`,
+};
+
+const LOCAL_KERNEL_MAIN = `port module Main exposing (main)
+
+import Probe
+
+
+port results : ( Int, String ) -> Cmd msg
+
+
+main : Program () () ()
+main =
+    Platform.worker
+        { init = \\_ -> ( (), results (Probe.scale 6 7) )
+        , update = \\_ m -> ( m, Cmd.none )
+        , subscriptions = \\_ -> Sub.none
+        }
+`;
+
+for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]]) {
+  test(`a kernel application's own kernel module is linked into a ${label} build`, async () => {
+    const js = compile(LOCAL_KERNEL_MAIN, [...args, "--kernel-package", "eco/local-kernel-test"], ELM_JSON,
+      LOCAL_KERNEL_FILES);
+    assert.strictEqual(count(js, "\nvar _Eco_Probe_scale = "), 1, "the local kernel's code must be emitted once (an Eco.Kernel module's names take the _Eco_ prefix)");
+    const app = load(js).Main.init();
+    const got = await new Promise((resolve) => app.ports.results.subscribe(resolve));
+    assert.deepStrictEqual(got, [43, "local kernel"]);
+  });
+}
 
 // ====== SeqDict `==` (compiler/kernel-overrides/SeqDictEquality.js, plans/js-kernel-overrides.md §5) ======
 

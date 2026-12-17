@@ -216,7 +216,7 @@ findVarLocalTvar targetName exprVars (A.At _ info) =
         Can.Str _ ->
             Nothing
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             Nothing
 
         Can.Float _ ->
@@ -461,8 +461,8 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
         Can.Str str ->
             Names.pure (TOpt.Str region str { tipe = Can.TType ModuleName.string "String" [], tvar = tvar })
 
-        Can.Int int ->
-            Names.pure (TOpt.Int region int { tipe = tipe, tvar = tvar })
+        Can.Int int wide ->
+            Names.pure (TOpt.Int region int wide { tipe = tipe, tvar = tvar })
 
         Can.Float float ->
             Names.pure (TOpt.Float region float { tipe = tipe, tvar = tvar })

@@ -117,8 +117,22 @@ optimize cycle (A.At region exprInfo) =
         Can.Str str ->
             Names.pure (Opt.Str region str)
 
-        Can.Int int ->
+        Can.Int int Nothing ->
             Names.pure (Opt.Int region int)
+
+        Can.Int int (Just wide) ->
+            -- A literal whose value at Float is not toFloat of its Int (Can.WideInt): its Int only
+            -- where the type checker found it used at Int, else (Float, or a number variable that
+            -- one JavaScript value must serve at every use) its exact value.
+            Names.isWideIntAtInt exprInfo.id
+                |> Names.map
+                    (\atInt ->
+                        if atInt then
+                            Opt.Int region int
+
+                        else
+                            Opt.Float region wide.float
+                    )
 
         Can.Float float ->
             Names.pure (Opt.Float region float)

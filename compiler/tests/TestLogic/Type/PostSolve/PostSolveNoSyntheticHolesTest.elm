@@ -257,7 +257,7 @@ exprKindToString expr =
         Can.Str _ ->
             "Str"
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             "Int"
 
         Can.Float _ ->

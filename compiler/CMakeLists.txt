@@ -1415,3 +1415,21 @@ if(TARGET eco)
         VERBATIM
     )
 endif()
+
+# The native compile-error gate (plans/eco-0.3.0-elm-exp-issue-fixes.md F1): the E2E harness's
+# test/elm-compile-errors programs, compiled by the bootstrapped native `eco` instead of Stage 1
+# (ECO_E2E_COMPILER, test/ElmE2ETestBase.hpp). Each must be rejected with its CHECK'd report title. Like
+# eco-elm-tests it depends on `eco`, so building it builds the bootstrap when that is stale; not part of
+# `check` or `full`. TEST_FILTER narrows it further to the programs whose file names start with it
+# (TEST_FILTER=InfiniteType):
+#   cmake --build build --target native-compile-errors
+if(TARGET eco AND TARGET test)
+    add_custom_target(native-compile-errors
+        COMMAND ${CMAKE_COMMAND} -E env ECO_E2E_COMPILER=$<TARGET_FILE:eco>
+            sh -c "${CMAKE_BINARY_DIR}/test/test --filter \"elm-compile-errors/$\${TEST_FILTER}\""
+        DEPENDS eco test
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "Native compile-error gate: test/elm-compile-errors compiled by the native eco"
+        USES_TERMINAL
+    )
+endif()

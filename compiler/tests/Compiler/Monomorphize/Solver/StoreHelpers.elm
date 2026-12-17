@@ -21,7 +21,8 @@ import Kv
 `sharedArrowMemo` as the arrow memo, for tests that call `Store.loadTypeC`
 directly. Passing an item's arrow memo models a shared load, and `Dict.empty`
 an isolated one. `lssOn` makes arrows `FunL` with set slots. The census is off
-and the alias tables are empty.
+and the alias tables are empty. No Points are recorded as an isolated load's
+(`isolatedVarPoints` is `Nothing`).
 -}
 loadCtx : Bool -> Dict.Dict Int Vars.Variable -> IO.State -> Store.LoadCtx
 loadCtx lssOn sharedArrowMemo store =
@@ -36,6 +37,7 @@ loadCtx lssOn sharedArrowMemo store =
     , arrowOfSlot = Dict.empty
     , groundLoads = Kv.empty
     , aliasMemo = Kv.empty
+    , isolatedVarPoints = Nothing
     }
 
 

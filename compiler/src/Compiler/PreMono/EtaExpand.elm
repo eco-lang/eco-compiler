@@ -1241,7 +1241,7 @@ cheap ctx expr =
         TOpt.Str _ _ _ ->
             True
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             True
 
         TOpt.Float _ _ _ ->

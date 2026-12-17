@@ -1,7 +1,6 @@
 ---
-status: partial
-updated: 2026-12-16
-remaining: "implemented and gated (2026-12-16); two compiler defects outside the kernels are open and pinned by tests: Test.Html.Event with an Int or Float message aborts natively (taggerFunction is a boxed-ABI polymorphic kernel; TestHtmlEventPrimitiveMsgTest, XFAIL-NATIVE), and a program mixing a custom-type and an Int message gets the wrong tagger-lambda specialisation natively and on the JVM (TestHtmlEventMixedMsgTest, XFAIL-NATIVE + SKIP-JVM); both need a compiler decision (Implementation notes)"
+status: done
+updated: 2026-12-17
 ---
 
 # eco 0.3.0 explorations 05: the elm-explorations/test kernels
@@ -584,6 +583,17 @@ Design 4 needs (fallback is a divergence test); the 2.2.0/2.2.1 kernel identity 
    - Pinned by `TestHtmlEventPrimitiveMsgTest` (`-- XFAIL-NATIVE:`).
    - A fix needs a compiler decision: suffix variants for a kernel with two phantom type variables, or
      treating fabricated-type kernels specially.
+   - 2026-12-17, plans/eco-0.3.0-elm-exp-issue-fixes.md F5 (user decision D2, option (c)): fixed.
+     `HtmlAsJson.taggerFunction` is a coercion kernel (`Compiler.IR.Kernel.Abi.coercionKernels`,
+     MONO_037's exception): `taggerFunction tagger` is no longer eta-expanded and lowers to the tagger
+     itself, which the Json kernel applies at the message's own kind. The test passes natively
+     (`-- XFAIL-NATIVE:` removed), on the JVM and in JS; `TestHtmlEventMsgKindsTest` adds Float, Char
+     and nested kind-changing `Html.map` chains.
+   - Found by F5's analysis (B4), not fixed: `Html.map` of an Int/Float/Char message over a
+     `stopPropagationOn`, `preventDefaultOn` or `custom` handler fails natively and on the JVM
+     (`Inert.mapHandler` reads the tuple or record at the erased layout). Recorded by the user's
+     decision as a divergence, `elm-divergence.md` 4.15, and as an open defect in the series plan's
+     Part 6; pinned by `TestHtmlEventMapPrimitiveHandlerTest` (`-- XFAIL-NATIVE:`, `-- SKIP-JVM:`).
 2. **Mixed message types get the wrong tagger specialisation, natively and on the JVM.**
    - `Inert.taggedEventDecoder` calls `mapHandler (taggerFunction tagger) (eventDecoder handler)`, whose
      argument type is free. In a program that has both a custom-type message and an Int message under
@@ -595,6 +605,11 @@ Design 4 needs (fallback is a divergence test); the 2.2.0/2.2.1 kernel identity 
      has no XFAIL directive). JS passes.
    - Likely the monomorphizer's choice for an unconstrained type variable (cf. the shared-lambda-id
      class of bugs); not investigated further.
+   - 2026-12-17, plans/eco-0.3.0-elm-exp-issue-fixes.md F4: the cause was the solver engine's
+     run-global super table, which kept `taggerFunction`'s and `eventDecoder`'s own type variables
+     as `number` after the Int use instantiated them; fixed there. The test passes on the JVM
+     (`-- SKIP-JVM:` removed) and in JS; natively it stays `-- XFAIL-NATIVE:` for problem 1 (F5).
+   - 2026-12-17, F5: passes natively too (`-- XFAIL-NATIVE:` removed).
 3. Native `runThunk` cannot catch (D8), as planned: `Debug.todo`, crashes and stack overflows inside a
    test end the process. This is recorded in `elm-divergence.md` 4.11.
 

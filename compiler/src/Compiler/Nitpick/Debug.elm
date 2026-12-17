@@ -288,7 +288,7 @@ typedHasDebug expression =
         TOpt.Str _ _ _ ->
             False
 
-        TOpt.Int _ _ _ ->
+        TOpt.Int _ _ _ _ ->
             False
 
         TOpt.Float _ _ _ ->

@@ -1,7 +1,7 @@
 module Compiler.Type.Constrain.Typed.NodeIds exposing
     ( NodeVarMap, NodeIdState
     , emptyNodeIdState, erasedNodeIdState
-    , recordNodeVar, recordSyntheticExprVar
+    , recordNodeVar, recordSyntheticExprVar, recordWideIntLiteral
     , SchemeBinderVars, recordSchemeBinders
     )
 
@@ -43,7 +43,7 @@ for the same node id, or for the same definition name, replaces the first.
 
 # Recording
 
-@docs recordNodeVar, recordSyntheticExprVar
+@docs recordNodeVar, recordSyntheticExprVar, recordWideIntLiteral
 
 
 # Scheme Binder Recording
@@ -108,6 +108,7 @@ emptyNodeIdState =
     , schemeBinderVars = Dict.empty
     , recording = True
     , trackSynthetic = False
+    , wideIntLiterals = []
     }
 
 
@@ -136,6 +137,16 @@ recordNodeVar id var =
             else
                 state
         )
+
+
+{-| Records `var` as the solver variable of the integer literal `id`, one with a
+`Can.WideInt`, in `wideIntLiterals`. Unlike `recordNodeVar` it records whether
+`recording` is on or not: the erased path needs these few variables to tell a
+literal used at `Int` from one used at `Float`.
+-}
+recordWideIntLiteral : Int -> Vars.Variable -> IO ()
+recordWideIntLiteral id var =
+    IO.modifyNodeIds (\state -> { state | wideIntLiterals = ( id, var ) :: state.wideIntLiterals })
 
 
 {-| Records `var` as the solver variable for expression `id`, as

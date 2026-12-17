@@ -270,7 +270,7 @@ extractExprNodeIds node =
         Can.Str _ ->
             Set.empty
 
-        Can.Int _ ->
+        Can.Int _ _ ->
             Set.empty
 
         Can.Float _ ->

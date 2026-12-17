@@ -15,6 +15,7 @@ namespace eco::jvm {
 namespace {
 
 constexpr llvm::StringLiteral CafPrefix = "__eco_caf$";
+constexpr llvm::StringLiteral ScalarCafPrefix = "__eco_cafs$"; // A thunk returning i64, f64 or i32.
 
 // Fills params/results/desc/wide from the MLIR signature. Returns an error message or "".
 std::string signatureOf(FuncSym &s) {
@@ -211,8 +212,9 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
     map = SymbolMap();
     map.globals_class = opts.package + "G";
 
-    // CAF slots.
+    // CAF slots: `caf_slots` names every thunk with a slot, `scalar_caf_slots` those of scalar thunks.
     llvm::StringSet<> caf_slots;
+    llvm::StringSet<> scalar_caf_slots;
     for (mlir::Operation &op : module.getBody()->getOperations()) {
         if (op.getName().getStringRef() != "eco.global") {
             continue;
@@ -222,7 +224,8 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             errors.push_back("eco.global without a name");
             continue;
         }
-        if (!name.getValue().starts_with(CafPrefix)) {
+        bool scalarSlot = name.getValue().starts_with(ScalarCafPrefix);
+        if (!scalarSlot && !name.getValue().starts_with(CafPrefix)) {
             // A plain global: its initializer, if any, is never run natively (EcoToLLVMGlobals.cpp
             // lowers every global to 0 and __eco_init_globals only registers roots).
             if (!map.globals.count(name.getValue().str())) {
@@ -235,7 +238,12 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             errors.push_back("eco.global @" + name.getValue().str() +
                              " has an initializer, which the JVM backend does not support");
         }
-        caf_slots.insert(name.getValue().drop_front(CafPrefix.size()));
+        if (scalarSlot) {
+            caf_slots.insert(name.getValue().drop_front(ScalarCafPrefix.size()));
+            scalar_caf_slots.insert(name.getValue().drop_front(ScalarCafPrefix.size()));
+        } else {
+            caf_slots.insert(name.getValue().drop_front(CafPrefix.size()));
+        }
     }
 
     // Functions.
@@ -263,8 +271,21 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
             if (fn->hasAttr("eco.caf_memo") || caf_slots.contains(fn.getSymName())) {
                 s.caf = true;
                 s.caf_field = s.method + "~caf";
-                if (!s.params.empty() || s.results.size() != 1 || s.results[0] != SsaKind::Ref) {
-                    errors.push_back("eco.caf_memo on @" + s.name + ", which is not a () -> !eco.value thunk");
+                bool scalarResult = s.results.size() == 1 &&
+                                    (s.results[0] == SsaKind::I64 || s.results[0] == SsaKind::F64 ||
+                                     s.results[0] == SsaKind::I32);
+                if (!s.params.empty() || s.results.size() != 1 ||
+                    (s.results[0] != SsaKind::Ref && !scalarResult)) {
+                    errors.push_back("eco.caf_memo on @" + s.name +
+                                     ", which is not a () -> !eco.value, i64, f64 or i32 thunk");
+                } else if (scalarResult != scalar_caf_slots.contains(fn.getSymName()) &&
+                           caf_slots.contains(fn.getSymName())) {
+                    errors.push_back("CAF thunk @" + s.name + " returns " + typeStr(s.type.getResult(0)) +
+                                     " but its slot is @" + (scalarResult ? CafPrefix : ScalarCafPrefix).str() +
+                                     s.name + " (a scalar thunk's slot is __eco_cafs$, any other's __eco_caf$)");
+                } else if (scalarResult) {
+                    s.caf_scalar = true;
+                    s.caf_flag = s.method + "~cafset";
                 }
             }
             size_t n = 0;
@@ -281,7 +302,9 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
     for (auto &slot : caf_slots) {
         const FuncSym *f = map.lookup(slot.getKey());
         if (!f || f->kernel) {
-            errors.push_back("CAF slot @__eco_caf$" + slot.getKey().str() + " has no thunk function");
+            errors.push_back("CAF slot @" +
+                             (scalar_caf_slots.contains(slot.getKey()) ? ScalarCafPrefix : CafPrefix).str() +
+                             slot.getKey().str() + " has no thunk function");
         }
     }
 
@@ -320,7 +343,7 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         if (f.kernel) {
             continue;
         }
-        size_t cost = 16 + 5 * f.size_estimate + (f.caf ? 4 : 0);
+        size_t cost = 16 + 5 * f.size_estimate + (f.caf ? (f.caf_scalar ? 8 : 4) : 0);
         size_t m = 1;
         if (any && (pool + cost > opts.pool_budget || methods + m > opts.method_budget)) {
             ++cls;
@@ -350,6 +373,9 @@ std::string symbolMapText(const SymbolMap &map) {
         }
         if (f.caf) {
             out += "\tcaf=" + f.caf_field;
+            if (f.caf_scalar) {
+                out += "\tcafset=" + f.caf_flag;
+            }
         }
         out += "\n";
     }

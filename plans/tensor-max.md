@@ -223,8 +223,9 @@ worker thread so the Elm scheduler keeps running (the spike blocks it).
 gave its numbers (an eager fallback is easy to write in Elm on top, with `Task.onError`). Found on the
 way: eco's JavaScript backend cannot link a kernel that sits in an *application's* source directory
 (`eco make --kernel-package ... --output=*.js` crashes with "Map.!: given key is not an element in the
-map"; see the series index, "Found during implementation"); the spike's JS stub is therefore only
-syntax-checked. Production puts the kernel in eco/experimental, a package, where JS kernels link
+map"; see the series index, "Found during implementation"); the spike's JS stub was therefore only
+syntax-checked. Fixed 2026-12-17 (plans/eco-0.3.0-elm-exp-issue-fixes.md F7): the stub now compiles and
+runs on Stage 1. Production puts the kernel in eco/experimental, a package, where JS kernels link
 normally.
 
 **Q9. Text or bytecode.** Text. The writer produces generic-form text in exactly the form of

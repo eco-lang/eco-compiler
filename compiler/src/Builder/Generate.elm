@@ -77,6 +77,7 @@ import Compiler.GenerateJs.Mode as Mode
 import Compiler.GenerateMlir.Backend as MLIR
 import Compiler.GenerateMlir.Names as MLIRNames
 import Compiler.IR.Canonical.Interface as I
+import Compiler.IR.Kernel.Chunk as Chunk
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Optimized as Opt
@@ -142,7 +143,7 @@ build did not load it. Source files are read for source maps only when
 -}
 debug : CodeGen.CodeGen -> Bool -> Int -> FilePath -> Maybe String -> Details.Details -> Build.Artifacts -> Task Exit.Generate CodeGen.Output
 debug backend withSourceMaps leadingLines root maybeBuildDir details (Build.Artifacts artifacts) =
-    loadObjects root maybeBuildDir details artifacts.modules
+    loadObjects root maybeBuildDir details artifacts.kernels artifacts.modules
         |> Task.andThen (loadTypesAndFinalize root maybeBuildDir artifacts.deps artifacts.modules)
         |> Task.andThen (generateDebugOutput backend withSourceMaps leadingLines root artifacts.pkg artifacts.roots)
 
@@ -199,7 +200,7 @@ read for source maps only when `withSourceMaps` is set.
 -}
 dev : CodeGen.CodeGen -> Bool -> Int -> FilePath -> Maybe String -> Details.Details -> Build.Artifacts -> Task Exit.Generate CodeGen.Output
 dev backend withSourceMaps leadingLines root maybeBuildDir details (Build.Artifacts artifacts) =
-    loadObjects root maybeBuildDir details artifacts.modules
+    loadObjects root maybeBuildDir details artifacts.kernels artifacts.modules
         |> Task.andThen finalizeObjects
         |> Task.andThen (generateDevOutput backend withSourceMaps leadingLines root artifacts.pkg artifacts.roots)
 
@@ -231,7 +232,7 @@ the build's own modules uses `Debug`. Dependency packages are not checked.
 -}
 prod : CodeGen.CodeGen -> Bool -> Int -> FilePath -> Maybe String -> Details.Details -> Build.Artifacts -> Task Exit.Generate CodeGen.Output
 prod backend withSourceMaps leadingLines root maybeBuildDir details (Build.Artifacts artifacts) =
-    loadObjects root maybeBuildDir details artifacts.modules
+    loadObjects root maybeBuildDir details artifacts.kernels artifacts.modules
         |> Task.andThen finalizeObjects
         |> Task.andThen (checkDebugAndGenerate backend withSourceMaps leadingLines root artifacts.pkg artifacts.roots)
 
@@ -329,21 +330,24 @@ lookupMain pkg locals root =
 
 {-| Object graphs that are still being read: an MVar for the dependencies' graph
 and one for each cached module's local graph, each filled when its read ends,
-beside the fresh modules' graphs already in memory. `Nothing` in an MVar means
-the graph could not be read.
+beside the fresh modules' graphs already in memory and the code of the
+project's own kernel modules (`Build.ArtifactsData`'s `kernels`). `Nothing` in
+an MVar means the graph could not be read.
 -}
 type LoadingObjects
-    = LoadingObjects (MVar (Maybe Opt.GlobalGraph)) (Dict ModuleName.Raw (MVar (Maybe Opt.LocalGraph))) (Dict ModuleName.Raw Opt.LocalGraph)
+    = LoadingObjects (MVar (Maybe Opt.GlobalGraph)) (List ( ModuleName.Raw, List Chunk.Chunk )) (Dict ModuleName.Raw (MVar (Maybe Opt.LocalGraph))) (Dict ModuleName.Raw Opt.LocalGraph)
 
 
 {-| Starts reading the dependencies' object graph and every cached module's `.eco`
-file, and returns at once with the graphs still being read.
+file, and returns at once with the graphs still being read. `kernels` are the
+project's own kernel modules, which `finalizeObjects` adds to the dependencies'
+graph.
 -}
-loadObjects : FilePath -> Maybe String -> Details.Details -> List Build.Module -> Task Exit.Generate LoadingObjects
-loadObjects root maybeBuildDir details modules =
+loadObjects : FilePath -> Maybe String -> Details.Details -> List ( ModuleName.Raw, List Chunk.Chunk ) -> List Build.Module -> Task Exit.Generate LoadingObjects
+loadObjects root maybeBuildDir details kernels modules =
     Task.io
         (Details.loadObjects details
-            |> Task.andThen (loadModuleObjects root maybeBuildDir modules)
+            |> Task.andThen (loadModuleObjects root maybeBuildDir kernels modules)
         )
 
 
@@ -351,8 +355,8 @@ loadObjects root maybeBuildDir details modules =
 and for each cached module an MVar that a forked read of its `.eco` file fills.
 `mvar` is the dependencies' graph.
 -}
-loadModuleObjects : FilePath -> Maybe String -> List Build.Module -> MVar (Maybe Opt.GlobalGraph) -> Task Never LoadingObjects
-loadModuleObjects root maybeBuildDir modules mvar =
+loadModuleObjects : FilePath -> Maybe String -> List ( ModuleName.Raw, List Chunk.Chunk ) -> List Build.Module -> MVar (Maybe Opt.GlobalGraph) -> Task Never LoadingObjects
+loadModuleObjects root maybeBuildDir kernels modules mvar =
     let
         partitionModules : List Build.Module -> ( List ( ModuleName.Raw, Opt.LocalGraph ), List Build.Module ) -> ( List ( ModuleName.Raw, Opt.LocalGraph ), List Build.Module )
         partitionModules mods ( freshAcc, cachedAcc ) =
@@ -375,7 +379,7 @@ loadModuleObjects root maybeBuildDir modules mvar =
             Dict.fromList freshPairs
     in
     Utils.listTraverse (loadCachedObject root maybeBuildDir) needLoading
-        |> Task.map (\mvars -> LoadingObjects mvar (Dict.fromList mvars) freshDict)
+        |> Task.map (\mvars -> LoadingObjects mvar kernels (Dict.fromList mvars) freshDict)
 
 
 {-| Returns a cached module's name with an MVar that a forked thread fills from its
@@ -422,14 +426,24 @@ type Objects
 
 
 {-| Waits for every graph `loadObjects` started reading, failing with
-`GenerateCannotLoadArtifacts` when any of them could not be read.
+`GenerateCannotLoadArtifacts` when any of them could not be read. The project's
+own kernel modules are added to the dependencies' graph, each as
+`GA.addOptKernel` adds a package's kernel module.
 -}
 finalizeObjects : LoadingObjects -> Task Exit.Generate Objects
-finalizeObjects (LoadingObjects mvar mvars freshModules) =
+finalizeObjects (LoadingObjects mvar kernels mvars freshModules) =
     Task.eio identity
         (Utils.takeMVar (BD.maybe Opt.globalGraphDecoder) mvar
+            |> Task.map (Maybe.map (addLocalKernels kernels))
             |> Task.andThen (collectLocalObjects mvars freshModules)
         )
+
+
+{-| Adds the project's own kernel modules to `graph`.
+-}
+addLocalKernels : List ( ModuleName.Raw, List Chunk.Chunk ) -> Opt.GlobalGraph -> Opt.GlobalGraph
+addLocalKernels kernels graph =
+    List.foldl (\( name, chunks ) -> GA.addOptKernel name chunks) graph kernels
 
 
 {-| Waits for each cached module's graph and combines them with `freshModules` and the dependencies' graph.

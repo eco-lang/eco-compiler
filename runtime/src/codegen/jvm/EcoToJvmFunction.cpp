@@ -387,8 +387,16 @@ std::string FunctionConverter::run() {
     // The scf.while list walks that carry (node, idx) cursors (plan 04 S3, EcoToJvmListCursor.cpp).
     analyseListCursors();
     // CAF memo (CGEN_068): return the cached value when set; the body's eco.return stores it.
-    // As natively, nothing guards re-entry: a thunk that refers to itself recomputes.
-    if (fn.caf) {
+    // As natively, nothing guards re-entry: a thunk that refers to itself recomputes. A scalar
+    // CAF's value field is set when its boolean flag is, since every primitive value is valid.
+    if (fn.caf && fn.caf_scalar) {
+        Label compute = cb.newLabel();
+        cb.getStatic(fn.owner, fn.caf_flag, "Z");
+        cb.ifZero(Cond::Eq, compute);
+        cb.getStatic(fn.owner, fn.caf_field, descOf(fn.results[0]));
+        cb.returnValue();
+        cb.bind(compute);
+    } else if (fn.caf) {
         Label compute = cb.newLabel();
         cb.getStatic(fn.owner, fn.caf_field, rt::ObjDesc);
         cb.ifNull(compute);
@@ -437,6 +445,16 @@ bool FunctionConverter::lowerReturn(mlir::Operation *op) {
         }
     }
     if (results.empty()) {
+        cb.returnValue();
+        return true;
+    }
+    if (fn.caf && fn.caf_scalar) {
+        // The value is pushed twice rather than duplicated, since a long or double takes two slots.
+        push(op->getOperand(0));
+        cb.putStatic(fn.owner, fn.caf_field, descOf(fn.results[0]));
+        cb.iconst(1);
+        cb.putStatic(fn.owner, fn.caf_flag, "Z");
+        push(op->getOperand(0));
         cb.returnValue();
         return true;
     }

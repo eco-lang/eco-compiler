@@ -96,6 +96,7 @@ import Compiler.IR.Source as Src
 import Compiler.IR.Source.Binop as Binop
 import Compiler.Reporting.Result as ReportingResult
 import Data.Graph as Graph
+import Data.Int64 as Int64
 import Data.Map
 import Data.Set as EverySet
 import Dict exposing (Dict)
@@ -193,8 +194,8 @@ canonicalizeNode env state0 region expression =
         Src.Chr char ->
             wrapResult (ReportingResult.ok (Can.Chr char))
 
-        Src.Int int _ ->
-            wrapResult (ReportingResult.ok (Can.Int int))
+        Src.Int int text ->
+            wrapResult (ReportingResult.ok (Can.Int int (wideInt int text)))
 
         Src.Float float _ ->
             wrapResult (ReportingResult.ok (Can.Float float))
@@ -1724,3 +1725,48 @@ toVarCtor name ctor =
                     Dict.fromList (List.map (\v -> ( v, () )) vars)
             in
             Can.VarCtor Can.Normal home name Index.first (Can.Forall freeVars tipe)
+
+
+
+-- ====== INTEGER LITERALS ======
+
+
+{-| The `Can.WideInt` of an integer literal whose `Int` value, as the parser
+read it, is `int` and whose source text is `text`, or `Nothing` when `int` tells
+everything: its value at `Float` is `toFloat int` and the host held it exactly.
+
+A literal of at most 15 decimal or 13 hexadecimal digits is below 2^53, so it
+neither wraps nor needs more than 53 bits, and is not read again. The test is on
+the text, not on `int`: a literal of 2^64 or more can wrap to a small `int`
+(`18446744073709551616` is 0).
+
+-}
+wideInt : Int -> String -> Maybe Can.WideInt
+wideInt int text =
+    let
+        short : Bool
+        short =
+            if String.startsWith "0x" text then
+                String.length text <= 2 + 13
+
+            else
+                String.length text <= 15
+    in
+    if short then
+        Nothing
+
+    else
+        let
+            float : Float
+            float =
+                Int64.literalToFloat text
+
+            intExact : Bool
+            intExact =
+                Int64.fromLiteral text /= Nothing
+        in
+        if intExact && toFloat int == float then
+            Nothing
+
+        else
+            Just { float = float, intExact = intExact }
