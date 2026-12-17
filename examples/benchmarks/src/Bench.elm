@@ -394,7 +394,7 @@ ecoOnlyWorkloads =
     , Workload "kv-churn" "seqdict-churn's sliding window on Kv" KvOps.benchChurn 300000 620000 Nothing
     , Workload "kv-update" "seqdict-update's counts with Kv.update" KvOps.benchUpdate 300000 460000 Nothing
     , Workload "kv-intern" "seqdict-intern's hash-consing of type trees with a Kv Ty Ty" KvOps.benchIntern 40000 40000 Nothing
-    , Workload "kv-map-fold" "Kv.map and Kv.foldl over a Kv Int Int of size entries, ten passes" KvOps.benchMapFold 170000 170000 Nothing
+    , Workload "kv-map-fold" "Kv.map and Kv.foldUnordered over a Kv Int Int of size entries, ten passes" KvOps.benchMapFold 170000 170000 Nothing
     , Workload "hashcons-plain" "size type terms hash-consed twice through a SeqDict PTy PTy table: every lookup hashes the node's whole subtree" HashCons.benchHashConsPlain 100000 100000 Nothing
     , Workload "hashcons-hashed" "the same terms with Hashed children and HashedSet.intern: every node hashes from its children's stored hashes" HashCons.benchHashConsHashed 100000 100000 Nothing
     , Workload "seqdict-structkeys" "size keys (List Int, String) with 50-element lists in a SeqDict, each looked up 20 times: every lookup hashes the list" HashCons.benchStructKeysPlain 20000 20000 Nothing

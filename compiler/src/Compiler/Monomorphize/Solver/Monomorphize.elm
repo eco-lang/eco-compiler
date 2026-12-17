@@ -1162,7 +1162,7 @@ varSuccPass : S -> ( S, Bool )
 varSuccPass s =
     let
         midKeys =
-            Kv.foldl (\k mid acc -> Dict.insert mid k acc) Dict.empty s.lssMemberTable.byKey
+            Kv.foldUnordered (\k mid acc -> Dict.insert mid k acc) Dict.empty s.lssMemberTable.byKey
 
         -- A key's global counts only when it has a node, as `Engine.nodeGlobals` lists them.
         withNode vsG d =
@@ -1793,7 +1793,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         -- One `pos|` row per arrow: global, path, annotation form, registry index.
         memberKeyOf =
-            Kv.foldl (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty sFinal.lssMemberTable.byKey
+            Kv.foldUnordered (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty sFinal.lssMemberTable.byKey
 
         posWalk path monoType acc =
             case monoType of
@@ -3482,7 +3482,7 @@ multiSetCensusBlock byArrow memberTable =
     else
         let
             keyOf =
-                Kv.foldl (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty memberTable.byKey
+                Kv.foldUnordered (\k mid acc -> Dict.insert mid (Engine.memberKeyToString k) acc) Dict.empty memberTable.byKey
         in
         String.join "\n"
             (List.map
@@ -4023,7 +4023,7 @@ split (plans/lss-capture-qualified-members.md).
 -}
 capFamiliesSplit : Engine.LssMemberTable -> Int
 capFamiliesSplit table =
-    Kv.foldl (\_ fam acc -> Dict.update fam (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty table.familyOf
+    Kv.foldUnordered (\_ fam acc -> Dict.update fam (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty table.familyOf
         |> Dict.filter (\_ n -> n >= 2)
         |> Dict.size
 
@@ -4526,7 +4526,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsType =
         , lssMemberOrigins = buildMemberOrigins s.env s.lssMemberTable
         , lssMemberKinds =
             if s.env.lss.report then
-                Kv.foldl (\key mid acc -> Dict.insert mid (Engine.memberKeyToString key) acc) Dict.empty s.lssMemberTable.byKey
+                Kv.foldUnordered (\key mid acc -> Dict.insert mid (Engine.memberKeyToString key) acc) Dict.empty s.lssMemberTable.byKey
 
             else
                 Dict.empty
@@ -4547,7 +4547,7 @@ buildMemberOrigins : Engine.Env -> Engine.LssMemberTable -> Dict.Dict Int Mono.M
 buildMemberOrigins env table =
     -- One entry per member id (`byKey` is injective), so the fold order does
     -- not reach the result.
-    Kv.foldl
+    Kv.foldUnordered
         (\key mid acc ->
             case key of
                 Engine.KeyGlobal _ ->

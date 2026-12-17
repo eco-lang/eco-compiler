@@ -23,7 +23,7 @@ suite =
                 in
                 Expect.equal
                     ( Dict.toList model, Dict.size model )
-                    ( List.sort (Kv.foldl (\k v acc -> ( k, v ) :: acc) [] kv), Kv.size kv )
+                    ( List.sort (Kv.foldUnordered (\k v acc -> ( k, v ) :: acc) [] kv), Kv.size kv )
         , Test.test "Float keys whose hashes collide are kept apart, replaced and removed" <|
             \_ ->
                 let

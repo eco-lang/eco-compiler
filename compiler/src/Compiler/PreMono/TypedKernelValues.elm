@@ -136,7 +136,7 @@ run etaKernels state graph =
             AliasForward.aliasMap graph
 
         aliasTargets =
-            Kv.foldl
+            Kv.foldUnordered
                 (\_ target acc ->
                     case target of
                         AliasForward.ToKernel _ home name _ _ ->
@@ -211,7 +211,7 @@ declaredKernelTypes nodes =
                     else
                         Kv.get g links |> Maybe.andThen (resolve (fuel - 1))
     in
-    Kv.foldl
+    Kv.foldUnordered
         (\g _ acc ->
             case resolve 8 g of
                 Just t ->

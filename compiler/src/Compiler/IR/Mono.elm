@@ -772,7 +772,7 @@ tableIsEmpty (KeyedTable _ kv) =
 -}
 tableEntries : KeyedTable pk k v -> List (KeyedEntry k v)
 tableEntries (KeyedTable _ kv) =
-    Kv.foldl (\_ entry acc -> entry :: acc) [] kv
+    Kv.foldUnordered (\_ entry acc -> entry :: acc) [] kv
         |> List.sortBy (\(KeyedEntry seq _ _) -> seq)
 
 

@@ -505,7 +505,7 @@ promote config nodes ctorBySpec excluded =
             keep soFar =
                 let
                     next =
-                        Kv.foldl
+                        Kv.foldUnordered
                             (\specId entry acc ->
                                 if not (Kv.member specId acc) && useful acc entry then
                                     Kv.insert specId () acc
@@ -526,7 +526,7 @@ promote config nodes ctorBySpec excluded =
                 keep Kv.empty
         in
         { promoted =
-            Kv.foldl
+            Kv.foldUnordered
                 (\specId ( template, _ ) acc ->
                     if Kv.member specId kept then
                         Kv.insert specId template acc

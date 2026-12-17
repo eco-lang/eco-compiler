@@ -2,8 +2,8 @@ module KvRandomizedTest exposing (main)
 
 {-| A Kv built by 4,000 pseudo-random inserts, updates and removes, with keys of several kinds (Ints,
 Strings, tuples, records, lists, constructors), agrees with a `Dict` model at every step: `get` of the
-key touched, `member`, `size`, and every 200 steps the full contents through `foldl` (sorted before
-comparing, since `foldl`'s order follows the hash), `map`, and removal of everything down to empty.
+key touched, `member`, `size`, and every 200 steps the full contents through `foldUnordered` (sorted before
+comparing, since `foldUnordered` visits in no particular order), `map`, and removal of everything down to empty.
 
 -}
 
@@ -120,7 +120,7 @@ keyName k =
 
 contents : Kv Key Int -> List ( String, Int )
 contents kv =
-    List.sort (Kv.foldl (\k v acc -> ( keyName k, v ) :: acc) [] kv)
+    List.sort (Kv.foldUnordered (\k v acc -> ( keyName k, v ) :: acc) [] kv)
 
 
 run : () -> List String

@@ -90,7 +90,7 @@ group colliding =
                 coll
 
         indexSum =
-            Kv.foldl (\_ i ( n, s ) -> ( n + 1, s + i )) ( 0, 0 ) d
+            Kv.foldUnordered (\_ i ( n, s ) -> ( n + 1, s + i )) ( 0, 0 ) d
     in
     [ List.all (\( i, k ) -> Kv.get k d == Just i) (List.indexedMap Tuple.pair keys)
     , Maybe.andThen (\k -> Kv.get k replaced) firstColl == Just -1 && Kv.size replaced == Kv.size d

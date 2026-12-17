@@ -186,7 +186,7 @@ aliasMap (TOpt.GlobalGraph nodes _ _ _) =
     in
     -- In hash order: each alias is chased on its own, and the maximum and the
     -- count do not depend on the order.
-    Kv.foldl
+    Kv.foldUnordered
         (\g t0 ( acc, maxDepth, cycles ) ->
             case chase raw (CoreDict.singleton (TOpt.toComparableGlobal g) ()) 1 t0 of
                 Just ( t, depth ) ->
@@ -338,7 +338,7 @@ run cfg state graph =
 
         -- Counts only, so the hash order of the fold does not matter.
         ( globalTargets, kernelTargets ) =
-            Kv.foldl
+            Kv.foldUnordered
                 (\_ t ( gs, ks ) ->
                     case t of
                         ToGlobal _ ->

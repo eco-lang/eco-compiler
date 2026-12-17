@@ -94,7 +94,7 @@ suite =
 
 keys : Kv.Kv Int a -> List Int
 keys kv =
-    List.sort (Kv.foldl (\k _ acc -> k :: acc) [] kv)
+    List.sort (Kv.foldUnordered (\k _ acc -> k :: acc) [] kv)
 
 
 home : ModuleName.Canonical

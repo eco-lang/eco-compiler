@@ -12,7 +12,7 @@ it skips the order array's work):
   - `benchUpdate` (kv-update): `Kv.update` counts of `n` pseudo-random keys from a range of `n / 16`.
     Checked against counts kept in an `Array Int`.
   - `benchIntern` (kv-intern): `seqdict-intern`'s hash-consing of type trees, with a `Kv Ty Ty`.
-  - `benchMapFold` (kv-map-fold): ten passes of `Kv.map` and `Kv.foldl` over a `Kv Int Int` of `n`
+  - `benchMapFold` (kv-map-fold): ten passes of `Kv.map` and `Kv.foldUnordered` over a `Kv Int Int` of `n`
     entries, built once; these walk the trie's branches with `JsArray.map` and `JsArray.foldl`
     (plans/eco-span-03-jsarray.md, PB). Checked by closed form.
 
@@ -61,7 +61,7 @@ run toKey n =
                 0
                 (List.range 0 (n - 1))
     in
-    ( Kv.foldl (\_ v s -> s + v) 0 d, hits )
+    ( Kv.foldUnordered (\_ v s -> s + v) 0 d, hits )
 
 
 expected : Int -> ( Int, Int )
@@ -167,7 +167,7 @@ benchChurn n =
     in
     (totalHits == max 0 (n - window // 2))
         && (Kv.size final == List.length live)
-        && (Kv.foldl (\_ v s -> s + v) 0 final == List.sum live)
+        && (Kv.foldUnordered (\_ v s -> s + v) 0 final == List.sum live)
 
 
 
@@ -209,7 +209,7 @@ benchUpdate n =
         model =
             List.foldl (\k arr -> Array.set k (Maybe.withDefault 0 (Array.get k arr) + 1) arr) (Array.repeat range 0) keys
     in
-    Kv.foldl (\k c ok -> ok && Array.get k model == Just c) True counts
+    Kv.foldUnordered (\k c ok -> ok && Array.get k model == Just c) True counts
         && (Kv.size counts == List.length (List.filter (\c -> c > 0) (Array.toList model)))
 
 
@@ -233,7 +233,7 @@ benchIntern n =
 
 
 {-| kv-map-fold: a `Kv Int Int` mapping `i` to `i` for `i` below `n`, then ten passes, each adding the
-pass number to every value with `Kv.map` and summing with `Kv.foldl`. The sums are
+pass number to every value with `Kv.map` and summing with `Kv.foldUnordered`. The sums are
 `0 + 1 + ... + (n - 1) + p * n`.
 -}
 benchMapFold : Int -> Bool
@@ -246,7 +246,7 @@ benchMapFold n =
             List.foldl (+) 0 (List.range 0 (n - 1))
 
         passOk p =
-            Kv.foldl (\_ v s -> s + v) 0 (Kv.map (\_ v -> v + p) d) == tri + p * n
+            Kv.foldUnordered (\_ v s -> s + v) 0 (Kv.map (\_ v -> v + p) d) == tri + p * n
     in
     List.all passOk (List.range 1 10)
 

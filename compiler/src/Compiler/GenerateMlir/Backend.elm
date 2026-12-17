@@ -140,12 +140,12 @@ buildContext ecoConfig monoGraph0 =
                         )
 
                 withConstCtors =
-                    Kv.foldl (\specId _ acc -> Kv.insert specId Ctx.ConstCtorRef acc) thunks constCtorBySpec
+                    Kv.foldUnordered (\specId _ acc -> Kv.insert specId Ctx.ConstCtorRef acc) thunks constCtorBySpec
 
                 withNullCons =
-                    Kv.foldl (\specId tag acc -> Kv.insert specId (Ctx.NullConsRef tag) acc) withConstCtors nullConsBySpec
+                    Kv.foldUnordered (\specId tag acc -> Kv.insert specId (Ctx.NullConsRef tag) acc) withConstCtors nullConsBySpec
             in
-            Kv.foldl (\specId nullWord acc -> Kv.insert specId (Ctx.NullWordRef nullWord) acc)
+            Kv.foldUnordered (\specId nullWord acc -> Kv.insert specId (Ctx.NullWordRef nullWord) acc)
                 withNullCons
                 (buildNullWordBySpec repr.nullable nodes)
     in
@@ -662,7 +662,7 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                     nodes
 
             base =
-                Kv.foldl
+                Kv.foldUnordered
                     (\specId _ acc ->
                         if Set.member specId calledInLetPosition then
                             acc

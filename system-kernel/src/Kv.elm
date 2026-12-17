@@ -2,7 +2,7 @@ module Kv exposing
     ( Kv
     , empty, singleton, insert, update, remove
     , get, member, isEmpty, size
-    , foldl, map, fromList
+    , foldUnordered, map, fromList
     )
 
 {-| A dictionary of keys and values with no order: the fastest store of eco/system when nothing
@@ -14,9 +14,9 @@ and `remove` hashes it once: the compiler inlines those operations and merges th
 the key. A key built from [`Hash.Hashed`](Hash#Hashed) parts hashes in time proportional to its own
 number of fields.
 
-`foldl` visits the entries in an order that follows the keys' hashes, which differ between the native
-and JavaScript backends and between programs: a result that must not depend on that order must not
-be built in it. Use `SeqDict` for insertion order, `Dict` for sorted order.
+`foldUnordered` visits the entries in no particular order. The order follows the keys' hashes, which
+differ between the native and JavaScript backends and between programs, so a result must not depend
+on it. Use `SeqDict` for insertion order, `Dict` for sorted order.
 
 `==` on two `Kv`s is not meaningful, and `Debug.toString` of a `Kv` shows its internal structure.
 
@@ -38,7 +38,7 @@ be built in it. Use `SeqDict` for insertion order, `Dict` for sorted order.
 
 # Transform
 
-@docs foldl, map, fromList
+@docs foldUnordered, map, fromList
 
 -}
 
@@ -491,10 +491,11 @@ update key fn ((Kv n root) as dict) =
             insertWithHash hash key value n root
 
 
-{-| Fold over the entries, in an order that follows the keys' hashes (see the module's docs).
+{-| Fold over the entries, visiting each once in no particular order: the result must not depend on
+the order (see the module's docs).
 -}
-foldl : (k -> v -> b -> b) -> b -> Kv k v -> b
-foldl func acc (Kv _ root) =
+foldUnordered : (k -> v -> b -> b) -> b -> Kv k v -> b
+foldUnordered func acc (Kv _ root) =
     foldNode func acc root
 
 
