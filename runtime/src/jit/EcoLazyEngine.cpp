@@ -52,8 +52,6 @@ thread_local LowerReason tlLoweringReason = LowerReason::Start;
 // Inside a unit's work on this compile thread: `unitBegins` was called and
 // `unitEnds` is still owed (a Demand item lowers and publishes in one go).
 thread_local bool tlInUnit = false;
-// This compile thread lowered its priority for speculative work.
-thread_local bool tlSpeculativePriority = false;
 std::atomic<LazyEngine *> gRunning{nullptr};
 // Held by the before-exit hook while it uses the running engine, and by
 // ~LazyEngine while it stops being the running one, so the hook never uses an
@@ -334,6 +332,15 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         reading->bytes.store(availableMemoryBytes(), std::memory_order_relaxed);
         reading->atNs.store(monotonicNs(), std::memory_order_relaxed);
     };
+    // Bounded speculation: within reach of first calls, and quiet once the
+    // program stops reaching new code.
+    spec.reach = kSpeculationReach;
+    spec.quiet = kSpeculationQuiet;
+    spec.quietPercent = kSpeculationQuietPercent;
+    // Each speculative thread lowers its priority once, before any speculative
+    // work (the reference graph build included): it never takes other work
+    // again (Design 6).
+    spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
     // Policy Refs: the reference graph, built on speculative thread 1 after
     // main (reads the split facts and the plan only).
     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
@@ -939,15 +946,8 @@ LowerOutcome LazyEngine::lowerUnit(uint32_t unit, uint32_t requester, LowerReaso
               : options_.eager          ? LowerReason::Eager
                                         : LowerReason::Start;
     Request &r = requests_[unit];
-    if (speculative) {
+    if (speculative)
         r.loweredNs.store(0, std::memory_order_relaxed);
-        // Once per thread, before its first speculative job: it never takes
-        // other work again (Design 6).
-        if (!tlSpeculativePriority) {
-            setSpeculativePriority();
-            tlSpeculativePriority = true;
-        }
-    }
     setOnCompileThread(true);
     tlLoweringFunction = requesterName(unit, requester);
     tlLoweringReason = why;

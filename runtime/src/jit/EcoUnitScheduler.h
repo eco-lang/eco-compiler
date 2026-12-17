@@ -102,7 +102,44 @@ struct SpeculationOptions {
     // flight: `finishForExit` sets `cancel` and waits for it to return (its
     // result is then dropped), so it should check `cancel` now and then.
     std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildRefs;
+    // Bounded speculation (plans/eco-run-jit-06-speculative-lowering.md, "Bounded
+    // speculation (2026-12-17)"). Policy Refs offers a unit only within `reach` reference
+    // steps of a unit a first call published (or a start-up unit or a seed); the first call
+    // of a held unit offers its references afresh. Every policy starts no new job once the
+    // quiet window has passed since the latest first call after main (until the first one,
+    // speculation is armed): the window is `quiet`, or `quietPercent` % of the time from
+    // main's start to that first call when that is longer. The next first call re-arms it.
+    // The defaults bound nothing; the engine passes kSpeculationReach, kSpeculationQuiet and
+    // kSpeculationQuietPercent (EcoSpeculation.h).
+    uint32_t reach = UINT32_MAX;
+    std::chrono::steady_clock::duration quiet = std::chrono::steady_clock::duration::max();
+    unsigned quietPercent = 0;
+    // Called once on each speculative thread, on that thread and without the mutex, before
+    // it does any speculative work (the reference graph build or a job): the engine lowers
+    // the thread's priority here. Null: nothing.
+    std::function<void()> enterSpeculativeRole;
 };
+
+// The quiet window after a first call made `firstCallSinceMain` after main started:
+// max(`quiet`, `quietPercent` % of `firstCallSinceMain`). A program that has kept reaching
+// new code for longer keeps speculation armed for longer between its first calls.
+constexpr std::chrono::steady_clock::duration
+speculationQuietWindow(std::chrono::steady_clock::duration firstCallSinceMain,
+                       std::chrono::steady_clock::duration quiet, unsigned quietPercent) {
+    const auto share = firstCallSinceMain * quietPercent / 100;
+    return share > quiet ? share : quiet;
+}
+
+// Whether speculative threads may start a new job `sinceFirstCall` after the latest first
+// call: until the quiet window `window` has passed.
+constexpr bool speculationArmed(std::chrono::steady_clock::duration sinceFirstCall,
+                                std::chrono::steady_clock::duration window) {
+    return sinceFirstCall < window;
+}
+
+// Whether policy Refs may offer a unit `depth` reference steps from a unit a first call
+// published (depth 1: a unit it refers to).
+constexpr bool withinSpeculationReach(uint32_t depth, uint32_t reach) { return depth <= reach; }
 
 /**
  * What one call of `finishForExit` saw (the unit log's `exit` row).
@@ -208,7 +245,9 @@ public:
     // unit a speculative job is lowering is waited for (joined), so nothing is
     // lowered twice. Waits for ever on Failed (the failure ends the process).
     // For a unit not in flight after `finishForExit` it calls the after-exit
-    // handler (JIT code ran after the engine stopped for exit).
+    // handler (JIT code ran after the engine stopped for exit). After main, a
+    // demand of a unit not yet published is a first call: it re-arms the quiet
+    // window of bounded speculation.
     void demand(uint32_t unit, uint32_t requester);
 
     // Sets what `demand` and `runAll` do when asked for a unit after
@@ -238,6 +277,7 @@ public:
     // unit id. The scheduler calls it itself when a unit is published (depth
     // 1, the anchor of the first call that published it; start-up units 0)
     // and when a speculative job ends Held (the job's anchor, depth + 1).
+    // Nothing is offered at a depth beyond `SpeculationOptions::reach`.
     // Takes the mutex; a no-op for other policies.
     void noteReferences(uint32_t anchor, uint32_t depth, uint32_t unit,
                         std::span<const uint32_t> refs);
@@ -296,7 +336,8 @@ private:
     // Under mutex_: whether thread `number` may take an item now, and which.
     bool takeItem(int number, Item &out);
     // Under mutex_: the next unit a speculative thread lowers, or false;
-    // `budgetBound` says a unit was available but a budget refused it.
+    // `budgetBound` says a unit was available but a budget refused it (the quiet
+    // window does not count: a first call ends it, with a notification).
     bool takeSpeculative(uint32_t &unit, bool &budgetBound);
     // Under mutex_: whether thread `number` is a speculative thread now.
     bool speculativeRole(int number) const;
@@ -360,6 +401,10 @@ private:
     uint32_t demandOrdinal_ = 0;
     std::vector<std::pair<uint32_t, uint32_t>> publishedBeforeRefs_;   // (unit, anchor)
     unsigned speculativeRunning_ = 0;
+    // Main's start, whether a first call (a demand of a unit not yet published)
+    // came after it, and the latest one: the quiet window counts from there.
+    std::chrono::steady_clock::time_point mainStartedAt_{}, lastFirstCall_{};
+    bool firstCallSeen_ = false;
     /**
      * A started compile thread and, under mutex_, its current job.
      */

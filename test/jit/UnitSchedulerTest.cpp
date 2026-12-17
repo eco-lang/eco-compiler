@@ -181,6 +181,7 @@ struct FakeEngine {
     std::atomic<int> slowUnit{-1};           // this unit's speculative lowering waits for `release`
     std::atomic<int> throwUnit{-1};          // this unit's speculative lowering throws bad_alloc
     std::atomic<int> absorbUnit{-1};         // this unit's speculative lowering hits a fatal error
+    std::atomic<int> specSleepMs{0};         // every other speculative lowering takes this long
     std::atomic<bool> ignoreCancel{false};   // the slow unit waits for `release` only
     std::atomic<bool> slowBegun{false}, release{false};
     std::atomic<UnitScheduler *> scheduler{nullptr};   // for absorbUnit
@@ -198,6 +199,8 @@ struct FakeEngine {
                 auto stop = [&] { return !ignoreCancel && cancel && cancel->load(); };
                 while (!release && !stop()) std::this_thread::sleep_for(1ms);
                 if (stop()) return {LowerResult::Cancelled, 0};
+            } else if (specSleepMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(specSleepMs.load()));
             }
             if ((int)u == throwUnit) throw std::bad_alloc();
             if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // parks
@@ -561,9 +564,201 @@ void testDemandAfterExitEnds() {
         TEST_FAIL("no message: " + r.stderrText);
 }
 
+// A scheduler with the bounds of bounded speculation: `policy`, `threads - 1` speculative
+// threads, `reach` and `quiet`, and for Refs the reference graph `graph`.
+std::unique_ptr<UnitScheduler> boundedScheduler(FakeEngine &f, uint32_t units, unsigned threads,
+                                                eco::jit::SpeculatePolicy policy, uint32_t reach,
+                                                std::chrono::steady_clock::duration quiet,
+                                                std::vector<std::vector<uint32_t>> graph = {}) {
+    eco::jit::SpeculationOptions spec;
+    spec.policy = policy;
+    spec.speculativeThreads = threads - 1;
+    spec.reach = reach;
+    spec.quiet = quiet;
+    spec.buildRefs = [graph](const std::atomic<bool> &) { return graph; };
+    return std::make_unique<UnitScheduler>(
+        units, threads, eco::jit::kCompileThreadStackBytes, eco::jit::CompileThreadHooks{},
+        [&f](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *cancel) {
+            return f.lower(u, why, cancel);
+        },
+        [&f](uint32_t u, uint32_t) {
+            ++f.published[u];
+            return true;
+        },
+        std::move(spec));
+}
+
+// The decision functions of bounded speculation: armed until `quiet` has passed since the
+// latest first call; a unit is within reach up to `reach` reference steps. The defaults bound
+// nothing.
+void testBoundDecisions() {
+    using D = std::chrono::steady_clock::duration;
+    const D q = std::chrono::milliseconds(300);
+    TEST_ASSERT(eco::jit::speculationArmed(D::zero(), q));
+    TEST_ASSERT(eco::jit::speculationArmed(q - std::chrono::nanoseconds(1), q));
+    TEST_ASSERT(!eco::jit::speculationArmed(q, q));
+    TEST_ASSERT(!eco::jit::speculationArmed(std::chrono::hours(1), q));
+    TEST_ASSERT(!eco::jit::speculationArmed(D::zero(), D::zero()));
+    // The window: `quiet`, or the percentage of the time from main to the first call if longer.
+    TEST_ASSERT(eco::jit::speculationQuietWindow(D::zero(), q, 10) == q);
+    TEST_ASSERT(eco::jit::speculationQuietWindow(std::chrono::seconds(2), q, 10) == q);
+    TEST_ASSERT(eco::jit::speculationQuietWindow(std::chrono::seconds(60), q, 10) ==
+                D(std::chrono::seconds(6)));
+    TEST_ASSERT(eco::jit::speculationQuietWindow(std::chrono::seconds(60), q, 0) == q);
+    eco::jit::SpeculationOptions unbounded;
+    const D never = eco::jit::speculationQuietWindow(std::chrono::hours(1), unbounded.quiet,
+                                                     unbounded.quietPercent);
+    TEST_ASSERT(eco::jit::speculationArmed(std::chrono::hours(24 * 365), never));
+    TEST_ASSERT(eco::jit::withinSpeculationReach(1, 2));
+    TEST_ASSERT(eco::jit::withinSpeculationReach(2, 2));
+    TEST_ASSERT(!eco::jit::withinSpeculationReach(3, 2));
+    TEST_ASSERT(!eco::jit::withinSpeculationReach(1, 0));
+    TEST_ASSERT(eco::jit::withinSpeculationReach(UINT32_MAX - 1, unbounded.reach));
+}
+
+// Policy Refs with reach 2 on a chain 0 -> 1 -> ... -> 9: after the first call of unit 0 only
+// units 1 and 2 are lowered ahead; the first call of held unit 2 re-arms the reach from it
+// (units 3 and 4), and nothing beyond is ever started.
+void testReachBound() {
+    constexpr uint32_t n = 10;
+    std::vector<std::vector<uint32_t>> chain(n);
+    for (uint32_t u = 0; u + 1 < n; ++u) chain[u] = {u + 1};
+    FakeEngine f(n);
+    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 2,
+                              eco::jit::SpeculationOptions{}.quiet, chain);
+    s->markMainStarted();
+    s->demand(0, 0);
+    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 2; }));
+    std::this_thread::sleep_for(150ms);
+    TEST_ASSERT(s->totals().specLowered == 2);
+    TEST_ASSERT(s->state(1) == UnitState::Held && s->state(2) == UnitState::Held);
+    TEST_ASSERT(s->state(3) == UnitState::NotStarted);
+    s->demand(2, 2);   // a held unit's first call
+    TEST_ASSERT(s->state(2) == UnitState::Published && f.lowered[2] == 1);
+    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
+    std::this_thread::sleep_for(150ms);
+    TEST_ASSERT(s->totals().specLowered == 4);
+    TEST_ASSERT(s->state(3) == UnitState::Held && s->state(4) == UnitState::Held);
+    TEST_ASSERT(s->state(5) == UnitState::NotStarted);
+    std::lock_guard<std::mutex> lock(f.orderMutex);
+    TEST_ASSERT((f.specOrder == std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+// Every policy goes quiet: once `quiet` has passed since the latest first call, no new
+// speculative job starts; the job in flight then still ends (Held, not cancelled); a first
+// call re-arms speculation; finishForExit drains a quiet scheduler at once.
+void testQuietStop() {
+    constexpr uint32_t n = 60;
+    FakeEngine f(n);
+    f.slowUnit = 3;   // units 0-2 are lowered, then unit 3 waits for `release`
+    f.ignoreCancel = true;
+    f.specSleepMs = 5;
+    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 150ms);
+    s->markMainStarted();
+    s->demand(59, 1);   // the first call: the quiet window counts from here
+    TEST_ASSERT(waitFor([&] { return f.slowBegun.load(); }));
+    std::this_thread::sleep_for(250ms);   // quiet: 150 ms without a first call
+    f.release = true;
+    TEST_ASSERT(waitFor([&] { return s->state(3) == UnitState::Held; }));
+    std::this_thread::sleep_for(150ms);
+    TEST_ASSERT(s->totals().specLowered == 4);
+    TEST_ASSERT(s->totals().specCancelled == 0);
+    TEST_ASSERT(s->state(4) == UnitState::NotStarted);
+    s->demand(50, 1);   // a first call re-arms speculation
+    TEST_ASSERT(s->state(50) == UnitState::Published);
+    TEST_ASSERT(waitFor([&] { return s->totals().specLowered > 4; }));
+    // Quiet again after another 150 ms: speculation stops well short of the 60 units.
+    std::this_thread::sleep_for(400ms);
+    const uint32_t stopped = s->totals().specLowered;
+    TEST_ASSERT(stopped < n - 2);
+    std::this_thread::sleep_for(100ms);
+    TEST_ASSERT(s->totals().specLowered == stopped);
+    const auto t0 = std::chrono::steady_clock::now();
+    eco::jit::ExitWait w = s->finishForExit();
+    TEST_ASSERT(w.first && w.jobsWaited == 0);
+    TEST_ASSERT(std::chrono::steady_clock::now() - t0 < 100ms);
+}
+
+// Until the first call after main, speculation is armed: with a 30 ms quiet window and 10 ms
+// jobs, it keeps lowering for 300 ms without any call.
+void testArmedUntilFirstCall() {
+    constexpr uint32_t n = 100;
+    FakeEngine f(n);
+    f.specSleepMs = 10;
+    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 30ms);
+    s->markMainStarted();
+    std::this_thread::sleep_for(300ms);
+    TEST_ASSERT(s->totals().specLowered >= 10);
+}
+
+// The speculative-role callback runs once on each speculative thread (1..S), before the
+// reference graph build and before that thread's first speculative job, and never on thread 0
+// or on a thread above S.
+void testSpeculativeRoleFirst() {
+    struct Event { int thread; char what; };   // 'r' role, 'b' build, 'l' speculative lowering
+    std::mutex m;
+    std::vector<Event> events;
+    auto note = [&](char what) {
+        std::lock_guard<std::mutex> lock(m);
+        events.push_back({UnitScheduler::currentThreadNumber(), what});
+    };
+    constexpr uint32_t n = 40;
+    std::vector<std::vector<uint32_t>> graph(n);
+    for (uint32_t u = 1; u < n; ++u) graph[0].push_back(u);
+    eco::jit::SpeculationOptions spec;
+    spec.policy = eco::jit::SpeculatePolicy::Refs;
+    spec.speculativeThreads = 2;   // of 4 threads: thread 3 stays idle after main
+    spec.enterSpeculativeRole = [&] { note('r'); };
+    spec.buildRefs = [&](const std::atomic<bool> &) {
+        note('b');
+        return graph;
+    };
+    std::atomic<int> specLowered{0};
+    UnitScheduler s(
+        n, 4, eco::jit::kCompileThreadStackBytes, eco::jit::CompileThreadHooks{},
+        [&](uint32_t, uint32_t, LowerReason why, const std::atomic<bool> *) {
+            if (why == LowerReason::Speculative) {
+                note('l');
+                ++specLowered;
+                std::this_thread::sleep_for(1ms);
+            }
+            return LowerOutcome{LowerResult::Lowered, 1};
+        },
+        [](uint32_t, uint32_t) { return true; }, std::move(spec));
+    s.markMainStarted();
+    s.demand(0, 0);
+    TEST_ASSERT(waitFor([&] { return specLowered == (int)n - 1; }));
+    s.finishForExit();
+    std::lock_guard<std::mutex> lock(m);
+    int roles[4] = {0, 0, 0, 0};
+    bool entered[4] = {false, false, false, false};
+    for (const Event &e : events) {
+        TEST_ASSERT(e.thread >= 0 && e.thread < 4);
+        if (e.what == 'r') {
+            ++roles[e.thread];
+            entered[e.thread] = true;
+        } else {
+            TEST_ASSERT(entered[e.thread]);   // build or job only after the role was entered
+        }
+    }
+    TEST_ASSERT(roles[0] == 0 && roles[3] == 0);
+    TEST_ASSERT(roles[1] == 1);
+    TEST_ASSERT(roles[2] <= 1);
+}
+
 }  // namespace
 
 void registerUnitSchedulerTests(Testing::TestSuite& suite) {
+    suite.add(Testing::TestCase("UnitScheduler: bound decisions (armed, within reach)",
+                                testBoundDecisions));
+    suite.add(Testing::TestCase("UnitScheduler: refs speculates only within reach of first calls",
+                                testReachBound));
+    suite.add(Testing::TestCase("UnitScheduler: speculation goes quiet without first calls and re-arms",
+                                testQuietStop));
+    suite.add(Testing::TestCase("UnitScheduler: speculation is armed until the first call after main",
+                                testArmedUntilFirstCall));
+    suite.add(Testing::TestCase("UnitScheduler: the speculative role is entered before any speculative work",
+                                testSpeculativeRoleFirst));
     suite.add(Testing::TestCase("UnitScheduler: demands make a unit once; totals add up",
                                 testDemandMakesOnce));
     suite.add(Testing::TestCase("UnitScheduler: runAll returns false when a unit fails", testRunAllReportsFailure));

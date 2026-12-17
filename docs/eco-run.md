@@ -70,6 +70,15 @@ names the variable. Speculation is off with `--eager`, with one compile thread (
 or one available CPU), and where lazy lowering is off. `eco-run --verbose` prints
 `eco-run: speculate: <policy>`, or `eco-run: speculate: off (<reason>)`.
 
+Speculation is bounded, so that it follows what the program does and stops when the program
+settles. With `refs` it compiles only units within three references of a function the program has
+actually called (a call of a speculatively compiled function counts, and extends the reach from
+there). With either policy, no new speculative job starts once the program has made no first
+call (a call of a function not yet linked) for 100 ms, or for a tenth of the time it has run
+since `main`, whichever is longer; the next first call starts it again. A benchmark that has
+warmed up therefore runs without background compilation, while a long run that keeps reaching new
+code, such as the compiler, keeps it.
+
 After `main` starts, one compile thread serves first calls and the others speculate. The cost:
 CPU on those threads, which run at a lower priority (nice +10); up to 256 MiB of compiled but not
 yet linked code held in memory; no new job while free memory (the system's or the cgroup's) is

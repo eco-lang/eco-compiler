@@ -2,13 +2,15 @@
 //
 // Speculative lowering (plans/eco-run-jit-06-speculative-lowering.md): after
 // the guest's `main` starts, compile threads that no first call needs lower
-// units nobody has called yet, in unit plan order (policy `plan`), and keep
-// each object until the unit's first call links it on compile thread 0 while
-// the mutator waits (HEAP_103 JitSpeculativeLowering). This header holds the
-// defaults and the platform pieces: the policy a run resolves to, how many
-// threads speculate, the memory a run may still take, and the speculative
-// threads' lower priority. The scheduler (EcoUnitScheduler.h) and the engine
-// (EcoLazyEngine.h) do the rest.
+// units nobody has called yet (policy `refs`: the units near those the program
+// called; `plan`: in unit plan order), and keep each object until the unit's
+// first call links it on compile thread 0 while the mutator waits (HEAP_103
+// JitSpeculativeLowering). Speculation is bounded: it reaches only so far from
+// what the program called, and goes quiet when the program stops reaching new
+// code. This header holds the defaults and the platform pieces: the policy a
+// run resolves to, how many threads speculate, the bounds, the memory a run may
+// still take, and the speculative threads' lower priority. The scheduler
+// (EcoUnitScheduler.h) and the engine (EcoLazyEngine.h) do the rest.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,6 +19,7 @@
 
 #include "EcoJITTypes.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -39,6 +42,27 @@ constexpr uint64_t kSpeculationMemoryFloor = 1ull << 30;
 // the next power of two above 2 x (RSS(8) - RSS(1)) / 7 of eager Bench at -O2
 // with 8 and 1 compile threads (519,624 and 411,600 KiB: 30.1 MiB).
 constexpr uint64_t kSpeculativeJobBytes = 32ull << 20;
+
+// Bounded speculation (plans/eco-run-jit-06-speculative-lowering.md, "Bounded speculation
+// (2026-12-17)"): speculation follows what the program calls and goes quiet when the program
+// stops reaching new code. Chosen by measurement on both sides of the trade (jit-core run time
+// against AOT; the compiler's optimized self-build), llvm_assertions=OFF, 12 CPUs:
+//
+// Policy refs lowers ahead only units within this many reference steps of a unit that a first
+// call published. Self-build wall / speculative CPU-s: unbounded 133.3 s / 333; 3 -> 142.0 / 212;
+// 2 -> 146.8 / 191; 1 -> 161.2 (old unbounded refs without the quiet stop: 139.3 / 364). 3 is
+// the smallest reach within 5 % of the old refs; jit-core is 1.070 x AOT at 3 and at 2.
+constexpr uint32_t kSpeculationReach = 3;
+// No new speculative job starts once this long has passed since the latest first call after
+// main (a call of a unit not yet linked; until the first one speculation is armed)...
+// 100 ms ends speculation about a tenth of a second after a benchmark's warm-up has reached all
+// its code (Bench json: its first calls end 0.69 s after main, the timed runs follow).
+constexpr std::chrono::milliseconds kSpeculationQuiet{100};
+// ...or this percentage of the time from main's start to that first call, when longer: a program
+// that has kept reaching new code for long keeps speculation armed across longer spells. On the
+// self-build's first-call timeline it leaves speculation off for 5.8 s of 122 s instead of 57.6 s
+// with 100 ms alone (measured at reach 2: 146.8 s against 149.3 s).
+constexpr unsigned kSpeculationQuietPercent = 10;
 
 // Resolves the policy of a run: `requested` unless it is Default, else
 // ECO_RUN_SPECULATE when set, else kDefaultSpeculatePolicy; then Off unless

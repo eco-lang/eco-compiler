@@ -1686,3 +1686,165 @@ included (Q(refs) / Q(plan) = 0.940). `kDefaultSpeculatePolicy` is now `Speculat
 (`--speculate=plan`, `ECO_RUN_SPECULATE=plan`). The sections above, written while `plan` was the
 default, keep their text as the record of what was measured then. No test asserted the default
 itself: the tests that need `plan` name it with `--speculate=plan` or `SpeculatePolicy::Plan`.
+
+## Bounded speculation (2026-12-17)
+
+The user's change after the diagnostic experiment (`/tmp/ecorun/spec/RESULTS.md`): under `refs`
+(3 speculative threads at the default 8 compile threads) Bench speculated the whole program, about
+6,620 units and 41 CPU-s lasting about 14 s after `main`, of which about 55 were ever used, and the
+jit-core run time was 1.18 x AOT against 1.02 with speculation off. The program thread does
+13-29 % less work per CPU-second while speculative threads run (hardware sharing; inferred), so
+only less concurrent speculative work helps. Speculation now follows what the program calls and
+goes quiet when the program stops reaching new code. The thread counts are unchanged (the user's
+ruling: `effectiveJitThreads`, `kDefaultJitThreadsCap` and `speculativeThreadCount` untouched).
+Evidence, scripts and raw data: `/tmp/ecorun/bound/` (`raw/rows.log`, `raw/self.log`,
+`raw/probe.log`, `raw/peak-*.json`, `raw/startup-{old,new}.csv`, `bin/`). Every row
+`llvm_assertions=OFF`, on this container (i5-12600H, 12 CPUs as lscpu shows them: 12 cores, one
+thread each).
+
+### Design as built
+
+- **Reach (policy `refs`).** `SpeculationOptions::reach` (`EcoUnitScheduler.h`):
+  `UnitScheduler::noteReferencesLocked` offers a unit only at depth `withinSpeculationReach(depth,
+  reach)`. Depth 1 is a unit referred to by a unit a first call published (a start-up unit, or a
+  seed, counts as one); a held unit's references are offered at its depth + 1. A first call of a
+  held unit publishes it with a new anchor and offers its references at depth 1 again, so the reach
+  is re-armed from what the program really called. `plan` has no reference graph, so the reach
+  does not apply to it.
+- **Quiet stop (every policy).** `UnitScheduler::demand` records the time of every first call after
+  `main` (a demand of a unit not yet published: lowered on demand, held, or joined) and wakes the
+  speculative threads. `takeSpeculative` starts no new job once the quiet window has passed since
+  the latest first call: `speculationQuietWindow(firstCallSinceMain, quiet, quietPercent)` =
+  max(`quiet`, `quietPercent` % of the time from `main` to that first call), tested by
+  `speculationArmed`. A quiet speculative thread waits on the queue condition variable without a
+  timeout; the next first call notifies it. Jobs in flight finish (held, not cancelled). Until the
+  first first call after `main` speculation is armed (a program's `main` makes its first calls
+  within microseconds; this also keeps the engine tests that speculate before any call as they
+  were). Exit is unchanged: `finishForExit` drains a quiet scheduler at once.
+- **Priority fix.** `SpeculationOptions::enterSpeculativeRole` runs once on each speculative
+  thread, without the mutex, before any speculative work; the engine passes
+  `setSpeculativePriority`. Before, the priority was lowered inside `LazyEngine::lowerUnit`, so
+  under `refs` the reference-graph build on speculative thread 1 ran at nice 0 (about 5 ms on
+  Bench; the call in `lowerUnit` and its thread-local flag are gone).
+- **Constants** (`EcoSpeculation.h`): `kSpeculationReach` = 3, `kSpeculationQuiet` = 100 ms,
+  `kSpeculationQuietPercent` = 10. The scheduler's defaults bound nothing; only the engine passes
+  the constants. No switch, variable or hook: the tuning build that read `ECO_TUNE_*` variables was
+  scratch only (`bin/eco-run-tune`; the shipped `eco-run` has no such string).
+- **Hit-rate governor: not built.** Reach and quiet stop met both targets.
+
+### How the constants were chosen
+
+From unit logs of old `refs` (`ECO_RUN_UNIT_LOG`; `bin/ulog2.py`, `bin/quietsim.py`):
+
+- Distance of each first call from the units called before it: Bench `json` 77 at 1, 7 at 2;
+  the compiler self-build (14,420 first calls) 87.8 % at 1, 99.6 % within 2, 100 % within 4.
+- First-call timeline: Bench `json` makes all its warm-up first calls within 0.69 s of `main`, then
+  none until its exit report (16 s later). The self-build keeps making first calls for 122 s; a
+  fixed 100 ms window would leave speculation off for 57.6 s of it, max(100 ms, 10 % of the time
+  since `main`) for 5.8 s.
+
+Then measured with the tuning build (self-build optimized, one run each; jit-core 26 workloads x
+3 processes):
+
+| reach / quiet | self-build wall s | spec units | spec CPU-s | unused CPU-s | pauses s | jit-core / AOT |
+|---|---|---|---|---|---|---|
+| old `refs` (unbounded, no quiet) | 139.28, 139.25 | 60,472 | 364 | 252 | 51.3 | 1.180 |
+| unbounded, 100 ms / 10 % | 133.34 | 59,189 | 333 | 221 | 47.3 | 1.056 |
+| 3, 100 ms / 10 % | 142.03 | 37,089 | 212 | 115 | 63.6 | 1.070 |
+| 2, 100 ms / 10 % | 146.75 | 34,754 | 191 | 99 | 68.8 | 1.070 |
+| 2, 100 ms / 0 % | 149.27 | 34,692 | 193 | 102 | 70.6 | |
+| 1, 100 ms / 10 % | 161.23 | | | | | |
+| `--speculate=off` | 207.38, 207.40 | 0 | 0 | 0 | | 1.025 |
+
+The quiet stop is what brings jit-core under the bar (unbounded reach with it: 1.056). The reach
+trades the self-build's wall time against wasted CPU: 3 is the smallest reach within 5 % of old
+`refs` (+2.0 % in tuning, +2.8 % in the final rows) and halves the unused speculative work; 2 costs
+5.4 %, 1 costs 16 %. Unbounded reach with the quiet stop was the fastest self-build (133.3 s) but
+keeps 221 CPU-s of unused work; it is the other end of the curve, for the user's choice. The 10 %
+term is worth 2.5 s at reach 2 (146.8 against 149.3 s). 100 ms was not varied in measurement (the
+timeline model puts the end of Bench's speculation about 0.1 s after its warm-up; a shorter
+window gains little there and cuts the compiler's short gaps).
+
+### Before / after (final rows: `bin/eco-run-old` = the tree before, `bin/eco-run-new` = this change)
+
+(a) jit-core run time / AOT (`bin/peak.sh`, run.mjs `--warmup 1 --runs 5 --processes 3`, figure =
+median of the 3 process medians; spread = geomean of the min / max process medians against AOT):
+
+| CPUs | row | overall | spread | > 1.10 | max 1-min load in row |
+|---|---|---|---|---|---|
+| 12 | AOT | 1.000 | 0.982-1.028 | 0 | 2.16 |
+| 12 | off | 1.025 | 1.003-1.049 | 2 | 4.27 |
+| 12 | old `refs` | 1.180 | 1.147-1.233 | 23 | 5.33 |
+| 12 | **new `refs`** | **1.071** | 1.049-1.100 | 4 | 3.28 |
+| 4 (`taskset -c 0-3`) | AOT | 1.000 | 0.976-1.023 | 0 | 3.00 |
+| 4 | off | 1.012 | 0.988-1.044 | 1 | 2.15 |
+| 4 | old `refs` | 1.049 | 1.025-1.104 | 7 | 2.93 |
+| 4 | new `refs` | 1.024 | 1.006-1.044 | 2 | 2.73 |
+
+Pinned rows: the whole run.mjs process tree under `taskset -c 0-3` (AOT build and runs too);
+eco-run then reports 4 compile threads and the unit log `spec_threads=1` (`availableCpus` follows
+the affinity mask). lscpu shows CPUs 0-3 as four distinct cores; the container shows no SMT
+siblings (the host's mapping of vCPUs to P/E cores and hyperthreads is not visible here). Every
+row's 1-minute load passed 2 at some point: it is the rows' own threads (as in the experiment,
+the off and AOT rows too); no other process was seen.
+
+(b) Bench `json=25000 --warmup 262 --runs 10` (`bin/specprobe.sh`, unit log): old `refs` 6,621
+speculative units, 41.4 CPU-s, 55 used, last speculative job 13.9 s after `main`; new `refs` 481
+units, 3.8 CPU-s, 51 used; the warm-up's speculation ends 0.77 s after `main` (its last first call
+0.64 s), then none until the exit report's first calls at 15.9 s re-arm it (154 jobs, cancelled at
+exit; exit wait 0.4 ms). Median run 58.5 ms old, 59.5 ms new.
+
+(c) compiler self-build, optimized, under eco-run (`bin/selfbuild.sh`, the final round's
+`compiler/self` command): off 207.38 / 207.40 s; old `refs` 139.28 / 139.25 s; new `refs`
+143.02 / 143.29 s (+2.8 %, within the 5 % target). Speculative CPU 364 -> 215 s, unused 252 ->
+116 s, lazy pauses 51.3 -> 64.3 s, peak RSS 10.67 / 10.74 -> 10.46 / 10.51 GB. Every output
+equals `eco-compiler-boot.mlir` (sha256 `6df292a9630215d1`).
+
+(d) start-up (`bin/startup.py`, the final round's harness, lazy, medians of 5; old -> new): to
+`main` / first output / exit s: `hello/run` dev 0.034 / 0.074 / 0.084 -> 0.029 / 0.077 / 0.091,
+optimized 0.032 / 0.177 / 0.184 -> 0.035 / 0.172 / 0.183; `bench/list` dev 0.994 / 1.166 /
+1.183 -> 0.983 / 1.128 / 1.158, optimized 1.205 / 1.647 / 1.676 -> 1.229 / 1.689 / 1.713;
+`bench/ep1` dev 0.991 / 1.660 / 1.703 -> 1.002 / 1.670 / 1.704, optimized 1.269 / 2.372 / 2.399
+-> 1.243 / 2.356 / 2.396. The differences are within the runs' spread (e.g. `hello/run` dev exits
+0.076-0.085 old, 0.078-0.095 new; `bench/list` optimized moves its time to `main`, which
+speculation does not touch, by the same 0.024 s); output digests equal.
+
+(e) SP-3 exit wait: self-build 0.76 / 1.46 ms (old 189-274 ms); start-up probes at most 4.8 ms;
+`json` 0.4 ms. Bound 0.5 s: PASS.
+
+-O0 confirmation (information): see the next subsection.
+
+### -O0 confirmation (information; the constants were tuned at -O2)
+
+jit-core against AOT built with `eco-boot-native -O=0` from the same `bench-opt.mlir`
+(`bin/peak-o0.sh`, `bin/wrap-o0.sh`), eco-run with `-O0`: old `refs` 1.157 (spread 1.139-1.193,
+22 workloads > 1.10), new `refs` **1.045** (1.028-1.071, none > 1.10). Self-build optimized MLIR
+with `eco-run -O0`, one run each: old `refs` 145.11 s (speculative 110 CPU-s, unused 77, pauses
+9.8 s), new `refs` 147.72 s (+1.8 %; 57 / 30 CPU-s, pauses 17.7 s); output identical. No
+regression at -O0, so no per-level constant.
+
+### Tests (written first where deterministic)
+
+`test/jit/UnitSchedulerTest.cpp`: `refs speculates only within reach of first calls` (a chain,
+reach 2, re-armed by a held unit's first call), `speculation goes quiet without first calls and
+re-arms` (plan, 150 ms window: the job in flight ends held, no new job, a first call re-arms,
+exit drains at once), `the speculative role is entered before any speculative work` (the callback
+before the graph build and each thread's first job, once per thread 1..S, never on 0 or above S)
+- all three failed on the interface-only build (`/tmp/ecorun/bound/legs/unit-before.txt`: 3 of
+24 failed) and pass now; `bound decisions (armed, within reach)` tests the pure functions
+(`speculationQuietWindow`, `speculationArmed`, `withinSpeculationReach`) and `speculation is armed
+until the first call after main` guards that choice: neither was seen failing (the pure functions
+were written with the header; the second describes the unchanged behaviour before a first call).
+The TSan driver (`test/jit-scheduler-tsan/scheduler_race.cpp`) gains bounded rounds (refs with
+reach 1 or 2 checked against the graph, plan and refs with a 100-200 us quiet window so speculation
+goes quiet and re-arms many times) and checks that a thread enters the speculative role at most
+once. No existing test was changed.
+
+### Tried and rejected
+
+- Reach 1 and 2 (16 % and 5.4 % slower self-build); a fixed 100 ms window without the 10 % term
+  (2.5 s slower at reach 2); unbounded reach with the quiet stop (fastest, 133.3 s, but 221 CPU-s
+  unused: the user's alternative if wall time matters more than waste).
+- Counting only calls of never-lowered units as re-arming (held hits excluded): not built; it would
+  switch speculation off exactly when it is paying.
+- A hit-rate governor: not needed by the data.

@@ -34,6 +34,8 @@ struct UnitScheduler::Thread {
     uint32_t unit = UINT32_MAX;
     bool speculative = false;
     bool parked = false;
+    // Whether the thread entered its speculative role (enterSpeculativeRole ran).
+    bool roleEntered = false;
 };
 
 namespace {
@@ -197,6 +199,15 @@ bool UnitScheduler::takeSpeculative(uint32_t &unit, bool &budgetBound) {
                 return false;
         }
     }
+    // Quiet (bounded speculation): no new job once the quiet window has passed
+    // since the latest first call after main; the next first call notifies the
+    // threads. Armed until the first one.
+    if (firstCallSeen_) {
+        const auto window = speculationQuietWindow(lastFirstCall_ - mainStartedAt_,
+                                                   speculation_.quiet, speculation_.quietPercent);
+        if (!speculationArmed(std::chrono::steady_clock::now() - lastFirstCall_, window))
+            return false;
+    }
     // The budgets (Design 7): held bytes, then memory admission.
     budgetBound = true;
     if (speculation_.heldBytes != 0 && heldBytes_ >= speculation_.heldBytes)
@@ -233,7 +244,8 @@ void UnitScheduler::noteReferences(uint32_t anchor, uint32_t depth, uint32_t uni
 
 void UnitScheduler::noteReferencesLocked(uint32_t anchor, uint32_t depth, uint32_t unit,
                                          std::span<const uint32_t> refs) {
-    if (speculation_.policy != SpeculatePolicy::Refs)
+    // Bounded speculation: nothing beyond the reach of the units first calls published.
+    if (speculation_.policy != SpeculatePolicy::Refs || !withinSpeculationReach(depth, speculation_.reach))
         return;
     for (uint32_t r : refs)
         if (r < states_.size() && r != unit && states_[r] == UnitState::NotStarted && !specFailed_[r]) {
@@ -269,6 +281,18 @@ void UnitScheduler::threadMain(int number) {
             continue;
         }
         if (speculativeRole(number) && number <= (int)speculation_.speculativeThreads) {
+            // Once, before any speculative work on this thread (the engine lowers
+            // its priority there), without the mutex.
+            Thread &self = *threads_[(size_t)number];
+            if (!self.roleEntered) {
+                self.roleEntered = true;
+                if (speculation_.enterSpeculativeRole) {
+                    lock.unlock();
+                    speculation_.enterSpeculativeRole();
+                    lock.lock();
+                }
+                continue;
+            }
             // Policy Refs: speculative thread 1 builds the reference graph once,
             // after main, without the mutex (Design 5).
             if (speculation_.policy == SpeculatePolicy::Refs && number == 1 && !refsReady_ &&
@@ -484,6 +508,14 @@ void UnitScheduler::demand(uint32_t unit, uint32_t requester) {
     if (states_[unit] == UnitState::Published)
         return;
     if (!closing_) {
+        // A first call re-arms speculation (bounded speculation's quiet window),
+        // and speculative threads waiting in a quiet spell look again.
+        if (mainStarted_) {
+            firstCallSeen_ = true;
+            lastFirstCall_ = std::chrono::steady_clock::now();
+            if (speculation_.policy != SpeculatePolicy::Off)
+                queueCv_.notify_all();
+        }
         switch (states_[unit]) {
         case UnitState::NotStarted:
             states_[unit] = UnitState::InProgress;
@@ -538,6 +570,7 @@ void UnitScheduler::markMainStarted() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         mainStarted_ = true;
+        mainStartedAt_ = std::chrono::steady_clock::now();
     }
     queueCv_.notify_all();
 }

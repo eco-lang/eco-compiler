@@ -9,7 +9,10 @@
 // afterwards. Speculative rounds (2, 3 and 8 threads, policy plan, a held budget of 1 or 4 units,
 // seeds) fail 2 % of speculative lowerings and honour the cancellation flag; they check that a
 // unit is lowered at most once, or twice when its speculative lowering failed, that every
-// demanded unit is published, and that the held-byte totals stay consistent. Prints "ok".
+// demanded unit is published, and that the held-byte totals stay consistent. Bounded rounds
+// (bounded speculation) add a reach of 1 or 2 under refs, checked against the graph, and a
+// quiet window of 100-200 us, so speculation goes quiet and is re-armed by first calls many
+// times; every round checks that a thread enters the speculative role at most once. Prints "ok".
 
 #include "EcoUnitScheduler.h"
 
@@ -120,18 +123,25 @@ void exitRound(unsigned threads, uint32_t seed) {
 // random third of the units in a random order while speculation runs; then `finishForExit` is
 // called from another thread at a random point (some rounds: after every demand).
 void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, uint32_t seed,
-                      eco::jit::SpeculatePolicy policy = eco::jit::SpeculatePolicy::Plan) {
+                      eco::jit::SpeculatePolicy policy = eco::jit::SpeculatePolicy::Plan,
+                      uint32_t reach = UINT32_MAX,
+                      std::chrono::steady_clock::duration quiet = std::chrono::steady_clock::duration::max()) {
     constexpr uint32_t kSpecUnits = 3000;
     auto *slots = new std::vector<std::atomic<uint64_t>>(kSpecUnits);
     auto *lowered = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
     auto *specFailedUnits = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
     auto *published = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
+    auto *speculated = new std::vector<std::atomic<uint32_t>>(kSpecUnits);
+    auto *roles = new std::atomic<uint32_t>(0);
     eco::jit::SpeculationOptions spec;
     spec.policy = policy;
     spec.speculativeThreads = threads - 1;
     spec.heldBytes = budgetUnits;
+    spec.reach = reach;
+    spec.quiet = quiet;
+    spec.enterSpeculativeRole = [roles] { ++*roles; };
     // Refs: a seeded random graph, each unit referring to up to 6 others.
-    spec.buildRefs = [seed, kSpecUnits](const std::atomic<bool> &) {
+    auto graph = [seed, kSpecUnits] {
         std::mt19937 rng(seed * 31 + 7);
         std::vector<std::vector<uint32_t>> g(kSpecUnits);
         for (auto &r : g) {
@@ -141,12 +151,14 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
         }
         return g;
     };
+    spec.buildRefs = [graph](const std::atomic<bool> &) { return graph(); };
     auto *s = new UnitScheduler(
         kSpecUnits, threads, eco::jit::kCompileThreadStackBytes, {},
         [=](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *cancel) {
             thread_local std::mt19937 rng(seed * 7919 + u);
             std::this_thread::sleep_for(std::chrono::microseconds(rng() % 51));
             if (why == LowerReason::Speculative) {
+                ++(*speculated)[u];
                 if (!cancel) fail("a speculative job without a cancellation flag", u);
                 if (cancel->load(std::memory_order_relaxed))
                     return LowerOutcome{LowerResult::Cancelled, 0};
@@ -206,6 +218,25 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
             if (s->state(u) != UnitState::Published) fail("a demanded unit is not published", u);
     if (t.specUsed > t.specLowered) fail("more speculative units used than lowered", t.specUsed);
     if (t.heldPeakBytes > budgetUnits + threads) fail("the held budget was exceeded", (uint32_t)t.heldPeakBytes);
+    if (roles->load() > threads - 1) fail("a thread entered the speculative role twice", roles->load());
+    // Bounded reach: every unit lowered ahead (seeds apart) is within `reach` reference steps of
+    // a demanded unit or a seed.
+    if (policy == eco::jit::SpeculatePolicy::Refs && reach != UINT32_MAX) {
+        const auto g = graph();
+        std::vector<uint32_t> dist(kSpecUnits, UINT32_MAX);
+        std::vector<uint32_t> frontier;
+        for (uint32_t u : order) dist[u] = 0, frontier.push_back(u);
+        for (uint32_t u : seeds) dist[u] = 0, frontier.push_back(u);
+        for (uint32_t d = 1; d <= reach && !frontier.empty(); ++d) {
+            std::vector<uint32_t> next;
+            for (uint32_t x : frontier)
+                for (uint32_t y : g[x])
+                    if (dist[y] == UINT32_MAX) dist[y] = d, next.push_back(y);
+            frontier.swap(next);
+        }
+        for (uint32_t u = 0; u < kSpecUnits; ++u)
+            if ((*speculated)[u].load() && dist[u] == UINT32_MAX) fail("a unit beyond reach was speculated", u);
+    }
     // After the exit nothing more is lowered.
     uint64_t sum = 0;
     for (uint32_t u = 0; u < kSpecUnits; ++u) sum += (*lowered)[u].load();
@@ -232,6 +263,14 @@ int main() {
     for (unsigned threads : {2u, 3u, 8u})
         for (bool early : {false, true})
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Refs);
+    // Bounded speculation: refs within reach 1 and 2, and every policy with a quiet window short
+    // enough to go quiet and re-arm many times during a round.
+    using namespace std::chrono_literals;
+    for (unsigned threads : {2u, 3u, 8u})
+        for (bool early : {false, true}) {
+            speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Refs, 1 + threads % 2, 200us);
+            speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 100us);
+        }
     std::printf("ok\n");
     std::fflush(stdout);
     std::_Exit(0);   // detached demanders of the exit rounds may still be blocked
