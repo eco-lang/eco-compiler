@@ -1,6 +1,6 @@
 module Interned exposing
     ( Interned, Interner
-    , empty, intern, value, id, size, byId
+    , empty, intern, value, hashed, id, size, byId
     )
 
 {-| Values interned into a table that numbers them: hash-consing with dense ids.
@@ -22,7 +22,7 @@ small fields hashes in time proportional to its own fields) and makes the `Hashe
 
 # Interning
 
-@docs empty, intern, value, id, size, byId
+@docs empty, intern, value, hashed, id, size, byId
 
 -}
 
@@ -72,6 +72,15 @@ intern x ((Interner byValue byIndex) as interner) =
 value : Interned a -> a
 value (Interned _ h) =
     Hash.value h
+
+
+{-| The interned value's canonical `Hashed` copy, the one the interner holds: a node of a hash-consed
+structure can keep its children as these, and each child is then one shared object that hashes by its
+stored hash.
+-}
+hashed : Interned a -> Hashed a
+hashed (Interned _ h) =
+    h
 
 
 {-| The id: 0 upward in interning order, unique to the value within its interner.

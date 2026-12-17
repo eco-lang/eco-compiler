@@ -5,7 +5,9 @@ values distinct ids, numbered 0 upward in interning order; `value` and `byId` gi
 counts distinct values. Interning is hash-consing bottom-up: a tree interned node by node, each node keyed
 by its children's ids, gives a shared subtree one id however often it occurs. Equal values built
 separately (different objects) share an id, and values that differ in one field do not (the negative
-control: an interner that keyed by object, or that ignored a field, fails one of the two).
+control: an interner that keyed by object, or that ignored a field, fails one of the two). `hashed` gives
+the interned copy itself: (1 + 2) + (1 + 2) built from `Hashed` children interns 4 nodes, and its two
+sides are the same `Hashed` value.
 
 -}
 
@@ -13,8 +15,10 @@ control: an interner that keyed by object, or that ignored a field, fails one of
 -- CHECK: lookup: [True,True,True,True]
 -- CHECK: tree: [True,True,True]
 -- CHECK: control: [True,True]
+-- CHECK: hashed: [True,True,True,True]
 
-import Interned exposing (Interner)
+import Hash exposing (Hashed)
+import Interned exposing (Interned, Interner)
 import System
 import Task
 
@@ -28,6 +32,22 @@ type Tree
 type Row
     = RLeaf Int
     | RNode Int Int
+
+
+{-| An expression node with its children as the interned `Hashed` copies. -}
+type Expr
+    = Num Int
+    | Add (Hashed Expr) (Hashed Expr)
+
+
+num : Int -> Interner Expr -> ( Interned Expr, Interner Expr )
+num n =
+    Interned.intern (Num n)
+
+
+add : Interned Expr -> Interned Expr -> Interner Expr -> ( Interned Expr, Interner Expr )
+add a b =
+    Interned.intern (Add (Interned.hashed a) (Interned.hashed b))
 
 
 main : Platform.Program System.Environment () ()
@@ -128,6 +148,30 @@ report () =
             Debug.log "control"
                 [ Interned.id second == Interned.id first
                 , Interned.id third /= Interned.id first
+                ]
+
+        -- (1 + 2) + (1 + 2): the second `add one two` finds the first, so both sides are one node.
+        ( one, e1 ) =
+            num 1 Interned.empty
+
+        ( two, e2 ) =
+            num 2 e1
+
+        ( left, e3 ) =
+            add one two e2
+
+        ( right, e4 ) =
+            add one two e3
+
+        ( root, e5 ) =
+            add left right e4
+
+        _ =
+            Debug.log "hashed"
+                [ Interned.id right == Interned.id left
+                , Interned.size e5 == 4
+                , Hash.value (Interned.hashed one) == Num 1
+                , Interned.value root == Add (Interned.hashed left) (Interned.hashed right)
                 ]
     in
     ()
