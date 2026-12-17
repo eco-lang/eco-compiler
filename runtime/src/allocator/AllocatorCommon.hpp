@@ -447,6 +447,8 @@ inline Header *getHeader(void *obj) { return static_cast<Header *>(obj); }
 //
 // Only Int, Float, Char, String and ByteBuffer are pointer-free by their tag. Every other tag counts as
 // pointer-bearing, including an array whose values happen to be unboxed, because the tag cannot tell.
+// `Tag_Tensor` is pointer-free but counts as pointer-bearing here on purpose: a large tensor is placed
+// young, so that a dead one is freed at the next minor (HEAP_099).
 inline bool tagMayHoldPointers(uint32_t tag) {
     return tag != Tag_Int && tag != Tag_Float && tag != Tag_Char &&
            tag != Tag_String && tag != Tag_ByteBuffer;
@@ -552,6 +554,10 @@ inline size_t getObjectSizeFromHeader(const Header *hdr) {
             break;
         case Tag_Hashed:
             size = sizeof(ElmHashed);
+            break;
+        case Tag_Tensor:
+            // HEAP_099: header.size is the number of 8-byte words after the 16-byte fixed part.
+            size = sizeof(ElmTensor) + size_t(hdr->size) * 8;
             break;
         case Tag_StringUtf8View:
             size = sizeof(ElmStringUtf8View);

@@ -29,10 +29,14 @@ The rules, applied bottom-up in every expression of every node:
     call `Debug.log`.
 
 Saturated calls and `Debug.todo` are left alone. A `Debug` function is matched
-in both forms: `TOpt.VarDebug`, which user code holds, and a direct kernel
+in three forms: `TOpt.VarDebug`, which user code holds; a direct kernel
 reference `Elm.Kernel.Debug.toString`/`log` (`TOpt.VarKernel`), except a node
 whose whole body is such a reference (a kernel alias, such as elm/core's own
-`toString = Elm.Kernel.Debug.toString`).
+`toString = Elm.Kernel.Debug.toString`); and a `TOpt.VarGlobal` to such a kernel
+alias in another package (`AliasForward.aliasMap` gives `ToKernel` with home
+`Debug`), such as elm-explorations/test's `Test.Internal.toString`, whose lambda
+then calls the alias, as a direct saturated call of it does.
+`TypedKernelValues` leaves every `Debug` alias to this pass.
 
 A `VarDebug` carries its type at the use, as a kernel reference does, and the
 lambda's parameters and result take that type with new arrow slots but the same
@@ -56,11 +60,13 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.PreMono.AliasForward as AliasForward
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.Fresh as Fresh
 import Data.Map as Dict
 import Data.NonEmptyList as NE
 import Dict as CoreDict
+import Kv exposing (Kv)
 
 
 
@@ -87,6 +93,7 @@ type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , fresh : Int
     , metrics : Metrics
+    , aliases : Kv TOpt.Global AliasForward.Target
     }
 
 
@@ -101,11 +108,17 @@ run :
     AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run state (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
+run state graph =
     let
+        (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
+            graph
+
+        ( aliases, _, _ ) =
+            AliasForward.aliasMap graph
+
         ( newNodes, ctx1 ) =
             Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
-                { state = state, fresh = 0, metrics = emptyMetrics }
+                { state = state, fresh = 0, metrics = emptyMetrics, aliases = aliases }
                 nodes
     in
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1.state, ctx1.metrics )
@@ -161,6 +174,9 @@ rewriteExpr ctx expr =
             valueOrSelf ctx expr
 
         TOpt.VarKernel _ _ _ _ _ ->
+            valueOrSelf ctx expr
+
+        TOpt.VarGlobal _ _ _ ->
             valueOrSelf ctx expr
 
         TOpt.Call region func args meta ->
@@ -312,12 +328,12 @@ label is rewritten, so that `rewriteCall` can flatten it.
 -}
 rewriteCallee : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteCallee ctx func =
-    case ( debugRef func, func ) of
+    case ( debugRef ctx func, func ) of
         ( Just _, _ ) ->
             ( func, ctx )
 
         ( Nothing, TOpt.Call region dbg [ label ] meta ) ->
-            if Maybe.map .name (debugRef dbg) == Just "log" then
+            if Maybe.map .name (debugRef ctx dbg) == Just "log" then
                 Tuple.mapFirst (\l -> TOpt.Call region dbg [ l ] meta) (rewriteExpr ctx label)
 
             else
@@ -334,14 +350,14 @@ rewriteCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr Typ
 rewriteCall ctx region func args meta =
     case ( func, args ) of
         ( TOpt.Call _ dbg [ label ] _, x :: more ) ->
-            if Maybe.map .name (debugRef dbg) == Just "log" then
+            if Maybe.map .name (debugRef ctx dbg) == Just "log" then
                 flatten ctx region dbg label x more meta
 
             else
                 ( TOpt.Call region func args meta, ctx )
 
         _ ->
-            case ( debugRef func, args ) of
+            case ( debugRef ctx func, args ) of
                 ( Just ref, [ label ] ) ->
                     if ref.name == "log" then
                         partialLog ctx region ref label meta
@@ -365,8 +381,8 @@ flatten ctx region dbg label x more meta =
     )
 
 
-{-| A reference to `Debug.toString` or `Debug.log`, in either form, with its
-name, its meta, and a way to rebuild it with another meta.
+{-| A reference to `Debug.toString` or `Debug.log`, in any of its three forms,
+with its name, its meta, and a way to rebuild it with another meta.
 -}
 type alias DebugRef =
     { name : Name
@@ -375,9 +391,21 @@ type alias DebugRef =
     }
 
 
-debugRef : TOpt.Expr TypeIds.MVarId -> Maybe DebugRef
-debugRef expr =
+debugRef : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe DebugRef
+debugRef ctx expr =
     case expr of
+        TOpt.VarGlobal region g meta ->
+            case Kv.get g ctx.aliases of
+                Just (AliasForward.ToKernel _ "Debug" name _ _) ->
+                    if name == "toString" || name == "log" then
+                        Just { name = name, meta = meta, rebuild = TOpt.VarGlobal region g }
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
         TOpt.VarDebug region name home unused meta ->
             if name == "toString" || name == "log" then
                 Just { name = name, meta = meta, rebuild = TOpt.VarDebug region name home unused }
@@ -401,7 +429,7 @@ debugRef expr =
 -}
 valueOrSelf : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueOrSelf ctx expr =
-    case debugRef expr of
+    case debugRef ctx expr of
         Just ref ->
             valueLambda ctx ref expr
 

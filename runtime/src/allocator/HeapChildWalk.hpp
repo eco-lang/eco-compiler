@@ -48,6 +48,7 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
         case Tag_String:
         case Tag_StringUtf8Leaf:
         case Tag_ByteBuffer:
+        case Tag_Tensor: // HEAP_099: dims and elements only.
         case Tag_FieldGroup:
             return true;
 

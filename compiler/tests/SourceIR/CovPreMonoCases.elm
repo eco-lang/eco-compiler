@@ -61,6 +61,13 @@ The cases, by label:
     the stages of `ping`'s result from its type through that join, breaking
     GOPT\_003.
 
+  - "shader in an eta-expanded body": `withShader : Int -> Fn`, written with
+    one parameter, is a `let` around a local function whose body binds a GLSL
+    shader, from `Compiler.PreMono.ShaderTest`. It was the shader case of
+    `SourceIR.MonoFailsCases`, rejected by monomorphization, until a shader
+    became a call of the kernel `Elm.Kernel.WebGL.shader`
+    (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, W1).
+
 All cases run inside one test through `Compiler.BulkCheck.bulkCheck`, which
 stops at the first case that fails and reports its label.
 
@@ -104,6 +111,7 @@ testCases expectFn =
         , ( "cheap let chain before a partial application", etaCheapLetChain )
         , ( "lambda at a function alias", lambdaAtFunctionAliasNonRecursive )
         , ( "recursive lambda at a function alias", lambdaAtFunctionAlias )
+        , ( "shader in an eta-expanded body", etaShader )
         ]
 
 
@@ -526,4 +534,41 @@ loop n =
 testValue : Int
 testValue =
     mk 1 2 + loop 3 4
+"""
+
+
+
+-- ============================================================================
+-- SHADERS
+-- ============================================================================
+
+
+{-| A definition with a deficit of one whose body binds a GLSL shader.
+-}
+etaShader : String
+etaShader =
+    """
+module Test exposing (..)
+
+
+type alias Fn =
+    Int -> Int
+
+
+withShader : Int -> Fn
+withShader n =
+    let
+        h z =
+            let
+                s =
+                    [glsl| attribute vec3 position; void main () { gl_Position = vec4(position, 1.0); } |]
+            in
+            z + n
+    in
+    h
+
+
+testValue : Int
+testValue =
+    withShader 1 2
 """

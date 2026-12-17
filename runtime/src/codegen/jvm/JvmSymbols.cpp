@@ -66,7 +66,21 @@ std::string signatureOf(FuncSym &s) {
 // same table, and against the jar by test/scripts/jvm-check-kernel-table.sh.
 const std::vector<KernelBindingRule> &kernelBindingRules() {
     static const std::vector<KernelBindingRule> rules = {
-        // elm/* kernels (elm-kernel): Elm_Kernel_<Module>_<name>.
+        // elm-explorations kernels (elm-explorations-kernel): Elm_Kernel_<Module>_<name> of a module
+        // listed here binds to eco.kernel.explorations.<jpkg>.<Module>, one row per package
+        // (linearalgebra, webgl, test, markdown, benchmark), each with a non-empty module list and
+        // all BEFORE the Elm_Kernel_ catch-all below: bindKernel takes the first row that matches, and
+        // a row with an empty list would capture every Elm kernel. Each kernel sub-plan adds its row
+        // (elm-explorations-kernel/README.md, the kernel-wiring checklist), mirrored in
+        // test/scripts/jvm-check-kernel-abi.sh and test/scripts/jvm-e2e/report.js and checked by
+        // test/scripts/jvm-check-kernel-table.py.
+        {"Elm_Kernel_", "eco/kernel/explorations/linearalgebra/", "", "", {"MJS"}},
+        {"Elm_Kernel_", "eco/kernel/explorations/webgl/", "", "", {"WebGL", "Texture"}},
+        {"Elm_Kernel_", "eco/kernel/explorations/test/", "", "", {"Test", "HtmlAsJson"}},
+        {"Elm_Kernel_", "eco/kernel/explorations/markdown/", "", "", {"Markdown"}},
+        {"Elm_Kernel_", "eco/kernel/explorations/benchmark/", "", "", {"Benchmark"}},
+        //
+        // elm/* kernels (elm-kernel): Elm_Kernel_<Module>_<name>, every module no row above lists.
         {"Elm_Kernel_", "eco/kernel/elm/", "", "", {}},
         // eco/kernel, eco/system and eco/experimental kernels (eco-kernel, system-kernel,
         // experimental-kernel): Eco_Kernel_<Module>_<name>, in the package of the library that
@@ -77,7 +91,10 @@ const std::vector<KernelBindingRule> &kernelBindingRules() {
         {"Eco_Kernel_", "eco/kernel/system/", "", "",
          {"Bitmap", "ChildProcess", "Dom", "FileSystem", "FNV", "HttpServer", "HttpStream", "SeqDictTrie",
           "Socket", "Stream", "System", "Terminal", "Tls", "WebSocket"}},
-        {"Eco_Kernel_", "eco/kernel/experimental/", "", "", {"Dynamic", "JsonAuto"}},
+        {"Eco_Kernel_", "eco/kernel/experimental/", "", "", {"Dynamic", "JsonAuto", "Tensor"}},
+        // eco/test's worker kernel (eco-test/package/jvm/src/eco/kernel/test/TestRunner.java, plans/eco-0.3.0-
+        // elm-explorations-10-eco-test-package-and-worker.md).
+        {"Eco_Kernel_", "eco/kernel/test/", "", "", {"TestRunner"}},
         // The eco/system effect-manager hooks, Eco_System_registerManager_<Home with . as _>
         // (Compiler.GenerateMlir.Functions.ecoSystemRegisterManagerSymbol), called from
         // @__eco_register_ports: one class, a method per home.

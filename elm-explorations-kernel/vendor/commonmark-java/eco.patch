@@ -1,0 +1,362 @@
+--- a/src/org/commonmark/internal/ListBlockParser.java
++++ b/src/org/commonmark/internal/ListBlockParser.java
+@@ -47,8 +47,12 @@
+     @Override
+     public BlockContinue tryContinue(ParserState state) {
+         if (state.isBlank()) {
+-            hadBlankLine = true;
+-            linesAfterBlank = 0;
++            // eco patch (vendor/commonmark-java/README.md): a blank line absorbed by a code or HTML block does
++            // not make the list loose.
++            if (!blankLineAbsorbed(state, block)) {
++                hadBlankLine = true;
++                linesAfterBlank = 0;
++            }
+         } else if (hadBlankLine) {
+             linesAfterBlank++;
+         }
+@@ -58,6 +62,31 @@
+         return BlockContinue.atIndex(state.getIndex());
+     }
+ 
++    /**
++     * eco patch (vendor/commonmark-java/README.md), md4c's rule: whether the current blank line continues an
++     * open fenced code block, indented code block or HTML block that sits inside {@code container} with only
++     * list items and lists between them. Such a blank line belongs to that block, so it neither separates two
++     * list items nor two blocks of an item, and does not make a list loose.
++     */
++    static boolean blankLineAbsorbed(ParserState state, Block container) {
++        BlockParser active = state.getActiveBlockParser();
++        boolean absorbing = active instanceof FencedCodeBlockParser
++                || active instanceof IndentedCodeBlockParser
++                || (active instanceof HtmlBlockParser html && html.absorbsBlankLine());
++        if (!absorbing) {
++            return false;
++        }
++        for (Node b = active.getBlock().getParent(); b != null; b = b.getParent()) {
++            if (b == container) {
++                return true;
++            }
++            if (!(b instanceof ListItem) && !(b instanceof ListBlock)) {
++                return false;
++            }
++        }
++        return false;
++    }
++
+     /** Parse a list marker and return data on the marker or null. */
+     private static ListData parseList(
+             CharSequence line,
+--- a/src/org/commonmark/internal/ListItemParser.java
++++ b/src/org/commonmark/internal/ListItemParser.java
+@@ -59,8 +59,11 @@
+         // Only remember whether the previous line was blank, so that blank lines inside a block
+         // that continues afterwards (e.g. a code block) don't affect if the list is tight.
+         previousLineBlank = lineBlank;
+-        lineBlank = state.isBlank();
+-        if (lineBlank) {
++        boolean blank = state.isBlank();
++        // eco patch (vendor/commonmark-java/README.md): a blank line absorbed by a code or HTML block does not
++        // separate two blocks of the item.
++        lineBlank = blank && !ListBlockParser.blankLineAbsorbed(state, block);
++        if (blank) {
+             if (block.getFirstChild() == null) {
+                 // Blank line after empty list item
+                 return BlockContinue.none();
+--- a/src/org/commonmark/internal/HtmlBlockParser.java
++++ b/src/org/commonmark/internal/HtmlBlockParser.java
+@@ -80,6 +80,11 @@
+         return block;
+     }
+ 
++    /** eco patch (vendor/commonmark-java/README.md): whether a blank line now would belong to this block. */
++    boolean absorbsBlankLine() {
++        return !finished;
++    }
++
+     @Override
+     public BlockContinue tryContinue(ParserState state) {
+         if (finished) {
+--- a/src/org/commonmark/internal/ParagraphParser.java
++++ b/src/org/commonmark/internal/ParagraphParser.java
+@@ -35,11 +35,23 @@
+         }
+     }
+ 
++    // eco patch (vendor/commonmark-java/README.md): every line added, link reference definitions included.
++    private int ecoLinesAdded = 0;
++
+     @Override
+     public void addLine(SourceLine line) {
++        ecoLinesAdded++;
+         linkReferenceDefinitionParser.parse(line);
+     }
+ 
++    /**
++     * eco patch (vendor/commonmark-java/README.md): the number of lines added to this paragraph, the lines
++     * that became link reference definitions included (md4c's count of a paragraph's lines).
++     */
++    public int ecoLineCount() {
++        return ecoLinesAdded;
++    }
++
+     @Override
+     public void addSourceSpan(SourceSpan sourceSpan) {
+         // Some source spans might belong to link reference definitions, others to the paragraph.
+--- a/src/org/commonmark/internal/InlineParserImpl.java
++++ b/src/org/commonmark/internal/InlineParserImpl.java
+@@ -782,6 +782,13 @@
+         if (delimiterChar == '_') {
+             canOpen = leftFlanking && (!rightFlanking || beforeIsPunctuation);
+             canClose = rightFlanking && (!leftFlanking || afterIsPunctuation);
++        } else if (delimiterChar == '~' && delimiterProcessor.getOpeningCharacter() == '~') {
++            // eco patch (vendor/commonmark-java/README.md): md4c's strikethrough marks. A run of one or two
++            // tildes opens when what precedes it is white space, punctuation or the start, and closes when what
++            // follows it is white space, punctuation or the end; a longer run does neither.
++            boolean shortRun = delimiterCount <= 2;
++            canOpen = shortRun && (beforeIsWhitespace || beforeIsPunctuation);
++            canClose = shortRun && (afterIsWhitespace || afterIsPunctuation);
+         } else {
+             canOpen = leftFlanking && delimiterChar == delimiterProcessor.getOpeningCharacter();
+             canClose = rightFlanking && delimiterChar == delimiterProcessor.getClosingCharacter();
+--- a/src/org/commonmark/ext/gfm/tables/internal/TableBlockParser.java
++++ b/src/org/commonmark/ext/gfm/tables/internal/TableBlockParser.java
+@@ -3,6 +3,7 @@
+ import java.util.ArrayList;
+ import java.util.List;
+ import org.commonmark.ext.gfm.tables.*;
++import org.commonmark.internal.ParagraphParser;
+ import org.commonmark.node.Block;
+ import org.commonmark.node.Node;
+ import org.commonmark.node.SourceSpan;
+@@ -38,25 +39,72 @@
+         return block;
+     }
+ 
++    /**
++     * eco patch (vendor/commonmark-java/README.md): md4c's rule for the end of a table body, so that eco's two
++     * backends parse the same tables. Every line that continues the table's containers is a row, unless it is
++     * blank, indented by four or more columns (indented code), a thematic break, or the start of a list item or
++     * a block quote; and no row is added by lazy continuation. (Upstream: a row is a line holding a pipe that is
++     * not only a pipe, lazily too.)
++     */
+     @Override
+     public BlockContinue tryContinue(ParserState state) {
++        canHaveLazyContinuationLines = false;
++        if (state.isBlank() || state.getIndent() >= 4) {
++            return BlockContinue.none();
++        }
+         CharSequence content = state.getLine().getContent();
+-        int pipe = Characters.find('|', content, state.getNextNonSpaceIndex());
+-        if (pipe != -1) {
+-            if (pipe == state.getNextNonSpaceIndex()) {
+-                // If we *only* have a pipe character (and whitespace), that is not a valid table
+-                // row and ends the table.
+-                if (Characters.skipSpaceTab(content, pipe + 1, content.length())
+-                        == content.length()) {
+-                    // We also don't want the pipe to be added via lazy continuation.
+-                    canHaveLazyContinuationLines = false;
+-                    return BlockContinue.none();
+-                }
++        int at = state.getNextNonSpaceIndex();
++        if (isThematicBreak(content, at) || isContainerMark(content, at)) {
++            return BlockContinue.none();
++        }
++        return BlockContinue.atIndex(state.getIndex());
++    }
++
++    /** md4c's md_is_hr_line: three or more of one of -, _, * with only spaces and tabs around them. */
++    private static boolean isThematicBreak(CharSequence s, int at) {
++        char c = s.charAt(at);
++        if (c != '-' && c != '_' && c != '*') {
++            return false;
++        }
++        int n = 0;
++        for (int i = at; i < s.length(); i++) {
++            char d = s.charAt(i);
++            if (d == c) {
++                n++;
++            } else if (d != ' ' && d != '\t' && d != '\n' && d != '\r') {
++                return false;
+             }
+-            return BlockContinue.atIndex(state.getIndex());
++        }
++        return n >= 3;
++    }
++
++    /**
++     * md4c's md_is_container_mark: a block quote marker, a bullet (-, +, *) or an ordered marker (1 to 9 digits
++     * then . or )) followed by a space, a tab or the end of the line.
++     */
++    private static boolean isContainerMark(CharSequence s, int at) {
++        char c = s.charAt(at);
++        if (c == '>') {
++            return true;
++        }
++        int after;
++        if (c == '-' || c == '+' || c == '*') {
++            after = at + 1;
+         } else {
+-            return BlockContinue.none();
++            int i = at;
++            while (i < s.length() && i - at < 9 && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
++                i++;
++            }
++            if (i == at || i >= s.length() || (s.charAt(i) != '.' && s.charAt(i) != ')')) {
++                return false;
++            }
++            after = i + 1;
++        }
++        if (after >= s.length()) {
++            return true;
+         }
++        char d = s.charAt(after);
++        return d == ' ' || d == '\t' || d == '\n' || d == '\r';
+     }
+ 
+     @Override
+@@ -80,9 +128,10 @@
+         head.appendChild(headerRow);
+ 
+         List<SourceLine> headerCells = split(rowLines.get(0));
+-        int headerColumns = headerCells.size();
++        // eco patch: the delimiter row's column count, the header padded or cut to it (md4c).
++        int headerColumns = columns.size();
+         for (int i = 0; i < headerColumns; i++) {
+-            SourceLine cell = headerCells.get(i);
++            SourceLine cell = i < headerCells.size() ? headerCells.get(i) : SourceLine.of("", null);
+             TableCell tableCell = parseCell(cell, i, inlineParser);
+             tableCell.setHeader(true);
+             headerRow.appendChild(tableCell);
+@@ -148,6 +197,29 @@
+         return tableCell;
+     }
+ 
++    /**
++     * eco patch: the end of the backtick run of exactly {@code n} backticks that closes a code span opened just
++     * before {@code from}, searching up to {@code end}; -1 when there is none.
++     */
++    private static int codeSpanEnd(CharSequence row, int from, int end, int n) {
++        int i = from;
++        while (i < end) {
++            if (row.charAt(i) != '`') {
++                i++;
++                continue;
++            }
++            int j = i;
++            while (j < end && row.charAt(j) == '`') {
++                j++;
++            }
++            if (j - i == n) {
++                return j;
++            }
++            i = j;
++        }
++        return -1;
++    }
++
+     private static List<SourceLine> split(SourceLine line) {
+         CharSequence row = line.getContent();
+         int nonSpace = Characters.skipSpaceTab(row, 0, row.length());
+@@ -162,22 +234,30 @@
+         }
+         List<SourceLine> cells = new ArrayList<>();
+         StringBuilder sb = new StringBuilder();
++        // eco patch (vendor/commonmark-java/README.md): md4c's cell boundaries. A backslash and the character
++        // after it stay as they are (so `\|` is no boundary and reaches inline parsing as an escape), and a pipe
++        // inside a code span (a backtick run up to the next run of the same length) is no boundary. Upstream
++        // splits at every pipe not preceded by a backslash and passes `\|` on as `|`.
+         for (int i = cellStart; i < cellEnd; i++) {
+             char c = row.charAt(i);
+             switch (c) {
+                 case '\\':
+-                    if (i + 1 < cellEnd && row.charAt(i + 1) == '|') {
+-                        // Pipe is special for table parsing. An escaped pipe doesn't result in a
+-                        // new cell, but is passed down to inline parsing as an unescaped pipe. Note
+-                        // that that applies even for the `\|` in an input like `\\|` - in other
+-                        // words, table parsing doesn't support escaping backslashes.
+-                        sb.append('|');
+-                        i++;
+-                    } else {
+-                        // Preserve backslash before other characters or at end of line.
+-                        sb.append('\\');
++                    sb.append(c);
++                    if (i + 1 < cellEnd) {
++                        sb.append(row.charAt(++i));
++                    }
++                    break;
++                case '`': {
++                    int runEnd = i;
++                    while (runEnd < cellEnd && row.charAt(runEnd) == '`') {
++                        runEnd++;
+                     }
++                    int closeEnd = codeSpanEnd(row, runEnd, cellEnd, runEnd - i);
++                    int stop = closeEnd < 0 ? runEnd : closeEnd;
++                    sb.append(row, i, stop);
++                    i = stop - 1;
+                     break;
++                }
+                 case '|':
+                     String content = sb.toString();
+ 
+@@ -300,30 +380,43 @@
+         @Override
+         public BlockStart tryStart(ParserState state, MatchedBlockParser matchedBlockParser) {
+             List<SourceLine> paragraphLines = matchedBlockParser.getParagraphLines().getLines();
+-            if (paragraphLines.isEmpty()) {
++            // eco patch (vendor/commonmark-java/README.md): as md4c, only a paragraph of one line, counting
++            // the lines that became link reference definitions, can become a table's header (upstream: the
++            // last line of any paragraph).
++            if (paragraphLines.size() != 1
++                    || (matchedBlockParser.getMatchedBlockParser() instanceof ParagraphParser paragraphParser
++                            && paragraphParser.ecoLineCount() != 1)) {
+                 return BlockStart.none();
+             }
+-            var previousLine = paragraphLines.get(paragraphLines.size() - 1).getContent();
+-            if (Characters.find('|', previousLine, 0) != -1) {
+-                SourceLine line = state.getLine();
+-                SourceLine separatorLine =
+-                        line.substring(state.getIndex(), line.getContent().length());
+-                List<TableCellInfo> columns = parseSeparator(separatorLine.getContent());
+-                if (columns != null && !columns.isEmpty()) {
+-                    SourceLine paragraph = paragraphLines.get(paragraphLines.size() - 1);
+-                    List<SourceLine> headerCells = split(paragraph);
+-                    if (columns.size() >= headerCells.size()) {
+-                        var parser = new TableBlockParser(columns, paragraph, maxCells);
+-                        return BlockStart.of(parser)
+-                                .atIndex(state.getIndex())
+-                                .replaceParagraphLines(1);
+-                    }
+-                }
++            // eco patch: as md4c, the header line needs no pipe and may have any number of cells; the
++            // delimiter row alone gives the column count (upstream: a header line holding a pipe, with no more
++            // cells than the delimiter row has columns).
++            SourceLine line = state.getLine();
++            // eco patch: a list item start ("- " and more) wins over a delimiter row, as in md4c.
++            if (startsListItem(line.getContent(), state.getNextNonSpaceIndex())) {
++                return BlockStart.none();
++            }
++            SourceLine separatorLine = line.substring(state.getIndex(), line.getContent().length());
++            List<TableCellInfo> columns = parseSeparator(separatorLine.getContent());
++            if (columns != null && !columns.isEmpty()) {
++                SourceLine paragraph = paragraphLines.get(paragraphLines.size() - 1);
++                var parser = new TableBlockParser(columns, paragraph, maxCells);
++                return BlockStart.of(parser)
++                        .atIndex(state.getIndex())
++                        .replaceParagraphLines(1);
+             }
+             return BlockStart.none();
+         }
+     }
+ 
++    /** eco patch: whether {@code s} has a bullet "-" at {@code at}, then a space or tab, then more than blanks. */
++    private static boolean startsListItem(CharSequence s, int at) {
++        if (at + 1 >= s.length() || s.charAt(at) != '-' || (s.charAt(at + 1) != ' ' && s.charAt(at + 1) != '\t')) {
++            return false;
++        }
++        return Characters.skipSpaceTab(s, at + 1, s.length()) < s.length();
++    }
++
+     private static class TableCellInfo {
+         private final TableCell.Alignment alignment;
+         private final int width;

@@ -39,6 +39,8 @@ set(ELM_TEST_PACKAGES
     eco-elm-json
     eco-elm-regex
     eco-elm-conformance
+    elm-explorations
+    eco-elm-explorations
     stress-elm
 )
 include(${CMAKE_SOURCE_DIR}/cmake/EcoCreateDirLink.cmake)
@@ -157,6 +159,7 @@ add_executable(test
         allocator/StringHashSlotTest.cpp
         allocator/StringHashComposeTest.cpp
         allocator/HashedValueTest.cpp
+        allocator/TensorObjectTest.cpp
         allocator/RootedSlotsTest.cpp
         allocator/TypeGraphTest.cpp
         allocator/SnapshotTest.cpp
@@ -216,6 +219,11 @@ add_executable(test
         kernel/UtilsCompareTest.cpp
         kernel/VirtualDomKernelTest.cpp
         kernel/JsonKernelTest.cpp
+        kernel/MJSKernelTest.cpp
+        kernel/HtmlAsJsonKernelTest.cpp
+        kernel/TestRunnerKernelTest.cpp
+        kernel/MarkdownTreeTest.cpp
+        kernel/TensorOpsTest.cpp
         platform/PlatformServicesTest.cpp
         platform/SpawnTest.cpp
         platform/SchedulerPidTest.cpp
@@ -352,6 +360,19 @@ function(eco_test_link_eco_system tgt)
     foreach(mod ${ECO_EXPERIMENTAL_MODS})
         if(TARGET EcoExperimental_${mod})
             list(APPEND _libs EcoExperimental_${mod})
+        endif()
+    endforeach()
+    # The elm-explorations kernels (ElmExplorations_*, elm-explorations-kernel/) the same way: the JIT
+    # finds their Elm_Kernel_* symbols by dlsym, with no KERNEL_SYM rows.
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        if(TARGET ElmExplorations_${mod})
+            list(APPEND _libs ElmExplorations_${mod})
+        endif()
+    endforeach()
+    # eco/test's kernels (EcoTest_*, eco-test/package/cpp/) the same way.
+    foreach(mod ${ECO_TEST_MODS})
+        if(TARGET EcoTest_${mod})
+            list(APPEND _libs EcoTest_${mod})
         endif()
     endforeach()
     if(NOT _libs)

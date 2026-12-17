@@ -2693,18 +2693,15 @@ type Generate
 
 {-| Whether a monomorphization error message, by its prefix, describes a
 condition of the program rather than a fault of the compiler: the specialization
-limit (`"specialization "`), polymorphic recursion, which cannot be
-monomorphized (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionMessage`),
-and a construct the engine does not support (`"MonoSolver.unsupported: "`, from
-an `Unsupported` failure). The stage arity limit is handled before this is
-asked.
+limit (`"specialization "`) and polymorphic recursion, which cannot be
+monomorphized (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionMessage`).
+The stage arity limit is handled before this is asked.
 -}
 isProgramCondition : String -> Bool
 isProgramCondition errorMessage =
     List.any (\prefix -> String.startsWith prefix errorMessage)
         [ "specialization "
         , "polymorphic recursion cannot be monomorphized: "
-        , "MonoSolver.unsupported: "
         ]
 
 
@@ -2713,8 +2710,7 @@ isProgramCondition errorMessage =
 A monomorphization error is reported as a likely compiler bug, except when it
 is a condition of the program rather than a fault of the compiler, which
 `isProgramCondition` recognizes by the message's prefix: the specialization
-limit, the closure stage arity limit (`HEAP_078`), polymorphic recursion, and
-a construct the native backend does not support, such as a GLSL shader. A
+limit, the closure stage arity limit (`HEAP_078`) and polymorphic recursion. A
 stage arity error gets a report of its own, with advice on staying under the
 limit, and so do a Dynamic witness of a type that cannot have one
 (`DYNAMIC TYPE`) and a port or flags type native code cannot carry

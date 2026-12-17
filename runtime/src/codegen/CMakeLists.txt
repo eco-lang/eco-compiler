@@ -800,10 +800,30 @@ set(ECO_SYSTEM_MODS Core System Stream FileSystem ChildProcess Terminal HttpServ
 )
 
 # Kernel modules of the eco/experimental package (experimental-kernel/,
-# plans/eco-experimental-package.md). Each names a static lib EcoExperimental_<mod>; every
+# plans/eco-experimental-package.md; Tensor: plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+# Each names a static lib EcoExperimental_<mod>; every
 # consumer of ECO_SYSTEM_MODS treats this list the same way.
-set(ECO_EXPERIMENTAL_MODS Dynamic JsonAuto
+set(ECO_EXPERIMENTAL_MODS Dynamic JsonAuto Tensor
     CACHE INTERNAL "Eco experimental module names — drives static lib targets and bundle install"
+)
+
+# Kernel modules of the elm-explorations packages (elm-explorations-kernel/,
+# plans/eco-0.3.0-elm-explorations-01-kernel-folder-and-wiring.md). Each names a static lib
+# ElmExplorations_<mod>; every consumer of ECO_EXPERIMENTAL_MODS walks this list the same way.
+# A kernel sub-plan appends its modules here and defines each target with elm_explorations_module()
+# (the kernel-wiring checklist in elm-explorations-kernel/README.md). MJS: linear-algebra (sub-plan 03);
+# WebGL, Texture: webgl (sub-plan 08); Test, HtmlAsJson: test (sub-plan 05); Markdown: markdown (sub-plan 07);
+# Benchmark: benchmark (sub-plan 06).
+set(ECO_EXPLORATIONS_KERNEL_MODS MJS WebGL Texture Test HtmlAsJson Markdown Benchmark
+    CACHE INTERNAL "elm-explorations kernel module names — drives static lib targets and bundle install"
+)
+
+# Kernel modules of the eco/test package (eco-test/package/, the eco-test worker:
+# plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md). Each names a static lib
+# EcoTest_<mod>, defined by eco_test_kernel_module() in eco-test/CMakeLists.txt; every consumer of
+# ECO_EXPERIMENTAL_MODS walks this list the same way.
+set(ECO_TEST_MODS TestRunner
+    CACHE INTERNAL "eco/test kernel module names — drives static lib targets and bundle install"
 )
 
 #------------------------------------------------------------------------------
@@ -1216,6 +1236,22 @@ foreach(mod ${ECO_EXPERIMENTAL_MODS})
 endforeach()
 string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
 
+string(APPEND ECO_BOOT_CONFIG_CONTENT "inline std::vector<RuntimeFile> elmExplorationsLibs() {\n")
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    return {\n")
+foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+    string(APPEND ECO_BOOT_CONFIG_CONTENT
+        "        {\"libElmExplorations_${mod}.a\", \"project\", \"$<TARGET_FILE:ElmExplorations_${mod}>\"},\n")
+endforeach()
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
+
+string(APPEND ECO_BOOT_CONFIG_CONTENT "inline std::vector<RuntimeFile> ecoTestLibs() {\n")
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    return {\n")
+foreach(mod ${ECO_TEST_MODS})
+    string(APPEND ECO_BOOT_CONFIG_CONTENT
+        "        {\"libEcoTest_${mod}.a\", \"project\", \"$<TARGET_FILE:EcoTest_${mod}>\"},\n")
+endforeach()
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
+
 # --- LLVM libunwind ------------------------------------------------------
 # Passed as an absolute path (not -lunwind) so AOT links never pick up the
 # system (nongnu) libunwind. See cmake/LLVMLibunwind.cmake.
@@ -1435,6 +1471,22 @@ foreach(mod ${ECO_EXPERIMENTAL_MODS})
 endforeach()
 string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
 
+string(APPEND ECO_BOOT_CONFIG_CONTENT "inline std::vector<RuntimeFile> glibcElmExplorationsLibs() {\n")
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    return {\n")
+foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+    string(APPEND ECO_BOOT_CONFIG_CONTENT
+        "        {\"libElmExplorations_${mod}.a\", \"glibc/project\", \"\"},\n")
+endforeach()
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
+
+string(APPEND ECO_BOOT_CONFIG_CONTENT "inline std::vector<RuntimeFile> glibcEcoTestLibs() {\n")
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    return {\n")
+foreach(mod ${ECO_TEST_MODS})
+    string(APPEND ECO_BOOT_CONFIG_CONTENT
+        "        {\"libEcoTest_${mod}.a\", \"glibc/project\", \"\"},\n")
+endforeach()
+string(APPEND ECO_BOOT_CONFIG_CONTENT "    };\n}\n\n")
+
 #--- Phase 3 (Darwin): AOT link driver config ------------------------------
 # Consumed by linkExecutableDarwin() in EcoNativeDriver.cpp. Empty strings
 # on non-Darwin builds; the non-Darwin code paths never read them.
@@ -1515,7 +1567,8 @@ endif()
 # NB: ElmKernel and EcoKernel are INTERFACE libraries; add_dependencies() on an
 # INTERFACE target is a no-op (no build action attached), so we must list each
 # concrete static lib explicitly. Reuse ECO_ELM_KERNEL_MODS / ECO_KERNEL_MODS /
-# ECO_SYSTEM_MODS / ECO_EXPERIMENTAL_MODS defined above so this list can't drift from the generated EcoBootConfig.h.
+# ECO_SYSTEM_MODS / ECO_EXPERIMENTAL_MODS / ECO_EXPLORATIONS_KERNEL_MODS / ECO_TEST_MODS defined above so this list
+# can't drift from the generated EcoBootConfig.h.
 set(ECO_BOOT_NATIVE_RUNTIME_DEPS EcoEntryStatic EcoEmbedStatic EcoRuntimeStatic)
 if(TARGET EcoNodeGlue)
     list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS EcoNodeGlue)
@@ -1531,6 +1584,12 @@ foreach(mod ${ECO_SYSTEM_MODS})
 endforeach()
 foreach(mod ${ECO_EXPERIMENTAL_MODS})
     list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS EcoExperimental_${mod})
+endforeach()
+foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+    list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS ElmExplorations_${mod})
+endforeach()
+foreach(mod ${ECO_TEST_MODS})
+    list(APPEND ECO_BOOT_NATIVE_RUNTIME_DEPS EcoTest_${mod})
 endforeach()
 if(ECO_STATIC_MUSL)
     # mimalloc.o and memfuncs.o are linked into every program

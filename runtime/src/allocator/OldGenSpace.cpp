@@ -3345,6 +3345,7 @@ void OldGenSpace::scanChildren(MarkWorker& w, void* obj) {
             break;
         }
         // Tag_ByteBuffer: No pointers to mark (raw bytes only).
+        // Tag_Tensor: No pointers to mark (dims and elements only, HEAP_099).
         // Tag_FieldGroup: No pointers to mark (field IDs only).
         // Tag_Int, Tag_Float, Tag_Char, Tag_String: No children.
         // Tag_Free: Never traversed.
@@ -6792,7 +6793,7 @@ void OldGenSpace::fixPointersInObject(void* obj) {
         }
         default:
             // Tag_Int, Tag_Float, Tag_Char, Tag_String, Tag_FieldGroup,
-            // Tag_ByteBuffer, Tag_Free, Tag_Forward: nothing to fix.
+            // Tag_ByteBuffer, Tag_Tensor, Tag_Free, Tag_Forward: nothing to fix.
             break;
     }
 }

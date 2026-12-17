@@ -14,12 +14,12 @@ reports may tell the user "This is likely a compiler bug".
   - Polymorphic recursion: the solver engine rejects a recursion whose types
     grow without bound with a message starting "polymorphic recursion cannot
     be monomorphized: " (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionMessage`).
-  - An unsupported construct: a GLSL shader, which the native backend cannot
-    compile, fails with a message starting "MonoSolver.unsupported: "
-    (`Engine.renderFailure` of an `Unsupported` failure).
+    It was found by the negative catalogue's rejection check
+    (`SourceIR.MonoFailsCases`, plans/sourceir-catalogue-test-logic.md).
 
-The last two were found by the negative catalogue's rejection check
-(`SourceIR.MonoFailsCases`, plans/sourceir-catalogue-test-logic.md).
+A GLSL shader, once rejected as an unsupported construct, is now a call of the
+kernel `Elm.Kernel.WebGL.shader` (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md),
+so no monomorphization error is about it any more.
 
 -}
 
@@ -39,8 +39,6 @@ suite =
             ("polymorphic recursion cannot be monomorphized: Main.depth\n"
                 ++ "  it calls itself, directly or through other definitions, at ever larger types"
             )
-        , notACompilerBug "an unsupported shader is not reported as a likely compiler bug"
-            "MonoSolver.unsupported: shader (M6)"
         ]
 
 

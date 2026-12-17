@@ -3686,6 +3686,64 @@ static void print_array(ElmArray* array, int depth) {
     output_char(']');
 }
 
+// Prints the tensor `t` (HEAP_099) in one of its two textual forms.
+//
+// The MJS form (`mjsForm`, for elm-explorations/linear-algebra's Vec2, Vec3, Vec4 and Mat4) is what stock
+// Elm prints for their Float64Array (`_Debug_toAnsiString`'s plain-object branch): `{ 0 = 1, 1 = 2 }`, the
+// elements in storage order. The Tensor form is `<tensor F64 [2,2] [1,2,3,4]>`: the dtype, the dims and the
+// elements in row-major order (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md owns its text).
+// Floats print as Elm prints a Float, integers in decimal, Boolean elements as True and False; DTYPE is the
+// `Tensor.DType` constructor name (`Boolean`, not `Bool`), as the JS override TensorDebug.js prints it.
+static void print_tensor(const ElmTensor* t, bool mjsForm) {
+    static const char* const kDTypeNames[] = {"F64", "F32", "I64", "I32", "U8", "Boolean"};
+    const i64 n = tensorCount(t);
+    const u8* data = tensorData(t);
+    auto element = [&](i64 i) {
+        switch (t->dtype) {
+            case TDT_F64: { double d; std::memcpy(&d, data + i * 8, 8); print_float(d); break; }
+            case TDT_F32: { float f; std::memcpy(&f, data + i * 4, 4); print_float(static_cast<double>(f)); break; }
+            case TDT_I64: { int64_t v; std::memcpy(&v, data + i * 8, 8); output_format("%lld", static_cast<long long>(v)); break; }
+            case TDT_I32: { int32_t v; std::memcpy(&v, data + i * 4, 4); output_format("%d", static_cast<int>(v)); break; }
+            case TDT_U8: output_format("%u", static_cast<unsigned>(data[i])); break;
+            default: output_text(data[i] ? "True" : "False"); break;
+        }
+    };
+    if (mjsForm) {
+        if (n == 0) {
+            output_text("{}");
+            return;
+        }
+        output_text("{ ");
+        for (i64 i = 0; i < n; i++) {
+            if (i > 0) output_text(", ");
+            output_format("%lld = ", static_cast<long long>(i));
+            element(i);
+        }
+        output_text(" }");
+        return;
+    }
+    output_text("<tensor ");
+    output_text(t->dtype <= TDT_Bool ? kDTypeNames[t->dtype] : "?");
+    output_text(" [");
+    for (u32 d = 0; d < t->rank; d++) {
+        if (d > 0) output_char(',');
+        output_format("%lld", static_cast<long long>(t->dims[d]));
+    }
+    output_text("] [");
+    for (i64 i = 0; i < n; i++) {
+        if (i > 0) output_char(',');
+        element(i);
+    }
+    output_text("]>");
+}
+
+// Returns whether `name` is the qualified name of one of linear-algebra's four types, whose tensors print
+// in the MJS form (HEAP_099).
+static bool isMjsTypeName(const char* name) {
+    return name && (std::strcmp(name, "Math.Vector2.Vec2") == 0 || std::strcmp(name, "Math.Vector3.Vec3") == 0 ||
+                    std::strcmp(name, "Math.Vector4.Vec4") == 0 || std::strcmp(name, "Math.Matrix4.Mat4") == 0);
+}
+
 static void print_value(uint64_t val, int depth) {
     if (depth > kMaxPrintDepth) {
         output_text("...");
@@ -3820,6 +3878,11 @@ static void print_value(uint64_t val, int depth) {
         case Tag_Array: {
             ElmArray* array = static_cast<ElmArray*>(ptr);
             print_array(array, depth);
+            break;
+        }
+
+        case Tag_Tensor: {
+            print_tensor(static_cast<const ElmTensor*>(ptr), false);
             break;
         }
 
@@ -4523,6 +4586,16 @@ static void print_typed_value(uint64_t value, uint32_t type_id, int depth) {
     case Elm::EcoTypeKind::Custom: {
         uint32_t first_ctor = typeInfo->data.custom.first_ctor;
         uint32_t ctor_count = typeInfo->data.custom.ctor_count;
+
+        // A tensor (HEAP_099), whatever the type declares: the MJS form for linear-algebra's four types, the
+        // Tensor form otherwise. Only the runtime's kernels create one, so the type name decides.
+        if (!isConstantBits(value)) {
+            void* tp = hpointerToPtr(value);
+            if (tp && !isViewBits(value) && static_cast<Header*>(tp)->tag == Tag_Tensor) {
+                print_tensor(static_cast<const ElmTensor*>(tp), isMjsTypeName(Elm::tg::typeName(type_id)));
+                break;
+            }
+        }
 
         // A value built by kernel code need not have the shape its declared type describes, so a mismatch
         // prints `<internals>` rather than asserting.

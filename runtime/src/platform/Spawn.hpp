@@ -162,6 +162,15 @@ struct ChildExit {
 };
 
 /**
+ * Resources a reaped child used, from the `struct rusage` that `wait4` returns for that child alone (not
+ * `RUSAGE_CHILDREN`, which sums every reaped child). Filled on Linux and macOS; on Windows `known` stays false.
+ */
+struct ChildUsage {
+    bool known = false;
+    uint64_t peakRssKb = 0;  // `ru_maxrss`, in KiB (macOS reports bytes; converted).
+};
+
+/**
  * What `pollChild` found: the child is still running, it has ended, or the check failed.
  */
 enum class ChildState : uint8_t { Running, Ended, Error };
@@ -170,12 +179,14 @@ enum class ChildState : uint8_t { Running, Ended, Error };
 //
 // On POSIX an ended child is reaped, so a later call for it returns `Error`. On Windows nothing is
 // reaped and a later call returns `Ended` again. `Error` is also returned for a record with no child
-// (no pid on POSIX, no process handle on Windows). `out` is written only on `Ended`.
-ChildState pollChild(SpawnedChild& child, ChildExit& out);
+// (no pid on POSIX, no process handle on Windows). `out` is written only on `Ended`, and so is `usage` when given
+// (on POSIX; on Windows it is left as it is).
+ChildState pollChild(SpawnedChild& child, ChildExit& out, ChildUsage* usage = nullptr);
 // Blocks until `child` ends, and returns how. On POSIX the child is reaped. A record with no child, or
 // on POSIX a failed wait, returns a `ChildExit` with both flags false. On Windows a failed wait is not
-// detected, and the result is whatever exit code the process reports.
-ChildExit waitChild(SpawnedChild& child);
+// detected, and the result is whatever exit code the process reports. `usage`, when given, is filled as by
+// `pollChild`.
+ChildExit waitChild(SpawnedChild& child, ChildUsage* usage = nullptr);
 // Kills `child` without reaping it. On POSIX it sends `SIGKILL` to the child's pid alone, not to its
 // process group. On Windows it terminates the child's Job, and so every process in it, when there is
 // one, and otherwise the child alone.

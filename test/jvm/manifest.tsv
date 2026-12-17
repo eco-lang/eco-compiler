@@ -1,6 +1,8 @@
 suite	test	gate	tier	kind	reason	noncore_kernels
 conformance	WsAutobahnClient		out	run	conformance scripts (autobahn.sh/h2spec.sh): local only, no output checks	
+eco-divergence	BenchmarkCrashInThunkTest		e2e	run		
 eco-divergence	BitwiseLargeShiftTest	G1	e2e	run		
+eco-divergence	BrowserEventsWorkerSubscriptionCrashTest		e2e	compile-error		
 eco-divergence	CaseMappingDivergenceTest	G2	e2e	run		
 eco-divergence	CharAstralRoundTripTest	G1	e2e	run		
 eco-divergence	CharCaseMappedOpsTest	G2	e2e	run		
@@ -22,8 +24,23 @@ eco-divergence	HexLiteralNegativeI64Test	G1	e2e	run
 eco-divergence	HtmlLargeTreeTest		e2e	run		
 eco-divergence	IntNegativeZeroTest	G1	e2e	run		
 eco-divergence	JsonValueEqualityDivergenceTest		e2e	run		
+eco-divergence	LinearAlgebraRecordOrderTest		e2e	run		
+eco-divergence	MarkdownAdjacentBlockquotesTest		e2e	run		
+eco-divergence	MarkdownBackslashHardBreakTest		e2e	run		
+eco-divergence	MarkdownBareUrlTest		e2e	run		
+eco-divergence	MarkdownEmailAutolinkTest		e2e	run		
+eco-divergence	MarkdownEntityTest		e2e	run		
+eco-divergence	MarkdownFencesWithoutGfmTest		e2e	run		
+eco-divergence	MarkdownHeaderOnlyTableTest		e2e	run		
+eco-divergence	MarkdownHeadingSlugTest		e2e	run		
+eco-divergence	MarkdownImageAltTest		e2e	run		
+eco-divergence	MarkdownJavascriptLinkParensTest		e2e	run		
+eco-divergence	MarkdownListIndentTest		e2e	run		
+eco-divergence	MarkdownMixedLooseListTest		e2e	run		
+eco-divergence	MarkdownMultiWordFenceTest		e2e	run		
+eco-divergence	MarkdownRawHtmlTest		e2e	run		
+eco-divergence	MarkdownStrongEmphasisTest		e2e	run		
 eco-divergence	ModByZeroKernelPathTest	G1	e2e	run		
-eco-divergence	MonomorphizationErrorAShaderTest		e2e	compile-error		
 eco-divergence	ParserIntOverflowTest		e2e	run		
 eco-divergence	PolymorphicRecursionThroughNestedListTest		e2e	compile-error		
 eco-divergence	PortBytesEchoSizesTest		e2e	run		
@@ -41,12 +58,13 @@ eco-divergence	PortTypeTaskTest		e2e	compile-error
 eco-divergence	PortUnbuiltCtorTest		e2e	run		
 eco-divergence	RegexCatchRootingTest		e2e	run		
 eco-divergence	RemainderByZeroTest	G1	e2e	run		
-eco-divergence	ShaderInLambdasReturnedByCaseTest		e2e	compile-error		
+eco-divergence	ShaderInLambdasReturnedByCaseTest		e2e	run		
 eco-divergence	StringLoneSurrogateTest	G1	e2e	run		
 eco-divergence	TimeZoneNamePathTzTest		e2e	run		
 eco-divergence	TimeZoneNamePosixTzTest		e2e	run		
 eco-divergence	TypeMismatchResultUsedAtTwoTypesTest		e2e	compile-error		
 eco-divergence	TypeVarNameCollisionTest	G1	e2e	run		
+eco-divergence	WebGLToHtmlCanvasTest		e2e	run		
 eco-divergence	WideClosureArity2047Test	G1	e2e	run		
 eco-divergence	WideCtor1100Test	G1	e2e	run		
 eco-elm	AggPromoteTupleTest	G1	e2e	run		
@@ -231,6 +249,7 @@ eco-elm-bytes	AllocGroupNoInlineSpanCastTest		e2e	run
 eco-elm-bytes	BytesDecoderMixedValueFunctionCycleTest		e2e	run		
 eco-elm-bytes	BytesEncoderFloatSurvivesGCTest		e2e	run		
 eco-elm-bytes	BytesEncoderSurvivesGCTest		e2e	run		
+eco-elm-bytes	BytesFormsInlineTest		e2e	run		
 eco-elm-bytes	BytesFusedOpsOnSliceTest		e2e	run		
 eco-elm-bytes	BytesLoopNearMissFusionTest		e2e	run		
 eco-elm-bytes	BytesSliceOfLargeParentGCTest		e2e	run		
@@ -273,6 +292,37 @@ eco-elm-core	JsArrayInitializeFromListFloatUnboxedTest	G1	e2e	run
 eco-elm-core	ParseLengthSweepRegressionDTest	G1	e2e	run		
 eco-elm-core	StateRecordOneOfRegressionGTest	G1	e2e	run		
 eco-elm-core	StringSliceOfLargeParentGCTest	G1	e2e	run		
+eco-elm-explorations	EcoExplorationsSmokeTest		e2e	run		
+eco-elm-explorations	EcoTestWorkerTest		e2e	run		
+eco-elm-explorations	MarkdownAttributesTest		e2e	run		
+eco-elm-explorations	MarkdownBlocksTest		e2e	run		
+eco-elm-explorations	MarkdownInlineTest		e2e	run		
+eco-elm-explorations	MarkdownJsWidgetTest		e2e	run		
+eco-elm-explorations	MarkdownLargeTest		e2e	run		
+eco-elm-explorations	MarkdownOptionsTest		e2e	run		
+eco-elm-explorations	MarkdownTestHtmlQueryTest		e2e	run		
+eco-elm-explorations	TensorArithmeticTest		e2e	run		
+eco-elm-explorations	TensorBytesTest		e2e	run		
+eco-elm-explorations	TensorConstructTest		e2e	run		
+eco-elm-explorations	TensorCrashBooleanTest		e2e	run		
+eco-elm-explorations	TensorCrashBroadcastTest		e2e	run		
+eco-elm-explorations	TensorCrashDtypeTest		e2e	run		
+eco-elm-explorations	TensorCrashMatmulTest		e2e	run		
+eco-elm-explorations	TensorEqualityTest		e2e	run		
+eco-elm-explorations	TensorInt64ExactTest		e2e	run		
+eco-elm-explorations	TensorJsonAutoTest		e2e	run		
+eco-elm-explorations	TensorLargeTest		e2e	run		
+eco-elm-explorations	TensorLinalgTest		e2e	run		
+eco-elm-explorations	TensorMathTest		e2e	run		
+eco-elm-explorations	TensorPortTypeTest		e2e	compile-error		
+eco-elm-explorations	TensorReduceTest		e2e	run		
+eco-elm-explorations	TensorShapeTest		e2e	run		
+eco-elm-explorations	TestRunThunkStackOverflowTest		e2e	run		
+eco-elm-explorations	TestRunThunkTodoCaughtTest		e2e	run		
+eco-elm-explorations	TestRunThunkTodoNativeTest		e2e	run		
+eco-elm-explorations	WebGLJsWidgetTest		e2e	run		
+eco-elm-explorations	WebGLSceneTest		e2e	run		
+eco-elm-explorations	WebGLTextureLoadTest		e2e	run		
 eco-elm-json	DecodeUnboxedSlotsTest		e2e	run		
 eco-elm-json	JsonEncodeIntListNoBoxTest		e2e	run		
 eco-elm-json	RootStackJsonKeyValueTest		e2e	run		
@@ -319,6 +369,7 @@ eco-mlir	BytesSkipUnusedTest		e2e	run
 eco-mlir	CallbackKernelAccessorTest	G2	e2e	run		
 eco-mlir	CallbackPapTest	G2	e2e	run		
 eco-mlir	CaptureQualFoldTest	G1	e2e	run		
+eco-mlir	CharCaseGcLeafTest		e2e	run		
 eco-mlir	ConstThunkFoldTest	G1	e2e	run		
 eco-mlir	ContainerCompareFloatTest	G1	e2e	run		
 eco-mlir	ContainerCompareStringTest	G1	e2e	run		
@@ -957,6 +1008,7 @@ elm	IntPowNegativeExponentTest	G1	e2e	run
 elm	IntPowTest	G1	e2e	run		
 elm	IntRemainderByTest	G1	e2e	run		
 elm	IntSubTest	G1	e2e	run		
+elm	JoinThreadTest		e2e	run		
 elm	JoinpointABI23Majority3FlatTest	G1	e2e	run		
 elm	JsonEncodeBigStringTest		e2e	run		
 elm	KernelCallOverAppliedTest	G1	e2e	run		
@@ -1036,9 +1088,11 @@ elm	LetRecMultiArgTest	G1	e2e	run
 elm	LetSeparatedStagingTest	G1	e2e	run		
 elm	LetValueSpecializedAtTwoTypesTest	G1	e2e	run		
 elm	ListAnyBoolTest	G1	e2e	run		
+elm	ListAppendConsTailTest		e2e	run		
 elm	ListCompoundElementsTest	G1	e2e	run		
 elm	ListConcatTest	G1	e2e	run		
 elm	ListConsTest	G1	e2e	run		
+elm	ListCursorLookaheadTest		e2e	run		
 elm	ListEmptyTest	G1	e2e	run		
 elm	ListFilterTest	G1	e2e	run		
 elm	ListFoldlTest	G1	e2e	run		
@@ -1065,6 +1119,8 @@ elm	ListMapTest	G1	e2e	run
 elm	ListMapTypeMismatchTest	G1	e2e	run		
 elm	ListRebuildKindPreservationTest	G1	e2e	run		
 elm	ListReverseTest	G1	e2e	run		
+elm	ListScratchNestedTest		e2e	run		
+elm	ListScratchSegmentsTest		e2e	run		
 elm	ListSortByFloatIdentityTest	G1	e2e	run		
 elm	ListSortByKindPreservationTest	G1	e2e	run		
 elm	ListSortWithFloatCompareTest	G1	e2e	run		
@@ -1131,6 +1187,7 @@ elm	NumberGenericAppCustom	G1	e2e	run
 elm	NumberGenericAppList	G1	e2e	run		
 elm	NumberGenericAppMaybe	G1	e2e	run		
 elm	NumberGenericAppTuple	G1	e2e	run		
+elm	OneUnitStringTest		e2e	run		
 elm	OrderingEmptyListPapTest	G1	e2e	run		
 elm	OrderingEmptyListTest	G1	e2e	run		
 elm	OrderingEmptyStringPapTest	G1	e2e	run		
@@ -1216,6 +1273,7 @@ elm	ResultMapTest	G1	e2e	run
 elm	ResultMapTypeMismatchTest	G1	e2e	run		
 elm	ResultOkTest	G1	e2e	run		
 elm	ResultWithDefaultTest	G1	e2e	run		
+elm	RopeAffixDescentTest		e2e	run		
 elm	RoundToIntTest	G1	e2e	run		
 elm	SetTupleListKeyTest	G1	e2e	run		
 elm	SingleCtorPairBoolCharTest	G1	e2e	run		
@@ -1260,6 +1318,7 @@ elm	StringLengthFormsTest	G1	e2e	run
 elm	StringLengthTest	G1	e2e	run		
 elm	StringLiteralTest	G1	e2e	run		
 elm	StringMagicPrefixTest	G1	e2e	run		
+elm	StringScratchInlineTest		e2e	run		
 elm	StringUnicodeTest	G1	e2e	run		
 elm	TaggedUnionConstantPayloadTest	G1	e2e	run		
 elm	TaggedUnionDerefExtTest	G1	e2e	run		
@@ -1940,6 +1999,29 @@ elm-core	UtilsEqualityCaptureIntTest	G1	e2e	run
 elm-core	UtilsOrderingCaptureCharTest	G1	e2e	run		
 elm-core	UtilsOrderingCaptureFloatTest	G1	e2e	run		
 elm-core	UtilsOrderingCaptureIntTest	G1	e2e	run		
+elm-explorations	BenchmarkRunToCompletionTest		e2e	run		
+elm-explorations	BenchmarkSampleCountTest		e2e	run		
+elm-explorations	BenchmarkSampleShapeTest		e2e	run		
+elm-explorations	ExplorationsPackagesSmokeTest		e2e	run		
+elm-explorations	LinearAlgebraDebugTest		e2e	run		
+elm-explorations	LinearAlgebraEqualityTest		e2e	run		
+elm-explorations	LinearAlgebraMatrix4Test		e2e	run		
+elm-explorations	LinearAlgebraTrigTest		e2e	run		
+elm-explorations	LinearAlgebraVector2Test		e2e	run		
+elm-explorations	LinearAlgebraVector3Test		e2e	run		
+elm-explorations	LinearAlgebraVector4Test		e2e	run		
+elm-explorations	MarkdownBuildsTest		e2e	run		
+elm-explorations	ShaderLiteralTest		e2e	run		
+elm-explorations	TestFuzzSmokeTest		e2e	run		
+elm-explorations	TestHtmlEventMixedMsgTest		e2e	run		
+elm-explorations	TestHtmlEventPrimitiveMsgTest		e2e	run		
+elm-explorations	TestHtmlEventTest		e2e	run		
+elm-explorations	TestHtmlQueryTest		e2e	run		
+elm-explorations	TestHtmlSelectorTest		e2e	run		
+elm-explorations	TestRunThunkFailTest		e2e	run		
+elm-explorations	TestRunThunkPassTest		e2e	run		
+elm-explorations	TestRunnerSuiteTest		e2e	run		
+elm-explorations	WebGLValuesTest		e2e	run		
 elm-html	DebugInternalsTest		e2e	run		
 elm-html	HtmlApiCoverageTest		e2e	run		
 elm-html	HtmlLazyTest		e2e	run		

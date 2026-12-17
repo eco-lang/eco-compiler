@@ -1,0 +1,8 @@
+{"event":"runStart","testCount":"6","initialSeed":"1234","fuzzRuns":"20","globs":[],"paths":["/tmp/eco-test-golden/debug-log/stock/tests/DebugLogTests.elm"]}
+{"event":"testCompleted","status":"pass","labels":["DebugLog","logs, passes"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"0.6128149999999977"}
+{"event":"testCompleted","status":"fail","labels":["DebugLog","logs, fails"],"failures":[{"given":null,"message":"Expect.equal","reason":{"type":"Equality","data":{"expected":"5","actual":"4","comparison":"Expect.equal"}}}],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"1.3219119999999975"}
+{"event":"testCompleted","status":"pass","labels":["DebugLog","logs a record and a list"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"0.23257699999999915"}
+{"event":"testCompleted","status":"fail","labels":["DebugLog","logs twice, fails"],"failures":[{"given":null,"message":"Expect.equal","reason":{"type":"Equality","data":{"expected":"0","actual":"1","comparison":"Expect.equal"}}}],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"1.1934550000000002"}
+{"event":"testCompleted","status":"pass","labels":["DebugLog","uses the top-level value"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"0.04955799999999755"}
+{"event":"testCompleted","status":"pass","labels":["DebugLog","logs nothing"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"1.1059649999999976"}
+{"event":"runComplete","passed":"4","failed":"2","duration":"4.51628199999999","autoFail":null}

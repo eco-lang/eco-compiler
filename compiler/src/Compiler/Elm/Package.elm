@@ -2,7 +2,7 @@ module Compiler.Elm.Package exposing
     ( Name, Author, Project
     , compareName, toString, toChars, toUrl, toJsonString
     , isKernel
-    , dummyName, kernel, ecoKernel, ecoSystem, ecoExperimental, core, virtualDom, json, bytes, webgl, linearAlgebra
+    , dummyName, kernel, ecoKernel, ecoSystem, ecoExperimental, ecoTest, core, virtualDom, json, bytes, webgl, linearAlgebra, test
     , suggestions, nearbyNames
     , encode, decoder, keyDecoder
     , nameEncoder, nameDecoder, parser
@@ -56,7 +56,7 @@ describes; the others write them inline.
 
 # Common Packages
 
-@docs dummyName, kernel, ecoKernel, ecoSystem, ecoExperimental, core, virtualDom, json, bytes, webgl, linearAlgebra
+@docs dummyName, kernel, ecoKernel, ecoSystem, ecoExperimental, ecoTest, core, virtualDom, json, bytes, webgl, linearAlgebra, test
 
 
 # Package Suggestions
@@ -232,6 +232,14 @@ ecoExperimental =
     toName eco "experimental"
 
 
+{-| The package name `eco/test`: indexed test suites and the eco-test worker
+(`eco-test/package/`).
+-}
+ecoTest : Name
+ecoTest =
+    toName eco "test"
+
+
 {-| The package name `elm/core`.
 -}
 core : Name
@@ -314,6 +322,13 @@ webgl =
 linearAlgebra : Name
 linearAlgebra =
     toName elmExplorations "linear-algebra"
+
+
+{-| The package name `elm-explorations/test`.
+-}
+test : Name
+test =
+    toName elmExplorations "test"
 
 
 {-| The author `elm`, one of the three kernel authors that `isKernel` accepts.

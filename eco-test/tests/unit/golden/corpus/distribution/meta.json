@@ -1,0 +1,10 @@
+{
+    "project": "eco-test/tests/compat/distribution",
+    "seed": 1234,
+    "fuzz": 20,
+    "workers": 1,
+    "exitCode": 2,
+    "paths": [
+        "/tmp/eco-test-golden/distribution/stock/tests/DistributionTests.elm"
+    ]
+}

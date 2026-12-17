@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<testsuite errors="0" failures="2" hostname="localhost" name="elm-test-rs" skipped="0" tests="6" time="0.0036100409999999953">
+<testcase classname="DebugLog" name="logs, passes" system-out="in a passing test: 4
+" time="0.0005414129999999986"></testcase>
+<testcase classname="DebugLog" name="logs, fails" system-out="in a failing test: 4
+" time="0.001492319000000002">
+<failure message="5
+
+was not equal to
+
+4"></failure>
+</testcase>
+<testcase classname="DebugLog" name="logs a record and a list" system-out="values: [{ a = 1, b = "x" },{ a = 2, b = "y\n" }]
+" time="0.0002967210000000051"></testcase>
+<testcase classname="DebugLog" name="logs twice, fails" system-out="first: 1
+
+second: 1
+" time="0.001203407999999996">
+<failure message="0
+
+was not equal to
+
+1"></failure>
+</testcase>
+<testcase classname="DebugLog" name="uses the top-level value" system-out="" time="0.000048854999999996096"></testcase>
+<testcase classname="DebugLog" name="logs nothing" system-out="" time="0.0000273249999999976"></testcase>
+</testsuite>

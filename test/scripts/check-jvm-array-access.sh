@@ -52,14 +52,40 @@ ALLOW=(
     "eco.kernel.system.io.ws.WsCore.closeFrameWritten"       # long[] frame state
     "eco.kernel.system.io.ws.WsCore.ended"                   # long[] frame state
     "eco.kernel.system.io.ws.WsCore.nextMask"                # int[] masking key
+    # A tensor (HEAP_099) is an eco.runtime.ElmTensor object; its element array (ElmTensor.data, a
+    # double[]/float[]/long[]/int[]/byte[] by dtype) is its private storage and never an Elm value, so no
+    # walker can meet it where a JsArray is expected. Its casts are confined to ElmTensor's typed views and
+    # the Tensor kernel's dtype-dispatched storage primitives (on ElmTensor.data or fresh buffers from
+    # Tensor.alloc); every other tensor reader (linear-algebra's MJS, the printer, ValueHash) uses those.
+    "eco.runtime.ElmTensor.f64"                              # double[] view of an F64 tensor's storage
+    "eco.runtime.ElmTensor.i64"                              # long[] view of an I64 tensor's storage
+    "eco.runtime.ElmTensor.i32"                              # int[] view of an I32 tensor's storage
+    "eco.kernel.experimental.Tensor.make"                    # fresh element buffer -> ElmTensor.ofF64/...
+    "eco.kernel.experimental.Tensor.read"                    # element read of tensor storage, by dtype
+    "eco.kernel.experimental.Tensor.readLong"                # the same, I64 without the double round trip
+    "eco.kernel.experimental.Tensor.write"                   # element write into a fresh buffer, by dtype
+    "eco.kernel.experimental.Tensor.writeLong"               # the same from an Int
+    "eco.kernel.experimental.Tensor.loadBits"                # raw element bits for toBytes
+    "eco.kernel.experimental.Tensor.storeBits"               # raw element bits from fromBytes
+    "eco.kernel.experimental.Tensor.arithAt"                 # out[io] = a[ia] op b[ib] over tensor storage
 )
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/jvm-array-access.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/classes"
 
+# Vendored third-party Java (<lib>-kernel/vendor/<name>/src, eco_jvm_add_vendor_sources in cmake/EcoJvm.cmake)
+# compiles first, into its own directory used only as class path, so the scan below sees eco's classes alone.
+mkdir -p "$tmp/vendor-classes"
+find "$ROOT"/*-kernel/vendor/*/src -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/vendor.txt"
+if [[ -s "$tmp/vendor.txt" ]] &&
+   ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/vendor-classes" "@$tmp/vendor.txt" > "$tmp/javac-vendor.txt" 2>&1; then
+    cat "$tmp/javac-vendor.txt" >&2
+    echo "check-jvm-array-access: the vendored Java sources do not compile (see above)" >&2
+    exit 2
+fi
 find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
-if ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/classes" "@$tmp/src.txt" > "$tmp/javac.txt" 2>&1; then
+if ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -cp "$tmp/vendor-classes" -d "$tmp/classes" "@$tmp/src.txt" > "$tmp/javac.txt" 2>&1; then
     cat "$tmp/javac.txt" >&2
     echo "check-jvm-array-access: the JVM sources do not compile (see above)" >&2
     exit 2

@@ -74,7 +74,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `bump` | enabled; no args, no flags | Computes the next package version from API changes | compiler/src/Terminal/Main.elm:520 |
 | `diff` | enabled; no args, `VER`, `VER VER`, or `author/project VER VER`; no flags | Detects API changes | compiler/src/Terminal/Main.elm:575 |
 | `repl` | **DISABLED** (`Terminal.disabled`, so an "unknown command") | Interactive REPL | compiler/src/Terminal/Main.elm:49,180 |
-| `test` | **DISABLED** | Runs elm-test style tests | compiler/src/Terminal/Main.elm:54,671 |
+| `test` | enabled; any arguments | Hands the whole command line over to `eco-test` (`$ECO_TEST_BIN`, else `eco-test` next to the eco executable) and exits with its code; eco ignores SIGINT/SIGTERM while it runs. The dispatch runs before `Terminal.app`, so `eco test --help` is eco-test's help; the `test` entry in `eco --help` is help only. Needs a compiler whose eco/system effects are live (native, Stage 2 and later JS, JVM): Stage 1 `guida.js` stubs effect modules | compiler/src/Terminal/Test.elm (`forward`); compiler/src/System/IO.elm (`runOrHandOver`) |
 
 **`make` flags**
 
@@ -86,6 +86,7 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 | `--sourcemaps` | on/off; off | JS/HTML only: source maps. It reaches the MLIR writers but they ignore it (`_`) | compiler/src/Terminal/Main.elm:251; compiler/src/Builder/Generate.elm:2213 |
 | `--report` | only `json` | Emits diagnostics as JSON | compiler/src/Terminal/Main.elm:261; compiler/src/Terminal/Make.elm:678 |
 | `--docs` | path ending `.json` | Writes the package docs JSON | compiler/src/Terminal/Main.elm:268; compiler/src/Terminal/Make.elm:742 |
+| `--exposed-types` | path ending `.json` | Writes the top-level values of the project modules built (the `make` file arguments and what they import), each with its type and its head (the type constructors it names once aliases are opened; empty for a function or a type with a variable) as JSON (`{"version":1,"modules":[{"name","values":[{"name","type","head":[{"package","module","name"}]}]}]}`). Works with every output, `/dev/null` included. eco-test runs it, without mode flags and with its own `--builddir`, to find the tests (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md, Design 5) | compiler/src/Terminal/Main.elm (`makeFlags`); compiler/src/Terminal/Make.elm (`handleArtifacts`); compiler/src/Builder/ExposedTypes.elm |
 | `--Xpackage-errors` | on/off; off | Shows full errors when a dependency package fails to compile (experimental) | compiler/src/Terminal/Main.elm:275 |
 | `--builddir` | a plain dir name (no `/` or `\`), not `dev` | Puts artifacts under `eco-stuff/<ver>/<builddir>/` so builds can run in parallel (a dev-mode native build uses `<builddir>/dev/`) | compiler/src/Terminal/Main.elm:279; compiler/src/Terminal/Make.elm:766 |
 | `--kernel-package` | `author/project` | Gives the application kernel-code privileges under that package name (e.g. `eco/compiler`) | compiler/src/Terminal/Main.elm:286; compiler/src/Terminal/Make.elm:816 |

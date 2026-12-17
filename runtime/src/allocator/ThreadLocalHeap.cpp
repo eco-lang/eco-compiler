@@ -138,6 +138,11 @@ void initHeaderForTagSlow(Header* hdr, Tag tag, size_t size) {
             // A fixed-size object (sizeof(ElmHashed)); header.size and header.unboxed stay 0 (HEAP_089).
             h.size = 0;
             break;
+        case Tag_Tensor:
+            // HEAP_099: the 8-byte words after the 16-byte fixed part (size is a multiple of 8), so the
+            // header is final from allocation on; allocTensorBlank writes the rest.
+            h.size = static_cast<u32>((size - sizeof(ElmTensor)) / 8);
+            break;
         case Tag_Custom:
         case Tag_Record: {
             // The byte size covers W = n + K words; split it into the field count n and the extension words K,

@@ -41,12 +41,22 @@ jc() {   # <out dir> <source list> [javac options...]
     [[ -s "$list" ]] || return 0
     "$JAVAC" --release 27 -encoding UTF-8 -nowarn "$@" -d "$out" "@$list" >> "$tmp/javac.txt" 2>&1
 }
+# Vendored third-party Java (<lib>-kernel/vendor/<name>/src, eco_jvm_add_vendor_sources in cmake/EcoJvm.cmake)
+# compiles first, into its own directory used only as class path, so the scan below sees eco's classes alone.
+mkdir -p "$tmp/vendor-classes"
+find "$ROOT"/*-kernel/vendor/*/src -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/vendor.txt"
+if [[ -s "$tmp/vendor.txt" ]] &&
+   ! "$JAVAC" --release 27 -encoding UTF-8 -nowarn -d "$tmp/vendor-classes" "@$tmp/vendor.txt" > "$tmp/javac-vendor.txt" 2>&1; then
+    cat "$tmp/javac-vendor.txt" >&2
+    echo "check-jvm-no-ffm: the vendored Java sources do not compile (see above)" >&2
+    exit 2
+fi
 find "$ROOT/runtime/jvm/src" "$ROOT"/*-kernel/jvm/src -name '*.java' | LC_ALL=C sort > "$tmp/src.txt"
 find "$ROOT/test/jvm/selftest" "$ROOT/test/jvm/hosts" -name '*.java' | LC_ALL=C sort > "$tmp/test.txt"
 find "$ROOT/runtime/jvm/tools" "$ROOT"/*-kernel/jvm/tools -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/tools.txt"
 find "$ROOT/test/jvm/tools/boxcensus/src" -name '*.java' 2>/dev/null | LC_ALL=C sort > "$tmp/census.txt"
-if ! jc "$tmp/classes" "$tmp/src.txt" ||
-   ! jc "$tmp/test-classes" "$tmp/test.txt" -cp "$tmp/classes" ||
+if ! jc "$tmp/classes" "$tmp/src.txt" -cp "$tmp/vendor-classes" ||
+   ! jc "$tmp/test-classes" "$tmp/test.txt" -cp "$tmp/classes:$tmp/vendor-classes" ||
    ! jc "$tmp/tools-classes" "$tmp/tools.txt" ||
    ! jc "$tmp/census-classes" "$tmp/census.txt"; then
     cat "$tmp/javac.txt" >&2

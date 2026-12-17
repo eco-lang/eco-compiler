@@ -1,0 +1,25 @@
+--- a/md4c.c
++++ b/md4c.c
+@@ -6306,7 +6306,9 @@
+     /* Check for type 4 or 5: <! */
+     if(off < ctx->size  &&  CH(off) == _T('!')) {
+         /* Check for type 4: <! followed by uppercase letter. */
+-        if(off + 1 < ctx->size  &&  ISASCII(off+1))
++        /* eco patch (vendor/md4c/README.md): an ASCII letter, as CommonMark says (upstream tests ISASCII, so
++         * "<![CDATA[" became type 4 and ended at the first '>'). */
++        if(off + 1 < ctx->size  &&  ISALPHA(off+1))
+             return 4;
+ 
+         /* Check for type 5: <![CDATA[ */
+@@ -6950,7 +6952,10 @@
+         }
+ 
+         /* Check for start of raw HTML block. */
+-        if(off < ctx->size  &&  CH(off) == _T('<')
++        /* eco patch (vendor/md4c/README.md): not when indented by four or more columns, as CommonMark says
++         * (upstream reaches this check with such a line when it continues a paragraph). */
++        if(line->indent < ctx->code_indent_offset  &&
++           off < ctx->size  &&  CH(off) == _T('<')
+             &&  !(ctx->parser.flags & MD_FLAG_NOHTMLBLOCKS))
+         {
+             ctx->html_block_type = md_is_html_block_start_condition(ctx, off);

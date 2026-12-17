@@ -1,8 +1,8 @@
 module Terminal.Make exposing
     ( run
     , Flags(..), FlagsData, Output(..), ReportType
-    , output, reportType, docsFile
-    , parseOutput, parseReportType, parseDocsFile
+    , output, reportType, docsFile, exposedTypesFile
+    , parseOutput, parseReportType, parseDocsFile, parseExposedTypesFile
     , buildDir, parseBuildDir
     , configFlag, parseConfig
     , addSettingFlags, settingsChomper, shortFlags
@@ -58,12 +58,12 @@ the parsers for the flags' values.
 
 # Parser Definitions
 
-@docs output, reportType, docsFile
+@docs output, reportType, docsFile, exposedTypesFile
 
 
 # Parser Functions
 
-@docs parseOutput, parseReportType, parseDocsFile
+@docs parseOutput, parseReportType, parseDocsFile, parseExposedTypesFile
 
 
 # Build Directory
@@ -95,6 +95,7 @@ import Builder.Deps.Details as Details
 import Builder.Deps.Registry as Registry
 import Builder.Eco.Config as EcoConfigLoader
 import Builder.Eco.FEStats as FEStats
+import Builder.ExposedTypes as ExposedTypes
 import Builder.File as File
 import Builder.GcPoints as GcPoints
 import Builder.Generate as Generate
@@ -128,7 +129,9 @@ import Utils.Task.Extra as Task
 {-| Every flag of the `make` command, as parsed from the command line.
 
 `docs` is only used when no files are named, since only a package build writes
-documentation. `localPackage` holds the `--local-package` mappings, each from a
+documentation. `exposedTypes` names the file that
+`Builder.ExposedTypes.write` fills with the exposed values of the roots of a
+build from paths, whatever the output. `localPackage` holds the `--local-package` mappings, each from a
 package name to the directory the package is read from. `settings` holds the
 compiler settings given as flags (`Builder.Eco.Config.subset`), each as the
 change it makes, in the order they are applied after the environment's.
@@ -141,6 +144,7 @@ type alias FlagsData =
     , output : Maybe Output
     , report : Maybe ReportType
     , docs : Maybe String
+    , exposedTypes : Maybe String
     , showPackageErrors : Bool
     , buildDir : Maybe String
     , kernelPackage : Maybe Pkg.Name
@@ -288,6 +292,7 @@ type alias BuildContext =
     , withSourceMaps : Bool
     , maybeOutput : Maybe Output
     , maybeDocs : Maybe FilePath
+    , maybeExposedTypes : Maybe FilePath
     , maybeBuildDir : Maybe String
     , desiredMode : DesiredMode
     , debugPolicy : Generate.DebugPolicy
@@ -322,7 +327,7 @@ runHelp root paths style stats (Flags flagsData) =
     Stuff.resolveBundledPackages flagsData.localPackage
         |> Task.andThen
             (\localPackages ->
-                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache desiredMode mode flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.showPackageErrors (modeBuildDir mode (buildDirFor flagsData.output flagsData.buildDir)) flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
+                BW.withScope (runHelpWithScope root paths style stats flagsData.noCache desiredMode mode flagsData.withSourceMaps flagsData.output flagsData.docs flagsData.exposedTypes flagsData.showPackageErrors (modeBuildDir mode (buildDirFor flagsData.output flagsData.buildDir)) flagsData.kernelPackage localPackages flagsData.textMlir { configPath = flagsData.configPath, commandLine = flagsData.settings } registryPolicy)
             )
 
 
@@ -347,14 +352,14 @@ buildDirFor maybeOutput maybeBuildDir =
 that `--debug` and `--optimize` are not both given for an output that is not
 native, MLIR or a jar (`checkOptimizeAndDebug`).
 -}
-runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
-runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
+runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make ())
+runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
     Stuff.withRootLockBuildDir root
         maybeBuildDir
         (Task.run
             (checkDocsWithPaths paths maybeDocs
                 |> Task.andThen (\_ -> checkOptimizeAndDebug maybeOutput desiredMode)
-                |> Task.andThen (\_ -> loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode)
+                |> Task.andThen (\_ -> loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode)
             )
         )
 
@@ -363,8 +368,8 @@ runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps 
 output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
 project details, then builds.
 -}
-loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make ()
-loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
+loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make ()
+loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
     (case maybeOutput of
         Just (Jar _) ->
             EcoConfigLoader.loadForJar (modeDefaults mode) configSource root
@@ -377,19 +382,19 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
                 FEStats.withPhase stats
                     FEStats.PhaseDeps
                     (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
-                    |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+                    |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
             )
 
 
 {-| Builds the package's exposed modules when `paths` is empty, and otherwise
 builds `paths` and writes the output.
 -}
-buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make ()
-buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
+buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make ()
+buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats
     in
     case paths of
         [] ->
@@ -420,10 +425,26 @@ shouldUseTypedOpt maybeOutput =
             False
 
 
-{-| Writes the output the context asks for from built `artifacts`.
+{-| Writes the `--exposed-types` file when one is asked for
+(`Builder.ExposedTypes.write`), then the output the context asks for from built
+`artifacts`.
 -}
 handleArtifacts : BuildContext -> Build.Artifacts -> Task Exit.Make ()
 handleArtifacts ctx artifacts =
+    (case ctx.maybeExposedTypes of
+        Just file ->
+            ExposedTypes.write ctx.root ctx.maybeBuildDir file artifacts
+
+        Nothing ->
+            Task.succeed ()
+    )
+        |> Task.andThen (\() -> handleOutput ctx artifacts)
+
+
+{-| Writes the output the context asks for from built `artifacts`.
+-}
+handleOutput : BuildContext -> Build.Artifacts -> Task Exit.Make ()
+handleOutput ctx artifacts =
     case ctx.maybeOutput of
         Nothing ->
             handleDefaultOutput ctx artifacts
@@ -1264,6 +1285,26 @@ parseDocsFile name =
 
     else
         Nothing
+
+
+{-| The parser for the value of `--exposed-types`.
+-}
+exposedTypesFile : Parser
+exposedTypesFile =
+    Parser
+        { singular = "json file"
+        , plural = "json files"
+        , suggest = \_ -> Task.succeed []
+        , examples = \_ -> Task.succeed [ "exposed.json" ]
+        }
+
+
+{-| Reads an `--exposed-types` value, accepting a name that ends in `.json`
+with something before the extension, as `parseDocsFile` does.
+-}
+parseExposedTypesFile : String -> Maybe String
+parseExposedTypesFile =
+    parseDocsFile
 
 
 {-| The parser for the value of `--builddir`.

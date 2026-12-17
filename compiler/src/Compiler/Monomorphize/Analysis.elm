@@ -39,7 +39,8 @@ step that other modules use as well.
 
 import Array exposing (Array)
 import Compiler.Core.Id as Id
-import Compiler.Core.Name exposing (Name)
+import Compiler.Core.Index as Index
+import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
@@ -377,11 +378,63 @@ collectAllCustomTypes nodes =
 
 {-| Returns the declaration of the custom type `typeName` from module
 `canonical`, or `Nothing` if the module or the type is not in `typeEnv`.
+
+The exceptions are the types the type checker gives a `[glsl| |]` literal
+whether or not the program depends on their packages: `WebGL.Shader`, and the
+types of its inputs, `Math.Vector2.Vec2`, `Math.Vector3.Vec3`,
+`Math.Vector4.Vec4`, `Math.Matrix4.Mat4` and `WebGL.Texture.Texture`
+(`Compiler.Type.Constrain.Common.glToType`). When `typeEnv` does not hold one
+of them, its declaration in elm-explorations/webgl 1.1.3 or linear-algebra
+1.0.3 is returned (`shaderTypeUnion`), so a shader in a program without those
+dependencies still has its ctor shapes
+(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md).
+
 -}
 lookupUnion : TypeEnv.GlobalTypeEnv -> ModuleName.Canonical -> Name -> Maybe Can.Union
 lookupUnion typeEnv canonical typeName =
-    Data.Map.get ModuleName.toComparableCanonical canonical typeEnv
-        |> Maybe.andThen (\moduleEnv -> Dict.get typeName moduleEnv.unions)
+    case
+        Data.Map.get ModuleName.toComparableCanonical canonical typeEnv
+            |> Maybe.andThen (\moduleEnv -> Dict.get typeName moduleEnv.unions)
+    of
+        Just union ->
+            Just union
+
+        Nothing ->
+            shaderTypeUnion canonical typeName
+
+
+{-| The package declaration of a type the type checker gives a shader, each a
+single constructor with no arguments, named like the type: `type Shader
+attributes uniforms varyings = Shader` (webgl), `type Vec2 = Vec2`, `Vec3`,
+`Vec4`, `Mat4` (linear-algebra) and `type Texture = Texture` (webgl).
+-}
+shaderTypeUnion : ModuleName.Canonical -> Name -> Maybe Can.Union
+shaderTypeUnion canonical typeName =
+    let
+        opaque vars =
+            Just
+                (Can.Union
+                    { vars = vars
+                    , alts = [ Can.Ctor { name = typeName, index = Index.first, numArgs = 0, args = [] } ]
+                    , numAlts = 1
+                    , opts = Can.Enum
+                    }
+                )
+    in
+    if canonical == ModuleName.webgl && typeName == Name.shader then
+        opaque [ "attributes", "uniforms", "varyings" ]
+
+    else if
+        (canonical == ModuleName.vector2 && typeName == "Vec2")
+            || (canonical == ModuleName.vector3 && typeName == "Vec3")
+            || (canonical == ModuleName.vector4 && typeName == "Vec4")
+            || (canonical == ModuleName.matrix4 && typeName == "Mat4")
+            || (canonical == ModuleName.texture && typeName == "Texture")
+    then
+        opaque []
+
+    else
+        Nothing
 
 
 

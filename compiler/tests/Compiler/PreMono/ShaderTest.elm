@@ -14,13 +14,14 @@ parameter, is a `let` around a local function whose body binds a shader, so
 
 The test passes when `TestLogic.TestPipeline.runToAssigned` succeeds on the
 program and `Compiler.Pipeline.Steps.preMono` runs on the result under the
-production configuration and η-expands at least one definition. The regression
-test for finding F9, that monomorphization rejects the shader, which the
-native back end does not support, with an error rather than aborting the
-process, is now the shader case of `SourceIR.MonoFailsCases`, checked by
-`TestLogic.Reporting.ExpectedRejectionTest`; this test stays here until shader
-programs are in the standard catalogue. The group label contains `coverage
-run`, so that the coverage loop's quick runs count the test.
+production configuration and η-expands at least one definition. The same
+program is the case "shader in an eta-expanded body" of the standard catalogue
+(`SourceIR.CovPreMonoCases`), which runs it through every later stage; this
+test keeps the check that η-expansion rewrites it. Monomorphization turns the
+shader into a call of the kernel `Elm.Kernel.WebGL.shader`
+(`Compiler.Monomorphize.ShaderKernelCallTest`); it rejected it until
+plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md. The group label contains
+`coverage run`, so that the coverage loop's quick runs count the test.
 
 -}
 

@@ -1,5 +1,5 @@
 module System.IO exposing
-    ( Program, Model, Msg, run
+    ( Program, Model, Msg, run, runOrHandOver
     , environment
     , FilePath, Handle(..)
     , stdout, stderr
@@ -18,10 +18,18 @@ rest of the compiler a few console and file operations, built on eco/system's
 `System`, `Stream`, `Terminal` and `FileSystem` modules, and defines some types
 that other modules share.
 
-`run` builds the program. Its model holds nothing and each of its messages is a
-task to perform. Once the task it was given completes, the program goes on
-performing the empty task `Task.succeed ()` without end, so completing the task
-does not end the program.
+`run` builds the program. Its model holds nothing that matters and each of its
+messages is a task to perform. Once the task it was given completes, the
+program goes on performing the empty task `Task.succeed ()` without end, so
+completing the task does not end the program.
+
+`runOrHandOver` builds a program that may instead hand the whole run over to
+another executable: it first performs a _dispatch_ task, and when that names a
+program, it starts it with eco/system's `ChildProcess.spawn`, sharing this
+program's standard streams, and ends with the child's exit code. This is how
+`eco test` runs `eco-test` (`Terminal.Test`). A task cannot start a process,
+since `ChildProcess.spawn` is a command, which is why the choice is made here
+and not by a task of the compiler.
 
 The program reaches its standard streams through `environment`, eco/system's
 `System.environment`: the program is a `Platform.worker` whose flags are `()`
@@ -45,7 +53,7 @@ between concurrent tasks, built from MVars by `Utils.Main`.
 
 # Running a program
 
-@docs Program, Model, Msg, run
+@docs Program, Model, Msg, run, runOrHandOver
 @docs environment
 
 
@@ -80,7 +88,9 @@ import Codec.Utf8 as Utf8
 import FileSystem
 import Stream
 import System
+import ChildProcess
 import System.Crash exposing (crash)
+import System.Exit as Exit
 import System.IOError as IOErr exposing (IOError)
 import System.OsPath as OsPath
 import Task exposing (Task)
@@ -91,7 +101,7 @@ import Terminal
 -- ====== PROGRAM ======
 
 
-{-| A headless program built by `run`, which takes no flags.
+{-| A headless program built by `run` or `runOrHandOver`, which takes no flags.
 -}
 type alias Program =
     Platform.Program () Model Msg
@@ -106,32 +116,133 @@ Completing `app` does not end the program. It then performs
 run : Task Never () -> Program
 run app =
     Platform.worker
-        { init = update app
+        { init = \() -> update (Perform app) Performing
         , update = update
-        , subscriptions = \_ -> Sub.none
+        , subscriptions = subscriptions
         }
 
 
-{-| The state of a program built by `run`, which holds nothing: all of the
-program's work is in the tasks it performs.
+{-| Creates a headless program that first performs `dispatch`.
+
+When `dispatch` gives `Nothing`, the program performs `app` exactly as `run`
+does. When it gives `Just ( program, arguments )`, `app` is never performed:
+the program starts `program` with `arguments`, passed unchanged (no shell), in
+the same working directory and environment and with the same standard input,
+output and error, waits for it to end, and exits with its exit code (`128 + n`
+for a child killed by signal `n`, as `ChildProcess` reports it).
+
+While the child runs, the program ignores the interrupt and terminate signals:
+Ctrl-C reaches both processes, and this one must outlive the child to hand its
+exit code on. A child that cannot be started is reported by `ChildProcess` as
+an exit, with the code it gives.
+
 -}
-type alias Model =
-    ()
+runOrHandOver : Task Never (Maybe ( String, List String )) -> Task Never () -> Program
+runOrHandOver dispatch app =
+    Platform.worker
+        { init = \() -> ( Dispatching app, Task.perform HandOver dispatch )
+        , update = update
+        , subscriptions = subscriptions
+        }
 
 
-{-| A message of a program built by `run`: a task for the program to perform.
+{-| The state of a program built by `run` or `runOrHandOver`.
+
+`Dispatching` is a program of `runOrHandOver` whose dispatch task has not
+completed yet; it holds the task to perform if nothing is handed over.
+`Performing` is a program performing its tasks, as `run` describes.
+`WaitingForChild` is a program that handed its run over to a child process
+and waits for it to end.
+
 -}
-type alias Msg =
-    Task Never ()
+type Model
+    = Dispatching (Task Never ())
+    | Performing
+    | WaitingForChild
 
 
-{-| Performs `msg`, and answers its completion with the message
-`Task.succeed ()`, which is performed in turn. `run` also uses this as the
-program's `init`, which is how the task it is given comes to be performed.
+{-| A message of a program built by `run` or `runOrHandOver`.
+
+`Perform` is a task for the program to perform. `HandOver` is the result of the
+dispatch task of `runOrHandOver`. `ChildStarted` and `ChildExited` report the
+child process of a hand-over, the second with its exit code. `Ignored` is a
+signal received while the child runs.
+
+-}
+type Msg
+    = Perform (Task Never ())
+    | HandOver (Maybe ( String, List String ))
+    | ChildStarted
+    | ChildExited Int
+    | Ignored
+
+
+{-| Handles one message.
+
+`Perform` performs its task and answers its completion with the message
+`Perform (Task.succeed ())`, which is performed in turn. `HandOver Nothing`
+performs the program's own task in the same way; `HandOver (Just …)` spawns the
+child. `ChildExited` ends the process with the child's exit code.
+
 -}
 update : Msg -> Model -> ( Model, Cmd Msg )
-update msg () =
-    ( (), Task.perform Task.succeed msg )
+update msg model =
+    case msg of
+        Perform task ->
+            ( Performing, Task.perform (\() -> Perform (Task.succeed ())) task )
+
+        HandOver Nothing ->
+            case model of
+                Dispatching app ->
+                    update (Perform app) Performing
+
+                _ ->
+                    ( model, Cmd.none )
+
+        HandOver (Just ( program, arguments )) ->
+            let
+                defaults : ChildProcess.SpawnOptions Msg
+                defaults =
+                    ChildProcess.defaultSpawnOptions (ChildProcess.Integrated (\_ -> ChildStarted)) ChildExited
+            in
+            ( WaitingForChild
+            , ChildProcess.spawn program arguments { defaults | shell = ChildProcess.NoShell }
+            )
+
+        ChildStarted ->
+            ( model, Cmd.none )
+
+        ChildExited code ->
+            ( model
+            , Task.perform (\() -> Ignored)
+                (Exit.exitWith
+                    (if code == 0 then
+                        Exit.ExitSuccess
+
+                     else
+                        Exit.ExitFailure code
+                    )
+                )
+            )
+
+        Ignored ->
+            ( model, Cmd.none )
+
+
+{-| While a child process runs, the interrupt and terminate signals, so that
+they do not end this program before the child; otherwise none.
+-}
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    case model of
+        WaitingForChild ->
+            Sub.batch
+                [ System.onSignalInterrupt Ignored
+                , System.onSignalTerminate Ignored
+                ]
+
+        _ ->
+            Sub.none
 
 
 {-| A task that gives the program's environment: its platform, arguments,

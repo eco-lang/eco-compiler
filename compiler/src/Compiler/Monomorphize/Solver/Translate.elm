@@ -24,8 +24,7 @@ List elements, tuple slots, record fields, branches of an `if` or `case`, the
 bodies of `let` and destructuring, and tail-call arguments are connected this
 way. A call unifies the callee's freshly instantiated type with its arguments
 and with the call's type before translating the arguments, which is how a
-demand reaches a local's uses. An unsupported expression fails the build with
-an error (`Engine.notePendingFailure`); a broken invariant aborts it
+demand reaches a local's uses. A broken invariant aborts the build
 (`Engine.crashFailure`).
 
 A `let` that binds a function, or a value with functions inside it and a free
@@ -80,6 +79,7 @@ import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
@@ -527,8 +527,8 @@ A node's type is normally classified from its canonical type. Where that
 leaves type variables, a container or branch takes its structure from its
 translated children instead, with lambda sets joined over all of them
 (`joinBranchTypes`), because one child's set is a claim that the others can
-falsify. A `TOpt.Shader` fails the build with an `Unsupported` error, recorded like a
-watchdog trip (`Engine.notePendingFailure`) so that it is returned as an `Err`.
+falsify. A `TOpt.Shader` becomes a call of the kernel `Elm.Kernel.WebGL.shader`
+(`shaderKernelCall`).
 
 -}
 translateDispatch : TOpt.Expr TypeIds.MVarId -> Step Mono.MonoExpr
@@ -876,12 +876,45 @@ translateDispatch expr s0 =
         TOpt.TrackedFunction srcLam trackedParams body meta ->
             specializeLambda srcLam (List.map (\( locName, pt ) -> ( A.toValue locName, pt )) trackedParams) body meta.tipe s0
 
-        TOpt.Shader _ _ _ _ ->
-            -- The native back end does not support a GLSL shader (F9). It is a reported
-            -- error, not a crash: it is recorded like a watchdog trip, the item goes on
-            -- with a unit placeholder, and the driver returns the failure as an `Err`
-            -- once the item finishes.
-            ( Mono.MonoUnit, Engine.notePendingFailure (Unsupported "shader (M6)") s0 )
+        TOpt.Shader src attributes uniforms meta ->
+            -- A GLSL shader is a call of the kernel `Elm.Kernel.WebGL.shader` with its
+            -- unescaped source and its attribute and uniform names, in `EverySet.toList`
+            -- order (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, W1). The
+            -- Subst engine builds the same call (`Subst.Specialize`), with
+            -- `Mono.topDeclOther` for `Mono.topSynth`, as each does for `Platform.leaf`.
+            case classifyAs Mono.tkClassMisc meta.tipe s0 of
+                ( monoType, s1 ) ->
+                    ( shaderKernelCall A.zero src attributes uniforms monoType, s1 )
+
+
+{-| The call of the kernel `Elm.Kernel.WebGL.shader` that a GLSL shader of
+type `shaderType` becomes: its source, unescaped (`Shader.unescape`), and the
+names of its attributes and of its uniforms, as two lists in `EverySet.toList`
+order. The kernel has no alias, so it is called at its reference's type, three
+parameters (MONO\_037).
+-}
+shaderKernelCall : A.Region -> Shader.Source -> EverySet.EverySet String Name -> EverySet.EverySet String Name -> Mono.MonoType -> Mono.MonoExpr
+shaderKernelCall region (Shader.Source src) attributes uniforms shaderType =
+    let
+        strings =
+            Mono.mList Mono.MString
+
+        nameList names =
+            Mono.MonoList region
+                (List.map (\name -> Mono.MonoLiteral (Mono.LStr name) Mono.MString) (EverySet.toList names))
+                strings
+
+        kernel =
+            Mono.MonoVarKernel region "Elm" "WebGL" "shader" (Mono.mFunction Mono.topSynth [ Mono.MString, strings, strings ] shaderType)
+    in
+    Mono.MonoCall region
+        kernel
+        [ Mono.MonoLiteral (Mono.LStr (Shader.unescape src)) Mono.MString
+        , nameList attributes
+        , nameList uniforms
+        ]
+        shaderType
+        Mono.defaultCallInfo
 
 
 {-| Translates one condition and branch value of an `if`, connecting the

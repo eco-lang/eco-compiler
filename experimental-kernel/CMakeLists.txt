@@ -52,6 +52,19 @@ eco_experimental_module(Dynamic
 # elm/json's interpreter (ElmKernel_Json) runs the decoder node.
 eco_experimental_module(JsonAuto
     src/eco-experimental/JsonAuto/JsonAutoExports.cpp)
+# Tensor's kernels (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md), over the runtime's tensor
+# object (HEAP_099) and the header-only src/eco-experimental/Tensor/TensorOps.hpp. elm-kernel/src for
+# DirectCall.hpp (`map` calls its closure once per element), as EcoSystem_FNV has it. No floating-point
+# contraction (ruling M6): the pragma in the sources is the primary guard, the flag the second (clang-cl's
+# /fp:precise does not stop clang from contracting).
+eco_experimental_module(Tensor
+    src/eco-experimental/Tensor/TensorExports.cpp)
+target_include_directories(EcoExperimental_Tensor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../elm-kernel/src)
+if(MSVC)
+    target_compile_options(EcoExperimental_Tensor PRIVATE /clang:-ffp-contract=off)
+else()
+    target_compile_options(EcoExperimental_Tensor PRIVATE -ffp-contract=off)
+endif()
 
 # Every module listed in ECO_EXPERIMENTAL_MODS must have a target here.
 foreach(mod ${ECO_EXPERIMENTAL_MODS})

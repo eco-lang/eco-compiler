@@ -6,7 +6,7 @@ set -u
 CAND=${1:?candidate id}; BASE=${2:-TH0}
 cd /work/build/compiler/build-kernel
 ENV="ECO_MONO_ENGINE=solver ECO_MONO_LSS=1"
-REG=~/.eco/0.2.0/packages/registry.dat
+REG=~/.eco/$(cat "$(dirname "$0")/../version.txt")/packages/registry.dat
 OUT=/work/local-dev/typetable-hash-loop/$CAND
 mkdir -p "$OUT/runs"
 ulimit -c 0

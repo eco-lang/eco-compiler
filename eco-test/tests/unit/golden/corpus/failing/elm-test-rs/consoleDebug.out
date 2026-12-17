@@ -1,0 +1,225 @@
+
+Running 22 tests. To reproduce these results later,
+run elm-test-rs with --seed 1234 and --fuzz 20.
+
+| Failing
+| equal
+X Int
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "5" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+| equal
+X String
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "\"hello\"" "\"hellp\"" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+| equal
+X record
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "{ name = \"a\", x = 1, y = 2 }" "{ name = \"a\", x = 1, y = 3 }" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+| equal
+X custom type
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "Circle 1" "Rect 1 2" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+| equal
+X List
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "[1,2,3]" "[1,2]" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+| equal
+X Maybe in a tuple
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "(Just 1,\"x\")" "(Nothing,\"x\")" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X notEqual
+
+    with todos: []
+    with failures: [{ description = "Expect.notEqual", given = Nothing, reason = Equality "4" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X lessThan
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Nothing, reason = Comparison "3" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X atMost
+
+    with todos: []
+    with failures: [{ description = "Expect.atMost", given = Nothing, reason = Comparison "3" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X greaterThan
+
+    with todos: []
+    with failures: [{ description = "Expect.greaterThan", given = Nothing, reason = Comparison "5" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X within
+
+    with todos: []
+    with failures: [{ description = "Expect.within Absolute 0.01", given = Nothing, reason = Comparison "3" "3.0603000000000002" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X notWithin
+
+    with todos: []
+    with failures: [{ description = "Expect.notWithin Relative 0.5", given = Nothing, reason = Comparison "3" "3" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X ok
+
+    with todos: []
+    with failures: [{ description = "Expect.ok", given = Nothing, reason = Comparison "Ok _" "Err \"it went wrong\"" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X err
+
+    with todos: []
+    with failures: [{ description = "Expect.err", given = Nothing, reason = Comparison "Err _" "Ok 3" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X equalLists
+
+    with todos: []
+    with failures: [{ description = "Expect.equalLists", given = Nothing, reason = ListDiff ["1","2","3","4"] ["1","2","5","4","6"] }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X equalDicts
+
+    with todos: []
+    with failures: [{ description = "Expect.equalDicts", given = Nothing, reason = CollectionDiff { actual = "Dict.fromList [(1,\"a\"),(3,\"c\")]", expected = "Dict.fromList [(1,\"a\"),(2,\"b\")]", extra = ["(3,\"c\")"], missing = ["(2,\"b\")"] } }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X equalSets
+
+    with todos: []
+    with failures: [{ description = "Expect.equalSets", given = Nothing, reason = CollectionDiff { actual = "Set.fromList [\"b\",\"c\"]", expected = "Set.fromList [\"a\",\"b\"]", extra = ["\"c\""], missing = ["\"a\""] } }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X fail
+
+    with todos: []
+    with failures: [{ description = "a custom message", given = Nothing, reason = Custom }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X onFail
+
+    with todos: []
+    with failures: [{ description = "one is not two", given = Nothing, reason = Custom }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X true
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "True" "False" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Failing
+X all, two failing
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Nothing, reason = Comparison "3" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+TEST RUN FAILED
+
+Passed:   1
+Failed:   21
+Running duration (workers): 11 ms

@@ -33,7 +33,13 @@ PATH="$PWD/build/toolchain/bin:$PATH" \
 
 The E2E suite covers the C++ runtime (GC, allocator, kernel ops), MLIR codegen,
 and Elm end-to-end tests (compile Elm → MLIR → JIT), including the `eco/system`
-suite (`test/eco-system`).
+suite (`test/eco-system`) and the elm-explorations suites: `test/elm-explorations`
+(plain programs over the `elm-explorations/*` packages, whose expected output is
+recorded from stock Elm 0.19.1 with `node test/scripts/run-elm-e2e.js --project
+elm-explorations --record <Test>`) and `test/eco-elm-explorations` (eco-specific
+programs, with `eco/system` and `eco/experimental`). The native JIT and AOT, the
+JVM and the JS target run both; stock Elm runs `test/elm-explorations`. Their
+packages are downloaded on first use, so the first run needs the network.
 
 `check` and `full` first run static source checks
 (`test/scripts/check-root-bounded.py`, `check-large-body-access.sh`, and for
@@ -79,8 +85,9 @@ The underlying test binary can also be run directly for finer control:
   `eco-boot-2.js`, lower with `eco-boot-native` to a native binary, run it and
   check stdout against `-- CHECK:` directives (Gate B of the bootstrap).
 - `run-mlir-equivalence` — compare Stage 2 and Stage 6 MLIR output.
-- `run-js-e2e` — the eco-system E2E tests compiled to JS with Stage 1 and run
-  under node (`TEST_FILTER` takes comma-separated substrings).
+- `run-js-e2e` — the eco-system, elm-conformance, elm-explorations and
+  eco-elm-explorations E2E tests compiled to JS with Stage 1 and run under node
+  (`TEST_FILTER` takes comma-separated substrings of `<project>/<Test>`).
 
 ## 3. Stress tests (`stress`)
 
@@ -211,3 +218,71 @@ list cell, chunk views made only through `Shapes`, JVM_LIST_003) and
 `test/scripts/check-jvm-no-ffm.sh` (no class built from the Java sources makes a native call: no FFM, no JNI,
 no `Module.isNativeAccessEnabled`, no `@SuppressWarnings("restricted")`, JVM_IO_003); [jvm-backend.md](jvm-backend.md), "Other JVM tests", lists the
 rest.
+
+## 8. `eco test`
+
+`eco test <args>` runs eco-test (`eco-test/`, [eco-test/README.md](../eco-test/README.md)): the tests of an Elm
+project, with elm-test-rs's command line and reports, on native, JVM (`--target jvm`) or node (`--target js`)
+workers. A user runs it in the project:
+
+```bash
+eco test                                  # every module under tests/, native workers
+eco test --target jvm --report junit > results.xml
+eco test init                             # add elm-explorations/test and a first tests/Tests.elm
+```
+
+Its own tests:
+
+```bash
+cmake --build build --target eco-test-unit && build/eco-test/eco-test-unit [filter]   # C++ unit tests (fake workers)
+python3 eco-test/tests/worker/run-worker-tests.py --backend native|jvm|js            # the worker protocol
+python3 eco-test/tests/supervisor/run-supervisor-tests.py                             # crashes, timeouts, signals
+cmake --build build --target eco-test-compat       # the compatibility corpus, native workers
+cmake --build build --target eco-test-compat-js    # the same, node workers
+cmake --build build --target eco-test-compat-jvm   # the same, JVM workers
+cmake --build build --target eco-elm-tests         # the compiler's own suite under eco-test, natively (slow)
+```
+
+**The compatibility corpus** (`eco-test/tests/compat/`, `compare.py`) is one small application per behaviour:
+passing, failing (every kind of `Expect` failure), todo, skip, only, invalid tests, no tests, `--filter`, fuzz tests
+that pass and that fail, distributions, `Debug.log`, a crash, a timeout, `Test.Html`, an `IndexedSuite` and
+duplicate labels across roots. For each project it runs elm-test-rs 3.0.1 and eco-test on copies under
+`/tmp/eco-test-compat-<pid>/` with `--report json --seed 1234 --fuzz 20 --workers 2`, normalises the two reports
+(durations dropped, tests sorted, crash texts made `<crash>`, and on native and JVM workers the fuzz inputs dropped,
+since their 64-bit `Bitwise` draws other inputs: ruling M2) and compares them and the exit codes. `timeout` has no
+elm-test-rs run (it would never end) and is compared with its `expected.json`. The entry `tensor` runs
+`test/eco-elm-explorations/tests/TensorProps.elm` on eco-test alone. `TEST_FILTER` (comma-separated substrings of
+project names, as for `run-js-e2e`) selects projects:
+
+```bash
+TEST_FILTER=fuzz,crash cmake --build build --target eco-test-compat 2>&1 | tee /tmp/test_output.txt
+```
+
+The `eco-test-compat*` targets use the native `eco`, so building one builds the bootstrap when it is stale. `full`
+runs the corpus on native and node workers, and `full-jvm` on JVM workers, with
+`eco-test/tests/supervisor/stage1-eco.sh` as the compiler instead (Stage 1 plus `eco-boot-native` or `eco-jvmc`),
+so that neither starts the bootstrap. `compare.py --record-golden` re-records `eco-test/tests/unit/golden/corpus/`
+(elm-test-rs's output with every reporter and eco-test's JS worker files for four projects), which
+`eco-test-unit`'s replay test compares; re-recording is a deliberate act.
+
+**Scale.** `eco-test/tests/scale/gen.py DIR --indexed N | --plain N` writes a project of N tests whose source does
+not grow with N; `eco-test/tests/scale/run-scale.sh` builds and runs indexed 10^6, 10^7, 10^8 and plain 10^6 and
+prints the wall time, the supervisor's and the largest worker's peak RSS (`summary.json` `supervisorPeakRssKb`,
+`workersPeakRssKb`) and the pass bars. It is a measurement, run by hand on an idle machine, not a gate; the
+numbers are kept, with the machine named, in
+`plans/eco-0.3.0-elm-explorations-12-eco-test-compat-scale-backends.md` ("Measurements").
+`ECO_TEST_SCALE=1 build/eco-test/eco-test-unit scale:` runs the supervisor alone at 10^8 tests with fake workers.
+
+**`eco-elm-tests`** runs the compiler's suite (`compiler/tests`) natively under eco-test, in its own project
+`build/compiler/build-eco-tests` (the native compiler's dependencies plus `elm-explorations/test`; `tests/`
+holds copies of `compiler/tests`). `System/IOErrorTest.elm` is left out: it imports `FileSystem.Internal`, which eco/system
+does not expose (ruling M10). Its counts are compared with `elm-tests`' minus that file's 3 tests. The suite runs
+in chunks (`test/scripts/run-eco-elm-tests.py`), one eco-test run and one native runner per chunk: a runner of the
+whole suite is a 134 MB MLIR module whose lowering does not fit in 12.5 GB. The modules that import the test-program
+catalogue (`SourceIR.Suite.StandardTestSuites` and the other `SourceIR.*Cases` lists) go at most
+`ECO_ELM_TESTS_HEAVY_PER_CHUNK` (default 15) to a chunk; the others go in one chunk for `Compiler/`, one for
+`SourceIR/` and one for the rest. The script prints each chunk's counts and the totals, and the labels of every test
+that did not pass. Each chunk compiles the compiler and a part of its tests natively in optimized mode, so the
+target is slow (eleven native builds). Natively, the tests that check JavaScript-host behaviour (`Data.Int64` and
+`Parse.Number` on the JS host, the 32-bit FNV fingerprints of `GoldenConstraintTest`) fail; see the plan's
+implementation notes for the triage.

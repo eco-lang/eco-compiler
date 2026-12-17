@@ -1795,6 +1795,7 @@ void NurserySpace::scanObject(void *obj, OldGenSpace &oldgen, std::vector<void*>
         }
 
         // Tag_ByteBuffer: No pointers to scan (raw bytes only).
+        // Tag_Tensor: No pointers to scan (dims and elements only, HEAP_099).
         // Tag_FieldGroup: No pointers to scan (field IDs only).
         // Tag_Int, Tag_Float, Tag_Char, Tag_String: No children.
         default:

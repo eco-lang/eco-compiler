@@ -16,8 +16,9 @@ Default imports of modules that `Compiler.Elm.Interface.Basic.testIfaces`
 lacks are dropped. The test passes when
 `TestLogic.TestPipeline.runToTypedOpt` succeeds on the program.
 
-Among what is not tested: monomorphizing or generating code for a shader,
-which the native back end does not support.
+Among what is not tested: monomorphizing a shader, which
+`Compiler.Monomorphize.ShaderKernelCallTest` and the standard catalogue's
+shader case (`SourceIR.CovPreMonoCases`) cover.
 
 -}
 

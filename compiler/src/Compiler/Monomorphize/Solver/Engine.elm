@@ -34,8 +34,7 @@ store, so it clears those fields on the way in and restores them on the way out.
 `lssRootAnn` also holds a Point but is carried across the swap unchanged.
 
 `Step a` is `S -> ( a, S )`: plain state passing, with no failure channel. A
-construct the engine cannot handle, or a broken internal invariant, aborts the
-process through `crashFailure`. A spec watchdog trip in `enqueueSpec` is instead
+broken internal invariant aborts the process through `crashFailure`. A spec watchdog trip in `enqueueSpec` is instead
 recorded in `ItemAux.pendingFailure`, for the driver in
 `Compiler.Monomorphize.Solver.Monomorphize` to report once the item finishes. The few
 combinators kept (`traverse`, `traverseNonempty`, `foldlS`, `scoped`,
@@ -1678,14 +1677,12 @@ membersClass members table =
         "l"
 
 
-{-| Records a failure that reaches the user as an error, a spec watchdog trip
-or an unsupported construct, in `ItemAux.pendingFailure`, unless one is
-already recorded, which is kept.
+{-| Records a failure that reaches the user as an error, a spec watchdog trip,
+in `ItemAux.pendingFailure`, unless one is already recorded, which is kept.
 
 The failure does not stop the current item: the spec that tripped the
-watchdog is still created and scheduled, an unsupported expression is
-translated as a unit placeholder, and the driver reads the failure after the
-item finishes.
+watchdog is still created and scheduled, and the driver reads the failure
+after the item finishes.
 
 -}
 notePendingFailure : Failure -> S -> S
@@ -2245,23 +2242,20 @@ type alias NumberInstance =
 
 {-| A reason monomorphization cannot go on.
 
-`Unsupported` is a construct the engine does not handle, such as a GLSL
-shader. `UnifyMismatch` is a unification that had to succeed and failed.
+`UnifyMismatch` is a unification that had to succeed and failed.
 `EngineBug` is a broken internal invariant. Inside a `Step` the last two abort
 the process through `crashFailure`; the driver in
 `Compiler.Monomorphize.Solver.Monomorphize` also returns some `EngineBug`s as an
 `Err`.
 
-`LimitExceeded` is a spec watchdog trip (see `checkSpecWatchdogs`), and
-`Unsupported` a construct of the user's program. Neither is a compiler bug, so
-neither goes through `crashFailure`: each is recorded in
+`LimitExceeded` is a spec watchdog trip (see `checkSpecWatchdogs`). It is not
+a compiler bug, so it does not go through `crashFailure`: it is recorded in
 `ItemAux.pendingFailure`, and the driver returns it as an `Err` once the
 current item finishes.
 
 -}
 type Failure
-    = Unsupported String
-    | UnifyMismatch String
+    = UnifyMismatch String
     | EngineBug String
     | LimitExceeded String
 
@@ -2411,9 +2405,6 @@ is, without a prefix that would present it as a compiler fault.
 renderFailure : Failure -> String
 renderFailure failure =
     case failure of
-        Unsupported msg ->
-            "MonoSolver.unsupported: " ++ msg
-
         UnifyMismatch msg ->
             "MonoSolver.unify-mismatch: " ++ msg
 
@@ -2427,9 +2418,9 @@ renderFailure failure =
 {-| Aborts the process with the `renderFailure` message of `f`. Its result type
 is free, so it can stand wherever a value or a `Step` is expected.
 
-It is for `UnifyMismatch` and `EngineBug`. A `LimitExceeded` or
-`Unsupported` failure is recorded with `ItemAux.pendingFailure` instead, so
-that it reaches the user as an ordinary error.
+It is for `UnifyMismatch` and `EngineBug`. A `LimitExceeded` failure is
+recorded with `ItemAux.pendingFailure` instead, so that it reaches the user as
+an ordinary error.
 
 -}
 crashFailure : Failure -> a

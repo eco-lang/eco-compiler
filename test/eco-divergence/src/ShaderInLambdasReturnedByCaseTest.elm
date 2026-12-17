@@ -2,15 +2,15 @@ module ShaderInLambdasReturnedByCaseTest exposing (..)
 
 {-| Lambdas returned by `case` branches, each building a pair holding a GLSL shader.
 
-From `Compiler.LocalOpt.Typed.ShaderCoverageTest`, an elm-test unit test, which eco
-rejects (Elm 0.19.1 compiles it).
+From `Compiler.LocalOpt.Typed.ShaderCoverageTest`, an elm-test unit test. eco rejected it with
+`MONOMORPHIZATION ERROR ... unsupported: shader` until a shader became a call of the kernel
+`Elm.Kernel.WebGL.shader` (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md); it is now a plain
+compile-and-run test, with no divergence from Elm. The shaders are written without importing `WebGL`:
+the program builds because this project depends on elm-explorations/webgl.
 
 -}
 
--- DIVERGENCE: eco does not support GLSL shaders and rejects them; Elm 0.19.1 compiles this program
--- COMPILE-ERROR: MONOMORPHIZATION ERROR, shader
--- CHECK: -- MONOMORPHIZATION ERROR -
--- CHECK: unsupported: shader
+-- CHECK: testValue: 2
 
 import Basics exposing (..)
 import Char exposing (Char)

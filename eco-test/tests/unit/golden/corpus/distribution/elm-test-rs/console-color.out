@@ -1,0 +1,62 @@
+
+Running 5 tests. To reproduce these results later,
+run elm-test-rs with --seed 1234 and --fuzz 20
+
+[2m↓ Distribution
+[22m[32m✓ reported, passes
+[39m
+[2m    Distribution report:
+    ====================
+      in range:  100%  (200x)  ██████████████████████████████
+      huge:        0%    (0x)  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░[22m
+
+[2m↓ Distribution
+[22m[31m✗ expected, does not hold
+[39m[2m    
+    Distribution report:
+    ====================
+      <uncategorized>:  100%  (354x)  ██████████████████████████████
+      huge:               0%    (0x)  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+    [22m
+    Distribution of label "huge" was insufficient:
+      expected:  10.000%
+      got:       0.000%.
+    
+    (Generated 354 values.)
+
+[2m↓ Distribution
+[22m[31m✗ expected, but the property fails
+[39m[2m    
+    Distribution report:
+    ====================
+      any:  100%  (1x)  ██████████████████████████████
+    [22m[2m
+Given 1
+[22m
+    1
+    ╷
+    │ Expect.lessThan
+    ╵
+    0
+
+[2m↓ Distribution
+[22m[31m✗ reported, but the property fails
+[39m[2m    
+    Distribution report:
+    ====================
+      positive:  100%  (1x)  ██████████████████████████████
+    [22m[2m
+Given 1
+[22m
+    1
+    ╷
+    │ Expect.lessThan
+    ╵
+    0
+
+[4m[31m
+TEST RUN FAILED[39m[24m[31m
+
+[39m[2mDuration: [22m8 ms
+[2mPassed:   [22m2
+[2mFailed:   [22m3

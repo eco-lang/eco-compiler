@@ -1,17 +1,21 @@
 {
     "type": "package",
     "name": "eco/experimental",
-    "summary": "Experimental eco APIs: Dynamic values and Json.Auto",
+    "summary": "Experimental eco APIs: Dynamic values, Json.Auto and Tensor",
     "license": "BSD-3-Clause",
     "version": "1.0.0",
     "exposed-modules": [
         "Dynamic",
-        "Json.Auto"
+        "Json.Auto",
+        "Tensor",
+        "Tensor.Math"
     ],
     "elm-version": "0.19.0 <= v < 0.20.0",
     "dependencies": {
+        "elm/bytes": "1.0.0 <= v < 2.0.0",
         "elm/core": "1.0.0 <= v < 2.0.0",
-        "elm/json": "1.1.3 <= v < 2.0.0"
+        "elm/json": "1.1.3 <= v < 2.0.0",
+        "elm-explorations/linear-algebra": "1.0.3 <= v < 2.0.0"
     },
     "test-dependencies": {}
 }

@@ -1,0 +1,6 @@
+{"event":"runStart","testCount":"4","initialSeed":"1234","fuzzRuns":"20","globs":[],"paths":["/tmp/eco-test-golden/todo/stock/tests/TodoTests.elm"]}
+{"event":"testCompleted","status":"pass","labels":["Todo","passes"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"0.6350879999999961"}
+{"event":"testCompleted","status":"todo","labels":["Todo"],"failures":["write the factorial of a negative number"],"distributionReports":[],"duration":"1.320532"}
+{"event":"testCompleted","status":"todo","labels":["Todo","nested"],"failures":["a nested todo"],"distributionReports":[],"duration":"0.08719899999999825"}
+{"event":"testCompleted","status":"pass","labels":["Todo","nested","nested passes"],"failures":[],"distributionReports":[{"type":"NoDistribution","data":null}],"duration":"0.060725000000005025"}
+{"event":"runComplete","passed":"2","failed":"0","duration":"2.1035439999999994","autoFail":null}

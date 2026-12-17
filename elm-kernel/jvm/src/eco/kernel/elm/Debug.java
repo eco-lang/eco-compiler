@@ -2,6 +2,7 @@ package eco.kernel.elm;
 
 import eco.runtime.DebugOutput;
 import eco.runtime.EcoMain;
+import eco.runtime.ElmCrash;
 import eco.runtime.Printer;
 import eco.runtime.Rt;
 import java.nio.charset.StandardCharsets;
@@ -64,9 +65,14 @@ public final class Debug {
      * newline straight to stderr (not the capture buffer, as natively: the process ends before anyone
      * reads it), as UTF-8 with a lone surrogate as U+FFFD, and ends the process with status 1. As
      * natively ({@code fprintf("%s")} of the UTF-8 text) the message stops at its first U+0000. stdout
-     * is flushed first, as {@link Rt#crash} does, so earlier output is not lost. Never returns.
+     * is flushed first, as {@link Rt#crash} does, so earlier output is not lost. Never returns. Inside
+     * elm-explorations/test's {@code runThunk} ({@link ElmCrash#active}) it writes nothing and throws
+     * {@link ElmCrash} {@code "Error: TODO: <message>"} instead, the whole message (ruling M1).
      */
     public static Object todo(Object message) {
+        if (ElmCrash.active()) {
+            throw new ElmCrash("Error: TODO: " + Rt.str(message));
+        }
         java.lang.String msg = Rt.str(message);
         int nul = msg.indexOf('\0');
         if (nul >= 0) {

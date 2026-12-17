@@ -30,7 +30,7 @@
 #   RUNTIME_JAR    $BUILD/jvm/eco-runtime.jar (on the classpath unless eco-jvmc bundles it)
 #   JAVA           $BUILD/toolchain/jdk/bin/java
 #   JVM_HEAP       14g (stage 2's -Xmx)     JVM_EXTRA  more java options for stage 2
-#   ECO_SEED       package cache to seed from (default ~/.eco/0.2.0)
+#   ECO_SEED       package cache to seed from (default ~/.eco/0.3.0)
 #   VERSION_DIR    the generated version module dir (default $BUILD/compiler/version)
 #   ECO_JVM_CP_EXTRA  classes put BEFORE the compiler jar on stage 2's classpath (stand-ins)
 #   HEAVY_LOCK     a lock file: when set, each self-compile runs under `flock HEAVY_LOCK nice -n 5`,
@@ -47,7 +47,7 @@ RUNTIME_JAR="${RUNTIME_JAR:-$BUILD/jvm/eco-runtime.jar}"
 JAVA="${JAVA:-$BUILD/toolchain/jdk/bin/java}"
 JVM_HEAP="${JVM_HEAP:-14g}"
 JVM_EXTRA="${JVM_EXTRA:-}"
-ECO_SEED="${ECO_SEED:-$HOME/.eco/0.2.0}"
+ECO_SEED="${ECO_SEED:-$HOME/.eco/0.3.0}"
 VERSION_DIR="${VERSION_DIR:-$BUILD/compiler/version}"
 ECO_JVM_CP_EXTRA="${ECO_JVM_CP_EXTRA:-}"
 PROFILE="$REPO/test/jvm/eco-jvm-profile.json"
@@ -86,8 +86,8 @@ fresh_project() {
     ln -s "$REPO/compiler/src" "$dir/src"
     ln -s "$VERSION_DIR" "$dir/version"
     ln -s "$REPO/eco-kernel/src" "$dir/src-kernel"
-    cp -a "$ECO_SEED" "$home/0.2.0"
-    find "$home/0.2.0/packages" \( -name artifacts.dat -o -name typed-artifacts.dat \) -delete
+    cp -a "$ECO_SEED" "$home/0.3.0"
+    find "$home/0.3.0/packages" \( -name artifacts.dat -o -name typed-artifacts.dat \) -delete
 }
 
 # lower <mlir> <jar>: eco-jvmc, bundling the runtime when this eco-jvmc can (E10).
@@ -123,7 +123,7 @@ stage1() {
     echo "jvm-bootstrap: J1a: the JS-hosted compiler compiles the compiler under the JVM profile -> $M1"
     # shellcheck disable=SC2046
     ( cd "$OUT/stage1" && ulimit -c 0 && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$OUT/eco-home-1" \
-        GUIDA_JS_PATH="$GUIDA_JS_PATH" "${HEAVY[@]}" "${FRESH_REG[@]}" "$OUT/eco-home-1/0.2.0/packages/registry.dat" "$TIME" -v -o "$BIN/timing-j1.txt" \
+        GUIDA_JS_PATH="$GUIDA_JS_PATH" "${HEAVY[@]}" "${FRESH_REG[@]}" "$OUT/eco-home-1/0.3.0/packages/registry.dat" "$TIME" -v -o "$BIN/timing-j1.txt" \
         node --stack-size=65536 --max-old-space-size=16384 --expose-gc "$REPO/compiler/bin/index.js" \
         $(compile_args "$M1") ) > "$BIN/stage1.log" 2>&1 || { tail -30 "$BIN/stage1.log" >&2; die "J1a failed (log $BIN/stage1.log)"; }
     [ -s "$M1" ] || die "J1a wrote no $M1"
@@ -155,7 +155,7 @@ jvm_self_compile() {
     # shellcheck disable=SC2046
     ( cd "$OUT/stage$n" && ulimit -c 0 && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$OUT/eco-home-$n" \
         ECO_JVMC="$ECO_JVMC" ECO_JVM_RUNTIME_JAR="$RUNTIME_JAR" \
-        "${HEAVY[@]}" "${FRESH_REG[@]}" "$OUT/eco-home-$n/0.2.0/packages/registry.dat" \
+        "${HEAVY[@]}" "${FRESH_REG[@]}" "$OUT/eco-home-$n/0.3.0/packages/registry.dat" \
         "$TIME" -v -o "$BIN/timing-$name.txt" $(java_cmd) $(compile_args "$output") ) > "$BIN/$name.log" 2>&1 ||
         { tail -30 "$BIN/$name.log" >&2; die "$name failed (log $BIN/$name.log)"; }
     [ -s "$output" ] || die "$name wrote no $output"

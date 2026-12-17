@@ -24,8 +24,11 @@ Every divergence that a test shows lives in one E2E suite, `test/eco-divergence/
 carries a `-- DIVERGENCE:` line saying how Elm behaves instead, and its CHECK lines are eco's
 behaviour. Only the native harnesses run it; `test/scripts/run-elm-e2e.js`, which runs the
 plain-Elm suites under stock Elm, leaves it out.
-The other plain-Elm suites (`test/elm*`, including `test/elm-conformance`) hold only programs
-that behave the same under eco and Elm 0.19.1.
+The other plain-Elm suites (`test/elm*`, including `test/elm-conformance` and
+`test/elm-explorations`) hold only programs that behave the same under eco and Elm 0.19.1.
+Divergences of the elm-explorations kernels (linear-algebra, webgl, test, markdown, benchmark) live
+in `test/eco-divergence/` too: its `elm.json` lists those packages, and `eco/system` (a local
+package) for HTML serialisation with `Html.Dom`.
 
 ---
 
@@ -259,8 +262,6 @@ there, with the report titles shown; eco's JavaScript target compiles them as El
   source can exceed it. For example, 700 local identity functions each used at `Int`, `String`
   and `Float` inside one lambda give 2,100 captures. The report advises moving such functions to
   the top level. (`MonoFailsCases` "Closure stage limit")
-- *GLSL shaders* (`MONOMORPHIZATION ERROR`, "unsupported: shader"). The native backend has no
-  WebGL. (`MonoFailsCases` "Unsupported expressions")
 
 **Ill-typed unannotated recursive groups, on every target.** Elm 0.19.1 accepts some ill-typed
 groups of unannotated, mutually recursive functions; eco rejects them with `TYPE MISMATCH`.
@@ -374,6 +375,93 @@ values are equal exactly when they were built from the same pattern with the sam
 and `multiline` options: equal patterns compare `True` as in Elm, different ones `False`. (The
 interning is pinned by `regex-kernel/equal-pattern-and-flags-intern-to-one-id` in `test/kernel/RegexKernelTest.cpp`.)
 
+### 4.10 Field order in `Debug.toString` of a kernel-built record
+
+Elm's `_Debug_toAnsiString` prints a record's fields in the JavaScript object's insertion order.
+Records that Elm code builds have their fields sorted by name, but a JS kernel may build one in any
+order: elm-explorations/linear-algebra's `MJS.js` builds `Math.Vector4.toRecord`'s result as
+`{ x, y, z, w }` and `Math.Matrix4.toRecord`'s column by column (`m11, m21, m31, m41, m12, ...`), and
+Elm prints them in that order. eco lays out every record by field name (`computeRecordLayout`),
+whoever builds it, and prints it in that order: `{ w = 4, x = 1, y = 2, z = 3 }`. The values are the
+same; only the printed order differs. Pinned by `test/eco-divergence/src/LinearAlgebraRecordOrderTest.elm`.
+
+### 4.11 A crash inside an elm-explorations/test test
+
+elm-explorations/test's `Test.Runner` runs each test through `Elm.Kernel.Test.runThunk`, which in
+JavaScript catches any exception and fails the test with "This test failed because it threw an
+exception: \"<the exception's text>\"". Natively eco cannot catch (D8): `Debug.todo`, a runtime crash
+or unbounded recursion inside a test ends the whole process, as it does anywhere else (exit 1 with
+`Debug.todo: <msg>`, or SIGSEGV for the overflow). On the JVM `runThunk` catches them (ruling M1): a
+crash fails the test with `Error: <msg>`, as in JavaScript; a stack overflow with node's
+`RangeError: Maximum call stack size exceeded`; and `Debug.todo` with `Error: TODO: <msg>`, where
+JavaScript's text also names the module and the region, which eco does not carry
+(plans/eco-0.3.0-elm-explorations-05-test-kernels.md). Pinned by `test/eco-elm-explorations/src/`
+`TestRunThunkTodoNativeTest.elm`, `TestRunThunkTodoCaughtTest.elm` and `TestRunThunkStackOverflowTest.elm`.
+
+### 4.12 A crash inside a measured function of elm-explorations/benchmark
+
+`Benchmark.LowLevel.sample n op` runs `op` n times inside a `try` in JavaScript: a `RangeError` (stack
+overflow) fails the Task with `StackOverflow`, any other exception with `UnknownError <message>`, and the
+benchmark ends as a `MeasurementError`. eco's kernels catch nothing, natively or on the JVM (its `ElmCrash`
+is thrown only inside `Test.runThunk`, and a Task body never runs there): `sample` never fails, and a crash
+in `op` (`Debug.todo`, a failed `case`) ends the program with the crash's own message and exit status 1, the
+same on both backends. eco never builds `StackOverflow` or `UnknownError`; deep recursion in `op` behaves as
+deep recursion anywhere else (5.9) (plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md, B3). Pinned by
+`test/eco-divergence/src/BenchmarkCrashInThunkTest.elm`.
+
+### 4.13 elm-explorations/markdown: a node tree from a CommonMark parser, not `marked`'s markup
+
+`Markdown.toHtmlWith` in JavaScript is a virtual-dom widget: in a browser it renders the source with the
+`marked` 0.3 bundled in the package and sets the result as its `div`'s `innerHTML`; `Html.Dom.htmlToString`
+on the JS target writes only the empty `div` with the caller's attributes. Natively and on the JVM there is
+no DOM and a node cannot hold raw markup (VDOM_005), so eco's kernel returns an ordinary virtual-dom tree,
+`div` with the caller's facts and children built from a CommonMark parse (md4c natively, commonmark-java on
+the JVM, both patched to agree; plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md). The tree follows
+marked's output shapes (newlines, list items, code classes, heading ids, table alignment, smartypants,
+sanitize), so for most documents `htmlToString` prints marked's text; `test/scripts/marked-reference.js`
+compares a case with marked. The differences, each pinned by a `test/eco-divergence/src/Markdown*Test.elm`
+whose `-- DIVERGENCE:` line quotes marked's output:
+
+- **Raw HTML is never markup.** With `sanitize = False` marked passes HTML blocks and inline HTML
+  through; eco keeps them as text, which the writer escapes (`MarkdownRawHtmlTest`). With `sanitize = True`
+  both escape it; an HTML block becomes a paragraph whose inline markdown is rendered, as in marked.
+- **CommonMark, not marked's grammar.** Fences without `githubFlavored` (`MarkdownFencesWithoutGfmTest`),
+  a multi-word fence info string (`MarkdownMultiWordFenceTest`), `***both***` nesting
+  (`MarkdownStrongEmphasisTest`), block quotes separated by a blank line (`MarkdownAdjacentBlockquotesTest`),
+  list looseness decided per list (`MarkdownMixedLooseListTest`), list item indentation
+  (`MarkdownListIndentTest`), a backslash hard break (`MarkdownBackslashHardBreakTest`), a header-only table
+  (`MarkdownHeaderOnlyTableTest`), and parentheses in a link destination
+  (`MarkdownJavascriptLinkParensTest`).
+- **No bare-URL autolinks.** marked's GFM mode links a bare URL; eco does not (`MarkdownBareUrlTest`).
+- **Text, not source, in derived values.** A heading's `id` comes from its plain text
+  (`MarkdownHeadingSlugTest`); an image's `alt` is its description's plain text (`MarkdownImageAltTest`);
+  entity references are decoded into the text (`MarkdownEntityTest`).
+- **Email autolinks are not mangled.** marked writes the address as random character references; eco
+  writes a plain `mailto:` link (`MarkdownEmailAutolinkTest`).
+
+`defaultHighlighting` has no effect, as in marked without highlight.js. On the JS target the package's own
+kernel is used, unchanged (`test/eco-elm-explorations/src/MarkdownJsWidgetTest.elm`).
+
+### 4.14 elm-explorations/webgl: WebGL never renders; `Texture.load` always fails
+
+In a browser `WebGL.toHtml` / `toHtmlWith` is a virtual-dom widget that draws the entities into a live
+`canvas` with a WebGL context, or shows an "Enable WebGL" link when there is none; `Texture.load` loads an
+image. Natively and on the JVM there is no GPU and no DOM, so eco builds the values and renders nothing
+(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, decision D2):
+
+- A `[glsl| |]` shader is an ordinary value: monomorphization turns it into a call of the kernel
+  `Elm.Kernel.WebGL.shader` (before 0.3.0 the native build rejected every shader with
+  `MONOMORPHIZATION ERROR`). Meshes, settings, options and entities are ordinary values too.
+- `toHtml` is an empty `canvas` element with the caller's attributes: `Html.Dom.htmlToString` writes
+  `<canvas width="400" height="300"></canvas>` (`test/eco-divergence/src/WebGLToHtmlCanvasTest.elm`). On
+  the JS target the package's own kernel is used, and `htmlToString` writes the widget as a `div` with the
+  attributes (`test/eco-elm-explorations/src/WebGLJsWidgetTest.elm`).
+- `Texture.load` and `loadWith` fail with `LoadError` and do no IO; the program goes on. `Texture.size`
+  cannot be reached, since no `Texture` exists. On node the package's JS kernel throws a `ReferenceError`
+  (`Image` is undefined).
+- `Debug.toString` or `==` of a `Shader` or an `Entity` sees eco's fields (the source and names, the
+  entity's arguments), not the JavaScript objects Elm prints.
+
 ---
 
 ## 5. Suspected divergences (not yet checked)
@@ -476,13 +564,17 @@ what eco guarantees.*
 | `Parser.number` on `0xFFFFFFFFFFFFFFFF` | `Ok 18446744073709552000` (rounded) | `Ok -1` (low 64 bits) |
 | `Regex` case-insensitive `s` against U+017F | no match | match (Unicode case folding) |
 | `Regex.fromString "a" == Regex.fromString "b"` | `True` (any two Regex are equal) | `False` (equal only for the same pattern and options) |
+| `Debug.toString (Math.Vector4.toRecord v)` | `{ x = .., y = .., z = .., w = .. }` (the kernel's insertion order) | `{ w = .., x = .., y = .., z = .. }` (sorted by name) |
+| `Debug.todo` or a crash inside an elm-explorations/test test | the test fails ("threw an exception") | native: the process ends; JVM: the test fails (`Error: TODO: <msg>` without module and region) |
+| `Debug.todo` or a crash inside the function `Benchmark.LowLevel.sample` measures | the Task fails with `UnknownError` (`StackOverflow` for a `RangeError`) | the program ends (native and JVM) |
+| `Markdown.toHtml` | a widget rendering `marked`'s markup into `innerHTML` (empty `div` in `htmlToString`) | native and JVM: a node tree from a CommonMark parse, raw HTML escaped (4.13) |
+| `WebGL.toHtml` | a live WebGL canvas (an "Enable WebGL" link without a context) | native and JVM: an empty `canvas` with the attributes; `Texture.load` fails with `LoadError` (4.14) |
 | `Bitwise` width | 32-bit | *TODO* |
 | `Random` sequences for a seed | reference | *TODO* (may differ) |
 | Deep recursion | `RangeError` at ~10k frames | larger limit, SIGSEGV |
 | Polymorphic recursion | compiles and runs | native: `MONOMORPHIZATION ERROR`; JS target: compiles |
 | Closure of over 2047 parameters and captures after specialization | compiles | native: `STAGE ARITY LIMIT` |
 | Function, closure, record or constructor over the size limits in the source | compiles | `TOO MANY …` (every target) |
-| GLSL shader | compiles | native: `MONOMORPHIZATION ERROR`; JS target: compiles |
 | Ill-typed unannotated recursive group | accepted, may crash at run time | `TYPE MISMATCH` |
 | Later member of an exposed unannotated recursive group used from another module | compiler crash | compiles |
 | `Time.getZoneName` with `TZ=CET-1CEST,…` / `TZ=:/usr/share/zoneinfo/Europe/Paris` | `Name "UTC"` / `Name undefined` | `Offset 60` (or `120`) / `Name "Europe/Paris"` |

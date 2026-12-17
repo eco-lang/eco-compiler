@@ -1,0 +1,39 @@
+
+Running 5 tests. To reproduce these results later,
+run elm-test-rs with --seed 1234 and --fuzz 20.
+
+| Distribution
+X expected, does not hold
+
+    with todos: []
+    with failures: [{ description = "Distribution of label \"huge\" was insufficient:\n  expected:  10.000%\n  got:       0.000%.\n\n(Generated 354 values.)", given = Nothing, reason = Invalid DistributionInsufficient }]
+    with distribution reports: [DistributionCheckFailed { badLabel = "huge", badLabelPercentage = 0, distributionCount = Dict.fromList [([],354),(["huge"],0)], expectedDistribution = ">= 10.000%", runsElapsed = 354 }]
+    with debug logs:
+    
+    
+    
+| Distribution
+X expected, but the property fails
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Just "1", reason = Comparison "0" "1" }]
+    with distribution reports: [DistributionToReport { distributionCount = Dict.fromList [(["any"],1)], runsElapsed = 1 }]
+    with debug logs:
+    
+    
+    
+| Distribution
+X reported, but the property fails
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Just "1", reason = Comparison "0" "1" }]
+    with distribution reports: [DistributionToReport { distributionCount = Dict.fromList [(["positive"],1)], runsElapsed = 1 }]
+    with debug logs:
+    
+    
+    
+TEST RUN FAILED
+
+Passed:   2
+Failed:   3
+Running duration (workers): 8 ms

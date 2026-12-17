@@ -7,7 +7,7 @@
 # Nothing is written under build/test/ or a test source directory. Every compile runs in a shadow
 # project under build/test-jvm/<suite>/ (a copy of the suite's elm.json, made once with `cp -p` so
 # its mtime matches the source's, and a symlink to its src/), with a private ECO_HOME seeded once
-# from ~/.eco/0.2.0. Uses only already-built tools: the Stage-1 JS compiler (guida.js through
+# from ~/.eco/0.3.0. Uses only already-built tools: the Stage-1 JS compiler (guida.js through
 # compiler/bin/index.js), ecoc (verification and pretty text) and mlir-opt (generic text). In a tree
 # without the native backend (ECO_NATIVE_BACKEND=OFF, preset `jvm`) there is no ecoc, and
 # eco-jvmc --emit=eco-mlir does the verification and prints the same pretty text.
@@ -64,7 +64,8 @@ suite_flags() {
     case "$1" in
         eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel --local-package eco/system=$REPO/system-kernel" ;;
         eco-system) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel" ;;
-        elm-http) echo "--local-package eco/system=$REPO/system-kernel" ;;
+        eco-elm-explorations) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel --local-package eco/test=$REPO/eco-test/package" ;;
+        elm-http|eco-divergence) echo "--local-package eco/system=$REPO/system-kernel" ;;
         *) echo "" ;;
     esac
 }
@@ -140,11 +141,11 @@ compile_list() {
 
 step_setup() {
     mkdir -p "$OUT/configs"
-    if [ ! -d "$OUT/eco-home/0.2.0" ]; then
+    if [ ! -d "$OUT/eco-home/0.3.0" ]; then
         mkdir -p "$OUT/eco-home.tmp.$$"
-        cp -a "$HOME/.eco/0.2.0" "$OUT/eco-home.tmp.$$/"
+        cp -a "$HOME/.eco/0.3.0" "$OUT/eco-home.tmp.$$/"
         mkdir -p "$OUT/eco-home"
-        mv -T "$OUT/eco-home.tmp.$$/0.2.0" "$OUT/eco-home/0.2.0" 2>/dev/null || true
+        mv -T "$OUT/eco-home.tmp.$$/0.3.0" "$OUT/eco-home/0.3.0" 2>/dev/null || true
         rm -rf "$OUT/eco-home.tmp.$$"
     fi
     python3 "$PY" candidates > "$OUT/candidates.tsv.$$" && mv -f "$OUT/candidates.tsv.$$" "$OUT/candidates.tsv"

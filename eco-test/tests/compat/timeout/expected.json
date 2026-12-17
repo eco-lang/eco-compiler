@@ -1,0 +1,74 @@
+{
+  "exitCode": 2,
+  "events": [
+    {
+      "event": "runStart",
+      "testCount": "3",
+      "initialSeed": "1234",
+      "fuzzRuns": "20",
+      "globs": [],
+      "paths": [
+        "tests/TimeoutTests.elm"
+      ]
+    },
+    {
+      "event": "testCompleted",
+      "status": "pass",
+      "labels": [
+        "Timeout",
+        "after"
+      ],
+      "failures": [],
+      "distributionReports": [
+        {
+          "type": "NoDistribution",
+          "data": null
+        }
+      ]
+    },
+    {
+      "event": "testCompleted",
+      "status": "pass",
+      "labels": [
+        "Timeout",
+        "before"
+      ],
+      "failures": [],
+      "distributionReports": [
+        {
+          "type": "NoDistribution",
+          "data": null
+        }
+      ]
+    },
+    {
+      "event": "testCompleted",
+      "status": "fail",
+      "labels": [
+        "Timeout",
+        "never ends"
+      ],
+      "failures": [
+        {
+          "message": "timed out after 2 s",
+          "reason": {
+            "type": "Custom",
+            "data": "timed out after 2 s"
+          }
+        }
+      ],
+      "distributionReports": [
+        {
+          "type": "NoDistribution",
+          "data": null
+        }
+      ]
+    },
+    {
+      "event": "runComplete",
+      "passed": "2",
+      "failed": "1",
+      "autoFail": null
+    }
+  ]
+}

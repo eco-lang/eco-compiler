@@ -372,7 +372,11 @@ boxing `get` for cold walkers, `primitiveElementsEqual` and canonical producers;
 verifies every produced array. Field arrays, closure argument arrays and work arrays are `Object[]` too
 but never Elm values; the one risk, `Shapes.custom(int, Object...)` spreading a lone `Object[]`, cannot
 reach a JsArray because producers return `Object`, and `test/scripts/check-jvm-array-access.sh` fails on
-array casts or tests elsewhere.
+array casts or tests elsewhere. A tensor's element array (`ElmTensor.data`, HEAP_099) is a
+`double[]`/`long[]`/`int[]`/... too, but it is the private storage of an `ElmTensor`, never an Elm value: the
+guard allow-lists only `ElmTensor`'s typed views (`f64()`, `i64()`, `i32()`) and the `Tensor` kernel's
+dtype-dispatched storage primitives, and every other tensor reader (linear-algebra's `MJS`, the printer,
+`ValueHash`) goes through them.
 
 research4 (§4a) weighed raw arrays against final wrappers `ArrJ/D/C/O` and a mix. Wrappers would make
 the kind a class test no internal `Object[]` could pass, but add an object and an indirection per array

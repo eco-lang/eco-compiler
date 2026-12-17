@@ -5,10 +5,14 @@
 #
 # For every (symbol, signature) in the census kernel TSV, the symbol is bound by the same table as
 # runtime/src/codegen/jvm/JvmSymbols.cpp (kernelBindingRules), in the same order:
-#   Elm_Kernel_<Module>_<name>          -> public static eco.kernel.elm.<Module>.<name>
+#   Elm_Kernel_<Module>_<name>          -> public static eco.kernel.explorations.<jpkg>.<Module>.<name>
+#                                          when the elm-explorations table lists <Module> (the
+#                                          Elm_Kernel_ rows with a module list, before the catch-all;
+#                                          none yet), else eco.kernel.elm.<Module>.<name>
 #   Eco_Kernel_<Module>_<name>          -> public static eco.kernel.<lib>.<Module>.<name>, <lib> by the
 #                                          module table: eco (Crash GC Hash MVar NativeDriver),
-#                                          experimental (Dynamic JsonAuto), system (the rest, listed)
+#                                          experimental (Dynamic JsonAuto Tensor), test (TestRunner, eco/test),
+#                                          system (the rest, listed)
 #   Eco_System_registerManager_<Home>   -> public static eco.kernel.system.Managers.registerManager_<Home>
 # (Module is the text up to the first underscore; suffixes such as _Int stay part of the name). Any
 # other prefix is reported as UNBOUND. The descriptor is derived from the signature exactly as the
@@ -72,6 +76,8 @@ function bind(sym,    rest, p) {
     } else return 0
     p = index(rest, "_")
     if (p <= 1 || p == length(rest)) return 0
+    # The elm-explorations rows (JvmSymbols.cpp) come before the Elm_Kernel_ catch-all.
+    if (pkg == "eco.kernel.elm." && (substr(rest, 1, p - 1) in explPkg)) pkg = explPkg[substr(rest, 1, p - 1)]
     if (pkg == "") {
         # The module table (JvmSymbols.cpp): a module in no row is unbound.
         if (!(substr(rest, 1, p - 1) in ecoPkg)) return 0
@@ -87,8 +93,24 @@ BEGIN {
     n = split("Bitmap ChildProcess Dom FileSystem FNV HttpServer HttpStream SeqDictTrie Socket Stream System " \
               "Terminal Tls WebSocket", m, " ")
     for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.system."
-    n = split("Dynamic JsonAuto", m, " ")
+    n = split("Dynamic JsonAuto Tensor", m, " ")
     for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.experimental."
+    n = split("TestRunner", m, " ")
+    for (i = 1; i <= n; i++) ecoPkg[m[i]] = "eco.kernel.test."
+    # The elm-explorations rows of the Elm_Kernel_ prefix (JvmSymbols.cpp), one line per package:
+    #   n = split("<Module> ...", m, " ")
+    #   for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.<jpkg>."
+    # (test/scripts/jvm-check-kernel-table.py compares these lines with the cpp rows).
+    n = split("MJS", m, " ")
+    for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.linearalgebra."
+    n = split("WebGL Texture", m, " ")
+    for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.webgl."
+    n = split("Test HtmlAsJson", m, " ")
+    for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.test."
+    n = split("Markdown", m, " ")
+    for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.markdown."
+    n = split("Benchmark", m, " ")
+    for (i = 1; i <= n; i++) explPkg[m[i]] = "eco.kernel.explorations.benchmark."
     n = split("abstract assert boolean break byte case catch char class const continue default do double " \
               "else enum extends final finally float for goto if implements import instanceof int interface " \
               "long native new package private protected public return short static strictfp super switch " \

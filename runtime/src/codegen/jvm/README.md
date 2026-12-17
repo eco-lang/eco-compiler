@@ -196,11 +196,12 @@ whose every use compares it (`eq`/`ne`) with 0xFFFD becomes `x == Empty.INSTANCE
 tag), and one compared only with 1 whose operand is proven a list (an `eco.project.list_tail` result, or
 projected by `list_head`/`list_tail`) becomes `x instanceof Cons`; `ECO_JVM_TAG_PEEPHOLE=0` turns both
 off. Kernels bind through one table (`kernelBindingRules` in `JvmSymbols.cpp`, phase-2 E1;
-`test/scripts/jvm-check-kernel-abi.sh` carries a copy), with the descriptor of their MLIR declaration:
+`test/scripts/jvm-check-kernel-abi.sh` and `test/scripts/jvm-e2e/report.js` carry copies), with the descriptor of their MLIR declaration:
 
 | Symbol | Java method |
 |---|---|
-| `Elm_Kernel_<Module>_<name>` | `eco.kernel.elm.<Module>.<name>` |
+| `Elm_Kernel_<Module>_<name>`, `<Module>` in an elm-explorations row | `eco.kernel.explorations.<jpkg>.<Module>.<name>`, `<jpkg>` the package (`linearalgebra`, `webgl`, `test`, `markdown`, `benchmark`); a row per package lists its modules and comes before the catch-all below |
+| `Elm_Kernel_<Module>_<name>`, any other module | `eco.kernel.elm.<Module>.<name>` |
 | `Eco_Kernel_<Module>_<name>` | `eco.kernel.<lib>.<Module>.<name>`, `<lib>` the package of the library that owns the module (`eco`, `system`, `experimental`; a row per package lists its modules, and a module in no row is an error) |
 | `Eco_System_registerManager_<Home>` | `eco.kernel.system.Managers.registerManager_<Home>()Object` (`<Home>` is the module with `.` as `_`) |
 

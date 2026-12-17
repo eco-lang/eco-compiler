@@ -52,7 +52,8 @@ cp "$ROOT/test/elm/src/PortEchoTest.elm" "$OUT/proj/src/PortEchoTest.elm"
 
 # The parity fixtures (test/embed/*Service.elm), each built twice: for the JS backend (<P>-js.js)
 # and as a Node addon (<P>-node.node, with its shim <P>-node.js). test/eco-divergence's elm.json,
-# for its elm/bytes dependency.
+# for its elm/bytes dependency; it depends on eco/system too, so eco/system is passed as a local
+# package (no installed eco sits beside the build's compiler).
 mkdir -p "$OUT/parity/src"
 cp "$ROOT/test/eco-divergence/elm.json" "$OUT/parity/elm.json"
 for P in BytesEchoService ValuesService JsonFlagsService; do
@@ -65,6 +66,7 @@ for P in BytesEchoService ValuesService JsonFlagsService; do
           && s=$(ulimit -s) && k=500000 \
           && { [ "$s" = unlimited ] || [ $((s / 10 * 9)) -ge $k ] || k=$((s / 10 * 9)); } \
           && "$NODE" --stack-size=$k "$ROOT/compiler/bin/index.js" make "src/$P.elm" $MODE \
+               --local-package eco/system="$ROOT/system-kernel" \
                --output="$OUT/$TARGET" ) > "$OUT/$TARGET.log" 2>&1 \
             || { cat "$OUT/$TARGET.log"; echo "node-addon: FAILED to compile $TARGET"; exit 1; }
     done

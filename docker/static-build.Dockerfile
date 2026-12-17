@@ -270,18 +270,21 @@ RUN if [ -n "$ECO_VERSION" ]; then \
 # and persisted between CI runs by the buildkit-cache-dance step; ccache stats
 # afterward make the hit rate visible in the build log.
 RUN --mount=type=cache,target=/ccache,sharing=locked \
-    cmake --build build-static --target eco && ccache --show-stats
+    cmake --build build-static --target eco eco-test && ccache --show-stats
 
-# Strip, then HARD-FAIL the build if the binary still has any dynamic NEEDED
-# entries — the whole point of Stage B is a zero-deps executable.
-RUN strip -s build-static/compiler/build-kernel/bin/eco \
- && if readelf -d build-static/compiler/build-kernel/bin/eco 2>/dev/null | grep -q NEEDED; then \
-        echo "FATAL: eco has dynamic NEEDED entries — not fully static:" >&2; \
-        readelf -d build-static/compiler/build-kernel/bin/eco >&2; \
-        exit 1; \
-    fi \
- && echo "OK: eco is fully static (no NEEDED entries)" \
- && ls -lh build-static/compiler/build-kernel/bin/eco
+# Strip, then HARD-FAIL the build if a binary still has any dynamic NEEDED
+# entries — the whole point of Stage B is zero-deps executables (eco, and
+# eco-test, which `eco test` runs; plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md).
+RUN for bin in build-static/compiler/build-kernel/bin/eco build-static/eco-test/eco-test; do \
+        strip -s "$bin" \
+     && if readelf -d "$bin" 2>/dev/null | grep -q NEEDED; then \
+            echo "FATAL: $bin has dynamic NEEDED entries — not fully static:" >&2; \
+            readelf -d "$bin" >&2; \
+            exit 1; \
+        fi \
+     && echo "OK: $bin is fully static (no NEEDED entries)" \
+     && ls -lh "$bin" || exit 1; \
+    done
 
 # Build the Stage C distribution bundles (.tar.gz + .zip). CPack stages
 # the eco binary + lib/eco-runtime/{crt,project,ld.lld,libc.a,…} tree

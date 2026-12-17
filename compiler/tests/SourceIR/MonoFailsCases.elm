@@ -37,9 +37,6 @@ The cases, by group:
     counts it but holding 2,100 captured specializations after
     monomorphization, from the former `Compiler.Monomorphize.ClosureLimitTest`.
     It is generated source of about 2,800 lines and takes a few seconds.
-  - "Unsupported expressions" (`MONOMORPHIZATION ERROR`, finding F9): a GLSL
-    shader, which the native back end does not support, from the former
-    rejection test of `Compiler.PreMono.ShaderTest`.
 
 Among what is not tested: the spec watchdogs' breadth and type-node limits,
 which need a configuration of their own, and the checks that run only under
@@ -96,7 +93,7 @@ the stages before monomorphization, which every program here passes: type
 checking, PostSolve, pattern-match checking, typed optimization and the
 pre-mono passes. The standard catalogue cannot hold these programs, since
 monomorphization rejects them, so only this suite runs those stages' checks
-on polymorphic recursion over non-regular types and on a shader. The closure
+on polymorphic recursion over non-regular types. The closure
 program is left out because it takes seconds per run and adds only width.
 -}
 expectBeforeMonoSuite : (Src.Module -> Expectation) -> String -> Test
@@ -122,7 +119,6 @@ groups : List ( String, List RejectedCase )
 groups =
     [ ( "Polymorphic recursion", polymorphicRecursionCases )
     , ( "Closure stage limit", closureLimitCases )
-    , ( "Unsupported expressions", unsupportedCases )
     ]
 
 
@@ -387,42 +383,3 @@ testValue =
     in
     run 0 + direct 0
 """
-
-
-
--- ============================================================================
--- UNSUPPORTED EXPRESSIONS
--- ============================================================================
-
-
-{-| A GLSL shader, which the native back end does not support (finding F9),
-from the former `Compiler.PreMono.ShaderTest`: `withShader`, annotated
-`Int -> Fn` with `Fn` an alias of `Int -> Int` and written with one parameter,
-is a `let` around a local function whose body binds a shader.
--}
-unsupportedCases : List RejectedCase
-unsupportedCases =
-    [ fromSource "a shader"
-        (rejectedWithFragment "MONOMORPHIZATION ERROR" "unsupported: shader")
-        """
-type alias Fn =
-    Int -> Int
-
-
-withShader : Int -> Fn
-withShader n =
-    let
-        h z =
-            let
-                s =
-                    [glsl| attribute vec3 position; void main () { gl_Position = vec4(position, 1.0); } |]
-            in
-            z + n
-    in
-    h
-
-
-testValue =
-    withShader 1 2
-"""
-    ]

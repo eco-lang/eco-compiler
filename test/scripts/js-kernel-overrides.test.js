@@ -456,6 +456,83 @@ for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]
   });
 }
 
+// ====== Tensor printing (compiler/kernel-overrides/TensorDebug.js) ======
+
+// A development build prints a tensor as native and the JVM do, `<tensor F64 [2,2] [1,2,3,4]>`, nested in
+// other values too; a Hashed holding a tensor goes through HashedDebug.js, then TensorDebug.js.
+// test/eco-elm-explorations's dependencies (eco/experimental needs elm/bytes and linear-algebra).
+const EXPLORATIONS_ELM_JSON = JSON.parse(fs.readFileSync(path.join(REPO, "test/eco-elm-explorations/elm.json"), "utf8"));
+
+const TENSOR_DEBUG_MAIN = `port module Main exposing (main)
+
+import Hash
+import Tensor exposing (DType(..))
+
+
+port results : List String -> Cmd msg
+
+
+main : Program () () ()
+main =
+    Platform.worker
+        { init = \\_ -> ( (), results checks )
+        , update = \\_ m -> ( m, Cmd.none )
+        , subscriptions = \\_ -> Sub.none
+        }
+
+
+t : DType -> List Int -> List Float -> Tensor.Tensor
+t d s xs =
+    Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)
+
+
+checks : List String
+checks =
+    [ Debug.toString (t F64 [ 2, 2 ] [ 1, 2.5, -3, 4 ])
+    , Debug.toString (t F32 [ 1 ] [ 0.5 ])
+    , Debug.toString (Tensor.fromIntList I64 [ 2 ] [ -3, 4 ] |> Maybe.withDefault (Tensor.fromFloatList []))
+    , Debug.toString (t U8 [] [ 255 ])
+    , Debug.toString (t Boolean [ 2 ] [ 1, 0 ])
+    , Debug.toString (t F64 [ 0, 3 ] [])
+    , Debug.toString { tensor = t I32 [ 1 ] [ 7 ], n = 1 }
+    , Debug.toString (Hash.hashed (t F64 [ 1 ] [ 2 ]))
+    , Debug.toString [ 1, 2 ]
+    ]
+`;
+
+const TENSOR_DEBUG_EXPECTED = [
+  "<tensor F64 [2,2] [1,2.5,-3,4]>",
+  "<tensor F32 [1] [0.5]>",
+  "<tensor I64 [2] [-3,4]>",
+  "<tensor U8 [] [255]>",
+  "<tensor Boolean [2] [True,False]>",
+  "<tensor F64 [0,3] []>",
+  "{ n = 1, tensor = <tensor I32 [1] [7]> }",
+  "<tensor F64 [1] [2]>",
+  "[1,2]",
+];
+
+test("a development build prints a tensor in the Tensor form, nested and inside a Hashed", async () => {
+  const js = compile(TENSOR_DEBUG_MAIN, SYSTEM_PACKAGE, EXPLORATIONS_ELM_JSON);
+  assert.strictEqual(count(js, "\nvar _KernelOverride_tensorStockToAnsiString = _Debug_toAnsiString;"), 1,
+    "TensorDebug.js must be emitted once");
+  assert.strictEqual(count(js, "\nvar _KernelOverride_stockToAnsiString = _Debug_toAnsiString;"), 1,
+    "HashedDebug.js must be emitted once");
+  const app = load(js).Main.init();
+  const got = await new Promise((resolve) => app.ports.results.subscribe(resolve));
+  assert.deepStrictEqual(got, TENSOR_DEBUG_EXPECTED);
+});
+
+test("a program without the Tensor kernel gets no TensorDebug.js", () => {
+  const js = compile(`module Main exposing (main)
+
+main : Program () () ()
+main =
+    Platform.worker { init = \\_ -> ( (), Cmd.none ), update = \\_ m -> ( m, Cmd.none ), subscriptions = \\_ -> Sub.none }
+`);
+  assert.strictEqual(count(js, "_KernelOverride_tensorStockToAnsiString"), 0);
+});
+
 test("a program without SeqDict gets no SeqDict _Utils_eqHelp rebinding", () => {
   const js = compile(NO_BYTES_MAIN);
   // FlatArrayEquality.js still rebinds it: every program has the JsArray kernel.

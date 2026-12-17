@@ -1,0 +1,35 @@
+module MarkdownImageAltTest exposing (main)
+
+{-| The alt text of an image whose description has markup (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked writes the description's raw source as `alt`; eco writes its plain text, as CommonMark specifies.
+The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
+in the same form as the CHECK line.
+-}
+
+-- DIVERGENCE: marked gives <div><p><img src="u" alt="a *b*"></p>\n</div>
+-- CHECK: eco: <div><p><img src="u" alt="a b"></p>\n</div>|
+-- EXIT: 0
+
+import Html.Dom as Dom
+import Markdown
+import Platform
+import Stream
+import System
+
+
+options : Markdown.Options
+options =
+    { githubFlavored = Just { tables = False, breaks = False }
+    , defaultHighlighting = Nothing
+    , sanitize = True
+    , smartypants = False
+    }
+
+
+main : Platform.Program System.Environment () ()
+main =
+    System.simpleProgram
+        (\env ->
+            Stream.logLine
+                ("eco: " ++ String.replace "\n" "\\n" (Dom.htmlToString (Markdown.toHtmlWith options [] "![a *b*](u)")) ++ "|")
+                env.stdout
+        )

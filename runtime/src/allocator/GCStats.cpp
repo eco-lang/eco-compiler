@@ -74,6 +74,7 @@ static const char* tagName(int t) {
         case Tag_ConsChunk:         return "ConsChunk";
         case Tag_ListBacking:       return "ListBacking";
         case Tag_Hashed:            return "Hashed";
+        case Tag_Tensor:            return "Tensor";
         case Tag_Free:              return "Free";
         case Tag_Forward:           return "Forward";
         default:                    return "<unknown>";

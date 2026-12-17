@@ -41,7 +41,21 @@ const ECO_MODULE_PACKAGE = new Map([
     ...['Crash', 'GC', 'Hash', 'MVar', 'NativeDriver'].map((m) => [m, 'eco.kernel.eco.']),
     ...['Bitmap', 'ChildProcess', 'Dom', 'FileSystem', 'FNV', 'HttpServer', 'HttpStream', 'SeqDictTrie', 'Socket',
         'Stream', 'System', 'Terminal', 'Tls', 'WebSocket'].map((m) => [m, 'eco.kernel.system.']),
-    ...['Dynamic', 'JsonAuto'].map((m) => [m, 'eco.kernel.experimental.']),
+    ...['Dynamic', 'JsonAuto', 'Tensor'].map((m) => [m, 'eco.kernel.experimental.']),
+    ...['TestRunner'].map((m) => [m, 'eco.kernel.test.']),
+]);
+
+// The elm-explorations rows of the Elm_Kernel_ prefix (JvmSymbols.cpp kernelBindingRules, before the
+// Elm_Kernel_ catch-all): a listed module binds to eco.kernel.explorations.<jpkg>., any other Elm_Kernel_
+// module to eco.kernel.elm. One entry per package, as
+//     ...['<Module>', ...].map((m) => [m, 'eco.kernel.explorations.<jpkg>.']),
+// (test/scripts/jvm-check-kernel-table.py compares this table with the cpp rows).
+const EXPLORATIONS_MODULE_PACKAGE = new Map([
+    ...['MJS'].map((m) => [m, 'eco.kernel.explorations.linearalgebra.']),
+    ...['WebGL', 'Texture'].map((m) => [m, 'eco.kernel.explorations.webgl.']),
+    ...['Test', 'HtmlAsJson'].map((m) => [m, 'eco.kernel.explorations.test.']),
+    ...['Markdown'].map((m) => [m, 'eco.kernel.explorations.markdown.']),
+    ...['Benchmark'].map((m) => [m, 'eco.kernel.explorations.benchmark.']),
 ]);
 
 // JLS 3.9 reserved keywords, `_` and the literals (runtime/src/codegen/jvm/JvmSymbols.cpp:80-99).
@@ -73,7 +87,10 @@ function binding(sym, args, res) {
             const rest = sym.slice(pre.length);
             const u = rest.indexOf('_');
             if (u <= 0) break;
-            const p = pkg !== null ? pkg : ECO_MODULE_PACKAGE.get(rest.slice(0, u));
+            const mod = rest.slice(0, u);
+            const p = pkg === null ? ECO_MODULE_PACKAGE.get(mod)
+                : pre === 'Elm_Kernel_' && EXPLORATIONS_MODULE_PACKAGE.has(mod) ? EXPLORATIONS_MODULE_PACKAGE.get(mod)
+                : pkg;
             if (p === undefined) break;
             const r = res.trim();
             const desc = '(' + args.split(',').filter((a) => a.trim()).map(jvmType).join('') + ')' +

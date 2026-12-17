@@ -1,0 +1,215 @@
+
+Running 22 tests. To reproduce these results later,
+run elm-test-rs with --seed 1234 and --fuzz 20
+
+↓ Failing
+↓ equal
+✗ Int
+
+    4
+    ╷
+    │ Expect.equal
+    ╵
+    5
+
+↓ Failing
+↓ equal
+✗ String
+
+         ▼ 
+    "hellp"
+    ╷
+    │ Expect.equal
+    ╵
+    "hello"
+         ▲ 
+
+↓ Failing
+↓ equal
+✗ record
+
+                             ▼  
+    { name = "a", x = 1, y = 3 }
+    ╷
+    │ Expect.equal
+    ╵
+    { name = "a", x = 1, y = 2 }
+                             ▲  
+
+↓ Failing
+↓ equal
+✗ custom type
+
+    Rect 1 2
+    ╷
+    │ Expect.equal
+    ╵
+    Circle 1
+
+↓ Failing
+↓ equal
+✗ List
+
+         
+    [1,2]
+    ╷
+    │ Expect.equal
+    ╵
+    [1,2,3]
+        ▲▲ 
+
+↓ Failing
+↓ equal
+✗ Maybe in a tuple
+
+     ▼▼ ▼▼▼▼     
+    (Nothing,"x")
+    ╷
+    │ Expect.equal
+    ╵
+    (Just 1,"x")
+     ▲▲▲ ▲▲     
+
+↓ Failing
+✗ notEqual
+
+    4
+    ╷
+    │ Expect.notEqual
+    ╵
+    4
+
+↓ Failing
+✗ lessThan
+
+    4
+    ╷
+    │ Expect.lessThan
+    ╵
+    3
+
+↓ Failing
+✗ atMost
+
+    4
+    ╷
+    │ Expect.atMost
+    ╵
+    3
+
+↓ Failing
+✗ greaterThan
+
+    4
+    ╷
+    │ Expect.greaterThan
+    ╵
+    5
+
+↓ Failing
+✗ within
+
+    3.0603000000000002
+    ╷
+    │ Expect.within Absolute 0.01
+    ╵
+    3
+
+↓ Failing
+✗ notWithin
+
+    3
+    ╷
+    │ Expect.notWithin Relative 0.5
+    ╵
+    3
+
+↓ Failing
+✗ ok
+
+    Err "it went wrong"
+    ╷
+    │ Expect.ok
+    ╵
+    Ok _
+
+↓ Failing
+✗ err
+
+    Ok 3
+    ╷
+    │ Expect.err
+    ╵
+    Err _
+
+↓ Failing
+✗ equalLists
+
+    1, 2, 5, 4, 6
+    ╷
+    │ Expect.equalLists
+    ╵
+    1, 2, 3, 4
+    
+    The first diff is at index 2: it was `5`, but `3` was expected.
+
+↓ Failing
+✗ equalDicts
+
+    Dict.fromList [(1,"a"),(3,"c")]
+    ╷
+    │ Expect.equalDicts
+    ╵
+    Dict.fromList [(1,"a"),(2,"b")]
+    
+    These keys are extra: [ (3,"c") ]
+    These keys are missing: [ (2,"b") ]
+
+↓ Failing
+✗ equalSets
+
+    Set.fromList ["b","c"]
+    ╷
+    │ Expect.equalSets
+    ╵
+    Set.fromList ["a","b"]
+    
+    These keys are extra: [ "c" ]
+    These keys are missing: [ "a" ]
+
+↓ Failing
+✗ fail
+
+    a custom message
+
+↓ Failing
+✗ onFail
+
+    one is not two
+
+↓ Failing
+✗ true
+
+    ▼▼▼▼ 
+    False
+    ╷
+    │ Expect.equal
+    ╵
+    True
+    ▲▲▲ 
+
+↓ Failing
+✗ all, two failing
+
+    4
+    ╷
+    │ Expect.lessThan
+    ╵
+    3
+
+
+TEST RUN FAILED
+
+Duration: 9 ms
+Passed:   1
+Failed:   21

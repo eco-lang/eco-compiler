@@ -1,0 +1,80 @@
+
+Running 13 tests. To reproduce these results later,
+run elm-test-rs with --seed 7 and --fuzz 100.
+
+| Golden
+X fails on equality
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "5" "4" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Golden
+X fails with a message
+
+    with todos: []
+    with failures: [{ description = "a custom \"quoted\" message\non two lines", given = Nothing, reason = Custom }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Golden
+X logs then fails
+
+    with todos: []
+    with failures: [{ description = "Expect.equal", given = Nothing, reason = Equality "0" "6" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    the value: 6
+    
+    
+X Golden
+
+    with todos: ["write this test"]
+    with failures: []
+    with distribution reports: []
+    with debug logs:
+    
+    
+    
+| Golden
+| nested
+X inner fails <xml> & 'quotes'
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Nothing, reason = Comparison "1" "2" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Golden
+X fuzz fails on every input
+
+    with todos: []
+    with failures: [{ description = "Expect.lessThan", given = Just "0", reason = Comparison "0" "0" }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+| Golden
+X list differs
+
+    with todos: []
+    with failures: [{ description = "Expect.equalLists", given = Nothing, reason = ListDiff ["1","2","3"] ["1","2","4"] }]
+    with distribution reports: [NoDistribution]
+    with debug logs:
+    
+    
+    
+TEST RUN FAILED
+
+Passed:   6
+Failed:   6
+Running duration (workers): 7 ms

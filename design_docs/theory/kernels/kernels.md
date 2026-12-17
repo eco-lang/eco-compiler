@@ -1,12 +1,12 @@
 # Kernels
 
-Elm's built-in functions and Eco's own IO libraries reach native code as kernels: functions the compiler treats as having no Elm body. Elm source refers to one as `Elm.Kernel.<Home>.<name>` or `Eco.Kernel.<Home>.<name>`, and the compiler turns each use into a call to a C function of the same name with underscores, such as `Elm_Kernel_List_cons`, implemented in C++ that reads and builds values on the Eco heap. The compiler alone decides how each kernel is called: the symbol, the type of each argument and result, and which values cross unboxed. The C++ supplies only the behavior, and it obeys three rules the compiler cannot check for it. It touches only Eco heap values and roots them itself, it never lets Elm code observe a mutation, and a kernel that returns a `Task` performs its IO later, when the scheduler runs the task. Three C++ libraries supply the symbols: Elm's own kernels, ported from the JavaScript originals so that unmodified Elm packages run; the compiler's private IO layer, `eco/kernel`; and the public system library for programs, `eco/system`.
+Elm's built-in functions and Eco's own IO libraries reach native code as kernels: functions the compiler treats as having no Elm body. Elm source refers to one as `Elm.Kernel.<Home>.<name>` or `Eco.Kernel.<Home>.<name>`, and the compiler turns each use into a call to a C function of the same name with underscores, such as `Elm_Kernel_List_cons`, implemented in C++ that reads and builds values on the Eco heap. The compiler alone decides how each kernel is called: the symbol, the type of each argument and result, and which values cross unboxed. The C++ supplies only the behavior, and it obeys three rules the compiler cannot check for it. It touches only Eco heap values and roots them itself, it never lets Elm code observe a mutation, and a kernel that returns a `Task` performs its IO later, when the scheduler runs the task. Five C++ libraries supply the symbols: Elm's own kernels, ported from the JavaScript originals so that unmodified Elm packages run; the kernels of the `elm-explorations` packages, ported the same way; the compiler's private IO layer, `eco/kernel`; the public system library for programs, `eco/system`; and the experimental APIs of `eco/experimental`.
 
 ## The compiler owns the call
 
 A kernel call joins two type systems that cannot see each other. Elm's type checker stops at the kernel reference, and C++'s starts at the function definition, so nothing checks the join unless one side owns it. Eco gives it to the compiler. A mismatch between what the generated code passes and what the C++ expects is then a compiler bug in one place, and it can be fixed there.
 
-The link from Elm to C++ is the name and nothing else. A module counts as a kernel module when its name starts with `Elm.Kernel.` or `Eco.Kernel.` and it belongs to a package whose author is `elm`, `elm-explorations` or `eco`. The front end records a reference to a kernel as a prefix, a home module and a function name, and code generation joins them into the symbol `<prefix>_Kernel_<home>_<name>`. The C++ has only that symbol to match, so renaming either side breaks the link.
+The link from Elm to C++ is the name and nothing else. A module counts as a kernel module when its name starts with `Elm.Kernel.` or `Eco.Kernel.` and it belongs to a package whose author is `elm`, `elm-explorations` or `eco`. The front end records a reference to a kernel as a prefix, a home module and a function name, and code generation joins them into the symbol `<prefix>_Kernel_<home>_<name>`. The C++ has only that symbol to match, so renaming either side breaks the link. Monomorphization also makes a few kernel calls no Elm source writes: a port's body calls `Platform.leaf`, and a `[glsl| |]` shader literal becomes a call of `Elm.Kernel.WebGL.shader` with its source and input names, so a shader is an ordinary value built by the webgl kernel.
 
 The Elm side of a kernel is thin. An ordinary Elm function wraps the kernel reference and gives it a public type; elm/core's `String.fromNumber`, for example, is defined as `Elm.Kernel.String.fromNumber`. Beside the wrappers sits one JavaScript file per kernel home, whose header lists the Elm modules that kernel imports. The native path ignores the JavaScript body but still reads the header to learn those imports, so the file must exist and parse. On the JavaScript target the same body is the implementation, which lets one Elm wrapper serve both targets.
 
@@ -52,19 +52,21 @@ IO at call time breaks the meaning of `Task`. Two tasks built together would run
 
 The deferral rule covers Elm's kernels and the compiler's IO layer. `eco/system` defers its work through its own reactor and worker services, under rules of its own that [system-libraries.md](system-libraries.md) describes.
 
-## Three libraries under two prefixes
+## Five libraries under two prefixes
 
-The kernels split into three C++ libraries because they serve three audiences with different contracts.
+The kernels split into five C++ libraries because they serve different audiences with different contracts.
 
 | Library | Symbol prefix | Serves |
 |---|---|---|
 | Elm's kernels (`elm-kernel/`) | `Elm_Kernel_` | The published Elm packages: core, json, bytes, parser, regex, time, url, http, file, browser and virtual-dom |
 | The compiler's IO layer, `eco/kernel` (`eco-kernel/`) | `Eco_Kernel_` | The compiler itself: files, console, HTTP downloads, environment, processes, shared variables, hashing, package archives, and the call into the native back end |
 | The system library, `eco/system` (`system-kernel/`) | `Eco_Kernel_` | Eco programs: files, processes, streams, sockets, TLS, an HTTP server, WebSockets and the terminal |
+| eco/experimental kernels (`experimental-kernel/`) | `Eco_Kernel_` | Dynamic, Json.Auto |
+| elm-explorations kernels (`elm-explorations-kernel/`) | `Elm_Kernel_` | The elm-explorations packages: linear-algebra, webgl, test, markdown, benchmark |
 
-Elm's kernels stand apart because their contract is written by someone else: the behavior of the published `elm/*` packages, which Eco must reproduce exactly. The other two invent their APIs. `eco/kernel` is the compiler's own IO and is not meant for applications. `eco/system` is the public API for programs and does not depend on `eco/kernel`, so the compiler's internal needs never constrain the public library. It also has no HTTP client of its own; programs use elm/http, whose kernel lives with Elm's kernels.
+Elm's kernels stand apart because their contract is written by someone else: the behavior of the published `elm/*` packages, which Eco must reproduce exactly. The elm-explorations kernels share that contract for the `elm-explorations/*` packages, and their author is a kernel author like `elm`, so they share the `Elm_Kernel_` prefix; they live in their own library because those packages are not part of every program, and no home of theirs may equal an Elm kernel home (`check-kernel-homes.sh`). The Eco libraries invent their APIs. `eco/kernel` is the compiler's own IO and is not meant for applications. `eco/system` is the public API for programs and does not depend on `eco/kernel`, so the compiler's internal needs never constrain the public library. It also has no HTTP client of its own; programs use elm/http, whose kernel lives with Elm's kernels.
 
-The prefix follows the Elm namespace, not the audience. Both Eco libraries are packages authored by `eco` with modules under `Eco.Kernel.`, so both produce `Eco_Kernel_` symbols, and their home module names keep them apart.
+The prefix follows the Elm namespace, not the audience. The Eco libraries are packages authored by `eco` with modules under `Eco.Kernel.`, so they all produce `Eco_Kernel_` symbols, and their home module names keep them apart.
 
 The compiler's IO is a kernel package rather than Elm ports because the compiler needs real IO to build itself, and Elm ports cannot carry `Bytes`, which the compiler uses for file contents and for its shared variables. `eco/kernel` exposes the same `Eco.*` modules as an implementation built on browser-style HTTP requests that runs under stock Elm. The same compiler sources therefore build through stock Elm at the start of the bootstrap and natively once Eco can compile itself.
 
@@ -76,7 +78,7 @@ Elm's kernels have one child document, and the two Eco libraries share the other
 
 ## A second implementation, in Java
 
-Every kernel of the three libraries also exists in Java, for the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The same compiler output calls them: `Elm_Kernel_<Module>_<name>` binds to `eco.kernel.elm.<Module>.<name>` and `Eco_Kernel_<Module>_<name>` to `eco.kernel.<lib>.<Module>.<name>`, where `<lib>` is the package of the library that owns the module (`eco`, `system`, `experimental`), with the descriptor derived from the declaration the compiler wrote, so the compiler still owns the call (JVM_KERN_001). The Java kernels are ports of the C++ files, not of the JavaScript originals, because the C++ is what the tests define as correct, and their output must equal it byte for byte (JVM_KERN_002). That makes the C++ the specification of three implementations: native, the JavaScript twins of the two Eco libraries, and Java. Behaviour the JVM cannot reproduce is written down at the code and in the JVM theory page, never approximated silently.
+Every kernel of the five libraries also exists in Java, for the JVM backend ([jvm-backend.md](../backend/jvm-backend.md)). The same compiler output calls them: `Elm_Kernel_<Module>_<name>` binds to `eco.kernel.elm.<Module>.<name>`, or to `eco.kernel.explorations.<pkg>.<Module>.<name>` when the module is an elm-explorations kernel (one binding row per package lists its modules, ahead of the rule for every other Elm kernel), and `Eco_Kernel_<Module>_<name>` to `eco.kernel.<lib>.<Module>.<name>`, where `<lib>` is the package of the library that owns the module (`eco`, `system`, `experimental`), with the descriptor derived from the declaration the compiler wrote, so the compiler still owns the call (JVM_KERN_001). The Java kernels are ports of the C++ files, not of the JavaScript originals, because the C++ is what the tests define as correct, and their output must equal it byte for byte (JVM_KERN_002). That makes the C++ the specification of three implementations: native, the JavaScript twins of the two Eco libraries, and Java. Behaviour the JVM cannot reproduce is written down at the code and in the JVM theory page, never approximated silently.
 
 ## Where kernel changes belong
 
@@ -117,11 +119,12 @@ Code and documents:
 - `eco-kernel/src/eco-kernel/KernelExports.h`, `eco-kernel/src/eco-kernel/File.cpp`, `eco-kernel/src/eco-kernel/KernelHelpers.hpp`: the deferred-binding pattern.
 - `eco-kernel/src/Eco/IO/Error.elm`: neutral error tuples decoded in Elm.
 - `system-kernel/src/eco-system/Core/`, `system-kernel/README.md`: shared services for the public library.
+- `elm-explorations-kernel/README.md`: the elm-explorations kernels and the checklist that wires a new kernel function natively and on the JVM; `scripts/explorations-kernel-inventory.py` lists their status (`plans/eco-0.3.0-elm-explorations.md`).
 - `runtime/src/platform/TaskBinding.hpp`: task bindings.
 - `runtime/src/codegen/EcoNativeDriver.cpp`, `CMakeLists.txt`, `elm-kernel/CMakeLists.txt`: linking the kernel libraries.
 - `compiler/scripts/make-stage1-kernels.js`, `compiler/scripts/post-process-stock-elm.js`: how a compiler built by stock `elm make` (stage 1, the elm-test bundle) gets these packages: generated stock-Elm copies whose kernel references are stubs, then the real JavaScript kernels linked in (`plans/stage1-direct-kernel-linking.md`).
 - `design_docs/kernel-boundary-reduction.md`, `design_docs/kernel-boundary/audit-06-eco-kernel.md`, `design_docs/elm_kernel_functions.csv`.
-- Tests: `test/kernel/`, `test/eco-kernel/`, `test/eco-system/`, `test/elm-core/`.
+- Tests: `test/kernel/`, `test/eco-kernel/`, `test/eco-system/`, `test/elm-core/`, `test/elm-explorations/`, `test/eco-elm-explorations/`.
 
 Invariants (`design_docs/invariants.csv`):
 

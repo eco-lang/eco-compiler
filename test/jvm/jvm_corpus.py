@@ -59,7 +59,8 @@ STRESS_SUITES = {'stress-elm'}
 REGISTERED_LEGACY = {'elm', 'elm-bytes', 'eco-kernel', 'eco-system', 'elm-core', 'elm-html', 'elm-http',
               'elm-json', 'elm-parser', 'elm-regex', 'elm-time', 'elm-url', 'elm-conformance',
               'elm-compile-errors', 'eco-divergence', 'eco-mlir', 'eco-elm', 'eco-elm-bytes',
-              'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance'}
+              'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance',
+              'elm-explorations', 'eco-elm-explorations'}
 REGISTERED = set(elm_test_packages()) - STRESS_SUITES
 assert REGISTERED == REGISTERED_LEGACY, 'ELM_TEST_PACKAGES changed: %s' % sorted(REGISTERED ^ REGISTERED_LEGACY)
 

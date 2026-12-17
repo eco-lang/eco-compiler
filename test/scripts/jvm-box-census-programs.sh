@@ -19,7 +19,7 @@
 #   RUNTIME_JAR        default <build>/jvm/eco-runtime.jar;  AGENT_JAR default <build>/jvm/eco-box-census.jar
 #   ECO_JVMC           default <build>/runtime/src/codegen/jvm/eco-jvmc;  JAVA default the pinned JDK
 #   GUIDA_JS_PATH      default <build>/compiler/build-xhr/bin/guida.js (bench only)
-#   ECO_SEED           package cache to seed a private ECO_HOME from (default ~/.eco/0.2.0)
+#   ECO_SEED           package cache to seed a private ECO_HOME from (default ~/.eco/0.3.0)
 #   CENSUS_OPTS        extra agent options (e.g. stacks=64, events), comma-separated
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -32,7 +32,7 @@ AGENT_JAR="${AGENT_JAR:-$BUILD/jvm/eco-box-census.jar}"
 ECO_JVMC="${ECO_JVMC:-$BUILD/runtime/src/codegen/jvm/eco-jvmc}"
 ECO_COMPILER_JAR="${ECO_COMPILER_JAR:-$BUILD/compiler/build-jvm/bin/eco-compiler.jar}"
 GUIDA_JS_PATH="${GUIDA_JS_PATH:-$BUILD/compiler/build-xhr/bin/guida.js}"
-ECO_SEED="${ECO_SEED:-$HOME/.eco/0.2.0}"
+ECO_SEED="${ECO_SEED:-$HOME/.eco/0.3.0}"
 REPORT="$REPO/test/scripts/jvm-box-census-report.py"
 EXTRA="${CENSUS_OPTS:+,$CENSUS_OPTS}"
 for f in "$JAVA" "$RUNTIME_JAR" "$AGENT_JAR" "$ECO_SEED"; do
@@ -42,8 +42,8 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
 seed_home() {   # $1 = ECO_HOME to create
-    [ -d "$1/0.2.0" ] || { mkdir -p "$1"; cp -a "$ECO_SEED" "$1/0.2.0"; }
-    touch "$1/0.2.0/packages/registry.dat"
+    [ -d "$1/0.3.0" ] || { mkdir -p "$1"; cp -a "$ECO_SEED" "$1/0.3.0"; }
+    touch "$1/0.3.0/packages/registry.dat"
 }
 
 run_compiler() {

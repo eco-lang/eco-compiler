@@ -62,6 +62,12 @@
 #include "allocator/StringHashSlotTest.hpp"
 #include "allocator/StringHashComposeTest.hpp"
 #include "allocator/HashedValueTest.hpp"
+#include "allocator/TensorObjectTest.hpp"
+#include "kernel/MJSKernelTest.hpp"
+#include "kernel/HtmlAsJsonKernelTest.hpp"
+#include "kernel/TestRunnerKernelTest.hpp"
+#include "kernel/MarkdownTreeTest.hpp"
+#include "kernel/TensorOpsTest.hpp"
 #include "allocator/RootedSlotsTest.hpp"
 #include "allocator/TypeGraphTest.hpp"
 #include "allocator/SnapshotTest.hpp"
@@ -129,6 +135,8 @@
 #include "elm-conformance/ElmConformanceTest.hpp"
 #include "elm-compile-errors/ElmCompileErrorsTest.hpp"
 #include "eco-divergence/EcoDivergenceTest.hpp"
+#include "elm-explorations/ElmExplorationsTest.hpp"
+#include "eco-elm-explorations/EcoElmExplorationsTest.hpp"
 #include "eco-mlir/EcoMlirTest.hpp"
 #include "eco-elm/EcoElmTest.hpp"
 #include "eco-elm-bytes/EcoElmBytesTest.hpp"
@@ -839,6 +847,10 @@ static int runIsolatedChild(int argc, char* argv[]) {
     if (kind == "elm") {
         return ElmE2EBase::runElmChild(result, args);
     }
+    if (kind == "testrunner-exit" && args.size() == 2) {
+        // TestRunnerKernel T6: a worker that dies inside a test (kernel/TestRunnerKernelTest.cpp).
+        return runTestRunnerExitChild(args[1]);
+    }
     std::cerr << "isolated child: unknown kind '" << kind << "'\n";
     return 2;
 }
@@ -1323,6 +1335,30 @@ int main(int argc, char* argv[]) {
     Testing::TestSuite hashedValueTests("HashedValue");
     registerHashedValueTests(hashedValueTests);
 
+    // The Tag_Tensor heap object (HEAP_099) and value-hash definition v7
+    Testing::TestSuite tensorObjectTests("TensorObject");
+    registerTensorObjectTests(tensorObjectTests);
+
+    // elm-explorations/linear-algebra's MJS kernel over F64 tensors (elm-explorations-kernel/src/linear-algebra/)
+    Testing::TestSuite mjsKernelTests("MJSKernel");
+    registerMJSKernelTests(mjsKernelTests);
+
+    // elm-explorations/test's HtmlAsJson kernel (elm-explorations-kernel/src/test/)
+    Testing::TestSuite htmlAsJsonKernelTests("HtmlAsJsonKernel");
+    registerHtmlAsJsonKernelTests(htmlAsJsonKernelTests);
+
+    // eco/test's worker kernel: frames, slot, capture, atexit flush (eco-test/package/cpp/TestRunner/)
+    Testing::TestSuite testRunnerKernelTests("TestRunnerKernel");
+    registerTestRunnerKernelTests(testRunnerKernelTests);
+
+    // elm-explorations/markdown's kernel: the md4c parse and the heap copy (elm-explorations-kernel/src/markdown/)
+    Testing::TestSuite markdownTreeTests("MarkdownTree");
+    registerMarkdownTreeTests(markdownTreeTests);
+
+    // eco/experimental's Tensor operations (experimental-kernel/src/eco-experimental/Tensor/)
+    Testing::TestSuite tensorOpsTests("TensorOps");
+    registerTensorOpsTests(tensorOpsTests);
+
     // The kernel root buffers RootedSlots / RootedElems (truncate, set)
     Testing::TestSuite rootedSlotsTests("RootedSlots");
     registerRootedSlotsTests(rootedSlotsTests);
@@ -1542,6 +1578,10 @@ int main(int argc, char* argv[]) {
     auto elmConformanceTests = ElmConformanceTest::buildElmConformanceTestSuite();
     auto elmCompileErrorsTests = ElmCompileErrorsTest::buildElmCompileErrorsTestSuite();
     auto ecoDivergenceTests = EcoDivergenceTest::buildEcoDivergenceTestSuite();
+    // The elm-explorations packages: plain programs (shared with stock Elm) and eco-specific ones
+    // (with eco/system and eco/experimental, process-output mode).
+    auto elmExplorationsTests = ElmExplorationsTest::buildElmExplorationsTestSuite();
+    auto ecoElmExplorationsTests = EcoElmExplorationsTest::buildEcoElmExplorationsTestSuite();
     // eco's own E2E tests, moved out of the shared elm-test-suite projects.
     auto ecoMlirTests = EcoMlirTest::buildEcoMlirTestSuite();
     auto ecoElmTests = EcoElmTest::buildEcoElmTestSuite();
@@ -1583,6 +1623,12 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(stringHashSlotTests));
     suite.add(std::move(stringHashComposeTests));
     suite.add(std::move(hashedValueTests));
+    suite.add(std::move(tensorObjectTests));
+    suite.add(std::move(mjsKernelTests));
+    suite.add(std::move(htmlAsJsonKernelTests));
+    suite.add(std::move(testRunnerKernelTests));
+    suite.add(std::move(markdownTreeTests));
+    suite.add(std::move(tensorOpsTests));
     suite.add(std::move(rootedSlotsTests));
     suite.add(std::move(typeGraphTests));
     suite.add(std::move(snapshotTests));
@@ -1638,6 +1684,8 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(elmHtmlTests));
     suite.add(std::move(elmHttpTests));
     suite.add(std::move(elmTimeTests));
+    suite.add(std::move(elmExplorationsTests));
+    suite.add(std::move(ecoElmExplorationsTests));
     // LAST: crash-risk representation tests (see comment above). Placed after
     // all E2E suites so an in-process SIGABRT/SIGSEGV cannot truncate them.
     suite.add(std::move(sliceCrashersTests));

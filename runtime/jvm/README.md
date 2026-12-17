@@ -2,7 +2,9 @@
 
 The Java half of the JVM backend ([plans/jvm-backend-00-master.md](../../plans/jvm-backend-00-master.md)):
 plain Java 27, compiled by the pinned JDK (`deps/versions.env` `JDK_*`, fetched by
-`cmake/EcoJdk.cmake`) with no build tool and no third-party library. The C++ half, the lowering from
+`cmake/EcoJdk.cmake`) with no build tool. The one third-party library, commonmark-java (the markdown
+kernel's parser), is vendored as source under `elm-explorations-kernel/vendor/commonmark-java/` (see
+Build). The C++ half, the lowering from
 the eco dialect to class files, is `runtime/src/codegen/jvm/`.
 
 ## Layout
@@ -21,7 +23,8 @@ roots are compiled together into one jar.
 | `eco-kernel/jvm/src/eco/kernel/eco/` | `eco.kernel.eco` | the eco/kernel kernels (`Crash`, `GC`, `Hash`, `MVar`, `NativeDriver`) |
 | `system-kernel/jvm/src/eco/kernel/system/` | `eco.kernel.system` | the eco/system kernels, `Managers` (the manager hooks) and `Hashed` |
 | `system-kernel/jvm/src/eco/kernel/system/io/` | `eco.kernel.system.io` | service machinery: errno, handle tables, signals, streams, files, processes, sockets, TLS, HTTP server and client, WebSocket |
-| `experimental-kernel/jvm/src/eco/kernel/experimental/` | `eco.kernel.experimental` | the eco/experimental kernels (`Dynamic`, `JsonAuto`) and their helpers (`.dynamic`) |
+| `experimental-kernel/jvm/src/eco/kernel/experimental/` | `eco.kernel.experimental` | the eco/experimental kernels (`Dynamic`, `JsonAuto`, `Tensor`) and their helpers (`.dynamic`) |
+| `elm-explorations-kernel/jvm/src/eco/kernel/explorations/` | `eco.kernel.explorations.<jpkg>` | the elm-explorations kernels, one package per Elm package: `linearalgebra`, `webgl`, `test`, `markdown`, `benchmark` |
 | `test/jvm/selftest/` | | the self-tests (`jvm-selftest`) |
 | `test/jvm/hosts/` | `hosts` | the E2E runner's port hosts |
 | `test/jvm/tools/boxcensus/` | | the box census agent (`jvm-box-census`; its `README.md`) |
@@ -40,7 +43,14 @@ kernel folders, adds `src/`, globs every root and defines the targets, none in A
 
 - `jvm-jdk` fetches the JDK into `build/toolchain/jdk/` (`cmake/EcoJdk.cmake`).
 - `jvm-runtime` builds `build/jvm/eco-runtime.jar` (stored, uncompressed, fixed entry dates, with the
-  kernel twin table as `META-INF/eco/kernel-twins.tsv`); `jvm-kernel-twins` is an alias.
+  kernel twin table as `META-INF/eco/kernel-twins.tsv` and the repository's `THIRD_PARTY_NOTICES.md` as
+  `META-INF/THIRD_PARTY_NOTICES.md`); `jvm-kernel-twins` is an alias.
+
+Vendored third-party Java (`eco_jvm_add_vendor_sources(<root> [RESOURCES <res-root>])`, a `vendor/` folder
+with the license and a README naming the version and any local patch) compiles first, into the same class
+directory but without eco's `-Xlint:all -Werror`; its resources are copied in; eco's roots then compile
+against it. The `test/scripts/check-jvm-*.sh` scans compile it into a separate class-path directory and
+scan eco's classes only.
 
 `test/jvm/CMakeLists.txt` adds `jvm-selftest` (compiles `test/jvm/selftest` and `test/jvm/hosts` against
 the jar and runs every self-test) and `jvm-box-census` (`build/jvm/eco-box-census.jar`).
@@ -94,6 +104,11 @@ Each kernel is a port of its C++ kernel (JVM_KERN_002), bound by
   packages `bytes`, `json`, `regex`, `time`, `http` and `html` (the HTML writer and XSS filters). Owners:
   [phase 1 sub-plan 06](../../plans/jvm-backend-06-kernel.md),
   [phase 2 sub-plan 04](../../plans/jvm-phase2-04-elm-kernels.md).
+- `Elm_Kernel_<Module>_<name>` of an elm-explorations module -> `eco.kernel.explorations.<jpkg>.<Module>.<name>`
+  (`<jpkg>` is `linearalgebra`, `webgl`, `test`, `markdown` or `benchmark`): one `Elm_Kernel_` row per
+  package, each listing its modules, placed before the catch-all row of the elm/* kernels, which binds
+  every other module. Owner: [explorations 01](../../plans/eco-0.3.0-elm-explorations-01-kernel-folder-and-wiring.md);
+  the wiring of a module is the checklist in `elm-explorations-kernel/README.md`.
 - `Eco_Kernel_<Module>_<name>` -> `eco.kernel.<lib>.<Module>.<name>`, where `<lib>` is the package of
   the library that owns the module (`eco`, `system`, `experimental`): the table lists every module in
   the row of its package, and a module in no row is a lowering error.

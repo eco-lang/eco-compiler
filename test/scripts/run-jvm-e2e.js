@@ -158,6 +158,8 @@ const LOCAL_PACKAGES = {
     'eco-kernel': ['eco-kernel', 'system-kernel'],
     'stress-elm': ['eco-kernel', 'system-kernel'],
     'eco-system': ['system-kernel', 'experimental-kernel'],
+    'eco-elm-explorations': ['system-kernel', 'experimental-kernel', 'eco-test/package'],
+    'eco-divergence': ['system-kernel'],
     'elm-http': ['system-kernel'],
 };
 
@@ -621,7 +623,7 @@ function setupNeeded(opts, suites) {
     };
     const cfg = canon(readOr(path.join(opts.out, 'configs', 'jvm.json'), ''));
     if (cfg === null || cfg !== canon(readOr(profilePath(opts), ''))) return 'configs/jvm.json differs from the profile';
-    if (!fs.existsSync(path.join(opts.out, 'eco-home', '0.2.0'))) return 'no private ECO_HOME';
+    if (!fs.existsSync(path.join(opts.out, 'eco-home', '0.3.0'))) return 'no private ECO_HOME';
     for (const s of suites) {
         if (!fs.existsSync(path.join(opts.out, s, 'src'))) return 'no shadow for ' + s;
         if (readOr(path.join(opts.out, s, 'elm.json'), null) !== readOr(path.join(opts.repoRoot, 'test', s, 'elm.json'), '')) {

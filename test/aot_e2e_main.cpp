@@ -49,6 +49,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -102,6 +103,7 @@ const char* ECO_BOOT_NATIVE   = BUILD_DIR "/runtime/src/codegen/eco-boot-native"
 const char* ECO_KERNEL_DIR    = REPO_ROOT "/eco-kernel";
 const char* ECO_SYSTEM_DIR    = REPO_ROOT "/system-kernel";
 const char* ECO_EXPERIMENTAL_DIR = REPO_ROOT "/experimental-kernel";
+const char* ECO_TEST_PACKAGE_DIR = REPO_ROOT "/eco-test/package";
 const char* ECO_AOT_PORT_HOST = AOT_PORT_HOST;
 
 bool preflight() {
@@ -173,6 +175,7 @@ const std::vector<std::string>& aot_test_packages() {
             "elm", "elm-bytes", "eco-kernel", "eco-system", "elm-core", "elm-html", "elm-http",
             "elm-json", "elm-parser", "elm-regex", "elm-time", "elm-url", "elm-conformance", "eco-divergence",
             "eco-mlir", "eco-elm", "eco-elm-bytes", "eco-elm-core", "eco-elm-json", "eco-elm-regex", "eco-elm-conformance",
+            "elm-explorations", "eco-elm-explorations",
         };
     }();
     return pkgs;
@@ -342,10 +345,12 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
     // concurrent compiles don't share caches.
     const std::string builddir = "aot_e2e_" + tc.stem;
 
-    // Local package per test package: eco-system tests import eco/system
-    // (and not eco/kernel), and eco/experimental for Dynamic and Json.Auto;
-    // every other package gets eco/kernel as before.
-    const bool ecoSystem = tc.package_name == "eco-system";
+    // Local package per test package: the eco-system and eco-elm-explorations tests import
+    // eco/system (and not eco/kernel), and eco/experimental (Dynamic, Json.Auto); every other
+    // package gets eco/kernel as before, and eco-divergence also gets eco/system (its elm.json
+    // lists it, for Html.Dom's HTML serialisation).
+    static const std::set<std::string> kEcoSystemPackages = {"eco-system", "eco-elm-explorations"};
+    const bool ecoSystem = kEcoSystemPackages.count(tc.package_name) != 0;
     const std::string local_package =
         ecoSystem
             ? std::string("--local-package=eco/system=") + ECO_SYSTEM_DIR
@@ -362,6 +367,11 @@ ProcResult compile_to_mlir(const TestCase& tc, const std::string& mlir_out) {
     };
     if (ecoSystem)
         argv.push_back(std::string("--local-package=eco/experimental=") + ECO_EXPERIMENTAL_DIR);
+    if (tc.package_name == "eco-divergence")
+        argv.push_back(std::string("--local-package=eco/system=") + ECO_SYSTEM_DIR);
+    // eco-elm-explorations also depends on eco/test (the eco-test worker, EcoTestWorkerTest).
+    if (tc.package_name == "eco-elm-explorations")
+        argv.push_back(std::string("--local-package=eco/test=") + ECO_TEST_PACKAGE_DIR);
     // Optimized mode, with Debug allowed (the test programs print through Debug.log), unless
     // ECO_E2E_DEV_MODE asks for dev mode, which allows Debug without a flag
     // (plans/dev-and-optimized-modes.md).

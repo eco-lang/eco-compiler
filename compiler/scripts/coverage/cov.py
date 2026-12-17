@@ -239,7 +239,7 @@ def build_instrumented_guida(root, out_dir, data_dir):
 
 def eco_home_version():
     vs = sorted(os.listdir(os.path.expanduser("~/.eco")))
-    return vs[-1] if vs else "0.2.0"
+    return vs[-1] if vs else "0.3.0"
 
 
 def compile_e2e_files(guida, files, tag, js=False):

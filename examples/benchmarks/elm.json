@@ -19,7 +19,8 @@
             "elm/file": "1.0.5",
             "elm/http": "2.0.0",
             "elm/url": "1.0.0",
-            "elm/virtual-dom": "1.0.3"
+            "elm/virtual-dom": "1.0.3",
+            "elm-explorations/linear-algebra": "1.0.3"
         }
     },
     "test-dependencies": {

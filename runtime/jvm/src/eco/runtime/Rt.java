@@ -438,9 +438,14 @@ public final class Rt {
      * Ends the program as {@code eco_crash} does (RuntimeExports.cpp:3184-3200): writes
      * {@code Elm runtime error: <msg>} and a newline to stderr, every UTF-16 unit of the message above
      * 127 as {@code ?}, flushes stdout and stderr, and exits with status 1. Never returns; the result
-     * type lets generated code write {@code athrow} after the call.
+     * type lets generated code write {@code athrow} after the call. Inside elm-explorations/test's
+     * {@code runThunk} ({@link ElmCrash#active}) it writes nothing and throws {@link ElmCrash}
+     * {@code "Error: <msg>"} instead, which {@code runThunk} reports as the test's failure (ruling M1).
      */
     public static Error crash(Object msg) {
+        if (ElmCrash.active()) {
+            throw new ElmCrash("Error: " + (isStr(msg) ? str(msg) : ""));
+        }
         StringBuilder sb = new StringBuilder("Elm runtime error: ");
         if (isStr(msg)) {
             String s = str(msg);

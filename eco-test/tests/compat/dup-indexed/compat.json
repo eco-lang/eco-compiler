@@ -1,0 +1,9 @@
+{
+    "indexed": true,
+    "exposing": {
+        "tests/DupIndexedTests.elm": {
+            "eco": "scale, plainScale3, again",
+            "stock": "scaleTest, plainScale3, againTest"
+        }
+    }
+}

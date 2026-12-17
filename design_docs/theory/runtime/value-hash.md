@@ -144,7 +144,7 @@ its own number, never as a stand-in for a walk of its value. So a recursive type
 bounds still cap the cost of hashing a large plain value. (An unbounded v5 with canonical NaN was built
 and measured on 2026-11-25 and rolled back: plans/hashed-values-and-hash-consing.md §11.)
 
-## Definition v6 (current since 2026-12-07)
+## Definition v6 (2026-12-07, until v7)
 
 plans/json-value-native-representation.md. v6 is v5 with one row added, for `Json.Value` (HEAP_093), whose
 `==` is JSON's instance equality rather than the structural equality of its heap forms:
@@ -167,6 +167,28 @@ Strings, null and booleans in a Value are the plain forms and hash as v5 hashes 
 the same nodes, so it hashes as the equal parsed Value does: a typed string (a constructor or field name, a
 Char) as the String of the same units (`kEmpty`, or `kString` and the CRC32C of its units), a typed null or
 boolean as the null word or Bool constant. Every value with no Json.Value in it has its v5 number.
+
+## Definition v7 (current since 2026-12-16)
+
+plans/eco-0.3.0-elm-explorations-02-tensor-heap-object.md. v7 is v6 with one row and one marker added, for the
+tensor heap object (`Tag_Tensor`, HEAP_099), whose `==` compares dtype, shape and elements with `==`:
+
+1. **Tensor**: `mix(kTensor); mix(dtype); mix(rank)`, then `mix64(dim)` for each dimension in order, then
+   `mix(c)`, where `c` is the CRC32C register (reflected polynomial 0x82F63B78, from 0xFFFFFFFF, without the
+   final inversion) of the `count x width` element bytes in storage order, **each byte fed once** (not widened
+   to a byte pair as a String's UTF-8 bytes are), with every F64 or F32 element equal to -0 fed as +0. Padding
+   after the last element is not fed. Mixed whatever the bounds, as Bytes are.
+2. **New marker** `kTensor = 21`.
+
+Sound: equal tensors have equal dtype and dims and, after the -0 rule, equal element bytes; a NaN element makes
+two distinct tensors unequal, so their hashes need not agree. Every value with no tensor in it has its v6 number.
+The JVM port (`eco.runtime.ValueHash`, `eco.runtime.ElmTensor`) computes the same numbers; the unit tests pin
+three of them on both backends (`TensorObjectTest.cpp`, `ElmTensorTest.java`).
+
+Native-vs-JVM note (found 2026-12-16, not changed): the v5 Bytes row's native code feeds the bytes through
+`crc32c::update8`, which widens each byte to the pair `(b, 0)` as for a UTF-8 String, while the JVM port
+(`ValueHash.bytesRaw`) feeds each byte once, as the v5 text says. So a Bytes value hashes differently on the two
+backends. Within one backend the guarantee holds; the tensor row does not inherit the difference.
 
 ## `Hashed` values (HEAP_089)
 

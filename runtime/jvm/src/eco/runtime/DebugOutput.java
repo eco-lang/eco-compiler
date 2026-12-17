@@ -47,6 +47,22 @@ public final class DebugOutput {
         return buf.toString();
     }
 
+    /**
+     * Starts capturing this thread's output into a fresh buffer, replacing any capture in progress; {@link
+     * #endCapture} ends it. For a kernel whose capture spans several Tasks (eco/test's worker: from
+     * {@code begin} to {@code finish}), where {@link #capture} cannot wrap the code.
+     */
+    public static void beginCapture() {
+        CAPTURE.set(new StringBuilder());
+    }
+
+    /** Ends this thread's capture and returns what it holds ({@code ""} when none was in progress). */
+    public static String endCapture() {
+        StringBuilder cap = CAPTURE.get();
+        CAPTURE.remove();
+        return cap == null ? "" : cap.toString();
+    }
+
     /** Returns {@code s} with every lone surrogate replaced by U+FFFD. */
     public static String sanitize(CharSequence s) {
         int n = s.length();

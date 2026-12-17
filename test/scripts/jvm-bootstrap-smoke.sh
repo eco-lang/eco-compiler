@@ -34,7 +34,7 @@
 #   JOBS             parallel compiles per host (default 4)
 #   JAVA             default build/toolchain/jdk/bin/java
 #   JVM_OPTS         default "-Xmx3g -Xss16m"
-#   ECO_SEED         package cache to seed each ECO_HOME from (default ~/.eco/0.2.0)
+#   ECO_SEED         package cache to seed each ECO_HOME from (default ~/.eco/0.3.0)
 # Prints one line per (config, test) and a summary; exits 1 on any difference or failed compile.
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -euo pipefail
@@ -49,7 +49,7 @@ ECO_JVM_RUNTIME_JAR="${ECO_JVM_RUNTIME_JAR:-$BUILD/jvm/eco-runtime.jar}"
 JOBS="${JOBS:-4}"
 JAVA="${JAVA:-$BUILD/toolchain/jdk/bin/java}"
 JVM_OPTS="${JVM_OPTS:--Xmx3g -Xss16m}"
-ECO_SEED="${ECO_SEED:-$HOME/.eco/0.2.0}"
+ECO_SEED="${ECO_SEED:-$HOME/.eco/0.3.0}"
 GUIDA_JS_PATH="${GUIDA_JS_PATH:-$BUILD/compiler/build-xhr/bin/guida.js}"
 MANIFEST="$REPO/test/jvm/manifest.tsv"
 : "${ECO_COMPILER_CP:?set ECO_COMPILER_CP to the classpath of the JVM-hosted compiler}"
@@ -69,7 +69,8 @@ suite_flags() {
     case "$1" in
         eco-kernel|stress-elm) echo "--local-package eco/kernel=$REPO/eco-kernel --local-package eco/system=$REPO/system-kernel" ;;
         eco-system) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel" ;;
-        elm-http) echo "--local-package eco/system=$REPO/system-kernel" ;;
+        eco-elm-explorations) echo "--local-package eco/system=$REPO/system-kernel --local-package eco/experimental=$REPO/experimental-kernel --local-package eco/test=$REPO/eco-test/package" ;;
+        elm-http|eco-divergence) echo "--local-package eco/system=$REPO/system-kernel" ;;
         *) echo "" ;;
     esac
 }
@@ -100,7 +101,7 @@ compile_one() {
     local rc=0
     # Hermetic: a registry.dat touched just now is not refreshed (Builder/Deps/Registry.elm `update`,
     # Normal policy: only when older than 30 minutes), so no compile contacts the package server.
-    touch "$OUT/$host/eco-home/0.2.0/packages/registry.dat"
+    touch "$OUT/$host/eco-home/0.3.0/packages/registry.dat"
     # shellcheck disable=SC2046
     ( cd "$proj" && ulimit -c 0 && env -i HOME="$HOME" PATH="$PATH" ECO_HOME="$OUT/$host/eco-home" \
         GUIDA_JS_PATH="$GUIDA_JS_PATH" ECO_JVMC="$ECO_JVMC" ECO_JVM_RUNTIME_JAR="$ECO_JVM_RUNTIME_JAR" \
@@ -121,10 +122,10 @@ suites=$(printf '%s\n' "${entries[@]}" | cut -f1 | sort -u)
 
 for host in js jvm; do
     mkdir -p "$OUT/$host"
-    if [ ! -d "$OUT/$host/eco-home/0.2.0" ]; then
+    if [ ! -d "$OUT/$host/eco-home/0.3.0" ]; then
         rm -rf "$OUT/$host/eco-home.tmp"
         mkdir -p "$OUT/$host/eco-home.tmp"
-        cp -a "$ECO_SEED" "$OUT/$host/eco-home.tmp/0.2.0"
+        cp -a "$ECO_SEED" "$OUT/$host/eco-home.tmp/0.3.0"
         mv -T "$OUT/$host/eco-home.tmp" "$OUT/$host/eco-home"
     fi
     for s in $suites; do

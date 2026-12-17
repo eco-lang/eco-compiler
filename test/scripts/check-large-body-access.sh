@@ -28,7 +28,7 @@ runtime/src/allocator/SnapshotSpace.cpp
 runtime/src/allocator/SnapshotStore.cpp'
 
 fail=0
-files=$(grep -rlE 'Large(String|Byte)Header' runtime/src elm-kernel eco-kernel system-kernel \
+files=$(grep -rlE 'Large(String|Byte)Header' runtime/src elm-kernel eco-kernel system-kernel elm-explorations-kernel eco-test/package/cpp \
           --include='*.cpp' --include='*.hpp' --include='*.h' 2>/dev/null || true)
 for f in $files; do
     # Strip // comments before matching.

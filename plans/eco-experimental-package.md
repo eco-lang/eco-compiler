@@ -10,6 +10,10 @@ top-level folder `experimental-kernel-cpp/` modelled on `system-kernel-cpp/`. Th
 implementation move exactly as they are. The point is to keep them out of eco/system, the public
 system API, while their security and safety (opaque types, functions, plugins) are considered.
 
+> Later addition (2026-12-16): eco/experimental also holds `Tensor` and `Tensor.Math`, and depends on
+> `elm/bytes` and `elm-explorations/linear-algebra`, from
+> plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md.
+
 Nothing else changes: the Elm modules keep their names (`Dynamic`, `Dynamic.Internal`, `Json.Auto`),
 the kernels keep theirs (`Eco.Kernel.Dynamic`, `Eco.Kernel.JsonAuto`, so every `Eco_Kernel_*` C
 symbol is unchanged), and `eco` is a kernel author, so `Pkg.isKernel` already accepts the new package.

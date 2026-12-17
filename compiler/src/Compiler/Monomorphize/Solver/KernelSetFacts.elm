@@ -1190,6 +1190,56 @@ facts =
                 { scope = Inert
                 }
           )
+        , ( ( "Eco", "TestRunner", "announce" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "begin" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "enter" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "finish" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "labels" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "next" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "pass" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "record" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "skipFiltered" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
+        , ( ( "Eco", "TestRunner", "start" )
+          , TypeFaithful
+                { scope = Inert
+                }
+          )
         , ( ( "Elm", "Parser", "chompBase10" )
           , TypeFaithful
                 { scope = Inert

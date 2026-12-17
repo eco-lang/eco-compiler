@@ -86,11 +86,21 @@ opaqueTypes =
             , ( "eco/system:JsArray", "JsArray" )
             , ( "eco/system:FileSystem.Handle", "Handle" )
             , ( "eco/system:Http.Server", "Server" )
+
+            -- An ElmTensor (HEAP_099) built and read by TensorExports.cpp, Tensor.java, Tensor.js.
+            , ( "eco/experimental:Tensor", "Tensor" )
+
+            -- F64 tensors (HEAP_099) built and read by elm-explorations-kernel/src/linear-algebra/MJSExports.cpp.
             , ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" )
             , ( "elm-explorations/linear-algebra:Math.Vector2", "Vec2" )
             , ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" )
             , ( "elm-explorations/linear-algebra:Math.Vector4", "Vec4" )
-            , ( "elm-explorations/webgl:WebGL", "Entity" )
+
+            -- Dummy declarations of webgl (`type Texture = Texture`, the phantom `Bigger` and `Smaller`
+            -- of `Resize`). No value of `Texture` exists natively or on the JVM (TextureExports.cpp);
+            -- `Entity` and `Shader` are in functionBearingTypes.
+            , ( "elm-explorations/webgl:WebGL.Texture", "Bigger" )
+            , ( "elm-explorations/webgl:WebGL.Texture", "Smaller" )
             , ( "elm-explorations/webgl:WebGL.Texture", "Texture" )
             ]
 
@@ -118,7 +128,14 @@ functionBearingTypes =
         , ( "eco/system:Http.Stream", "Resolver" )
         , ( "eco/system:Html.Dom", "Handler" )
         , ( "eco/system:Html.Dom", "Tagger" )
+        -- WebGLExports.cpp builds a Shader (a ctor-0 Custom of its source and names) and an Entity (a
+        -- ctor-0 Custom of its settings, shaders, mesh and uniforms, which may hold closures of any type).
+        , ( "elm-explorations/webgl:WebGL", "Entity" )
         , ( "elm-explorations/webgl:WebGL", "Shader" )
+
+        -- An Operation is the `() -> a` closure itself (BenchmarkExports.cpp, Benchmark.java); opaqueTypes
+        -- includes it through its union with this set.
+        , ( "elm-explorations/benchmark:Benchmark.LowLevel", "Operation" )
         ]
 
 
@@ -164,6 +181,9 @@ kernelOwned =
         -- a Witness must never be erased (two witness CAFs would then merge).
         , ( "eco/experimental:Dynamic.Internal", "Dynamic" )
         , ( "eco/experimental:Dynamic.Internal", "Witness" )
+        -- An ElmTensor (HEAP_099) built and read by TensorExports.cpp, Tensor.java, Tensor.js
+        -- (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md).
+        , ( "eco/experimental:Tensor", "Tensor" )
         -- Hash.Hashed is a Tag_Hashed heap object (HEAP_089) that FNVExports.cpp builds and reads;
         -- ValueHash.cpp, Utils.cpp (eqHelp) and RuntimeExports.cpp (Debug.toString) read it by its tag.
         , ( "eco/system:Hash", "Hashed" )
@@ -186,13 +206,25 @@ kernelOwned =
         , ( "eco/system:Terminal", "MySub" )
         , ( "eco/system:WebSocket", "Streamed" )
         , ( "eco/system:WebSocket", "Whole" )
+
+        -- BenchmarkExports.cpp returns the thunk itself as an Operation; Benchmark.java the same.
+        , ( "elm-explorations/benchmark:Benchmark.LowLevel", "Operation" )
+
+        -- F64 tensors (HEAP_099) built and read by elm-explorations-kernel/src/linear-algebra/MJSExports.cpp.
         , ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" )
         , ( "elm-explorations/linear-algebra:Math.Vector2", "Vec2" )
         , ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" )
         , ( "elm-explorations/linear-algebra:Math.Vector4", "Vec4" )
+
+        -- WebGLExports.cpp builds Entity and Shader as ctor-0 Customs with boxed fields (the shader
+        -- kernel call is synthesized by monomorphization for a [glsl| |] literal); TextureExports.cpp
+        -- builds Error as LoadError.
         , ( "elm-explorations/webgl:WebGL", "Entity" )
         , ( "elm-explorations/webgl:WebGL", "Shader" )
         , ( "elm-explorations/webgl:WebGL.Texture", "Bigger" )
+
+        -- Built by TextureExports.cpp as LoadError (Texture.load fails with it).
+        , ( "elm-explorations/webgl:WebGL.Texture", "Error" )
         , ( "elm-explorations/webgl:WebGL.Texture", "Resize" )
         , ( "elm-explorations/webgl:WebGL.Texture", "Smaller" )
         , ( "elm-explorations/webgl:WebGL.Texture", "Texture" )
@@ -249,6 +281,16 @@ checkedSafe =
     , ( ( "elm/parser:Parser.Advanced", "Token" ), "built and read by Elm code only" )
     , ( ( "eco/kernel:Eco.MVar", "MVar" ), "MVarExports.cpp:30 takes the raw Int id; Elm code wraps it" )
     , ( ( "eco/experimental:Dynamic.Internal", "Type" ), "built and read by Elm code only; DynamicExports.cpp takes and returns its Int id" )
+
+    -- elm-explorations/test (plans/eco-0.3.0-elm-explorations-05-test-kernels.md): declared beside the
+    -- kernel imports, built and read by Elm code only.
+    , ( ( "elm-explorations/test:Test.Html.Internal.Inert", "Node" ), "built and read by Elm code only; HtmlAsJsonExports.cpp reads the VirtualDom Node it wraps, never the wrapper" )
+    , ( ( "elm-explorations/test:Test.Runner", "Runnable" ), "built and read by Elm code only; TestExports.cpp's runThunk takes the thunk inside it" )
+    , ( ( "elm-explorations/test:Test.Runner", "Simplifiable" ), "built and read by Elm code only" )
+
+    -- eco/test (plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md): the worker's message,
+    -- declared beside the TestRunner kernel import.
+    , ( ( "eco/test:Eco.Test.Worker", "Msg" ), "built and read by Elm code only; TestRunnerExports.cpp takes and returns Ints, Floats, Strings and tuples" )
     ]
 
 
@@ -259,9 +301,9 @@ in its signature.
 Every kernel in `design_docs/elm_kernel_functions.csv` was reviewed against
 its C++ body (2026-11-20); the CSV records each one's verdict, inspected
 types, C++ location and the evidence. The kernels left out are those with no
-C++ body (linear-algebra, WebGL and the JavaScript-only listener functions of
-eco/system), `Debugger.unsafeCoerce` (it changes a value's type without
-touching its word, so both types keep their layout), the dead
+C++ body (the JavaScript-only listener functions of eco/system),
+`Debugger.unsafeCoerce` (it changes a value's type without touching its word,
+so both types keep their layout), the dead
 `Bytes.write_*` (their C++ does not match how elm/bytes calls them), and
 `Platform.leaf`, which only port code calls and ports are deny-all roots.
 The key has no prefix: the one name both kernels define, `File.size`, is
@@ -318,6 +360,9 @@ transparentKernels =
       ( "FileSystem", [ "access", "chmod", "chown", "close", "copyFile", "currentWorkingDirectory", "devNull", "fchmod", "fchown", "fdatasync", "fstat", "fsync", "ftruncate", "futimes", "homeDirectory", "link", "listDirectory", "makeDirectory", "makeTempDirectory", "open", "readFileStream", "readLink", "realpath", "remove", "rename", "stat", "symlink", "tmpDirectory", "truncate", "unlink", "utimes", "writeFileStream" ] )
     , -- GC: eco-kernel/src/eco-kernel/GCExports.cpp
       ( "GC", [ "majorGC", "minorGC" ] )
+    , -- HtmlAsJson: elm-explorations-kernel/src/test/HtmlAsJsonExports.cpp
+      -- eventHandler returns its argument; taggerFunction applies the tagger closure to its argument.
+      ( "HtmlAsJson", [ "eventHandler", "taggerFunction" ] )
     , -- Hash: eco-kernel/src/eco-kernel/HashExports.cpp
       ( "Hash", [ "string64", "stringWithSeed" ] )
     , -- Http: elm-kernel/src/http/HttpExports.cpp
@@ -359,6 +404,13 @@ transparentKernels =
       ( "Utils", [ "append", "cmp3", "ge", "gt", "le", "lt" ] )
     , -- VirtualDom: elm-kernel/src/virtual-dom/VirtualDomExports.cpp
       ( "VirtualDom", [ "lazy", "lazy2", "lazy3", "lazy4", "lazy5", "lazy6", "lazy7", "lazy8", "noInnerHtmlOrFormAction", "noJavaScriptOrHtmlUri", "noJavaScriptUri", "noOnOrFormAction", "noScript" ] )
+    , -- WebGL: elm-explorations-kernel/src/webgl/WebGLExports.cpp
+      -- The enable kernels read nothing and return unit natively (nothing renders, decision D2); only
+      -- the package's JS kernel calls them (through WebGL.Internal.enableOption/enableSetting).
+      ( "WebGL", [ "enableAlpha", "enableAntialias", "enableBlend", "enableClearColor", "enableColorMask", "enableCullFace", "enableDepth", "enableDepthTest", "enablePolygonOffset", "enablePreserveDrawingBuffer", "enableSampleAlphaToCoverage", "enableSampleCoverage", "enableScissor", "enableStencil", "enableStencilTest" ] )
+    , -- Texture: elm-explorations-kernel/src/webgl/TextureExports.cpp
+      -- size never runs: no Texture value exists natively or on the JVM (it calls unsupportedNatively).
+      ( "Texture", [ "size" ] )
     , -- WebSocket: system-kernel/src/eco-system/WebSocket/WebSocketExports.cpp
       ( "WebSocket", [ "abandon", "acceptFor", "close", "closed", "dial", "handshakeKey", "openOutgoing", "ping", "readUpgrade", "reject" ] )
     ]
@@ -426,6 +478,39 @@ inspectingKernels =
       List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "eco/experimental:Dynamic.Internal", "Dynamic" ), ( "elm/json:Json.Encode", "Value" ) ] )) [ "fromDynamic" ]
     , -- JsonAuto: experimental-kernel/src/eco-experimental/JsonAuto/JsonAutoExports.cpp
       List.map (\n -> ( ( "JsonAuto", n ), Inspects [ ( "elm/json:Json.Decode", "Decoder" ) ] )) [ "decoder" ]
+    , -- Tensor: experimental-kernel/src/eco-experimental/Tensor/TensorExports.cpp builds and reads tensors (HEAP_099);
+      -- shapes, indices and elements cross as Lists of Ints and Floats, a dtype as its Int code.
+      List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ) ] )) [ "add", "argmax", "cast", "concat", "div", "dot", "dtype", "fill", "fromIntList", "fromList", "getFlat", "map", "matmul", "max", "mean", "mul", "outer", "range", "reshape", "shape", "size", "slice", "sub", "sum", "toIntList", "toList", "transpose" ]
+    , -- Tensor: TensorExports.cpp copies a tensor's elements into a new Bytes, or a Bytes' into a new tensor.
+      List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm/bytes:Bytes", "Bytes" ) ] )) [ "fromBytes", "toBytes" ]
+    , -- Tensor: TensorExports.cpp builds Just of a new tensor, or Nothing.
+      List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm/core:Maybe", "Maybe" ) ] )) [ "inverse" ]
+    , -- Tensor: TensorExports.cpp returns its argument: linear-algebra's Vec2, Vec3, Vec4 and Mat4 are F64 tensors
+      -- (MJSExports.cpp), so each conversion is the identity on one of them.
+      List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm-explorations/linear-algebra:Math.Vector2", "Vec2" ) ] )) [ "fromVec2", "toVec2" ]
+    , List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" ) ] )) [ "fromVec3", "toVec3" ]
+    , List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm-explorations/linear-algebra:Math.Vector4", "Vec4" ) ] )) [ "fromVec4", "toVec4" ]
+    , List.map (\n -> ( ( "Tensor", n ), Inspects [ ( "eco/experimental:Tensor", "Tensor" ), ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" ) ] )) [ "fromMat4", "toMat4" ]
+    , -- Benchmark: elm-explorations-kernel/src/benchmark/BenchmarkExports.cpp; `operation` returns the thunk as the
+      -- kernel-owned Operation, `sample` reads an Operation (applies it) and builds a Task.
+      List.map (\n -> ( ( "Benchmark", n ), Inspects [ ( "elm-explorations/benchmark:Benchmark.LowLevel", "Operation" ) ] )) [ "operation" ]
+    , List.map (\n -> ( ( "Benchmark", n ), Inspects [ ( "elm-explorations/benchmark:Benchmark.LowLevel", "Operation" ), ( "elm/core:Platform", "Task" ) ] )) [ "sample" ]
+    , -- Markdown: elm-explorations-kernel/src/markdown/MarkdownExports.cpp reads the Options record and the Maybe
+      -- in it, builds virtual-dom Nodes and Attribute facts by Html.Dom's layout (VirtualDomLayout.hpp, through the
+      -- VirtualDom kernel's builders) and passes the caller's facts through: VirtualDom.node's and .attribute's set.
+      List.map (\n -> ( ( "Markdown", n ), Inspects [ ( "eco/system:Html.Dom", "Fact" ), ( "eco/system:Html.Dom", "Node" ), ( "elm/core:Maybe", "Maybe" ), ( "elm/virtual-dom:VirtualDom", "Attribute" ), ( "elm/virtual-dom:VirtualDom", "Node" ) ] )) [ "toHtml" ]
+    , -- WebGL: elm-explorations-kernel/src/webgl/WebGLExports.cpp builds a Shader (for a [glsl| |] literal, a call
+      -- monomorphization synthesizes) and an Entity, each a ctor-0 Custom of its arguments (decision D2).
+      List.map (\n -> ( ( "WebGL", n ), Inspects [ ( "elm-explorations/webgl:WebGL", "Shader" ) ] )) [ "shader" ]
+    , List.map (\n -> ( ( "WebGL", n ), Inspects [ ( "elm-explorations/webgl:WebGL", "Entity" ) ] )) [ "entity" ]
+    , -- WebGL: WebGLExports.cpp builds an empty canvas node through VirtualDom.node and passes the caller's facts
+      -- through (VirtualDom.node's set, as Markdown.toHtml); the options and entities are not read.
+      List.map (\n -> ( ( "WebGL", n ), Inspects [ ( "eco/system:Html.Dom", "Fact" ), ( "eco/system:Html.Dom", "Node" ), ( "elm/core:Maybe", "Maybe" ), ( "elm/virtual-dom:VirtualDom", "Attribute" ), ( "elm/virtual-dom:VirtualDom", "Node" ) ] )) [ "toHtml" ]
+    , -- Texture: elm-explorations-kernel/src/webgl/TextureExports.cpp builds a failed Task of LoadError.
+      List.map (\n -> ( ( "Texture", n ), Inspects [ ( "elm-explorations/webgl:WebGL.Texture", "Error" ), ( "elm/core:Platform", "Task" ) ] )) [ "load" ]
+    , -- Test: elm-explorations-kernel/src/test/TestExports.cpp applies the thunk and builds `Ok` of its result
+      -- (the JVM's Test.java also builds `Err` of a caught crash's message, ruling M1).
+      List.map (\n -> ( ( "Test", n ), Inspects [ ( "elm/core:Result", "Result" ) ] )) [ "runThunk" ]
     , -- FNV: system-kernel/src/eco-system/FNV/FNVExports.cpp builds and reads Hash.Hashed (HEAP_089);
       -- its value is a type-variable value only moved.
       List.map (\n -> ( ( "FNV", n ), Inspects [ ( "eco/system:Hash", "Hashed" ) ] )) [ "hashed", "value" ]
@@ -435,8 +520,25 @@ inspectingKernels =
       List.map (\n -> ( ( "Json", n ), Inspects [ ( "elm/json:Json.Decode", "Decoder" ) ] )) [ "andThen", "decodeArray", "decodeBool", "decodeField", "decodeFloat", "decodeIndex", "decodeInt", "decodeKeyValuePairs", "decodeList", "decodeNull", "decodeString", "decodeValue", "fail", "map1", "map2", "map3", "map4", "map5", "map6", "map7", "map8", "oneOf", "succeed" ]
     , -- Json: elm-kernel/src/json/JsonExports.cpp
       List.map (\n -> ( ( "Json", n ), Inspects [ ( "elm/json:Json.Encode", "Value" ) ] )) [ "addEntry", "addField", "emptyArray", "emptyObject", "encode", "encodeNull", "wrap" ]
+    , -- HtmlAsJson: elm-explorations-kernel/src/test/HtmlAsJsonExports.cpp reads virtual-dom nodes and facts
+      -- (VirtualDomLayout.hpp: eco/system's Html.Dom layout) and the namespace Maybe, builds Json.Values, and
+      -- rebuilds an event's Handler (elm/virtual-dom's, the Dom Handler's representation) around a mapped decoder.
+      List.map (\n -> ( ( "HtmlAsJson", n ), Inspects [ ( "eco/system:Html.Dom", "Fact" ), ( "eco/system:Html.Dom", "Handler" ), ( "eco/system:Html.Dom", "Node" ), ( "elm/core:Maybe", "Maybe" ), ( "elm/json:Json.Encode", "Value" ), ( "elm/virtual-dom:VirtualDom", "Attribute" ), ( "elm/virtual-dom:VirtualDom", "Handler" ), ( "elm/virtual-dom:VirtualDom", "Node" ) ] )) [ "attributeToJson", "toJson" ]
     , -- List: elm-kernel/src/core/ListExports.cpp
       List.map (\n -> ( ( "List", n ), Inspects [ ( "elm/core:Basics", "Order" ) ] )) [ "sortWith" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp builds and reads Vec2, Vec3, Vec4 and Mat4 as
+      -- F64 tensors (HEAP_099) and reads or builds the Float records of toRecord/fromRecord by slot (field-name order).
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm-explorations/linear-algebra:Math.Vector2", "Vec2" ) ] )) [ "v2", "v2add", "v2direction", "v2distance", "v2distanceSquared", "v2dot", "v2fromRecord", "v2getX", "v2getY", "v2length", "v2lengthSquared", "v2negate", "v2normalize", "v2scale", "v2setX", "v2setY", "v2sub", "v2toRecord" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" ) ] )) [ "v3", "v3add", "v3cross", "v3direction", "v3distance", "v3distanceSquared", "v3dot", "v3fromRecord", "v3getX", "v3getY", "v3getZ", "v3length", "v3lengthSquared", "v3negate", "v3normalize", "v3scale", "v3setX", "v3setY", "v3setZ", "v3sub", "v3toRecord" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm-explorations/linear-algebra:Math.Vector4", "Vec4" ) ] )) [ "v4", "v4add", "v4direction", "v4distance", "v4distanceSquared", "v4dot", "v4fromRecord", "v4getW", "v4getX", "v4getY", "v4getZ", "v4length", "v4lengthSquared", "v4negate", "v4normalize", "v4scale", "v4setW", "v4setX", "v4setY", "v4setZ", "v4sub", "v4toRecord" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" ) ] )) [ "m4x4fromRecord", "m4x4identity", "m4x4inverseOrthonormal", "m4x4makeFrustum", "m4x4makeOrtho", "m4x4makeOrtho2D", "m4x4makePerspective", "m4x4makeScale3", "m4x4makeTranslate3", "m4x4mul", "m4x4mulAffine", "m4x4scale3", "m4x4toRecord", "m4x4translate3", "m4x4transpose" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" ), ( "elm-explorations/linear-algebra:Math.Vector3", "Vec3" ) ] )) [ "m4x4makeBasis", "m4x4makeLookAt", "m4x4makeRotate", "m4x4makeScale", "m4x4makeTranslate", "m4x4rotate", "m4x4scale", "m4x4translate", "v3mul4x4" ]
+    , -- MJS: elm-explorations-kernel/src/linear-algebra/MJSExports.cpp builds Just of a Mat4 tensor or Nothing.
+      List.map (\n -> ( ( "MJS", n ), Inspects [ ( "elm/core:Maybe", "Maybe" ), ( "elm-explorations/linear-algebra:Math.Matrix4", "Mat4" ) ] )) [ "m4x4inverse" ]
     , -- NativeDriver: eco-kernel/src/eco-kernel/NativeDriverExports.cpp
       List.map (\n -> ( ( "NativeDriver", n ), Inspects [ ( "elm/bytes:Bytes", "Bytes" ) ] )) [ "lowerAndLinkBytes" ]
     , -- Platform: elm-kernel/src/core/PlatformExports.cpp
@@ -465,6 +567,9 @@ inspectingKernels =
       List.map (\n -> ( ( "String", n ), Inspects [ ( "elm/core:Maybe", "Maybe" ) ] )) [ "toFloat", "toInt", "uncons" ]
     , -- Terminal: system-kernel/src/eco-system/Terminal/TerminalExports.cpp
       List.map (\n -> ( ( "Terminal", n ), Inspects [ ( "elm/core:Maybe", "Maybe" ) ] )) [ "getConfiguration" ]
+    , -- TestRunner: eco-test/package/cpp/TestRunner/TestRunnerExports.cpp (eco/test's worker kernel)
+      -- Each builds a Task (makeBinding); its payloads and results are Ints, Floats, Strings and tuples.
+      List.map (\n -> ( ( "TestRunner", n ), Inspects [ ( "elm/core:Platform", "Task" ) ] )) [ "announce", "begin", "enter", "finish", "labels", "next", "pass", "record", "skipFiltered", "start" ]
     , -- Time: elm-kernel/src/time/TimeExports.cpp
       List.map (\n -> ( ( "Time", n ), Inspects [ ( "elm/core:Platform", "Task" ) ] )) [ "now" ]
     , -- Time: elm-kernel/src/time/TimeExports.cpp

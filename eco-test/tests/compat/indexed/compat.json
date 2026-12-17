@@ -1,0 +1,9 @@
+{
+    "indexed": true,
+    "exposing": {
+        "tests/IndexedTests.elm": {
+            "eco": "suite, emptySuite",
+            "stock": "suiteTest, emptySuiteTest"
+        }
+    }
+}

@@ -19,7 +19,8 @@
         },
         "indirect": {
             "elm/file": "1.0.5",
-            "elm/url": "1.0.0"
+            "elm/url": "1.0.0",
+            "elm-explorations/linear-algebra": "1.0.3"
         }
     },
     "test-dependencies": {

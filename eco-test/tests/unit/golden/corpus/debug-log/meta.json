@@ -1,0 +1,10 @@
+{
+    "project": "eco-test/tests/compat/debug-log",
+    "seed": 1234,
+    "fuzz": 20,
+    "workers": 1,
+    "exitCode": 2,
+    "paths": [
+        "/tmp/eco-test-golden/debug-log/stock/tests/DebugLogTests.elm"
+    ]
+}

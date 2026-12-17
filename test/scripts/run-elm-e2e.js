@@ -17,7 +17,8 @@
 // Projects (default: all, in this order; projectSpecs below) — the E2E projects that use only
 // stock elm/* packages (not elm-http, which needs eco/kernel, nor eco-system / eco-kernel):
 //   elm, elm-core, elm-bytes, elm-json, elm-parser, elm-regex, elm-time, elm-url, elm-html,
-//   elm-compile-errors
+//   elm-compile-errors, eco's own valid-Elm suites (eco-mlir, eco-elm, eco-elm-*), and
+//   elm-explorations (the elm-explorations/* packages; their expected output is recorded here)
 //   elm-conformance  as in run-js-e2e.js: compiled programs get the mode guard (patchModeGuard),
 //                    and a skip directive is a failure there.
 // test/eco-divergence, whose programs behave differently under eco and Elm, is not run here.
@@ -424,7 +425,9 @@ function projectSpecs(repo) {
     const plain = ['elm', 'elm-core', 'elm-bytes', 'elm-json', 'elm-parser', 'elm-regex', 'elm-time',
         'elm-url', 'elm-html', 'elm-compile-errors',
         // eco's own tests: valid Elm, so stock Elm must run them too (CHECK-MLIR lines are skipped).
-        'eco-mlir', 'eco-elm', 'eco-elm-bytes', 'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance'];
+        'eco-mlir', 'eco-elm', 'eco-elm-bytes', 'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance',
+        // The elm-explorations packages (registry packages, downloaded into this runner's ELM_HOME).
+        'elm-explorations'];
     return plain.map((name) => ({ name, dir: path.join(repo, 'test', name), modeGuard: false, allowSkip: true }))
         .concat([{ name: 'elm-conformance', dir: path.join(repo, 'test', 'elm-conformance'),
             modeGuard: true, allowSkip: false,

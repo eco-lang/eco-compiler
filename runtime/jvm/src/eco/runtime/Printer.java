@@ -1008,6 +1008,12 @@ public final class Printer {
     private void typedCustom(Object v, int typeId, int depth) {
         int firstCtor = tt.firstCtor(typeId);
         int ctorCount = tt.ctorCount(typeId);
+        if (v instanceof ElmTensor t) {
+            // A tensor (HEAP_099), whatever the type declares (RuntimeExports.cpp print_typed_value): the MJS
+            // form for linear-algebra's four types, the Tensor form otherwise.
+            out.append(t.render(ElmTensor.isMjsTypeName(tt.typeName(typeId))));
+            return;
+        }
         if (ctorCount == 0) {
             // A kernel type with no constructors, such as Bytes: natively the typed printer prints a
             // non-empty Bytes as <internals> and the empty one as Bytes; only the untyped printer

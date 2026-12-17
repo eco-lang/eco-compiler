@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -626,6 +627,36 @@ static bool eqHelp(void* a, void* b, int depth, EqDeferred& deferred) {
     return eqHelpGeneral(a, b, depth, deferred);
 }
 
+namespace {
+// Compares the elements of two tensors of the same dtype and shape (HEAP_099): F64 and F32 by `==` (NaN is
+// unequal to itself, -0 equals 0, as JS compares two Float64Arrays element by element), the integer types
+// and Bool by value. Reads scalars only: it allocates nothing and cannot collect (`Elm_Kernel_Utils_equal`
+// may be gc-leaf, CGEN_072).
+template <typename T>
+bool tensorElementsEqualAs(const u8* a, const u8* b, i64 n) {
+    for (i64 i = 0; i < n; i++) {
+        T x, y;
+        std::memcpy(&x, a + i * sizeof(T), sizeof(T));
+        std::memcpy(&y, b + i * sizeof(T), sizeof(T));
+        if (!(x == y)) return false;
+    }
+    return true;
+}
+
+bool tensorElementsEqual(const ElmTensor* ta, const ElmTensor* tb) {
+    const i64 n = tensorCount(ta);
+    const u8* a = tensorData(ta);
+    const u8* b = tensorData(tb);
+    switch (ta->dtype) {
+        case TDT_F64: return tensorElementsEqualAs<double>(a, b, n);
+        case TDT_F32: return tensorElementsEqualAs<float>(a, b, n);
+        default:
+            // Integers and Bool compare by value, which is their bytes.
+            return n == 0 || std::memcmp(a, b, static_cast<size_t>(n) * tensorElemWidth(ta->dtype)) == 0;
+    }
+}
+} // namespace
+
 /// `eqHelp` for every pair: Strings, Bytes, lists, tuples, records, Dicts, Json.Values and the rest.
 static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
     if (a == b) return true;
@@ -709,6 +740,16 @@ static bool eqHelpGeneral(void* a, void* b, int depth, EqDeferred& deferred) {
             // Each value in its own kind: a raw Int, Float or Char equals a boxed one of the same value.
             return eqUnboxableSlot(allocator, ah->value, bh->value, hashedValueKind(ah), hashedValueKind(bh),
                                    depth, deferred);
+        }
+
+        case Tag_Tensor: {
+            // HEAP_099: equal when dtype, rank and dims agree and every element is ==, so NaN != NaN and
+            // -0 == 0. Different dtypes are unequal even when the values agree. Identical objects were equal above.
+            const ElmTensor* ta = static_cast<const ElmTensor*>(a);
+            const ElmTensor* tb = static_cast<const ElmTensor*>(b);
+            if (ta->dtype != tb->dtype || ta->rank != tb->rank) return false;
+            if (std::memcmp(ta->dims, tb->dims, 8u * ta->rank) != 0) return false;
+            return tensorElementsEqual(ta, tb);
         }
 
         case Tag_Tuple3: {

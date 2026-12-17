@@ -1,0 +1,90 @@
+
+Running 13 tests. To reproduce these results later,
+run elm-test-rs with --seed 7 and --fuzz 100
+
+↓ Golden
+✗ fails on equality
+
+    4
+    ╷
+    │ Expect.equal
+    ╵
+    5
+
+↓ Golden
+✗ fails with a message
+
+    a custom "quoted" message
+    on two lines
+
+↓ Golden
+✗ logs then fails
+
+    6
+    ╷
+    │ Expect.equal
+    ╵
+    0
+
+    with debug logs:
+    
+the value: 6
+
+◦ Golden → TODO: write this test
+↓ Golden
+↓ nested
+✗ inner fails <xml> & 'quotes'
+
+    2
+    ╷
+    │ Expect.lessThan
+    ╵
+    1
+
+↓ Golden
+✗ fuzz fails on every input
+
+Given 0
+
+    0
+    ╷
+    │ Expect.lessThan
+    ╵
+    0
+
+↓ Golden
+✗ list differs
+
+    1, 2, 4
+    ╷
+    │ Expect.equalLists
+    ╵
+    1, 2, 3
+    
+    The first diff is at index 2: it was `4`, but `3` was expected.
+
+Tests listing:
+
+✗ FAILED: Golden
+↓ Golden
+  ✓ PASSED: passes
+  ✗ FAILED: fails on equality
+  ✗ FAILED: fails with a message
+  ✗ FAILED: logs then fails
+  ✓ PASSED: logs then passes
+  ✓ PASSED: fuzz passes
+  ✗ FAILED: fuzz fails on every input
+  ✗ FAILED: list differs
+  ✓ PASSED: ünïcödé → label 🎉
+  ↓ nested
+    ✓ PASSED: inner passes
+    ✗ FAILED: inner fails <xml> & 'quotes'
+    ↓ deeper
+      ✓ PASSED: deepest passes
+
+TEST RUN FAILED
+
+Duration: 7 ms
+Passed:   6
+Failed:   6
+Todo:     1

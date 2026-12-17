@@ -135,7 +135,7 @@ inline void initUtf8LeafHeader(Header* hdr, size_t size) {
 inline bool headerSizeIsBytes(Tag tag) {
     switch (tag) {
         case Tag_String: case Tag_StringSlice: case Tag_StringRope: case Tag_StringUtf8View:
-        case Tag_StringUtf8Leaf: case Tag_Hashed: case Tag_Custom: case Tag_Record:
+        case Tag_StringUtf8Leaf: case Tag_Hashed: case Tag_Tensor: case Tag_Custom: case Tag_Record:
         case Tag_DynRecord: case Tag_FieldGroup: case Tag_Closure:
             return false;
         default:

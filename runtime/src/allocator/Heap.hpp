@@ -124,6 +124,9 @@ typedef enum {
     // `Tag_Free`, which moved from 25 to 26 and `Tag_Forward` from 26 to 27: compiled code compares only
     // with `Tag_Forward`, through `value_enc::TagForward` (EcoToLLVMInternal.h, static_assert-checked).
     Tag_Hashed,      // An `ElmHashed`.
+    // An `ElmTensor` (HEAP_099). The runtime creates it; compiled code does not. Added 2026-12-16 before
+    // `Tag_Free`, which moved from 26 to 27, and `Tag_Forward` from 27 to 28. Tags 29-31 are free (TAG_BITS 5).
+    Tag_Tensor,      // An `ElmTensor`.
     Tag_Free,        // A free cell in the old generation; `header.size` is its size in bytes.
     Tag_Forward,     // A `Forward` word replacing the header of an object a collector has moved.
 } Tag;
@@ -688,6 +691,68 @@ static_assert(sizeof(ElmHashed) == 24, "ElmHashed must be 24 bytes");
 #ifdef __cplusplus
 // The slot kind of an ElmHashed's value (HEAP_089): 0 boxed, 1 Int, 2 Float, 3 Char.
 inline u32 hashedValueKind(const ElmHashed* hd) { return hd->header.unboxed & 0x3; }
+#endif
+
+/**
+ * The element type of an `ElmTensor` (HEAP_099). The numbers are stored in objects and passed to
+ * kernels; they never change.
+ */
+enum TensorDType : u8 { TDT_F64 = 0, TDT_F32 = 1, TDT_I64 = 2, TDT_I32 = 3, TDT_U8 = 4, TDT_Bool = 5 };
+
+// The highest rank of an `ElmTensor` (HEAP_099).
+constexpr u32 kTensorMaxRank = 8;
+
+// The most elements any backend can hold: the JVM's largest safe array length, Integer.MAX_VALUE - 8
+// (the JDK's ArraysSupport.SOFT_MAX_ARRAY_LENGTH; HotSpot refuses Integer.MAX_VALUE itself,
+// "Requested array size exceeds VM limit") (HEAP_099).
+constexpr i64 kTensorMaxElements = 2147483639;
+
+/**
+ * A tensor: a pointer-free object with its elements inline (HEAP_099).
+ *
+ * `header.size` is the number of 8-byte words after the 16-byte fixed part (the `rank` dimension
+ * words plus the element bytes rounded up to a word); `initHeaderForTag` writes it at allocation, so
+ * the footprint `sizeof(ElmTensor) + 8 * header.size` is a function of the header word alone.
+ * `header.unboxed`, `refcount` and `builder` are 0. `dims` holds `rank` entries, each >= 0; the
+ * elements follow, row-major, at `dims + rank` (8-byte aligned). The element count is the product of
+ * `dims` (1 for rank 0). Only the runtime creates one (`alloc::allocTensorBlank`), fully written
+ * before it is published, and it is never written again. No field is traced.
+ */
+struct ALIGN(8) elm_tensor {
+    Header header;
+    u8 dtype;     // A `TensorDType`.
+    u8 rank;      // 0 to kTensorMaxRank.
+    u16 flags;    // 0 (reserved).
+    u32 reserved; // 0.
+    i64 dims[];   // `rank` entries; the elements follow.
+};
+typedef struct elm_tensor ElmTensor;
+static_assert(sizeof(ElmTensor) == 16, "ElmTensor's fixed part must be 16 bytes");
+static_assert(offsetof(ElmTensor, dims) == 16, "dims must follow the fixed part");
+#ifdef __cplusplus
+// The byte width of one element of `dtype` (HEAP_099): F64, I64 8; F32, I32 4; U8, Bool 1.
+inline u32 tensorElemWidth(u8 dtype) {
+    switch (dtype) {
+        case TDT_F64:
+        case TDT_I64: return 8;
+        case TDT_F32:
+        case TDT_I32: return 4;
+        default: return 1;
+    }
+}
+// The element count of `t`: the product of its dims, 1 for rank 0.
+inline i64 tensorCount(const ElmTensor* t) {
+    i64 n = 1;
+    for (u32 i = 0; i < t->rank; i++) n *= t->dims[i];
+    return n;
+}
+// The first element byte of `t`.
+inline u8* tensorData(ElmTensor* t) { return reinterpret_cast<u8*>(t->dims + t->rank); }
+inline const u8* tensorData(const ElmTensor* t) { return reinterpret_cast<const u8*>(t->dims + t->rank); }
+// `header.size` of a tensor: the dims words plus the element bytes rounded up to a word.
+inline u64 tensorTailWords(u8 rank, i64 count, u8 dtype) {
+    return static_cast<u64>(rank) + (static_cast<u64>(count) * tensorElemWidth(dtype) + 7) / 8;
+}
 #endif
 
 /**
@@ -1283,6 +1348,7 @@ typedef union HeapValue {
     Task task;
     Forward fwd;
     ByteBuffer bytebuffer;
+    ElmTensor tensor;
     ElmArray array;
     LargeStringHeader largeStringHeader;
     LargeByteHeader   largeByteHeader;

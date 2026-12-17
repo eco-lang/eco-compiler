@@ -1,0 +1,37 @@
+
+Running 6 tests. To reproduce these results later,
+run elm-test-rs with --seed 1234 and --fuzz 20
+
+[2m↓ DebugLog
+[22m[31m✗ logs, fails
+[39m
+    4
+    ╷
+    │ Expect.equal
+    ╵
+    5
+
+    with debug logs:
+    
+in a failing test: 4
+
+[2m↓ DebugLog
+[22m[31m✗ logs twice, fails
+[39m
+    1
+    ╷
+    │ Expect.equal
+    ╵
+    0
+
+    with debug logs:
+    
+first: 1
+second: 1
+
+[4m[31m
+TEST RUN FAILED[39m[24m[31m
+
+[39m[2mDuration: [22m1 ms
+[2mPassed:   [22m4
+[2mFailed:   [22m2

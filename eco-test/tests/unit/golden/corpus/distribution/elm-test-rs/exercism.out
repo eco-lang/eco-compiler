@@ -1,0 +1,46 @@
+{
+  "version": 3,
+  "status": "fail",
+  "tests": [
+    {
+      "name": "reported, passes",
+      "task_id": null,
+      "status": "pass",
+      "message": null,
+      "output": null,
+      "test_code": null
+    },
+    {
+      "name": "expected, holds",
+      "task_id": null,
+      "status": "pass",
+      "message": null,
+      "output": null,
+      "test_code": null
+    },
+    {
+      "name": "expected, does not hold",
+      "task_id": null,
+      "status": "fail",
+      "message": "\n    Distribution of label \"huge\" was insufficient:\n      expected:  10.000%\n      got:       0.000%.\n    \n    (Generated 354 values.)\n\n",
+      "output": null,
+      "test_code": null
+    },
+    {
+      "name": "expected, but the property fails",
+      "task_id": null,
+      "status": "fail",
+      "message": "\nGiven 1\n\n    1\n    ╷\n    │ Expect.lessThan\n    ╵\n    0\n\n",
+      "output": null,
+      "test_code": null
+    },
+    {
+      "name": "reported, but the property fails",
+      "task_id": null,
+      "status": "fail",
+      "message": "\nGiven 1\n\n    1\n    ╷\n    │ Expect.lessThan\n    ╵\n    0\n\n",
+      "output": null,
+      "test_code": null
+    }
+  ]
+}

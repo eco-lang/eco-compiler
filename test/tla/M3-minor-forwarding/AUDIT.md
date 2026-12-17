@@ -629,3 +629,20 @@ test is made in every other collector's Tag_Hashed arm (outside this region). No
 location of a modelled protocol or memory order is added, removed or reordered: one field of one tag is now
 traced only when its kind is 0. **Verdict: no model change needed.**
 
+
+## 2026-12-16 — Tag_Tensor heap object (HEAP_099, plans/eco-0.3.0-elm-explorations-02-tensor-heap-object.md)
+
+Pins fired: file `runtime/src/allocator/MinorWork.hpp` (**cd60afcb35ed**).
+
+Change: a new heap tag, `Tag_Tensor` (an `ElmTensor`: dtype, rank, dims and inline elements, no pointer field), is
+inserted after `Tag_Hashed` and before `Tag_Free`, so `Tag_Free` moves from 26 to 27 and `Tag_Forward` from 27 to
+28. `MinorWork.hpp`'s `kTagForward` copy of `Tag_Forward` follows (27 -> 28; the `static_assert` in
+NurseryParallel.cpp checks it, and CR-011's unit test checks the forward/BUSY layout against Heap.hpp). The forward
+word's layout, the claim and the publish are unchanged: only the constant naming the tag value moves, and `Unfwd`,
+`Busy` and a forward word still never collide (every live tag, `Tag_Tensor` = 26 included, is below `Tag_Free`).
+No per-tag switch inside a pinned region changes: a tensor has no children, so `NP.scanEntryP` and every other
+region treat it through their existing default arms (the only code changes are outside regions: the size case in
+`getObjectSizeFromHeader`, the header case in `initHeaderForTagSlow`, the leaf case in `HeapChildWalk.hpp`). A tensor
+is written once, before publication, and never again (HEAP_099), so it adds no mutator write to race with. No
+atomic step, lock, shared location of a modelled protocol or memory order is added, removed or reordered.
+**Verdict: no model change needed.**

@@ -733,6 +733,16 @@ if(NOT ECO_FRONTEND_ONLY)
     # Dynamic and Json.Auto, plans/eco-experimental-package.md)
     add_subdirectory(experimental-kernel)
 
+    # elm-explorations C++ and Java kernels (linear-algebra, webgl, test, markdown, benchmark:
+    # plans/eco-0.3.0-elm-explorations.md). Not an Elm package: the Elm sources come from the
+    # package registry, so only the ElmExplorations_* archives ship.
+    add_subdirectory(elm-explorations-kernel)
+
+    # eco/test's kernels (Eco.Kernel.TestRunner, the eco-test worker): C++ and Java, from the package folder.
+    # Here, not in eco-test/CMakeLists.txt (added after the compiler), so that the runtime jar and the `eco`
+    # link see them (plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md).
+    add_subdirectory(eco-test/package/cpp ${CMAKE_BINARY_DIR}/eco-test/kernel)
+
     # The JVM runtime jar: runtime/jvm/src and the Java source roots the kernel folders registered.
     if(ECO_JVM_BACKEND)
         add_subdirectory(runtime/jvm)
@@ -744,6 +754,13 @@ endif()
 # configure time, neither of which the glibc-runtime builder image has.
 if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
     add_subdirectory(compiler)
+endif()
+
+# eco-test, the test runner (`eco test` runs it): elm-test-rs's command line, the build of the tests and the
+# supervisor. After the compiler, so that eco-test/CMakeLists.txt can name the build tree's `eco` when the
+# target exists. plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md.
+if(NOT ECO_GLIBC_OUTPUT_RUNTIME)
+    add_subdirectory(eco-test)
 endif()
 
 #-------------------------------------------------------------------------------
@@ -767,6 +784,7 @@ endif()
 #   <prefix>/lib/eco-runtime/crt/{crt1,crti,crtn,clang_rt.crtbegin-*,clang_rt.crtend-*}.o
 #   <prefix>/lib/eco-runtime/project/lib{ElmKernel_*,EcoKernel_*,EcoSystem_*,Eco*Static}.a
 #   <prefix>/share/eco/{kernel/eco-kernel,system/system-kernel,experimental/experimental-kernel}/
+#   <prefix>/share/eco/THIRD_PARTY_NOTICES.md
 #   <prefix>/include/eco/{eco_embed.h,eco_embed.hpp}   (embedding headers for library hosts)
 #-------------------------------------------------------------------------------
 option(ECO_BUNDLE_STRIP
@@ -831,8 +849,20 @@ if(ECO_STATIC_MUSL)
     foreach(mod ${ECO_EXPERIMENTAL_MODS})
         list(APPEND _eco_project_targets EcoExperimental_${mod})
     endforeach()
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        list(APPEND _eco_project_targets ElmExplorations_${mod})
+    endforeach()
+    foreach(mod ${ECO_TEST_MODS})
+        list(APPEND _eco_project_targets EcoTest_${mod})
+    endforeach()
     install(TARGETS ${_eco_project_targets}
             ARCHIVE DESTINATION lib/eco-runtime/project
+            COMPONENT Bundle)
+
+    # The licence notices of the third-party code in the archives above (md4c, SRELL) and in the
+    # runtime jar (commonmark-java): THIRD_PARTY_NOTICES.md (plans/eco-0.3.0-elm-explorations-07).
+    install(FILES ${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md
+            DESTINATION share/eco
             COMPONENT Bundle)
 
     # Vendored statics from FetchContent. libcurl_static is created in
@@ -899,6 +929,9 @@ if(ECO_STATIC_MUSL)
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
                 REGEX "/src/eco-experimental(/|$)" EXCLUDE)
+
+    # eco-test and the eco/test package (eco-test/CMakeLists.txt, eco_test_install_bundle).
+    eco_test_install_bundle(Bundle)
 
     # The embedding headers, for hosts that link a program built as a library (`.so`/`.node`):
     # <prefix>/include/eco/eco_embed.h (C) and eco_embed.hpp (C++20). plans/native-bytes-ports-2.md §2.12.
@@ -999,6 +1032,7 @@ endif()
 #   <prefix>/share/eco/system/system-kernel/
 #   <prefix>/share/eco/experimental/experimental-kernel/
 #   <prefix>/share/eco/examples/
+#   <prefix>/share/eco/THIRD_PARTY_NOTICES.md
 #
 # Notes vs Linux Stage C:
 #   - No crt subdir; ld64 needs no user-supplied startup objects.
@@ -1027,8 +1061,20 @@ if(APPLE AND ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
     foreach(mod ${ECO_EXPERIMENTAL_MODS})
         list(APPEND _eco_project_targets EcoExperimental_${mod})
     endforeach()
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        list(APPEND _eco_project_targets ElmExplorations_${mod})
+    endforeach()
+    foreach(mod ${ECO_TEST_MODS})
+        list(APPEND _eco_project_targets EcoTest_${mod})
+    endforeach()
     install(TARGETS ${_eco_project_targets}
             ARCHIVE DESTINATION lib/eco-runtime/project
+            COMPONENT BundleDarwin)
+
+    # The licence notices of the third-party code in the archives above (md4c, SRELL) and in the
+    # runtime jar (commonmark-java): THIRD_PARTY_NOTICES.md (plans/eco-0.3.0-elm-explorations-07).
+    install(FILES ${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md
+            DESTINATION share/eco
             COMPONENT BundleDarwin)
 
     # Vendored libzip (FetchContent target `zip`). Lands in project/ rather
@@ -1107,6 +1153,9 @@ if(APPLE AND ECO_NATIVE_BACKEND AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
                 REGEX "/src/eco-experimental(/|$)" EXCLUDE)
 
+    # eco-test and the eco/test package (eco-test/CMakeLists.txt, eco_test_install_bundle).
+    eco_test_install_bundle(BundleDarwin)
+
     # The embedding headers, for hosts that link a program built as a library (`.so`/`.node`):
     # <prefix>/include/eco/eco_embed.h (C) and eco_embed.hpp (C++20). plans/native-bytes-ports-2.md §2.12.
     install(DIRECTORY ${CMAKE_SOURCE_DIR}/runtime/include/eco/
@@ -1163,8 +1212,20 @@ if(WIN32 AND ECO_NATIVE_BACKEND)
     foreach(mod ${ECO_EXPERIMENTAL_MODS})
         list(APPEND _eco_project_targets_win EcoExperimental_${mod})
     endforeach()
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        list(APPEND _eco_project_targets_win ElmExplorations_${mod})
+    endforeach()
+    foreach(mod ${ECO_TEST_MODS})
+        list(APPEND _eco_project_targets_win EcoTest_${mod})
+    endforeach()
     install(TARGETS ${_eco_project_targets_win}
             ARCHIVE DESTINATION lib/eco-runtime/project
+            COMPONENT BundleWindows)
+
+    # The licence notices of the third-party code in the archives above (md4c, SRELL) and in the
+    # runtime jar (commonmark-java): THIRD_PARTY_NOTICES.md (plans/eco-0.3.0-elm-explorations-07).
+    install(FILES ${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md
+            DESTINATION share/eco
             COMPONENT BundleWindows)
 
     # Vendored statics — libcurl (schannel TLS), libzip (read-only zip
@@ -1232,6 +1293,9 @@ if(WIN32 AND ECO_NATIVE_BACKEND)
                 REGEX "/scripts(/|$)" EXCLUDE
                 REGEX "/\\.docs-package(/|$)" EXCLUDE
                 REGEX "/src/eco-experimental(/|$)" EXCLUDE)
+
+    # eco-test and the eco/test package (eco-test/CMakeLists.txt, eco_test_install_bundle).
+    eco_test_install_bundle(BundleWindows)
 
     # The embedding headers, for hosts that link a program built as a library (`.so`/`.node`):
     # <prefix>/include/eco/eco_embed.h (C) and eco_embed.hpp (C++20). plans/native-bytes-ports-2.md §2.12.
@@ -1372,6 +1436,14 @@ if(ECO_GLIBC_OUTPUT_RUNTIME)
     foreach(mod ${ECO_EXPERIMENTAL_MODS})
         list(APPEND _glibc_project_files $<TARGET_FILE:EcoExperimental_${mod}>)
         list(APPEND _glibc_tree_deps EcoExperimental_${mod})
+    endforeach()
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        list(APPEND _glibc_project_files $<TARGET_FILE:ElmExplorations_${mod}>)
+        list(APPEND _glibc_tree_deps ElmExplorations_${mod})
+    endforeach()
+    foreach(mod ${ECO_TEST_MODS})
+        list(APPEND _glibc_project_files $<TARGET_FILE:EcoTest_${mod}>)
+        list(APPEND _glibc_tree_deps EcoTest_${mod})
     endforeach()
 
     set(_tree "${ECO_GLIBC_RUNTIME_TREE_OUT}")
@@ -1885,6 +1957,21 @@ if(ECO_FULL_JVM AND TARGET jvm-e2e-full AND TARGET run-jar-output-tests)
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-jar-output-tests
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target jvm-e2e-full)
 endif()
+# The eco-test compatibility corpus on native and node workers (eco-test/tests/compat/compare.py,
+# plans/eco-0.3.0-elm-explorations-12-eco-test-compat-scale-backends.md). `full` runs it with
+# eco-test/tests/supervisor/stage1-eco.sh as the compiler (Stage 1 plus eco-boot-native), not the native `eco`,
+# whose build is the whole bootstrap; the eco-test-compat targets run it with the native `eco`.
+set(_full_eco_test_compat)
+if(NOT WIN32 AND TARGET eco-test AND TARGET eco-boot-native)
+    set(_full_eco_test_compat
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target eco-test
+        COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
+            python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target native
+            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS}
+        COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
+            python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target js
+            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS})
+endif()
 # The MAX smoke test (runtime/src/max, test/max), when ECO_MAX turned MAX on.
 set(_full_max_smoke)
 if(TARGET run-max-smoke)
@@ -1937,11 +2024,12 @@ add_custom_target(full
     # The eco-system and elm-conformance suites on the JS target (plans/eco-system-library.md
     # Phase 10, plans/char-simple-case-mapping.md).
     ${_full_js_e2e}
+    ${_full_eco_test_compat}
     ${_full_node_addon}
     ${_full_driver_cli}
     ${_full_max_smoke}
     ${_full_jvm}
-    COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the JS eco-system E2E, the Node addon tests, the driver CLI checks and (with MAX) the MAX smoke test"
+    COMMENT "Gate A: clean, rebuild default ALL + Stage 1, run eco/system Core unit tests, JIT E2E, the JS eco-system E2E, the eco-test compatibility corpus, the Node addon tests, the driver CLI checks and (with MAX) the MAX smoke test"
     USES_TERMINAL
 )
 
@@ -1954,7 +2042,7 @@ endif() # ECO_NATIVE_BACKEND (gates)
 #                  (jvm-check-kernel-table.py), the kernel ABI census (jvm-check-kernel-abi.sh),
 #                  jvm-classfile-test, jvm-dialect-test, jvm-lowering-test, jvm-selftest, jvm-fixtures
 #   full-jvm       rebuild the front end (Stage 1), check-jvm, jvm-e2e-full, jvm-e2e-stress,
-#                  run-jar-output-tests
+#                  run-jar-output-tests, the eco-test compatibility corpus on JVM workers
 #   bootstrap-jvm  the compiler's self-build on the JVM (compiler/cmake/JvmBootstrap.cmake)
 # The steps run one after another, as `full`'s do. A test target this platform does not configure
 # (the E2E targets need a POSIX host) is left out.
@@ -1987,6 +2075,15 @@ if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
             list(APPEND _full_jvm_steps COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${_t})
         endif()
     endforeach()
+    # The eco-test compatibility corpus on JVM workers, with Stage 1 plus eco-jvmc as the compiler
+    # (eco-test/tests/supervisor/stage1-eco.sh), not the native `eco` (eco-test-compat-jvm uses that).
+    if(NOT WIN32 AND TARGET eco-test)
+        list(APPEND _full_jvm_steps
+            COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target eco-test jvm-jdk
+            COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
+                python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target jvm
+                --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS})
+    endif()
     add_custom_target(full-jvm
         # Rebuild the front end: Stage 1 (guida.js) from scratch, the JVM tools where stale.
         COMMAND ${CMAKE_COMMAND} -E rm -f ${CMAKE_BINARY_DIR}/compiler/build-xhr/bin/guida.js
@@ -1994,7 +2091,7 @@ if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target check-jvm
         ${_full_jvm_steps}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        COMMENT "JVM gate: rebuild Stage 1, check-jvm, the JVM E2E and stress tiers, the .jar output tests"
+        COMMENT "JVM gate: rebuild Stage 1, check-jvm, the JVM E2E and stress tiers, the .jar output tests, the eco-test corpus"
         USES_TERMINAL
         VERBATIM)
 endif()

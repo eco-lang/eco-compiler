@@ -7,6 +7,8 @@
 //
 //   * Kernel declarations (is_kernel) bind mechanically through one table
 //     (kernelBindingRules, E1): Elm_Kernel_<Module>_<name> ->
+//     eco/kernel/explorations/<jpkg>/<Module>.<name> when an elm-explorations
+//     row (one per package, before the catch-all) lists <Module>, else
 //     eco/kernel/elm/<Module>.<name>; Eco_Kernel_<Module>_<name> ->
 //     eco/kernel/{eco,system,experimental}/<Module>.<name> by a module table
 //     (the package of the library that owns <Module>);
@@ -102,7 +104,10 @@ std::string sanitizeMethodName(llvm::StringRef symbol);
  * when `fixed_class` is set, to class `fixed_class` and method `method_prefix` + the rest. A row
  * with `modules` matches only a <Module> in that list: the eco/* libraries share the prefix
  * Eco_Kernel_ and each has its own package, so every module is listed in the row of its package,
- * and a module in no row is an error, as a prefix in no row is.
+ * and a module in no row is an error, as a prefix in no row is. The prefix Elm_Kernel_ has rows with
+ * `modules` too, one per elm-explorations package (eco/kernel/explorations/<jpkg>/), placed before
+ * its catch-all row (empty `modules`, eco/kernel/elm/): the first row that matches wins, and a module
+ * an earlier row does not list falls through to a later row.
  */
 struct KernelBindingRule {
     std::string prefix;
@@ -112,7 +117,8 @@ struct KernelBindingRule {
     std::vector<std::string> modules;
 };
 
-// The table, in match order (test/scripts/jvm-check-kernel-abi.sh carries a copy).
+// The table, in match order (test/scripts/jvm-check-kernel-abi.sh and test/scripts/jvm-e2e/report.js
+// carry copies, which test/scripts/jvm-check-kernel-table.py compares with it).
 const std::vector<KernelBindingRule> &kernelBindingRules();
 
 // Whether `name` is a Java reserved keyword, `_` or one of the literals true, false, null (JLS 3.9).

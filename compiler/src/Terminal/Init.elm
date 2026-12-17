@@ -425,13 +425,14 @@ defaults =
         ]
 
 
-{-| The test dependencies of a new application, which are none.
-`elm-explorations/test` is not included because it relies on JavaScript kernel
-modules that eco cannot compile, so the new project would not build.
+{-| The test dependencies of a new application: `elm-explorations/test`
+2.0.0 <= v < 3.0.0, the range elm-test-rs accepts. Its kernels
+(`Elm.Kernel.Test`, `Elm.Kernel.HtmlAsJson`) are implemented natively and on
+the JVM (elm-explorations-kernel).
 -}
 testDefaults : Dict Pkg.Name Con.Constraint
 testDefaults =
-    Dict.empty
+    Dict.singleton Pkg.test (Con.untilNextMajor (V.Version 2 0 0))
 
 
 {-| The direct dependencies of a new package: `elm/core`, any version.

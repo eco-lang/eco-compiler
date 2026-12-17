@@ -5,7 +5,7 @@
 // with `==`. Its result is in [1, 2^32), because SeqDict reads it 5 bits at a time and 0 is kept free
 // for "not computed".
 //
-// design_docs/theory/runtime/value-hash.md defines it exactly (definition v6). The walk follows
+// design_docs/theory/runtime/value-hash.md defines it exactly (definition v7). The walk follows
 // content, never representation, so that equal values hash alike whatever form they are stored in:
 //   - Int, Float and Char hash their value, whether boxed or unboxed in their container;
 //   - a String is hashed on its own (`stringHash`: CRC32C of its UTF-16 units and its length, whatever
@@ -19,7 +19,9 @@
 //     walked; a Hashed hashed on its own is its stored hash;
 //   - a Json.Value (HEAP_093) hashes as JSON compares: numbers mathematically (an integral Float as its Int),
 //     arrays by their elements whatever their chunking, objects by the sum of their members' hashes, in any
-//     member order (definition v6).
+//     member order (definition v6);
+//   - a tensor (HEAP_099) hashes its dtype, shape and the CRC32C of its element bytes, a -0 Float element
+//     fed as +0, as `==` compares elements with == (definition v7).
 //
 // The walk is bounded so that a hash costs O(1) in the size of a large structure: at most `kMaxDepth`
 // levels of nesting, and `kMaxItems` list elements, Dict entries and fields in all. Every String is
@@ -71,7 +73,9 @@ enum Marker : u32 {
     // Appended by definition v5; never renumber the ones above.
     kBytes = 17, kHashed = 18,
     // Appended by definition v6 (Json.Value, HEAP_093).
-    kJsonArray = 19, kJsonObject = 20
+    kJsonArray = 19, kJsonObject = 20,
+    // Appended by definition v7 (Tensor, HEAP_099).
+    kTensor = 21
 };
 
 // The most members of a Json object whose members are hashed (each by its own sub-hasher, the results
@@ -325,6 +329,63 @@ void noteCached(int64_t n) { add(cached, static_cast<uint64_t>(n)); }
 
 } // namespace census
 
+// The raw CRC32C register (from 0xFFFFFFFF, no final inversion) of a tensor's element bytes, each byte fed
+// once (not widened to a UTF-16 unit as `crc32c::update8` does for a String's UTF-8 bytes), with every F64 or
+// F32 element equal to -0 fed as +0 (definition v7), so that tensors `==` finds equal hash alike. The bytes
+// go through `crc32c::update16` as little-endian byte pairs, which is the same CRC; an odd last byte (a U8
+// or Bool tensor) is stepped bit by bit. Padding after the last element is not fed. Allocates nothing.
+u32 tensorCrcTailByte(u32 c, u8 b) {
+    c ^= b;
+    for (int k = 0; k < 8; ++k) c = (c >> 1) ^ ((c & 1u) ? 0x82F63B78u : 0u);
+    return c;
+}
+
+u32 tensorCrcBytes(u32 c, const u8* p, size_t n) {
+    if (n >= 2) {
+        // update16 reads u16 units; copy through an aligned buffer unless `p` is 2-byte aligned.
+        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0) {
+            c = crc32c::update16(c, reinterpret_cast<const u16*>(p), n / 2);
+        } else {
+            alignas(8) u16 tmp[1024];
+            for (size_t off = 0; off + 1 < n;) {
+                const size_t units = std::min(sizeof(tmp) / 2, (n - off) / 2);
+                std::memcpy(tmp, p + off, units * 2);
+                c = crc32c::update16(c, tmp, units);
+                off += units * 2;
+            }
+        }
+    }
+    if (n & 1u) c = tensorCrcTailByte(c, p[n - 1]);
+    return c;
+}
+
+u32 tensorHashBytes(const ElmTensor* t) {
+    const u8* data = tensorData(t);
+    const u32 width = tensorElemWidth(t->dtype);
+    const size_t total = static_cast<size_t>(tensorCount(t)) * width;
+    if (t->dtype != TDT_F64 && t->dtype != TDT_F32) return tensorCrcBytes(crc32c::kEmpty, data, total);
+    u32 c = crc32c::kEmpty;
+    alignas(8) u8 buf[4096];
+    for (size_t off = 0; off < total;) {
+        const size_t n = std::min(sizeof(buf), total - off);
+        std::memcpy(buf, data + off, n);
+        for (size_t i = 0; i < n; i += width) {
+            if (width == 8) {
+                u64 w;
+                std::memcpy(&w, buf + i, 8);
+                if (w == 0x8000000000000000ull) std::memset(buf + i, 0, 8);
+            } else {
+                u32 w;
+                std::memcpy(&w, buf + i, 4);
+                if (w == 0x80000000u) std::memset(buf + i, 0, 4);
+            }
+        }
+        c = tensorCrcBytes(c, buf, n);
+        off += n;
+    }
+    return c;
+}
+
 struct Hasher {
     u32 h = 2166136261u;
     int items = kMaxItems;
@@ -506,6 +567,16 @@ struct Hasher {
             mix(kBytes);
             mix(static_cast<u32>(v.length));
             mix(v.length == 0 ? crc32c::kEmpty : crc32c::update8(crc32c::kEmpty, v.data, v.length));
+            return;
+        }
+        if (static_cast<Header*>(o)->tag == Tag_Tensor) {
+            // A tensor by dtype, shape and elements, as `==` compares it, whatever the bounds (definition v7).
+            const ElmTensor* t = static_cast<const ElmTensor*>(o);
+            mix(kTensor);
+            mix(t->dtype);
+            mix(t->rank);
+            for (u32 i = 0; i < t->rank; i++) mix64(static_cast<u64>(t->dims[i]));
+            mix(tensorHashBytes(t));
             return;
         }
         Header* hdr = static_cast<Header*>(o);

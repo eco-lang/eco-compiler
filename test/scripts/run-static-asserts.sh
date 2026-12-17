@@ -62,7 +62,7 @@ fi
 
 extra="-std=gnu++20 -I$root/runtime/src -I$root/runtime/src/allocator -I$root/runtime/src/platform
 -I$root/runtime/src/codegen -I$build/runtime/src/codegen/include -I$root/elm-kernel/src
--I$root/eco-kernel/src -I$root/system-kernel/src -I$root/test"
+-I$root/eco-kernel/src -I$root/system-kernel/src -I$root/elm-explorations-kernel/src -I$root/eco-test/package/cpp -I$root/eco-test/src -I$root/test"
 
 ok=0
 bad=0

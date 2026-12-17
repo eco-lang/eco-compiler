@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -387,7 +388,7 @@ ChildExit exitOf(HANDLE process) {
 }
 } // namespace
 
-ChildState pollChild(SpawnedChild& child, ChildExit& out) {
+ChildState pollChild(SpawnedChild& child, ChildExit& out, ChildUsage* /*usage*/) {
     if (!child.process) return ChildState::Error;
     const DWORD r = WaitForSingleObject(static_cast<HANDLE>(child.process), 0);
     if (r == WAIT_TIMEOUT) return ChildState::Running;
@@ -396,7 +397,7 @@ ChildState pollChild(SpawnedChild& child, ChildExit& out) {
     return ChildState::Ended;
 }
 
-ChildExit waitChild(SpawnedChild& child) {
+ChildExit waitChild(SpawnedChild& child, ChildUsage* /*usage*/) {
     if (!child.process) return ChildExit{};
     WaitForSingleObject(static_cast<HANDLE>(child.process), INFINITE);
     return exitOf(static_cast<HANDLE>(child.process));
@@ -699,27 +700,44 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
     return c;
 }
 
-ChildState pollChild(SpawnedChild& child, ChildExit& out) {
+namespace {
+// The usage `wait4` reported for one child, into `usage` when given.
+void storeUsage(const struct rusage& ru, ChildUsage* usage) {
+    if (!usage) return;
+    usage->known = true;
+#if defined(__APPLE__)
+    usage->peakRssKb = static_cast<uint64_t>(ru.ru_maxrss) / 1024;  // Bytes on macOS.
+#else
+    usage->peakRssKb = static_cast<uint64_t>(ru.ru_maxrss);
+#endif
+}
+} // namespace
+
+ChildState pollChild(SpawnedChild& child, ChildExit& out, ChildUsage* usage) {
     if (child.pid <= 0) return ChildState::Error;
     int status = 0;
+    struct rusage ru {};
     pid_t r;
     do {
-        r = ::waitpid(static_cast<pid_t>(child.pid), &status, WNOHANG);
+        r = ::wait4(static_cast<pid_t>(child.pid), &status, WNOHANG, &ru);
     } while (r < 0 && errno == EINTR);
     if (r == 0) return ChildState::Running;
     if (r < 0) return ChildState::Error;
     out = exitOf(status);
+    storeUsage(ru, usage);
     return ChildState::Ended;
 }
 
-ChildExit waitChild(SpawnedChild& child) {
+ChildExit waitChild(SpawnedChild& child, ChildUsage* usage) {
     if (child.pid <= 0) return ChildExit{};
     int status = 0;
+    struct rusage ru {};
     pid_t r;
     do {
-        r = ::waitpid(static_cast<pid_t>(child.pid), &status, 0);
+        r = ::wait4(static_cast<pid_t>(child.pid), &status, 0, &ru);
     } while (r < 0 && errno == EINTR);
     if (r < 0) return ChildExit{};
+    storeUsage(ru, usage);
     return exitOf(status);
 }
 

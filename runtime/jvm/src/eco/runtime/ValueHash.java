@@ -23,7 +23,7 @@ import java.util.zip.CRC32C;
 
 /**
  * eco's value hash over JVM values: a port of the walker in runtime/src/allocator/ValueHash.cpp
- * (definition v6, design_docs/theory/runtime/value-hash.md), the function behind {@code FNV.hash},
+ * (definition v7, design_docs/theory/runtime/value-hash.md), the function behind {@code FNV.hash},
  * {@code Hash.hashed}, every SeqDict, SeqSet, HashedDict and HashedSet, and the typed hash helpers that
  * generated code calls ({@link HashOps}, which must give exactly these numbers: CGEN_095).
  *
@@ -39,6 +39,8 @@ import java.util.zip.CRC32C;
  *       tag {@code kTag, tag}, then {@code kConst, 7};
  *   <li>a String ({@link #stringHash}): {@code kString}, the CRC32C-based String hash, definition v4;
  *   <li>ElmBytes: any Bytes form ({@code kBytes}, length, CRC32C, definition v5);
+ *   <li>{@link ElmTensor}: {@code kTensor}, dtype, rank, each dim (two words), the CRC32C register of the
+ *       element bytes with -0 fed as +0 (definition v7, HEAP_099);
  *   <li>Tuple2/Tuple3, Cons, Custom, Record, a JsArray: as the heap objects of those tags;
  *       Customs with tag 0xFFFF (Dict nodes) and 0xFFFB (SeqDict) and the elm/json Value forms
  *       (0xFFF0-0xFFF4, eco.kernel.elm.json.JsonValue) as the walker treats them;
@@ -61,7 +63,7 @@ import java.util.zip.CRC32C;
  *
  * <p>Dispatch is by {@code instanceof} chains (no pattern {@code switch}, which compiles to
  * {@code invokedynamic}: D10), split so each hot method stays under HotSpot's 325-byte inlining limit.
- * Pure; allocates only a long String's CRC scratch; any thread.
+ * Pure; allocates only a long String's or a tensor's CRC scratch; any thread.
  */
 public final class ValueHash {
     private ValueHash() {}
@@ -69,7 +71,7 @@ public final class ValueHash {
     static final int K_INT = 1, K_FLOAT = 2, K_CHAR = 3, K_STRING = 4, K_EMPTY = 5, K_CONST = 6, K_TUPLE = 7,
             K_LIST = 8, K_LIST_END = 9, K_CUSTOM = 10, K_RECORD = 11, K_ARRAY = 12, K_DICT = 13,
             K_SEQDICT = 14, K_OTHER = 15, K_TAG = 16, K_BYTES = 17, K_HASHED = 18, K_JSON_ARRAY = 19,
-            K_JSON_OBJECT = 20;
+            K_JSON_OBJECT = 20, K_TENSOR = 21;
 
     static final int MAX_DEPTH = 16;
     static final int MAX_ITEMS = 256;
@@ -326,6 +328,21 @@ public final class ValueHash {
         return ~(int) crc.getValue();
     }
 
+    /**
+     * The CRC32C register (from 0xFFFFFFFF, no final inversion) of a tensor's element bytes, each byte fed
+     * once, -0 fed as +0 (definition v7; ValueHash.cpp {@code tensorHashBytes}). A bounded scratch buffer.
+     */
+    static int tensorRaw(ElmTensor t) {
+        CRC32C crc = new CRC32C();
+        int n = t.count();
+        byte[] buf = new byte[Math.min(Math.max(n, 1) * ElmTensor.elemWidth(t.dtype), 4096)];
+        int per = buf.length / ElmTensor.elemWidth(t.dtype);
+        for (int i = 0; i < n; i += per) {
+            crc.update(buf, 0, t.hashBytes(buf, i));
+        }
+        return ~(int) crc.getValue();
+    }
+
     /** {@code json::floatIsInt} (JsonValue.hpp:165-171). */
     static boolean floatIsInt(double d) {
         if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) {
@@ -407,6 +424,15 @@ public final class ValueHash {
                 mix(K_BYTES);
                 mix(data.length);
                 mix(bytesRaw(data));
+            } else if (p instanceof ElmTensor t) {
+                // Definition v7 (HEAP_099): whatever the bounds, as Bytes are.
+                mix(K_TENSOR);
+                mix(t.dtype);
+                mix(t.rank());
+                for (long d : t.dims) {
+                    mix64(d);
+                }
+                mix(tensorRaw(t));
             } else if (p instanceof String) {
                 throw eco.runtime.StrCheck.stray(p); // not an Elm value (H8 step 4)
             } else if

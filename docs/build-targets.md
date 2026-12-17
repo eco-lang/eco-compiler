@@ -17,14 +17,17 @@ backend targets".
 | `check` | Build everything + run E2E tests (set `TEST_FILTER=` to filter) |
 | `run-tests` | Run E2E tests without rebuilding |
 | `stress` | Build + run the stress-elm suite |
-| `full` | `clean` + rebuild + run E2E tests |
+| `full` | `clean` + rebuild + run E2E tests (and the JS E2E, the eco-test compatibility corpus on native and node workers, ...) |
 | `run-aot-e2e` | Build + run the AOT E2E suite (compile Elm → MLIR → native ELF → run) |
 | `run-mlir-equivalence` | Build mlir-equivalence + run Stage 2 vs Stage 6 MLIR diff |
 | `mlir-timing-report` | Emit an MLIR compile-timing report |
 | `elm-tests` | Run the Elm-side compiler tests (front, middle and MLIR-generation stages) via `elm-test-rs` |
-| `run-js-e2e` | Run the eco-system E2E suite on the JS target (Stage 1 `guida.js` + node; not on Windows) |
+| `run-js-e2e` | Run the eco-system, elm-conformance, elm-explorations and eco-elm-explorations E2E suites on the JS target (Stage 1 `guida.js` + node; not on Windows) |
 | `run-compiler-io-tests` | Run the compiler's IO wrapper tests (`test/scripts/compiler-io.test.js`, Stage 1 + node; not on Windows; `full` runs it) |
 | `eco-system-elm-tests` | Run the pure-Elm `eco/system` tests (`system-kernel/tests`) via `elm-test-rs` |
+| `eco-test-compat` | The eco-test compatibility corpus (`eco-test/tests/compat/compare.py --target native`): each project run under elm-test-rs 3.0.1 and eco-test, JSON reports and exit codes compared, plus the Tensor property suite; uses the native `eco` (so it builds the bootstrap when that is stale); `TEST_FILTER` selects projects; not on Windows. `full` runs the same script with Stage 1 as the compiler ([testing.md](testing.md) §8) |
+| `eco-test-compat-js` | The same corpus on node workers (dev-mode `.js` runners); not on Windows |
+| `eco-elm-tests` | The compiler's own elm-test suite under eco-test, natively (`build/compiler/build-eco-tests`, the native `eco`; minus `System/IOErrorTest.elm`, ruling M10), in chunks of one runner each (`test/scripts/run-eco-elm-tests.py`); slow, not part of `check` or `full`; `ECO_ELM_TESTS_WORKERS` (default 8) sets `--workers`, `ECO_ELM_TESTS_HEAVY_PER_CHUNK` (default 15) the chunk size |
 | `eco-system-docs` | Build `system-kernel/docs.json` with stock elm (in ALL) |
 | `eco-system-examples` | Compile (not run) the example programs and benchmarks against `eco/system` |
 | `eco-glibc-runtime-tree` | Stage the glibc output-runtime archive tree for the bundle (only with `ECO_GLIBC_OUTPUT_RUNTIME`) |
@@ -51,7 +54,8 @@ end; `--preset native` (`build-native`) has none of them.
 |---|---|
 | `eco-jvm` | Everything a jar build needs from the JavaScript-hosted front end: `guida`, `eco-jvmc`, `jvm-runtime` |
 | `check-jvm` | The fast JVM tests: the kernel binding table and ABI checks, `jvm-classfile-test`, `jvm-dialect-test`, `jvm-lowering-test`, `jvm-selftest`, `jvm-fixtures` |
-| `full-jvm` | Rebuild Stage 1, then `check-jvm`, `jvm-e2e-full`, `jvm-e2e-stress`, `run-jar-output-tests` |
+| `full-jvm` | Rebuild Stage 1, then `check-jvm`, `jvm-e2e-full`, `jvm-e2e-stress`, `run-jar-output-tests`, the eco-test compatibility corpus on JVM workers (Stage 1 + `eco-jvmc` as the compiler) |
+| `eco-test-compat-jvm` | The eco-test compatibility corpus on JVM workers, with the native `eco` (see `eco-test-compat`) |
 | `bootstrap-jvm` | Alias of `jvm-bootstrap`: the compiler's self-build on the JVM |
 | `jvm-jdk` | Fetch the pinned JDK 27 (`deps/versions.env` `JDK_*`) into `build/toolchain/jdk/`, or use `ECO_JDK_HOME` |
 | `jvm-runtime` | Build `build/jvm/eco-runtime.jar` (Java runtime and every kernel; stored, uncompressed; the kernel twin table inside as `META-INF/eco/kernel-twins.tsv`) |
@@ -131,6 +135,13 @@ eco-quick` while iterating on code under `runtime/` or `*-kernel/`.
 | `stress-test` | Stress-elm runner (`build/test/stress-test`) |
 | `mlir-equivalence` | MLIR-diff binary (`build/test/mlir-equivalence`) |
 | `aot-e2e-runner` | AOT E2E runner used by `run-aot-e2e` |
+| `eco-test-unit` | eco-test's C++ unit tests (`build/eco-test/eco-test-unit [filter]`; not in ALL) |
+
+## Tools
+
+| Target | Purpose |
+|---|---|
+| `eco-test` | The test runner `eco test` runs (`build/eco-test/eco-test`, in ALL; [eco-test/README.md](../eco-test/README.md)). The bundle installs it as `bin/eco-test` next to `eco` |
 
 ## Runtime executables
 
@@ -217,6 +228,24 @@ static library per module, named `EcoSystem_<Module>`. The module list is
 | `EcoSystem_Dom` | `Http.Dom` kernels (VirtualDom side door) |
 
 (`EcoSystem` is an `INTERFACE` umbrella aggregating the above.)
+
+## elm-explorations kernel libraries
+
+The kernels of the `elm-explorations/*` packages (`elm-explorations-kernel/`: linear-algebra,
+webgl, test, markdown, benchmark), one static library per kernel module. The module list is
+`ECO_EXPLORATIONS_KERNEL_MODS` in `runtime/src/codegen/CMakeLists.txt`; the wiring of a new module
+is the checklist in `elm-explorations-kernel/README.md`.
+
+| Target | Purpose |
+|---|---|
+| `ElmExplorations_<Module>` | The `Elm.Kernel.<Module>` kernels of an elm-explorations package (`MJS`, `WebGL`, `Texture`, `Test`, `HtmlAsJson`, `Markdown`, `Benchmark`, as each lands) |
+
+(`ElmExplorations` is an `INTERFACE` umbrella aggregating the above.)
+
+The E2E projects for these packages are `test/elm-explorations` (plain programs, also run by stock
+Elm 0.19.1 through `test/scripts/run-elm-e2e.js`) and `test/eco-elm-explorations` (eco-specific, with
+`eco/system` and `eco/experimental`); the native JIT (`check`, `full`), `run-aot-e2e`, the JVM
+targets and `run-js-e2e` run both.
 
 ## Tablegen / generated headers
 

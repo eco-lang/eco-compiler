@@ -28,7 +28,7 @@ program may use:
   and compression, TCP, Unix and UDP sockets, TLS, the HTTP/1.1 and HTTP/2
   server, streaming HTTP requests, WebSocket client and server, value hashes
   and the `Seq`/`Hashed` collections;
-- `eco/experimental` (`Dynamic`, `Json.Auto`);
+- `eco/experimental` (`Dynamic`, `Json.Auto`, `Tensor`, `Tensor.Math`);
 - `Platform.worker` programs with flags, commands, subscriptions, tasks,
   processes, ports and every effect manager.
 
@@ -629,7 +629,7 @@ cmake --build build --target jvm-bootstrap
 None of them is in `ALL` or `full`. The work is done by
 `test/scripts/jvm-bootstrap.sh` (steps `stage1`, `jar1`, `smoke`, `stage2`, `stage2jar`,
 `verify`), which can also run by hand. Each self-compile starts cold, in its
-own project directory with its own `ECO_HOME` seeded from `~/.eco/0.2.0`
+own project directory with its own `ECO_HOME` seeded from `~/.eco/0.3.0`
 (set `ECO_SEED` to use another), and with the environment cleared except
 `HOME`, `PATH` and `ECO_HOME`. The seeded `registry.dat` is touched just before
 each compile, so the compiler does not refresh it from the package server;

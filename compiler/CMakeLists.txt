@@ -297,7 +297,8 @@ add_custom_target(eco-system-examples
 
 # The JS-target E2E suites (plans/eco-system-library.md Phase 10, decision D15;
 # plans/char-case-mapping-elm-exact.md Step 0): test/scripts/run-js-e2e.js compiles every
-# test/eco-system and test/elm-conformance test to JS with Stage 1 (guida.js), runs it with node
+# test/eco-system, test/elm-conformance, test/elm-explorations and test/eco-elm-explorations test
+# to JS with Stage 1 (guida.js), runs it with node
 # against its own HTTP test server, and checks the same CHECK / CHECK-NOT / EXIT / STDIN
 # directives as the native harness (plus `-- SKIP-JS: <reason>`, not allowed in elm-conformance).
 # Work files go to ${CMAKE_BINARY_DIR}/test/js-e2e/<project>. `full` runs it after the native suite.
@@ -308,7 +309,7 @@ if(NOT WIN32)
         COMMAND ${CMAKE_COMMAND} -E env GUIDA_JS_PATH=${BUILD_XHR_DIR}/bin/guida.js
             sh -c "${NODE_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/scripts/run-js-e2e.js --build-dir ${CMAKE_BINARY_DIR} --repo-root ${CMAKE_SOURCE_DIR} $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
         DEPENDS guida
-        COMMENT "Running the eco-system and elm-conformance E2E tests on the JS target (node)"
+        COMMENT "Running the JS-target E2E tests (eco-system, elm-conformance, elm-explorations, eco-elm-explorations) on node"
         USES_TERMINAL
     )
     # The JS kernel overrides (plans/js-kernel-overrides.md): what the JS backend emits between the
@@ -380,6 +381,36 @@ add_custom_target(elm-tests
     VERBATIM
 )
 
+# The compiler's own elm-test suite under eco-test, natively
+# (plans/eco-0.3.0-elm-explorations-12-eco-test-compat-scale-backends.md, Design 5). Its project is
+# build/compiler/build-eco-tests: the native compiler's dependencies (build-kernel/elm.json) plus build-xhr's test
+# dependencies, the source directories src and version linked as build-kernel's are, and no src-stage1 (eco/kernel
+# and eco/system come through --local-package, as in the bootstrap stages). tests/ holds copies of compiler/tests'
+# modules (sync-tests.cmake, at build time; copies, not links, which elm's module crawl sees twice) minus the
+# modules that cannot be built outside Stage 1 (ruling M10):
+#   System/IOErrorTest.elm (3 tests) imports FileSystem.Internal, which eco/system does not expose, to make
+#     FileSystem.Error values; eco/system's public API makes one only from a failed IO task or a Stream.Failure,
+#     neither of which a pure test can produce, so it cannot be rewritten against the public API.
+# The expected count is elm-tests' (the build-xhr suite, not eco-system-elm-tests') minus those 3 tests.
+# Stage1/LinkedKernelsTest.elm stays in: it checks what Stage 1's kernel link provides (SeqDict equality, Hashed
+# printing); natively those are the real kernels, so it passes but tests nothing Stage-1-specific there.
+# The compiler's tests keep the Expect.all batching of plans/bulk-test-checking.md (user decision U9).
+# The suite is run in chunks, one eco-test run (and one runner) per chunk (test/scripts/run-eco-elm-tests.py): a
+# single runner of the whole suite is a 134 MB MLIR module whose native lowering does not fit in 12.5 GB even with
+# --split-codegen=1. Slow (about ten native optimized builds of the compiler with a part of its tests) and not part of
+# `check` or `full`: cmake --build build --target eco-elm-tests. ECO_ELM_TESTS_WORKERS sets --workers (every native
+# worker builds its runner's whole plain-test list, ruling M3); ECO_ELM_TESTS_HEAVY_PER_CHUNK bounds a chunk.
+set(BUILD_ECO_TESTS_DIR "${CMAKE_BINARY_DIR}/compiler/build-eco-tests")
+file(MAKE_DIRECTORY ${BUILD_ECO_TESTS_DIR})
+file(COPY ${COMPILER_DIR}/cmake/bootstrap/build-eco-tests/elm.json DESTINATION ${BUILD_ECO_TESTS_DIR})
+eco_create_dir_link(${COMPILER_DIR}/src     ${BUILD_ECO_TESTS_DIR}/src)
+eco_create_dir_link(${ECO_VERSION_GEN_DIR}  ${BUILD_ECO_TESTS_DIR}/version)
+set(ECO_ELM_TESTS_EXCLUDED "System/IOErrorTest.elm")
+set(ECO_ELM_TESTS_WORKERS 8 CACHE STRING "eco-elm-tests: the number of eco-test workers")
+set(ECO_ELM_TESTS_HEAVY_PER_CHUNK 15 CACHE STRING
+    "eco-elm-tests: at most this many catalogue-importing test modules per runner (test/scripts/run-eco-elm-tests.py)")
+# The target itself is defined at the end of this file, after `eco`.
+
 # Step 2: Self-compile with eco kernel JS
 
 # Build-tree shadow for stages 2–8 (kernel JS + native bootstrap chain).
@@ -413,6 +444,17 @@ eco_create_dir_link(${CMAKE_SOURCE_DIR}/system-kernel ${BUILD_KERNEL_DIR}/share/
 # And the bundled `eco/experimental` package (plans/eco-experimental-package.md).
 file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/experimental)
 eco_create_dir_link(${CMAKE_SOURCE_DIR}/experimental-kernel ${BUILD_KERNEL_DIR}/share/eco/experimental/experimental-kernel)
+# And eco-test's: the bundled `eco/test` package (Builder.Stuff.bundledPackages probes
+# dirname(exe)/../share/eco/test/package, where eco_test_install_bundle installs it), and `eco test`'s binary, which
+# Terminal.Test looks for next to `eco` (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md, Design 8).
+file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/share/eco/test)
+eco_create_dir_link(${CMAKE_SOURCE_DIR}/eco-test/package ${BUILD_KERNEL_DIR}/share/eco/test/package)
+if(NOT WIN32)
+    file(MAKE_DIRECTORY ${BUILD_KERNEL_DIR}/bin)
+    if(NOT IS_SYMLINK ${BUILD_KERNEL_DIR}/bin/eco-test)
+        file(CREATE_LINK ${CMAKE_BINARY_DIR}/eco-test/eco-test ${BUILD_KERNEL_DIR}/bin/eco-test SYMBOLIC)
+    endif()
+endif()
 # Stages 2+ run with no npm packages: eco/kernel's and eco/system's JS kernels use only Node's
 # built-in modules. (build-kernel/node_modules used to link to compiler/node_modules for
 # Eco.Kernel.Http.js's `require('adm-zip')`; that kernel is gone, plans/compiler-io-on-eco-system.md.)
@@ -452,14 +494,16 @@ set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
 # dir, then copied into place by each stage. This is the trivial Node
 # entrypoint that loads eco-boot{,-2}.js and invokes Terminal.Main; it used to
 # be written inline by scripts/build-self.sh / build-verify.sh. Going through
-# file(WRITE) + cmake -E copy sidesteps the shell-quoting nightmare of
+# file(CONFIGURE) + cmake -E copy sidesteps the shell-quoting nightmare of
 # embedding the literal source as a `sh -c "printf ..."` step.
 set(ECO_BOOT_RUNNER_TEMPLATE   "${CMAKE_CURRENT_BINARY_DIR}/eco-boot-runner.template.js")
 set(ECO_BOOT_2_RUNNER_TEMPLATE "${CMAKE_CURRENT_BINARY_DIR}/eco-boot-2-runner.template.js")
-file(WRITE ${ECO_BOOT_RUNNER_TEMPLATE}
-    "const { Elm } = require(\"./eco-boot.js\");\nElm.Terminal.Main.init();\n")
-file(WRITE ${ECO_BOOT_2_RUNNER_TEMPLATE}
-    "const { Elm } = require(\"./eco-boot-2.js\");\nElm.Terminal.Main.init();\n")
+# file(CONFIGURE) rewrites a template only when its text changes: file(WRITE) would bump its mtime at every
+# configure, and since Stage 2 depends on it, every reconfigure would make `eco` (the whole bootstrap) dirty.
+file(CONFIGURE OUTPUT ${ECO_BOOT_RUNNER_TEMPLATE}
+    CONTENT "const { Elm } = require(\"./eco-boot.js\");\nElm.Terminal.Main.init();\n")
+file(CONFIGURE OUTPUT ${ECO_BOOT_2_RUNNER_TEMPLATE}
+    CONTENT "const { Elm } = require(\"./eco-boot-2.js\");\nElm.Terminal.Main.init();\n")
 
 # `eco-boot-runner.js` is required by Stage 3 onwards. Make sure bin/ exists
 # explicitly (clean wipes the whole tree) before copying the runner in.
@@ -921,6 +965,19 @@ function(eco_apply_unified_link target)
             list(APPEND _eco_system_libs EcoExperimental_${mod})
         endif()
     endforeach()
+    # And the elm-explorations kernels (elm-explorations-kernel/): eco passes them to the AOT link of
+    # user programs alongside eco/system's.
+    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+        if(TARGET ElmExplorations_${mod})
+            list(APPEND _eco_system_libs ElmExplorations_${mod})
+        endif()
+    endforeach()
+    # And eco/test's (eco-test/package/cpp/): the worker kernel of eco-test, linked into the runner eco builds.
+    foreach(mod ${ECO_TEST_MODS})
+        if(TARGET EcoTest_${mod})
+            list(APPEND _eco_system_libs EcoTest_${mod})
+        endif()
+    endforeach()
 
     # eco's own allocator replaces musl's malloc (plans/bundle-runtime-performance.md, B):
     # MLIR/LLVM lowering allocates heavily. jemalloc by default (top-level
@@ -1336,4 +1393,25 @@ set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
 # beside the native bootstrap above.
 if(ECO_JVM_BACKEND)
     include(${COMPILER_DIR}/cmake/JvmBootstrap.cmake)
+endif()
+
+# eco-elm-tests (the project build/compiler/build-eco-tests is set up above, before Step 2), here because it
+# needs the `eco` target.
+if(TARGET eco)
+    add_custom_target(eco-elm-tests
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-test-pipeline-production.sh ${CMAKE_SOURCE_DIR}
+        COMMAND ${CMAKE_COMMAND} -DSOURCE=${COMPILER_DIR}/tests -DDEST=${BUILD_ECO_TESTS_DIR}/tests
+            "-DEXCLUDE=${ECO_ELM_TESTS_EXCLUDED}"
+            -P ${COMPILER_DIR}/cmake/bootstrap/build-eco-tests/sync-tests.cmake
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/run-eco-elm-tests.py
+            --eco-test $<TARGET_FILE:eco-test> --project ${BUILD_ECO_TESTS_DIR} --compiler $<TARGET_FILE:eco>
+            --local-package eco/kernel=${ECO_KERNEL_DIR}
+            --local-package eco/system=${ECO_SYSTEM_DIR}
+            --fuzz 1 --workers ${ECO_ELM_TESTS_WORKERS} --heavy-per-chunk ${ECO_ELM_TESTS_HEAVY_PER_CHUNK}
+        DEPENDS eco eco-test
+        WORKING_DIRECTORY ${COMPILER_DIR}
+        COMMENT "Running the compiler's elm-test suite under eco-test, natively (build-eco-tests)"
+        USES_TERMINAL
+        VERBATIM
+    )
 endif()

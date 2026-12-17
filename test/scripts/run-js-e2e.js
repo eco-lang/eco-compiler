@@ -16,6 +16,12 @@
 //                    conformance tests, which the native harness
 //                    runs too. Compiled programs get the mode guard
 //                    (patchModeGuard), and `-- SKIP-JS:` is a failure there.
+//   elm-explorations test/elm-explorations, the elm-explorations/* packages (registry packages):
+//                    plain programs whose CHECK lines come from stock Elm; `-- SKIP-JS:` is a
+//                    failure there.
+//   eco-elm-explorations  test/eco-elm-explorations, eco-specific programs over the
+//                    elm-explorations packages, compiled with eco/system and eco/experimental
+//                    as eco-system is, and eco/test (the eco-test worker).
 // For every <project>/src/*.elm with a top-level `main`:
 //   1. The test project (elm.json + src/*.elm) is mirrored into <build>/test/js-e2e/<name>/project
 //      (files are only rewritten when their content changed, so the compiler's caches and
@@ -429,6 +435,7 @@ function launcher(name) {
 function projectSpecs(repo) {
     const pkgDir = path.join(repo, 'system-kernel');
     const expDir = path.join(repo, 'experimental-kernel');
+    const ecoTestDir = path.join(repo, 'eco-test', 'package');
     return [
         { name: 'eco-system', dir: path.join(repo, 'test', 'eco-system'),
           localPackages: ['eco/system=' + pkgDir, 'eco/experimental=' + expDir],
@@ -439,6 +446,15 @@ function projectSpecs(repo) {
           localPackages: [], sharedInputs: [],
           modeGuard: true, allowSkipJs: false,
           unicodeTables: path.join(repo, 'runtime', 'src', 'allocator', 'CaseMapTables.hpp') },
+        { name: 'elm-explorations', dir: path.join(repo, 'test', 'elm-explorations'),
+          localPackages: [], sharedInputs: [],
+          modeGuard: false, allowSkipJs: false },
+        { name: 'eco-elm-explorations', dir: path.join(repo, 'test', 'eco-elm-explorations'),
+          localPackages: ['eco/system=' + pkgDir, 'eco/experimental=' + expDir, 'eco/test=' + ecoTestDir],
+          sharedInputs: [path.join(pkgDir, 'src'), path.join(pkgDir, 'elm.json'),
+                         path.join(expDir, 'src'), path.join(expDir, 'elm.json'),
+                         path.join(ecoTestDir, 'src'), path.join(ecoTestDir, 'elm.json')],
+          modeGuard: false, allowSkipJs: true },
     ];
 }
 
