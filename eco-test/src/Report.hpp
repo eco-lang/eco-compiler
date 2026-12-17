@@ -142,6 +142,11 @@ std::string indentLines(std::string_view text);
 // Returns `text` quoted as Elm's `Debug.toString` shows a String.
 std::string debugToStringString(std::string_view text);
 
+// Escapes `text` for a double-quoted XML attribute value: the five reserved characters as entities, tab, line feed
+// and carriage return as character references (so a parser keeps them), other control characters, which XML 1.0
+// cannot hold, as U+FFFD. The worker's `XmlEncode` escapes its attribute values the same way.
+std::string xmlAttributeValue(std::string_view text);
+
 // ANSI sequences of elm-test-runner's `Vendor/NodeConsole.elm`.
 namespace Ansi {
 inline constexpr std::string_view kDarkOn = "\x1b[2m";

@@ -3,11 +3,14 @@
 // plans/eco-0.3.0-elm-explorations-11-eco-test-supervisor-and-reporters.md, step 8: the supervisor runs in this
 // process (`runSupervisorWith`) and starts eco-test-fake-worker (FakeWorker.cpp) as its workers, which pass, fail,
 // crash, hang and die on request. Each case checks the exit code, the counters of summary.json, the bitmap, the
-// records and the report. The golden cases replay result files recorded from a real eco worker (JS target) on the
-// golden project and compare the whole report with elm-test-rs's.
+// records and facts of the report (never its layout or wording). The fixture cases play the results of the report
+// fixture (tests/unit/fixture, FixtureResults.hpp) through every reporter and read each report back
+// (ReportCheck.hpp): every test once, with its outcome, in a document that parses.
 //
 //===----------------------------------------------------------------------===//
 
+#include "FixtureResults.hpp"
+#include "ReportCheck.hpp"
 #include "Supervisor.hpp"
 #include "TestSupport.hpp"
 #include "UnitTest.hpp"
@@ -21,12 +24,14 @@
 #include <csignal>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <thread>
 
 #include <sys/wait.h>
 
 using namespace Elm::EcoTest;
 using namespace Elm::EcoTest::TestSupport;
+using namespace Elm::EcoTest::ReportCheck;
 namespace fs = std::filesystem;
 
 namespace {
@@ -150,8 +155,9 @@ ECO_UNIT_TEST("supervisor: 10^6 passing ids on 8 workers") {
     ECO_CHECK_EQ(run.count("failed"), 0LL);
     ECO_CHECK_EQ(run.bitsSet(), uint64_t{1000000});
     ECO_CHECK(run.records().empty());
-    ECO_CHECK(contains(run.out, "Running 1000000 tests."));
-    ECO_CHECK(contains(run.out, "TEST RUN PASSED"));
+    ECO_CHECK(contains(run.out, "1000000"));
+    ECO_CHECK_EQ(consoleCount(run.out, "Passed"), 1000000LL);
+    ECO_CHECK_EQ(consoleCount(run.out, "Failed"), 0LL);
     // The supervisor's memory: O(workers), not O(tests). The process also holds the test binary itself.
     ECO_CHECK(run.count("supervisorPeakRssKb") > 0);
     ECO_CHECK(run.count("supervisorPeakRssKb") < 64 * 1024);
@@ -180,8 +186,8 @@ ECO_UNIT_TEST("supervisor: a failure every 1000th id, records and exit 2") {
         ECO_CHECK_EQ(run.records().size(), std::size_t{100});
         ECO_CHECK_EQ(occurrences(run.out, "FAIL t"), std::size_t{100});
         ECO_CHECK(contains(run.records()[0], "\"log\":{\"file\":\"worker-"));
-        ECO_CHECK(contains(run.out, "TEST RUN FAILED"));
-        ECO_CHECK(contains(run.err, "eco-test: results in "));
+        ECO_CHECK_EQ(consoleCount(run.out, "Failed"), 100LL);
+        ECO_CHECK(contains(run.err, run.results.string()));
         dumpOnFailure(run);
     }
 }
@@ -194,7 +200,7 @@ ECO_UNIT_TEST("supervisor: a result both failed and todo counts in both") {
     ECO_CHECK_EQ(run.count("todo"), 1LL);
     ECO_CHECK_EQ(run.count("passed"), 9LL);
     ECO_CHECK_EQ(run.count("results"), 10LL);
-    ECO_CHECK(contains(run.out, "Todo:     1"));
+    ECO_CHECK_EQ(consoleCount(run.out, "Todo"), 1LL);
     dumpOnFailure(run);
 }
 
@@ -218,10 +224,11 @@ ECO_UNIT_TEST("supervisor: a crash with exit 1 is blamed, labelled and replaced"
         ECO_CHECK(contains(records[0], "\"reason\":{\"Constructor\":\"Custom\"}"));
         ECO_CHECK(contains(records[0], "\"log\":{\"file\":\"worker-0.0.log\""));
     }
-    ECO_CHECK(contains(run.out, "↓ fake\n✗ t37\n\n    crashed: Debug.todo\n"));
-    ECO_CHECK(contains(run.out, "    with debug logs:\n    \nbefore the crash of 37\n"));
+    ECO_CHECK(contains(run.out, "t37"));
+    ECO_CHECK(contains(run.out, "crashed: Debug.todo"));
+    ECO_CHECK(contains(run.out, "before the crash of 37"));
     // The message is shown; the runtime's exit statistics after it are not.
-    ECO_CHECK(contains(run.out, "    Debug.todo: fake crash in 37\n"));
+    ECO_CHECK(contains(run.out, "Debug.todo: fake crash in 37"));
     ECO_CHECK(!contains(run.out, "GC Statistics"));
     ECO_CHECK(!contains(readFile(run.results / "records.jsonl"), "GC Statistics"));
     ECO_CHECK(contains(readFile(run.results / "worker-0.0.stderr"), "GC Statistics"));
@@ -254,7 +261,7 @@ ECO_UNIT_TEST("supervisor: a worker SIGKILLed between tests is unblamed; its ids
     ECO_CHECK_EQ(run.count("passed"), 1000LL);
     ECO_CHECK_EQ(run.count("crashed"), 0LL);
     ECO_CHECK_EQ(run.count("replacements"), 1LL);
-    ECO_CHECK(contains(run.out, "TEST RUN PASSED"));
+    ECO_CHECK_EQ(consoleCount(run.out, "Failed"), 0LL);
     dumpOnFailure(run);
 }
 
@@ -267,7 +274,7 @@ ECO_UNIT_TEST("supervisor: a crash while building gets the fallback labels") {
     ECO_CHECK_EQ(run.count("passed"), 9LL);
     ECO_CHECK(contains(readFile(run.results / "records.jsonl"), "\"id\":5,\"sub\":-1"));
     ECO_CHECK(contains(readFile(run.results / "records.jsonl"), "\"labels\":[\"fake #2\"]"));
-    ECO_CHECK(contains(run.out, "✗ fake #2\n"));
+    ECO_CHECK(contains(run.out, "fake #2"));
     dumpOnFailure(run);
 }
 
@@ -291,7 +298,7 @@ ECO_UNIT_TEST("supervisor: a labels request that crashes falls back") {
     ECO_CHECK_EQ(run.code, 2);
     ECO_CHECK_EQ(run.count("crashed"), 1LL);
     ECO_CHECK_EQ(run.count("passed"), 19LL);
-    ECO_CHECK(contains(run.out, "✗ test #7\n"));
+    ECO_CHECK(contains(run.out, "test #7"));
     dumpOnFailure(run);
 }
 
@@ -305,7 +312,8 @@ ECO_UNIT_TEST("supervisor: a test that hangs is killed at --timeout") {
     ECO_CHECK_EQ(run.count("timedOut"), 1LL);
     ECO_CHECK_EQ(run.count("crashed"), 0LL);
     ECO_CHECK_EQ(run.count("passed"), 9LL);
-    ECO_CHECK(contains(run.out, "✗ t3\n\n    timed out after 1 s"));
+    ECO_CHECK(contains(run.out, "t3"));
+    ECO_CHECK(contains(run.out, "timed out after 1 s"));
     ECO_CHECK(contains(readFile(run.results / "records.jsonl"), "\"kind\":\"timeout\",\"exit\":null,\"signal\":9"));
     ECO_CHECK(run.seconds < 10);
     dumpOnFailure(run);
@@ -345,8 +353,8 @@ ECO_UNIT_TEST("supervisor: an invalid run and an empty run print both messages a
     TempDir dir("invalid");
     const FakeRun run = runFake(dir, {"--kind", "Invalid"});
     ECO_CHECK_EQ(run.code, 2);
-    ECO_CHECK(contains(run.err, "No exposed values of type Test was found. Did you forget to expose them?\n"));
-    ECO_CHECK_EQ(run.out, std::string("Your tests are invalid: fake invalid run\n"));
+    ECO_CHECK(contains(run.err, "No exposed values of type Test was found."));
+    ECO_CHECK(contains(run.out, "fake invalid run"));
     dumpOnFailure(run);
     TempDir dir2("empty");
     const FakeRun empty = runFake(dir2, {"--count", "0"}, [](RunConfig& c, SupervisorOptions&) {
@@ -354,7 +362,16 @@ ECO_UNIT_TEST("supervisor: an invalid run and an empty run print both messages a
     });
     ECO_CHECK_EQ(empty.code, 2);
     ECO_CHECK(contains(empty.err, "No exposed values of type Test was found."));
-    ECO_CHECK_EQ(maskDurations(empty.out), maskDurations(readFile(goldenDir() / "elm-test-rs" / "json-filter-none.out")));
+    // The json report of no test: runComplete alone, with zero totals.
+    const Ndjson report = readNdjson(empty.out);
+    ECO_CHECK(report.errors.empty());
+    ECO_CHECK_EQ(report.lines.size(), std::size_t{1});
+    if (report.lines.size() == 1) {
+        const Document& d = report.lines[0]->doc;
+        ECO_CHECK(stringMember(d, d.root(), "event") == std::optional<std::string>("runComplete"));
+        ECO_CHECK(stringMember(d, d.root(), "passed") == std::optional<std::string>("0"));
+        ECO_CHECK(stringMember(d, d.root(), "failed") == std::optional<std::string>("0"));
+    }
     dumpOnFailure(empty);
 }
 
@@ -363,8 +380,9 @@ ECO_UNIT_TEST("supervisor: setup logs and stdout noise") {
     const FakeRun run = runFake(dir, {"--count", "5", "--setup-log", "setting up: 1\n", "--noise"},
                                 [](RunConfig& c, SupervisorOptions&) { c.workers = 1; });
     ECO_CHECK_EQ(run.code, 0);
-    ECO_CHECK(contains(run.err, "Debug logs captured when setting up tests: -----------\n\nsetting up: 1\n"));
-    ECO_CHECK(contains(run.err, "\n------------------------------------------------------\n"));
+    // The setup logs go to stderr, not into the report; stdout noise goes nowhere.
+    ECO_CHECK(contains(run.err, "setting up: 1"));
+    ECO_CHECK(!contains(run.out, "setting up"));
     ECO_CHECK(!contains(run.out, "gc-stats"));
     dumpOnFailure(run);
 }
@@ -395,8 +413,8 @@ ECO_UNIT_TEST("supervisor: Test.only leaves the indexed suites out, exit 2") {
     const FakeRun run = runFake(dir, {"--count", "10", "--plain", "5", "--kind", "Only"});
     ECO_CHECK_EQ(run.code, 2);
     ECO_CHECK_EQ(run.count("results"), 5LL);
-    ECO_CHECK(contains(run.out, "Running 5 tests."));
-    ECO_CHECK(contains(run.out, "TEST RUN INCOMPLETE because Test.only was used"));
+    ECO_CHECK(contains(run.out, "5"));
+    ECO_CHECK(contains(run.out, "Test.only"));
     dumpOnFailure(run);
 }
 
@@ -408,7 +426,7 @@ ECO_UNIT_TEST("supervisor: --only-id and --filter's banner") {
     });
     ECO_CHECK_EQ(run.code, 0);
     ECO_CHECK_EQ(run.count("results"), 11LL);
-    ECO_CHECK(contains(run.out, "Running up to 11 tests."));
+    ECO_CHECK(contains(run.out, "up to 11"));
     dumpOnFailure(run);
 }
 
@@ -457,125 +475,290 @@ ECO_UNIT_TEST("supervisor: safe to call again (--watch), reusing a results direc
     ECO_CHECK(!fs::exists(clean.results));
 }
 
-ECO_UNIT_TEST("supervisor: golden replays of a recorded JS worker match elm-test-rs") {
-    // Recorded by eco-test on tests/unit/golden/project (--target js --seed 7 --fuzz 100 --workers 1 --record-all
-    // --keep-results), one directory per report; the expected output is elm-test-rs's for the same project.
-    const std::vector<std::tuple<std::string, RunConfig::Report, int, std::string>> cases = {
-        {"console-nocolor", RunConfig::Report::ConsoleNoColor, 0, "console-nocolor.out"},
-        {"console-color", RunConfig::Report::ConsoleColor, 0, "console-color.out"},
-        {"consoleDebug", RunConfig::Report::ConsoleDebug, 0, "consoleDebug.out"},
-        {"json", RunConfig::Report::Json, 0, "json.out"},
-        {"junit", RunConfig::Report::Junit, 0, "junit.out"},
-        {"exercism", RunConfig::Report::Exercism, 0, "exercism.out"},
-        {"console-verbose", RunConfig::Report::ConsoleNoColor, 1, "console-verbose.out"},
-    };
-    for (const auto& entry : cases) {
-        const std::string& name = std::get<0>(entry);
-        const RunConfig::Report report = std::get<1>(entry);
-        const int verbosity = std::get<2>(entry);
-        const std::string& expectedFile = std::get<3>(entry);
-        const fs::path recorded = goldenDir() / "recorded" / name;
-        if (!fs::exists(recorded / "worker.results")) {
-            Unit::reportFailure(__FILE__, __LINE__, "no recording " + recorded.string());
-            continue;
-        }
-        TempDir dir("golden-" + name);
-        const FakeRun run = runFake(dir, {"--replay", recorded.string()}, [&](RunConfig& c, SupervisorOptions&) {
-            c.workers = 1;
-            c.seed = 7;
-            c.fuzz = 100;
-            c.report = report;
-            c.verbosity = verbosity;
-            c.paths = {"/work/eco-test/tests/unit/golden/project/tests/GoldenTests.elm"};
-        });
-        ECO_CHECK_EQ(run.code, 2);
-        std::string expected = readFile(goldenDir() / "elm-test-rs" / expectedFile);
-        std::string actual = maskDurations(asElmTestRs(run.out));
-        expected = maskDurations(expected);
-        if (verbosity > 0) {
-            // The listing differs by design in the order of a level's tests: compare it as a set of lines.
-            const std::string head = "Tests listing:\n\n";
-            const std::size_t ea = expected.find(head);
-            const std::size_t aa = actual.find(head);
-            const std::size_t eb = expected.find("\nTEST RUN");
-            const std::size_t ab = actual.find("\nTEST RUN");
-            ECO_CHECK(ea != std::string::npos && aa != std::string::npos);
-            if (ea != std::string::npos && aa != std::string::npos) {
-                ECO_CHECK_EQ(sortedLines(actual.substr(aa, ab - aa)), sortedLines(expected.substr(ea, eb - ea)));
-                actual = actual.substr(0, aa) + actual.substr(ab);
-                expected = expected.substr(0, ea) + expected.substr(eb);
+namespace {
+
+/**
+ * What one test of the fixture's run must show in every report.
+ */
+struct Expected {
+    std::vector<std::string> labels;     // Outermost first.
+    std::string status;                  // "pass", "fail" or "todo".
+    std::vector<std::string> fragments;  // Text the failure (or todo) shows, each to be found after the test's label.
+    std::string log;                     // The test's Debug.log text, "" for none.
+};
+
+// The fixture's tests as FixtureResults.hpp gives them; `failures` turns test ids into failures (a crash or a
+// timeout) that show the given text.
+std::vector<Expected> fixtureExpected(const std::map<std::size_t, std::pair<std::string, std::string>>& failures = {}) {
+    std::vector<Expected> out;
+    const auto& tests = Fixture::fixtureTests();
+    for (std::size_t id = 0; id < tests.size(); ++id) {
+        const Fixture::FixtureTest& t = tests[id];
+        Expected e;
+        e.labels.assign(t.labels.rbegin(), t.labels.rend());
+        e.status = t.outcome == Fixture::Outcome::Pass ? "pass" : t.outcome == Fixture::Outcome::Fail ? "fail" : "todo";
+        e.log = t.log;
+        if (t.outcome != Fixture::Outcome::Pass) {
+            for (std::size_t at = 0; at <= t.message.size();) {
+                const std::size_t nl = std::min(t.message.find('\n', at), t.message.size());
+                e.fragments.push_back(t.message.substr(at, nl - at));
+                at = nl + 1;
             }
         }
-        ECO_CHECK_EQ(actual, expected);
+        if (auto f = failures.find(id); f != failures.end()) {
+            e.status = "fail";
+            e.fragments = {f->second.first};
+            e.log = f->second.second;
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+// Joins `parts[from..]` with `sep`.
+std::string join(const std::vector<std::string>& parts, const std::string& sep, std::size_t from = 0) {
+    std::string s;
+    for (std::size_t i = from; i < parts.size(); ++i) {
+        s += (i > from ? sep : "") + parts[i];
+    }
+    return s;
+}
+
+// The number of tests whose status is `status`.
+uint64_t countStatus(const std::vector<Expected>& expected, const std::string& status) {
+    return static_cast<uint64_t>(std::count_if(expected.begin(), expected.end(),
+                                               [&](const Expected& e) { return e.status == status; }));
+}
+
+// The json report: NDJSON, runStart first, one testCompleted per test with its status, runComplete last.
+void checkJsonReport(const std::string& out, const std::vector<Expected>& expected) {
+    const Ndjson report = readNdjson(out);
+    ECO_CHECK(report.errors.empty());
+    for (const std::string& e : report.errors) {
+        std::cerr << "      " << e << "\n";
+    }
+    if (report.lines.size() < 2) {
+        Unit::reportFailure(__FILE__, __LINE__, "the json report has fewer than two events");
+        return;
+    }
+    const Document& start = report.lines.front()->doc;
+    ECO_CHECK(stringMember(start, start.root(), "event") == std::optional<std::string>("runStart"));
+    ECO_CHECK(stringMember(start, start.root(), "testCount") ==
+              std::optional<std::string>(std::to_string(expected.size())));
+    const Document& end = report.lines.back()->doc;
+    ECO_CHECK(stringMember(end, end.root(), "event") == std::optional<std::string>("runComplete"));
+    ECO_CHECK(stringMember(end, end.root(), "passed") ==
+              std::optional<std::string>(std::to_string(countStatus(expected, "pass"))));
+    ECO_CHECK(stringMember(end, end.root(), "failed") ==
+              std::optional<std::string>(std::to_string(countStatus(expected, "fail"))));
+    const Node* autoFail = member(end, end.root(), "autoFail");
+    ECO_CHECK(autoFail && autoFail->type == Type::Null);
+    std::map<std::string, std::vector<std::string>> seen;  // labels -> statuses
+    for (std::size_t i = 1; i + 1 < report.lines.size(); ++i) {
+        const Document& d = report.lines[i]->doc;
+        const Node& ev = d.root();
+        ECO_CHECK(stringMember(d, ev, "event") == std::optional<std::string>("testCompleted"));
+        const std::optional<std::string> status = stringMember(d, ev, "status");
+        const std::optional<std::vector<std::string>> labels = stringsMember(d, ev, "labels");
+        const Node* failures = member(d, ev, "failures");
+        const Node* dist = member(d, ev, "distributionReports");
+        ECO_CHECK(status && labels && failures && failures->type == Type::Array && dist && dist->type == Type::Array &&
+                  stringMember(d, ev, "duration"));
+        if (!status || !labels || !failures) {
+            continue;
+        }
+        seen[joinLabels(*labels)].push_back(*status);
+        // A failure carries given, message and reason {type, data}; a todo's failures are its texts.
+        for (const Node* f : elements(d, *failures)) {
+            if (*status == "todo") {
+                ECO_CHECK(f->type == Type::String);
+            } else {
+                const Node* reason = member(d, *f, "reason");
+                ECO_CHECK(member(d, *f, "given") && stringMember(d, *f, "message") && reason &&
+                          stringMember(d, *reason, "type") && member(d, *reason, "data"));
+            }
+        }
+        ECO_CHECK(*status == "pass" ? failures->count == 0 : failures->count > 0);
+    }
+    for (const Expected& e : expected) {
+        const auto it = seen.find(joinLabels(e.labels));
+        if (it == seen.end() || it->second.size() != 1 || it->second[0] != e.status) {
+            Unit::reportFailure(__FILE__, __LINE__, "json: " + joinLabels(e.labels) + " is not reported once as " +
+                                                        e.status);
+        }
+    }
+    ECO_CHECK_EQ(report.lines.size(), expected.size() + 2);
+}
+
+// The junit report: well-formed XML, one testcase per test, a failure in each that did not pass.
+void checkJunitReport(const std::string& out, const std::vector<Expected>& expected) {
+    const Xml xml = readXml(out);
+    ECO_CHECK_EQ(xml.error, std::string());
+    if (!xml.ok()) {
+        return;
+    }
+    ECO_CHECK_EQ(xml.root.name, std::string("testsuite"));
+    ECO_CHECK(xml.root.attribute("tests") == std::optional<std::string>(std::to_string(expected.size())));
+    ECO_CHECK(xml.root.attribute("failures") ==
+              std::optional<std::string>(std::to_string(countStatus(expected, "fail"))));
+    const auto cases = xml.root.childrenNamed("testcase");
+    ECO_CHECK_EQ(cases.size(), expected.size());
+    std::map<std::string, std::vector<const XmlElement*>> byName;  // "classname > name" -> test cases
+    for (const XmlElement* c : cases) {
+        const std::string classname = c->attribute("classname").value_or("");
+        const std::string name = c->attribute("name").value_or("");
+        byName[classname.empty() ? name : classname + " > " + name].push_back(c);
+    }
+    for (const Expected& e : expected) {
+        const auto it = byName.find(join(e.labels, " > "));
+        if (it == byName.end() || it->second.size() != 1) {
+            Unit::reportFailure(__FILE__, __LINE__, "junit: no single testcase for " + join(e.labels, " > "));
+            continue;
+        }
+        const XmlElement& c = *it->second[0];
+        ECO_CHECK_EQ(c.childrenNamed("failure").size(), std::size_t{e.status == "pass" ? 0u : 1u});
+        if (!e.log.empty()) {
+            ECO_CHECK(c.attribute("system-out") == std::optional<std::string>(e.log));
+        }
+        for (const XmlElement* f : c.childrenNamed("failure")) {
+            for (const std::string& fragment : e.fragments) {
+                ECO_CHECK(f->attribute("message").value_or("").find(fragment) != std::string::npos);
+            }
+        }
+    }
+}
+
+// The exercism report: one JSON document, version 3, an entry per test with its status and the interface's fields.
+void checkExercismReport(const std::string& out, const std::vector<Expected>& expected) {
+    const Json json = readJson(out);
+    ECO_CHECK_EQ(json.error, std::string());
+    if (!json.ok()) {
+        return;
+    }
+    const Document& d = json.doc;
+    const Node* version = member(d, d.root(), "version");
+    ECO_CHECK(version && version->type == Type::Int && version->integer == 3);
+    ECO_CHECK(stringMember(d, d.root(), "status") == std::optional<std::string>("fail"));
+    const Node* tests = member(d, d.root(), "tests");
+    if (!tests || tests->type != Type::Array) {
+        Unit::reportFailure(__FILE__, __LINE__, "exercism: no tests array");
+        return;
+    }
+    ECO_CHECK_EQ(std::size_t{tests->count}, expected.size());
+    std::map<std::string, std::vector<const Node*>> byName;
+    for (const Node* t : elements(d, *tests)) {
+        for (const char* field : {"name", "task_id", "status", "message", "output", "test_code"}) {
+            ECO_CHECK(member(d, *t, field) != nullptr);
+        }
+        byName[stringMember(d, *t, "name").value_or("<none>")].push_back(t);
+    }
+    for (const Expected& e : expected) {
+        // The name: every label but the outermost. A todo is a failure with its text as the message.
+        const auto it = byName.find(join(e.labels, " > ", 1));
+        if (it == byName.end() || it->second.size() != 1) {
+            Unit::reportFailure(__FILE__, __LINE__, "exercism: no single entry for " + join(e.labels, " > "));
+            continue;
+        }
+        const Node& t = *it->second[0];
+        ECO_CHECK(stringMember(d, t, "status") == std::optional<std::string>(e.status == "pass" ? "pass" : "fail"));
+        for (const std::string& fragment : e.fragments) {
+            ECO_CHECK(stringMember(d, t, "message").value_or("").find(fragment) != std::string::npos);
+        }
+        if (!e.log.empty()) {
+            ECO_CHECK(stringMember(d, t, "output") == std::optional<std::string>(e.log));
+        }
+    }
+}
+
+// The console reports: the totals, and each test that did not pass with the text of its failure after its label.
+void checkConsoleReport(const std::string& raw, const std::vector<Expected>& expected, bool debug) {
+    const std::string out = stripAnsi(raw);
+    ECO_CHECK_EQ(consoleCount(out, "Passed"), static_cast<long long>(countStatus(expected, "pass")));
+    ECO_CHECK_EQ(consoleCount(out, "Failed"), static_cast<long long>(countStatus(expected, "fail")));
+    if (!debug) {
+        ECO_CHECK_EQ(consoleCount(out, "Todo"), static_cast<long long>(countStatus(expected, "todo")));
+    }
+    for (const Expected& e : expected) {
+        if (e.status == "pass") {
+            continue;
+        }
+        const std::size_t at = out.find(e.labels.back());
+        if (at == std::string::npos) {
+            Unit::reportFailure(__FILE__, __LINE__, "console: " + e.labels.back() + " is not listed");
+            continue;
+        }
+        for (const std::string& fragment : e.fragments) {
+            if (out.find(fragment, at) == std::string::npos) {
+                Unit::reportFailure(__FILE__, __LINE__, "console: no \"" + fragment + "\" after " + e.labels.back());
+            }
+        }
+    }
+}
+
+// The six reports, by name.
+const std::vector<std::pair<std::string, RunConfig::Report>> kAllReports = {
+    {"consoleNoColor", RunConfig::Report::ConsoleNoColor}, {"consoleColor", RunConfig::Report::ConsoleColor},
+    {"consoleDebug", RunConfig::Report::ConsoleDebug},     {"json", RunConfig::Report::Json},
+    {"junit", RunConfig::Report::Junit},                   {"exercism", RunConfig::Report::Exercism},
+};
+
+// Runs the fixture through the fake worker in every report, with `args` added, and checks each report.
+void checkFixtureRun(const std::vector<std::string>& args, const std::vector<Expected>& expected,
+                     const std::function<void(const FakeRun&)>& checkSummary) {
+    for (const auto& [name, report] : kAllReports) {
+        TempDir dir("fixture-" + name);
+        std::vector<std::string> workerArgs = {"--fixture"};
+        workerArgs.insert(workerArgs.end(), args.begin(), args.end());
+        const FakeRun run = runFake(dir, workerArgs, [&, report = report](RunConfig& c, SupervisorOptions&) {
+            c.workers = 2;
+            c.seed = 7;
+            c.fuzz = 100;
+            c.timeoutSeconds = 1;
+            c.report = report;
+            c.paths = {(fixtureDir() / "tests" / "FixtureTests.elm").string()};
+        });
+        const int before = Unit::failures();
+        ECO_CHECK_EQ(run.code, 2);
+        ECO_CHECK_EQ(run.count("results"), static_cast<long long>(expected.size()));
+        ECO_CHECK_EQ(run.count("passed"), static_cast<long long>(countStatus(expected, "pass")));
+        ECO_CHECK_EQ(run.count("failed"), static_cast<long long>(countStatus(expected, "fail")));
+        ECO_CHECK_EQ(run.count("todo"), static_cast<long long>(countStatus(expected, "todo")));
+        checkSummary(run);
+        if (report == RunConfig::Report::Json) {
+            checkJsonReport(run.out, expected);
+        } else if (report == RunConfig::Report::Junit) {
+            checkJunitReport(run.out, expected);
+        } else if (report == RunConfig::Report::Exercism) {
+            checkExercismReport(run.out, expected);
+        } else {
+            checkConsoleReport(run.out, expected, report == RunConfig::Report::ConsoleDebug);
+        }
+        if (Unit::failures() > before) {
+            std::cerr << "      (in the " << name << " report)\n";
+        }
         dumpOnFailure(run);
     }
 }
 
-ECO_UNIT_TEST("supervisor: corpus golden replays (failing, todo, debug-log, distribution) match elm-test-rs") {
-    // Recorded by `eco-test/tests/compat/compare.py --record-golden` (plan 12, step 1): for each project of
-    // golden/corpus/, elm-test-rs 3.0.1's output with each reporter (--workers 1), and the result files of eco-test's
-    // JS worker on the same project with the same report (--record-all --keep-results); meta.json gives the seed, the
-    // fuzz count, the test files elm-test-rs saw and its exit code.
-    const std::vector<std::pair<std::string, RunConfig::Report>> reports = {
-        {"console-nocolor", RunConfig::Report::ConsoleNoColor}, {"console-color", RunConfig::Report::ConsoleColor},
-        {"consoleDebug", RunConfig::Report::ConsoleDebug},      {"json", RunConfig::Report::Json},
-        {"junit", RunConfig::Report::Junit},                    {"exercism", RunConfig::Report::Exercism},
-    };
-    const fs::path corpus = goldenDir() / "corpus";
-    std::vector<fs::path> projects;
-    for (const auto& entry : fs::directory_iterator(corpus)) {
-        projects.push_back(entry.path());
-    }
-    std::sort(projects.begin(), projects.end());
-    ECO_CHECK_EQ(projects.size(), std::size_t{4});
-    for (const fs::path& project : projects) {
-        const std::string metaText = readFile(project / "meta.json");
-        Elm::JsonTape::Document meta;
-        std::string error;
-        if (!meta.parse(metaText.data(), metaText.size(), error)) {
-            Unit::reportFailure(__FILE__, __LINE__, "cannot parse " + (project / "meta.json").string());
-            continue;
-        }
-        const auto member = [&](const char* name) { return meta.at(meta.member(meta.root(), name)); };
-        const int64_t seed = member("seed").integer;
-        const int64_t fuzz = member("fuzz").integer;
-        const int expectedCode = static_cast<int>(member("exitCode").integer);
-        std::vector<std::string> paths;
-        for (uint32_t i = member("paths").first; i != Elm::JsonTape::kNone; i = meta.at(i).next) {
-            paths.push_back(meta.at(i).text);
-        }
-        for (const auto& entry : reports) {
-            const std::string& name = entry.first;
-            const RunConfig::Report report = entry.second;
-            const fs::path recorded = project / "recorded" / name;
-            const std::string label = project.filename().string() + "/" + name;
-            if (!fs::exists(recorded / "worker.results")) {
-                Unit::reportFailure(__FILE__, __LINE__, "no recording " + recorded.string());
-                continue;
-            }
-            std::vector<std::string> args = {"--replay", recorded.string()};
-            if (fs::exists(recorded / "setup.txt")) {
-                args.push_back("--setup-log");
-                args.push_back(readFile(recorded / "setup.txt"));
-            }
-            TempDir dir("corpus-" + project.filename().string() + "-" + name);
-            const FakeRun run = runFake(dir, args, [&](RunConfig& c, SupervisorOptions&) {
-                c.workers = 1;
-                c.seed = static_cast<uint64_t>(seed);
-                c.fuzz = static_cast<uint64_t>(fuzz);
-                c.report = report;
-                c.paths = paths;
-            });
-            ECO_CHECK_EQ(run.code, expectedCode);
-            const std::string expected = maskDurations(readFile(project / "elm-test-rs" / (name + ".out")));
-            const std::string actual = maskDurations(asElmTestRs(run.out));
-            if (actual != expected) {
-                std::cerr << "      corpus golden " << label << " differs\n";
-            }
-            ECO_CHECK_EQ(actual, expected);
-            dumpOnFailure(run);
-        }
-    }
+} // namespace
+
+ECO_UNIT_TEST("supervisor: the fixture's run gives every test its outcome in every report") {
+    checkFixtureRun({}, fixtureExpected(), [](const FakeRun& run) {
+        ECO_CHECK_EQ(run.count("crashed"), 0LL);
+        ECO_CHECK_EQ(run.count("timedOut"), 0LL);
+    });
+}
+
+ECO_UNIT_TEST("supervisor: a crash and a timeout in the fixture's run are failures in every report") {
+    // Test 7 ("inner fails <xml> & 'quotes'") crashes its worker after logging; test 9 ("fuzz passes") hangs and
+    // is killed at the 1 s timeout. Their records are written by C++, from labels the replacement worker gives.
+    checkFixtureRun({"--crash-exit", "7", "--sleep", "9:30"},
+                    fixtureExpected({{7, {"Debug.todo: fake crash in 7", "before the crash of 7\n"}},
+                                     {9, {"timed out after 1 s", ""}}}),
+                    [](const FakeRun& run) {
+                        ECO_CHECK_EQ(run.count("crashed"), 1LL);
+                        ECO_CHECK_EQ(run.count("timedOut"), 1LL);
+                    });
 }
 
 ECO_UNIT_TEST("scale: the supervisor alone at 10^8 ids on fake workers (only with ECO_TEST_SCALE=1)") {

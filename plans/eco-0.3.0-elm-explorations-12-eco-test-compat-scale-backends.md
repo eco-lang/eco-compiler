@@ -441,11 +441,12 @@ relink `eco` and need no new bootstrap stage.
   `src/Compat.elm`, `tests/*.elm` and a `compat.json` that says how to run and check it (`golden`, `args`,
   `stock: false`, `timedOut`, `crashed` per target, `indexed` with an `exposing` map). There are no `tests-stock/`
   copies in the tree: `compare.py` writes them under `/tmp/` for `indexed` and `dup-indexed`.
-  `timeout/expected.json` was written with `--write-expected` from a native run and then reviewed by hand.
+  `timeout/expected.json` was written with `--write-expected` from a native run and then reviewed by hand (on
+  2026-12-17 replaced by an `"expected"` exit code and counts in `timeout/compat.json`; see the last note below).
 - **`compare.py`** (Design 2) takes these options:
   - `--target native|jvm|js`, `--build`, `--compiler`, `--eco-test`, `--elm-test-rs`, `--elm`;
   - `--local-package` (repeatable), `--filter` (defaults to `$TEST_FILTER`);
-  - `--keep`, `--online`, `--record-golden`, `--write-expected`.
+  - `--keep`, `--online`, `--record-golden`, `--write-expected` (the last two removed on 2026-12-17).
 
   It runs each project once, one after another, in `/tmp/eco-test-compat-<pid>`. Both runners get `--offline
   --report json --seed 1234 --fuzz 20 --workers 2`. The normalisation is the one in Design 2, with two additions:
@@ -462,7 +463,8 @@ relink `eco` and need no new bootstrap stage.
   - `meta.json`.
 
   They were recorded once with `--record-golden` (workers 1, JS target). The new unit test "supervisor: corpus golden
-  replays …" replays all 24 through the fake worker and compares the masked output byte for byte.
+  replays …" replays all 24 through the fake worker and compares the masked output byte for byte. (All deleted on
+  2026-12-17; see the last note below.)
 - **CMake targets** (`eco-test/CMakeLists.txt`):
   - `eco-test-compat` and `eco-test-compat-js`, both `if(TARGET eco AND NOT WIN32)`;
   - `eco-test-compat-jvm`, `if(ECO_JVM_BACKEND AND TARGET jvm-runtime AND TARGET jvm-jdk)`.
@@ -657,7 +659,8 @@ guard, the `tests/` sync, then `run-eco-elm-tests.py` with the native `eco`.
 ### For later sub-plans and the end-of-series gate
 
 What the end-of-series gate should run for eco-test, one at a time:
-1. `cmake --build build --target eco-test-unit`, then `build/eco-test/eco-test-unit` (67 tests).
+1. `cmake --build build --target eco-test-unit`, then `build/eco-test/eco-test-unit` (67 tests; still 67 since
+   2026-12-17, when two golden replay cases gave way to two fixture cases).
 2. `cmake --build build --target eco-test-compat`, then `eco-test-compat-js`, then `eco-test-compat-jvm` (18 each).
 3. `cmake --build build --target eco-elm-tests`. It is expected to fail with exactly the 30 tests above until they
    are dealt with. Compare the counts, not the exit code: 22,665 tests.
@@ -672,6 +675,22 @@ Other things later plans should know:
   is refreshed on every run.
 - **The native compiler had never been run on ill-typed programs by any gate.** `test/elm-compile-errors` compiles
   with Stage 1. The infinite-type crash shows that is a gap.
+
+### Golden replays replaced by behavioural tests (2026-12-17)
+
+At the user's request the corpus golden replays (`eco-test/tests/unit/golden/corpus/`, `compare.py
+--record-golden`) were deleted with 11's golden files: they pinned eco-test's six reports byte for byte to
+elm-test-rs's and replayed recorded binary worker files, which helped while making eco-test match elm-test-rs but
+fixes eco-test's console layout, wording and worker protocol for good. elm-test-rs stays the reference for each
+test's outcome and for what the machine-readable formats contain (11's last note has the unit tests that check that
+now, and the JUnit escaping bug they found).
+
+`compare.py` now compares outcomes, not events: per test label path the outcome (pass, fail or todo; a crash and a
+fuzz failure are both just `fail`, so the `<crash>`/`<fuzz>` normalisation is gone), the counts (`testCompleted`
+events, `runComplete`'s `passed`/`failed`, todos, whether `autoFail` is set) and the exit code, against live
+elm-test-rs; every line of eco-test's report must still be JSON, and `summary.json`'s `crashed`/`timedOut` are still
+checked. The eco-only `timeout` states its exit code and counts in `compat.json` (`"expected"`), as `tensor` does in
+`ECO_ONLY`; `timeout/expected.json` and `--write-expected` are gone.
 
 ## Measurements (2026-12-17)
 

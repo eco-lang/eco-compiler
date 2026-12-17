@@ -138,7 +138,9 @@ directory and exits 1; under `--watch` it also ends the watch.
   elm-test-rs lists them in the order they finished;
 - with `--filter` or `--only-id` the console banner says `Running up to N tests` when indexed
   suites are filtered as they run;
-- a crashed or timed-out test is reported as a failure with a `Custom` reason.
+- a crashed or timed-out test is reported as a failure with a `Custom` reason;
+- JUnit attribute values are escaped, so the XML is always well-formed (elm-test-rs writes labels and
+  messages into attributes as they are, so `<`, `&` or `"` in one gives invalid XML).
 
 ## Building
 
@@ -151,7 +153,7 @@ build/eco-test/eco-test-unit [filter]
 ```
 
 The supervisor against real native, JVM and JS workers (crashes, overflow, timeout, a worker killed
-from outside, Ctrl-C and SIGTERM with no orphan worker):
+from outside, Ctrl-C and SIGTERM with no orphan worker, and every report of the report fixture):
 
 ```
 eco-test/tests/supervisor/run-supervisor-tests.py [--targets native,js,jvm] [--only crash,...]
@@ -160,18 +162,27 @@ eco-test/tests/supervisor/run-supervisor-tests.py [--targets native,js,jvm] [--o
 It builds its runners with `tests/supervisor/stage1-eco.sh`, an `eco` made of Stage 1 and the build
 tree's `eco-boot-native` / `eco-jvmc`, so it needs no bootstrap.
 
+The unit tests check reports for facts, not bytes: elm-test-rs is the reference for each test's outcome and for what
+the machine-readable reports contain, and eco-test is free to change its console layout and wording and its
+worker protocol. The supervisor cases run `eco-test-fake-worker --fixture`, which plays the results of the report
+fixture (`tests/unit/fixture/`: passes, failures of every kind, `Debug.log`, a todo, nested groups, fuzz tests,
+labels with XML-special and non-ASCII characters), alone and with a crash and a timeout, through every reporter, and
+read each report back (`tests/unit/ReportCheck.hpp`): the json report is JSON lines with elm-test-rs's fields and one
+`testCompleted` per test, the junit report is well-formed XML with a `testcase` per test and a `failure` where one
+failed, the exercism report has the test runner interface's fields, and the console reports give the totals and each
+failure with its message. `run-supervisor-tests.py`'s `reports` case checks the same of the fixture run by real
+workers.
+
 The compatibility corpus (`tests/compat/`, one small project per behaviour) runs each project under elm-test-rs
-3.0.1 and eco-test and compares the normalised JSON reports and exit codes; `tensor` runs the Tensor property suite
-of `test/eco-elm-explorations` on eco-test alone:
+3.0.1 and eco-test and compares outcomes: each test's outcome by its label path, the counts and the exit code;
+`timeout` (no elm-test-rs run) states its exit code and counts in its `compat.json`, and `tensor` runs the Tensor
+property suite of `test/eco-elm-explorations` on eco-test alone:
 
 ```
 cmake --build build --target eco-test-compat       # native workers (eco-test-compat-js, eco-test-compat-jvm)
 TEST_FILTER=fuzz,crash cmake --build build --target eco-test-compat
 python3 eco-test/tests/compat/compare.py --target js --compiler eco-test/tests/supervisor/stage1-eco.sh
 ```
-
-`compare.py --record-golden` re-records `tests/unit/golden/corpus/` (elm-test-rs's reports and eco-test's JS
-worker files for `failing`, `todo`, `debug-log` and `distribution`), which `eco-test-unit` replays.
 
 Scale: `tests/scale/gen.py DIR --indexed N | --plain N` writes a project of N tests;
 `tests/scale/run-scale.sh` measures indexed 10^6 to 10^8 and plain 10^6 (wall time, supervisor and worker peak
@@ -189,9 +200,8 @@ src/                  the C++ tool: the front end (Cli, Project, Discover, Gener
                       main), the supervisor (Supervisor, WorkerIo, MappedFile), the result stream (Results,
                       ExternalSort) and the reporters (Report*)
 templates/            Runner.elm, and Tests.elm for `init`
-tests/unit/           eco-test-unit, eco-test-fake-worker; golden/ has elm-test-rs's reports of
-                      golden/project and worker results recorded from it (JS target), and golden/corpus/ the same
-                      for four corpus projects
+tests/unit/           eco-test-unit, eco-test-fake-worker (FakeWorker.cpp); fixture/, the report fixture, whose
+                      results FixtureResults.hpp lists and the fake worker plays; ReportCheck.hpp, the report readers
 tests/compat/         the compatibility corpus and compare.py
 tests/scale/          gen.py and run-scale.sh
 tests/supervisor/     run-supervisor-tests.py and its project; stage1-eco.sh

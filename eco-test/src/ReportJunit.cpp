@@ -7,10 +7,11 @@
 //   <testcase ...>...</testcase>          (one per result, "\n"-separated)
 //   </testsuite>                          (no trailing newline)
 //
-// and `<testsuite ...></testsuite>` on one line for zero tests. Attributes are in name order (a `Dict`) and their
-// values are not escaped, as elm-test-runner writes them (labels with `"` give invalid XML in both tools). The
-// test cases are the worker's text (a crash record's is written here), spooled to `junit.body` because the
-// `<testsuite>` attributes are known only at the end.
+// and `<testsuite ...></testsuite>` on one line for zero tests. Attributes are in name order (a `Dict`). Their values
+// are escaped (`xmlAttributeValue`), here and in the worker's `XmlEncode`: elm-test-runner does not escape them, so a
+// label or message with `<`, `&` or `"` gives invalid XML under elm-test-rs; eco-test's report is always
+// well-formed (a deliberate difference, 2026-12-17). The test cases are the worker's text (a crash record's is
+// written here), spooled to `junit.body` because the `<testsuite>` attributes are known only at the end.
 //
 //===----------------------------------------------------------------------===//
 
@@ -59,9 +60,10 @@ public:
             }
             systemOut += crash.logs[i];
         }
-        result("<testcase classname=\"" + classname + "\" name=\"" + name + "\" system-out=\"" + systemOut +
-               "\" time=\"" + jsNumberToString(crash.durationMs / 1000) + "\">\n<failure message=\"" +
-               crash.description + "\"></failure>\n</testcase>");
+        result("<testcase classname=\"" + xmlAttributeValue(classname) + "\" name=\"" + xmlAttributeValue(name) +
+               "\" system-out=\"" + xmlAttributeValue(systemOut) + "\" time=\"" +
+               jsNumberToString(crash.durationMs / 1000) + "\">\n<failure message=\"" +
+               xmlAttributeValue(crash.description) + "\"></failure>\n</testcase>");
     }
 
     bool end(const RunTotals& t) override {

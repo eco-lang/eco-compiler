@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-16
-remaining: "implemented; eco-test-unit 65/65 and the real-worker integration (native, JVM, JS: 8/8 each) green; reports byte-identical to elm-test-rs 3.0.1 on the golden project. Unverified: Windows (MappedFile/WorkerIo branches never compiled), macOS; 12's corpus gate (12's own target) not run; known gap: a signal in sub-runner s>0 of a multi-runner id loses the unflushed subs before s without the end check noticing"
+updated: 2026-12-17
+remaining: "implemented; eco-test-unit and the real-worker integration (native, JVM, JS) green; the golden byte-for-byte replays were replaced by behavioural report tests on 2026-12-17 (Implementation notes), which found and fixed unescaped JUnit attribute values. Unverified: Windows (MappedFile/WorkerIo branches never compiled), macOS; 12's corpus gate (12's own target) not run; known gap: a signal in sub-runner s>0 of a multi-runner id loses the unflushed subs before s without the end check noticing"
 ---
 
 # eco 0.3.0 explorations 11: the eco-test supervisor, the result stream and the reporters
@@ -553,9 +553,10 @@ empty → 2, `Plain` with no failure or todo → 0, else 2), the spool approach.
   todo, failed-and-todo, multi-runner ids, `Debug.todo`-style exit (with the native runtime's exit
   statistics after the message), SIGSEGV, crash while building, sleep, self-SIGKILL, die idle, crash on
   `labels`, die before `ready`, setup logs, stdout noise, flooding both pipes, and `--replay` of a
-  recorded worker.
+  recorded worker (replaced by `--fixture` on 2026-12-17, see the last section).
 - `eco-test/tests/unit/SupervisorTest.cpp` (20 cases), `ReportTest.cpp` (10), `TestSupport.hpp`.
-- `eco-test/tests/unit/golden/`: `project/` (13 tests: passes, equality, message, logs, todo, nested
+- `eco-test/tests/unit/golden/` (until 2026-12-17; now only the project is kept, as
+  `eco-test/tests/unit/fixture/`, see the last section): `project/` (13 tests: passes, equality, message, logs, todo, nested
   groups, XML-ish and Unicode labels, fuzz pass and fail, list diff); `elm-test-rs/*.out|.err`, the
   output of the fetched elm-test-rs 3.0.1 on it (`NO_COLOR=1 build/toolchain/bin/elm-test-rs --offline
   --compiler build/toolchain/bin/elm --seed 7 --fuzz 100 --workers 1 [--report R] [-v] [--filter
@@ -567,7 +568,7 @@ empty → 2, `Plain` with no failure or todo → 0, else 2), the spool approach.
   `project/` (a `Crashes` module and a 10^7-test `IndexedSuite`), `run-supervisor-tests.py`.
 - `eco-test/README.md`: "How a run runs" (results directory, crashes and timeouts, Ctrl-C, report
   differences), the new tests, the layout. CMake: explicit source lists, `ECO_TEST_DEV_JAVA` /
-  `ECO_TEST_DEV_RUNTIME_JAR`, `ECO_TEST_FAKE_WORKER`, `ECO_TEST_GOLDEN_DIR`.
+  `ECO_TEST_DEV_RUNTIME_JAR`, `ECO_TEST_FAKE_WORKER`, `ECO_TEST_GOLDEN_DIR` (now `ECO_TEST_FIXTURE_DIR`).
 
 ### Test results
 
@@ -637,7 +638,8 @@ empty → 2, `Plain` with no failure or todo → 0, else 2), the spool approach.
 - The duration histogram misses the tests of a crashed command's partial range (they are counted).
 - The thread backend's `drainNow` takes only what its readers have queued, so the setup-log ordering
   fix is exact for `poll()` only; the thread backend is not the POSIX default.
-- JUnit attribute values are not escaped, as in elm-test-rs (risk listed above).
+- JUnit attribute values are not escaped, as in elm-test-rs (risk listed above). Fixed on 2026-12-17: see the
+  last section.
 
 ### Unverified
 
@@ -653,5 +655,33 @@ empty → 2, `Plain` with no failure or todo → 0, else 2), the spool approach.
 - `tests/supervisor/stage1-eco.sh` lets the real `eco-test` build native, JVM and JS runners with no
   bootstrap: 09's "native/JVM runners wait for the bootstrap" no longer holds for testing.
 - `summary.json` already has `supervisorPeakRssKb`; `workersPeakRssKb` is 12's.
-- The golden project and its elm-test-rs outputs are in `eco-test/tests/unit/golden/`.
+- The golden project and its elm-test-rs outputs are in `eco-test/tests/unit/golden/` (on 2026-12-17 the
+  outputs were deleted and the project moved to `eco-test/tests/unit/fixture/`).
+
+### Golden replays replaced by behavioural tests (2026-12-17)
+
+At the user's request the golden tests were removed. They pinned eco-test's reports byte for byte to elm-test-rs's
+and replayed recorded binary worker files, which was useful while making eco-test match elm-test-rs but constrains
+every later change to the console layout, the wording or the worker<->supervisor protocol. elm-test-rs stays the
+reference for each test's outcome and for what the machine-readable reports contain, not for bytes.
+
+- Deleted: `tests/unit/golden/elm-test-rs/`, `golden/recorded/`, `golden/corpus/` (12's), the fake worker's
+  `--replay` (nothing else used it), `compare.py --record-golden`, and every byte comparison with elm-test-rs text in
+  `ReportTest.cpp` and `SupervisorTest.cpp` (the golden and corpus-golden replay cases, the begin/summary/empty-run
+  and framing comparisons). Checks of eco-test's own console wording ("TEST RUN PASSED", exact crash layouts) became
+  checks of facts too.
+- Kept: `golden/project/` as `tests/unit/fixture/` (modules `Fixture`, `FixtureTests`).
+- Added: `eco-test-fake-worker --fixture` plays the fixture's 13 results (`tests/unit/FixtureResults.hpp`) with
+  per-report text in the form of the real reporters, recording passes when the config's `recordAll` is set; the
+  supervisor cases run it through all six reporters, alone and with a crash and a timeout, and read every report back
+  with `tests/unit/ReportCheck.hpp` (JsonTape for JSON; a small XML well-formedness checker for the JUnit subset):
+  JSON lines with elm-test-rs's fields and one `testCompleted` per test with its status, well-formed JUnit with a
+  `testcase` per test and `failure` where expected, Exercism's interface fields and status per test, the console's
+  totals and each failure's message. `ReportTest.cpp` checks the C++-rendered parts the same way.
+  `run-supervisor-tests.py` gained a `reports` case: the fixture with real workers, every report checked for the same
+  facts with Python's json and xml.etree.
+- **Found:** the JUnit report was not well-formed XML whenever a label or message held `<`, `&` or `"` (the
+  fixture's `inner fails <xml> & 'quotes'`): neither the worker's vendored `XmlEncode` nor `ReportJunit.cpp`'s crash
+  records escaped attribute values (elm-test-rs neither). Both escape them now (`xmlAttributeValue` in `Report.cpp`,
+  `escapeAttribute` in `XmlEncode.elm`, marked `eco:`); the byte-identity constraint that kept the bug is gone.
 

@@ -1,7 +1,7 @@
 module TimeoutTests exposing (suite)
 
 {-| An endless loop in one test among passing ones, run with `--timeout 2`. elm-test-rs has no time limit and would
-never return, so this project has eco-only expectations (expected.json).
+never return, so this project has eco-only expectations (the counts and exit code in compat.json).
 -}
 
 import Compat

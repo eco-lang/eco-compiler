@@ -5,7 +5,7 @@
 # native eco with --exposed-types needs the bootstrap; this wrapper gives eco-test the same commands from Stage 1
 # (node compiler/bin/index.js on build/compiler/build-xhr/bin/guida.js), and builds native and JVM runners from
 # Stage 1's MLIR with build/runtime/src/codegen/eco-boot-native and build/runtime/src/codegen/jvm/eco-jvmc, as
-# plan 10's implementation notes do. Used by run-supervisor-tests.py and to record the golden replays:
+# plan 10's implementation notes do. Used by run-supervisor-tests.py and the Stage 1 corpus steps of `full`:
 #
 #   eco-test --compiler eco-test/tests/supervisor/stage1-eco.sh --target native ...
 #

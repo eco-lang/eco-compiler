@@ -4,5 +4,12 @@
         "--timeout",
         "2"
     ],
-    "timedOut": 1
+    "timedOut": 1,
+    "expected": {
+        "exitCode": 2,
+        "results": 3,
+        "passed": 2,
+        "failed": 1,
+        "todo": 0
+    }
 }

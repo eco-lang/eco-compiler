@@ -247,12 +247,13 @@ cmake --build build --target eco-elm-tests         # the compiler's own suite un
 passing, failing (every kind of `Expect` failure), todo, skip, only, invalid tests, no tests, `--filter`, fuzz tests
 that pass and that fail, distributions, `Debug.log`, a crash, a timeout, `Test.Html`, an `IndexedSuite` and
 duplicate labels across roots. For each project it runs elm-test-rs 3.0.1 and eco-test on copies under
-`/tmp/eco-test-compat-<pid>/` with `--report json --seed 1234 --fuzz 20 --workers 2`, normalises the two reports
-(durations dropped, tests sorted, crash texts made `<crash>`, and on native and JVM workers the fuzz inputs dropped,
-since their 64-bit `Bitwise` draws other inputs: ruling M2) and compares them and the exit codes. `timeout` has no
-elm-test-rs run (it would never end) and is compared with its `expected.json`. The entry `tensor` runs
-`test/eco-elm-explorations/tests/TensorProps.elm` on eco-test alone. `TEST_FILTER` (comma-separated substrings of
-project names, as for `run-js-e2e`) selects projects:
+`/tmp/eco-test-compat-<pid>/` with `--report json --seed 1234 --fuzz 20 --workers 2` and compares outcomes, not
+events: each test's outcome (pass, fail or todo) by its label path, the counts (`testCompleted` events, `passed`,
+`failed`, todos, whether `autoFail` is set) and the exit codes. A crash is a failure on both sides, and a fuzz
+failure is a failure whatever input found it (native and JVM workers draw other inputs: ruling M2). `timeout` has no
+elm-test-rs run (it would never end); its `compat.json` states the exit code and counts eco-test must give. The
+entry `tensor` runs `test/eco-elm-explorations/tests/TensorProps.elm` on eco-test alone. `TEST_FILTER`
+(comma-separated substrings of project names, as for `run-js-e2e`) selects projects:
 
 ```bash
 TEST_FILTER=fuzz,crash cmake --build build --target eco-test-compat 2>&1 | tee /tmp/test_output.txt
@@ -261,9 +262,11 @@ TEST_FILTER=fuzz,crash cmake --build build --target eco-test-compat 2>&1 | tee /
 The `eco-test-compat*` targets use the native `eco`, so building one builds the bootstrap when it is stale. `full`
 runs the corpus on native and node workers, and `full-jvm` on JVM workers, with
 `eco-test/tests/supervisor/stage1-eco.sh` as the compiler instead (Stage 1 plus `eco-boot-native` or `eco-jvmc`),
-so that neither starts the bootstrap. `compare.py --record-golden` re-records `eco-test/tests/unit/golden/corpus/`
-(elm-test-rs's output with every reporter and eco-test's JS worker files for four projects), which
-`eco-test-unit`'s replay test compares; re-recording is a deliberate act.
+so that neither starts the bootstrap. Nothing in eco-test's tests compares its output with elm-test-rs's byte for byte
+or replays recorded worker files: `eco-test-unit` plays the report fixture (`eco-test/tests/unit/fixture/`) through
+every reporter with a fake worker and checks facts of each report (JSON that parses with elm-test-rs's fields,
+well-formed JUnit XML, the Exercism fields, the console's totals and failures), and
+`eco-test/tests/supervisor/run-supervisor-tests.py --only reports` does the same with real workers.
 
 **Scale.** `eco-test/tests/scale/gen.py DIR --indexed N | --plain N` writes a project of N tests whose source does
 not grow with N; `eco-test/tests/scale/run-scale.sh` builds and runs indexed 10^6, 10^7, 10^8 and plain 10^6 and

@@ -27,8 +27,11 @@
 //   --noise              write a line that is not a protocol line to stdout before `ready`
 //   --flood BYTES        write BYTES to stderr and BYTES of non-protocol lines to stdout on every command, before
 //                        running it (a worker that fills its pipes)
-//   --replay DIR         replay a recorded worker: DIR/ready.txt (`<count> <table json>`), DIR/worker.results and
-//                        DIR/worker.log; ids with no recorded frame pass
+//   --fixture            play the results of the report fixture (tests/unit/fixture/tests/FixtureTests.elm): 13
+//                        plain ids with its labels, outcomes, failure messages and Debug.log lines, each result's
+//                        text rendered for the config's report as the real worker's reporters would render it (in
+//                        the fixture's form, not byte for byte), passes recorded when the config's recordAll is set;
+//                        combines with the crash, sleep and kill options
 //
 // It writes the result frames into a buffer and appends them to its result file at the end of each command, as the
 // native kernel does; "crash" options that exit through std::exit flush first (the kernel's atexit flush), signals
@@ -36,8 +39,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "FixtureResults.hpp"
+#include "JsonWrite.hpp"
 #include "MappedFile.hpp"
-#include <optional>
 #include "ResultFrames.hpp"
 #include "Slot.hpp"
 
@@ -51,6 +55,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -63,6 +68,9 @@ namespace {
 
 namespace Frames = EcoTest::Frames;
 namespace Slot = EcoTest::Slot;
+using Elm::EcoTest::Fixture::FixtureTest;
+using Elm::EcoTest::Fixture::Outcome;
+using Elm::EcoTest::Fixture::fixtureTests;
 
 /**
  * The command-line options.
@@ -87,12 +95,13 @@ struct Options {
     bool logs = false;
     std::string setupLog;
     bool noise = false;
-    std::string replay;
+    bool fixture = false;
     uint64_t flood = 0;
 };
 
 Options gOpt;
 std::string gReport = "consoleNoColor";
+bool gRecordAll = false;             // The config's recordAll: passes get a Record.
 int gResultsFd = -1;
 int gLogFd = -1;
 uint64_t gResultsBytes = 0;
@@ -108,9 +117,6 @@ uint64_t gRunDurNs = 0;
 uint64_t gFiltered = 0;
 uint64_t gResults = 0;
 uint64_t gHistogram[Frames::kHistogramBuckets] = {};
-// Replay.
-std::map<int64_t, std::vector<std::pair<Frames::Header, std::string>>> gRecorded;
-std::string gRecordedLog;
 
 bool onceAllows() {
     if (gOpt.once.empty()) {
@@ -202,6 +208,207 @@ std::string fakeRecord(int64_t id, int32_t sub, bool failed, bool todo, const st
            ",\"text\":\"" + text + "\"}";
 }
 
+// ========== The report fixture (--fixture) ==========
+
+// Adds four spaces before every line of `text`, as elm-test-runner's `indent` does.
+std::string indent4(const std::string& text) {
+    std::string out = "    ";
+    for (char c : text) {
+        out += c;
+        if (c == '\n') {
+            out += "    ";
+        }
+    }
+    return out;
+}
+
+// An XML attribute value, escaped as the worker's XmlEncode escapes it.
+std::string xmlAttribute(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            case '\n': out += "&#10;"; break;
+            case '\r': out += "&#13;"; break;
+            case '\t': out += "&#9;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+// The fixture test's text for the config's report, in the form of elm-test-runner's per-result output.
+std::string fixtureText(const FixtureTest& t) {
+    const std::vector<std::string>& l = t.labels;
+    const std::string& name = l.front();
+    std::string text;
+    if (gReport == "json") {
+        Elm::EcoTest::JsonWriter w(text);
+        w.beginObject();
+        w.key("event").string("testCompleted");
+        w.key("status").string(t.outcome == Outcome::Pass ? "pass" : t.outcome == Outcome::Fail ? "fail" : "todo");
+        w.key("labels").beginArray();
+        for (std::size_t i = l.size(); i-- > 0;) {
+            w.string(l[i]);
+        }
+        w.end();
+        w.key("failures").beginArray();
+        if (t.outcome == Outcome::Todo) {
+            w.string(t.message);
+        } else if (t.outcome == Outcome::Fail) {
+            w.beginObject();
+            w.key("given");
+            if (t.given) {
+                w.string(*t.given);
+            } else {
+                w.null();
+            }
+            w.key("message").string(t.message);
+            w.key("reason").beginObject().key("type").string("Custom").key("data").string(t.message).end();
+            w.end();
+        }
+        w.end();
+        w.key("distributionReports").beginArray();
+        if (t.outcome != Outcome::Todo) {
+            w.beginObject().key("type").string("NoDistribution").key("data").null().end();
+        }
+        w.end();
+        w.key("duration").string("0.001");
+        w.end();
+        return text + "\n";
+    }
+    if (gReport == "junit") {
+        std::string classname;
+        for (std::size_t i = l.size(); i-- > 1;) {
+            classname += (classname.empty() ? "" : " > ") + l[i];
+        }
+        text = "<testcase classname=\"" + xmlAttribute(classname) + "\" name=\"" + xmlAttribute(name) +
+               "\" system-out=\"" + xmlAttribute(t.log) + "\" time=\"0.000001\">";
+        if (t.outcome != Outcome::Pass) {
+            const std::string message = t.outcome == Outcome::Todo ? "TODO: " + t.message
+                                        : t.given ? "Given " + *t.given + "\n\n" + t.message
+                                                  : t.message;
+            text += "\n<failure message=\"" + xmlAttribute(message) + "\"></failure>\n";
+        }
+        return text + "</testcase>";
+    }
+    if (gReport == "exercism") {
+        std::string testName;
+        for (std::size_t i = l.size() - 1; i-- > 0;) {
+            testName += (testName.empty() ? "" : " > ") + l[i];
+        }
+        Elm::EcoTest::JsonWriter w(text, 2);
+        w.beginObject();
+        w.key("name").string(l.size() > 1 ? testName : "");
+        w.key("task_id").null();
+        w.key("status").string(t.outcome == Outcome::Pass ? "pass" : "fail");
+        w.key("message");
+        if (t.outcome == Outcome::Pass) {
+            w.null();
+        } else if (t.outcome == Outcome::Todo) {
+            w.string(t.message);
+        } else {
+            w.string((t.given ? "\nGiven " + *t.given + "\n" : std::string()) + "\n" + indent4(t.message) + "\n\n");
+        }
+        w.key("output");
+        if (t.log.empty()) {
+            w.null();
+        } else {
+            w.string(t.log);
+        }
+        w.key("test_code").null();
+        w.end();
+        return text;
+    }
+    if (t.outcome == Outcome::Pass) {
+        return "";
+    }
+    if (gReport == "consoleDebug") {
+        for (std::size_t i = l.size(); i-- > 1;) {
+            text += "| " + l[i] + "\n";
+        }
+        text += "X " + name + "\n\n    with todos: [" +
+                (t.outcome == Outcome::Todo ? "\"" + t.message + "\"" : std::string()) + "]\n    with failures: [" +
+                (t.outcome == Outcome::Fail ? "{ description = " + t.message + " }" : std::string()) +
+                "]\n    with debug logs:\n    \n" + indent4(t.log) + "\n";
+        return "\n" + text;
+    }
+    const bool color = gReport == "consoleColor";
+    if (t.outcome == Outcome::Todo) {
+        std::string path;
+        for (std::size_t i = l.size(); i-- > 0;) {
+            path += l[i] + " → ";
+        }
+        return "◦ " + path + "TODO: " + t.message + "\n";
+    }
+    for (std::size_t i = l.size(); i-- > 1;) {
+        text += (color ? "\x1b[2m↓ " + l[i] + "\n\x1b[22m" : "↓ " + l[i] + "\n");
+    }
+    text += color ? "\x1b[31m✗ " + name + "\n\x1b[39m" : "✗ " + name + "\n";
+    if (t.given) {
+        text += "\nGiven " + *t.given + "\n";
+    }
+    text += "\n" + indent4(t.message) + "\n\n";
+    if (!t.log.empty()) {
+        text += "    with debug logs:\n    \n" + t.log + "\n";
+    }
+    return text;
+}
+
+// The record JSON of fixture test `t`.
+std::string fixtureRecord(const FixtureTest& t) {
+    std::string out;
+    Elm::EcoTest::JsonWriter w(out);
+    w.beginObject();
+    w.key("status").string(t.outcome == Outcome::Pass ? "pass" : t.outcome == Outcome::Fail ? "fail" : "todo");
+    w.key("failed").boolean(t.outcome == Outcome::Fail);
+    w.key("todo").boolean(t.outcome == Outcome::Todo);
+    w.key("labels").beginArray();
+    for (const std::string& label : t.labels) {
+        w.string(label);
+    }
+    w.end();
+    w.key("durationMs").raw("0.001");
+    w.key("failures").beginArray();
+    if (t.outcome == Outcome::Fail) {
+        w.beginObject();
+        w.key("given");
+        if (t.given) {
+            w.string(*t.given);
+        } else {
+            w.null();
+        }
+        w.key("description").string(t.message);
+        w.key("reason").beginObject().key("Constructor").string("Custom").end();
+        w.end();
+    }
+    w.end();
+    w.key("todos").beginArray();
+    if (t.outcome == Outcome::Todo) {
+        w.string(t.message);
+    }
+    w.end();
+    w.key("distributionReports").beginArray().end();
+    w.key("logs").beginArray();
+    if (!t.log.empty()) {
+        w.string(t.log);
+    }
+    w.end();
+    const std::string text = fixtureText(t);
+    w.key("text");
+    if (text.empty()) {
+        w.null();
+    } else {
+        w.string(text);
+    }
+    w.end();
+    return out;
+}
+
 // Ends the process as a native `Debug.todo` does: the atexit flush, then exit 1.
 [[noreturn]] void crashExit(const std::string& message) {
     flushBuffer();
@@ -216,6 +423,41 @@ std::string fakeRecord(int64_t id, int32_t sub, bool failed, bool todo, const st
     std::signal(sig, SIG_DFL);
     std::raise(sig);
     std::_Exit(128 + sig);
+}
+
+// Writes a passing result: into the pending pass run at sub 0, else a Pass frame.
+void emitPass(int64_t id, uint32_t sub, uint64_t durNs) {
+    if (sub == 0 && gRunCount > 0 && gRunFirst + static_cast<int64_t>(gRunCount) == id) {
+        ++gRunCount;
+        gRunDurNs += durNs;
+    } else if (sub == 0) {
+        flushPassRun();
+        gRunFirst = id;
+        gRunCount = 1;
+        gRunDurNs = durNs;
+    } else {
+        flushPassRun();
+        Frames::Header h;
+        h.kind = Frames::FrameKind::Pass;
+        h.id = id;
+        h.sub = sub;
+        h.durationNs = durNs;
+        Frames::appendFrame(gBuffer, h, "");
+    }
+}
+
+// Writes a Record frame.
+void emitRecord(int64_t id, uint32_t sub, uint64_t durNs, uint64_t logStart, uint64_t logBytes,
+                const std::string& record) {
+    flushPassRun();
+    Frames::Header h;
+    h.kind = Frames::FrameKind::Record;
+    h.id = id;
+    h.sub = sub;
+    h.durationNs = durNs;
+    h.logOffset = logStart;
+    h.logBytes = logBytes;
+    Frames::appendFrame(gBuffer, h, record);
 }
 
 void runOne(int64_t id, uint32_t sub, uint32_t subs) {
@@ -239,71 +481,37 @@ void runOne(int64_t id, uint32_t sub, uint32_t subs) {
     const bool todo = (gOpt.todoEvery && id % static_cast<int64_t>(gOpt.todoEvery) ==
                                              static_cast<int64_t>(gOpt.todoEvery) - 1) ||
                       gOpt.failTodo.count(id);
+    const uint64_t durNs = 1000;
+    if (gOpt.fixture) {
+        const FixtureTest& t = fixtureTests().at(static_cast<std::size_t>(id));
+        if (!t.log.empty()) {
+            appendLog(t.log);
+        }
+        slot(id, static_cast<int32_t>(sub), Slot::Phase::Reporting);
+        countResult(durNs);
+        if (t.outcome == Outcome::Pass && !gRecordAll) {
+            emitPass(id, sub, durNs);
+        } else {
+            emitRecord(id, sub, durNs, logStart, t.log.size(), fixtureRecord(t));
+        }
+        slot(-1, -1, Slot::Phase::Idle);
+        return;
+    }
     std::string logs;
     if ((failed || todo) && gOpt.logs) {
         logs = "log of " + std::to_string(id) + "\n";
         appendLog(logs);
     }
     slot(id, static_cast<int32_t>(sub), Slot::Phase::Reporting);
-    const uint64_t durNs = 1000;
     countResult(durNs);
     if (!failed && !todo) {
-        if (sub == 0 && gRunCount > 0 && gRunFirst + static_cast<int64_t>(gRunCount) == id) {
-            ++gRunCount;
-            gRunDurNs += durNs;
-        } else if (sub == 0) {
-            flushPassRun();
-            gRunFirst = id;
-            gRunCount = 1;
-            gRunDurNs = durNs;
-        } else {
-            flushPassRun();
-            Frames::Header h;
-            h.kind = Frames::FrameKind::Pass;
-            h.id = id;
-            h.sub = sub;
-            h.durationNs = durNs;
-            Frames::appendFrame(gBuffer, h, "");
-        }
+        emitPass(id, sub, durNs);
     } else {
-        flushPassRun();
-        Frames::Header h;
-        h.kind = Frames::FrameKind::Record;
-        h.id = id;
-        h.sub = sub;
-        h.durationNs = durNs;
-        h.logOffset = logStart;
-        h.logBytes = logs.size();
-        Frames::appendFrame(gBuffer, h, fakeRecord(id, static_cast<int32_t>(sub), failed, todo, logs));
+        emitRecord(id, sub, durNs, logStart, logs.size(),
+                   fakeRecord(id, static_cast<int32_t>(sub), failed, todo, logs));
     }
     (void)subs;
     slot(-1, -1, Slot::Phase::Idle);
-}
-
-void replayOne(int64_t id) {
-    auto it = gRecorded.find(id);
-    if (it == gRecorded.end()) {
-        runOne(id, 0, 1);
-        return;
-    }
-    for (const auto& [header, payload] : it->second) {
-        slot(id, static_cast<int32_t>(header.sub), Slot::Phase::Running, 0, gLogBytes);
-        flushPassRun();
-        Frames::Header h = header;
-        if (h.logBytes > 0) {
-            const std::string logs = gRecordedLog.substr(h.logOffset, h.logBytes);
-            h.logOffset = gLogBytes;
-            appendLog(logs);
-        }
-        countResult(h.durationNs);
-        if (h.kind == Frames::FrameKind::PassRun) {
-            // A recorded pass (sub 0): keep it a one-id PassRun.
-            Frames::appendFrame(gBuffer, h, payload);
-        } else {
-            Frames::appendFrame(gBuffer, h, payload);
-        }
-        slot(-1, -1, Slot::Phase::Idle);
-    }
 }
 
 void runId(int64_t id, uint32_t fromSub) {
@@ -313,10 +521,6 @@ void runId(int64_t id, uint32_t fromSub) {
     slot(id, -1, Slot::Phase::Building, 1);
     if (gOpt.crashBuild.count(id) && onceAllows()) {
         crashExit("cannot build " + std::to_string(id));
-    }
-    if (!gOpt.replay.empty()) {
-        replayOne(id);
-        return;
     }
     const uint32_t subs = gOpt.multi.count(id) ? gOpt.multi[id] : 1;
     for (uint32_t s = fromSub; s < subs; ++s) {
@@ -342,11 +546,6 @@ void rangeDone(int64_t end) {
     gFiltered = 0;
     gResults = 0;
     std::memset(gHistogram, 0, sizeof gHistogram);
-}
-
-std::string readFile(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
 bool parseArgs(int argc, char** argv) {
@@ -409,8 +608,9 @@ bool parseArgs(int argc, char** argv) {
             gOpt.noise = true;
         } else if (a == "--flood") {
             gOpt.flood = std::stoull(next());
-        } else if (a == "--replay") {
-            gOpt.replay = next();
+        } else if (a == "--fixture") {
+            gOpt.fixture = true;
+            gOpt.count = fixtureTests().size();
         } else {
             std::fprintf(stderr, "eco-test-fake-worker: unknown option %s\n", a.c_str());
             return false;
@@ -440,6 +640,9 @@ int main(int argc, char** argv) {
         return i == Elm::JsonTape::kNone ? std::string() : doc.at(i).text;
     };
     gReport = text("report");
+    if (const uint32_t r = doc.member(doc.root(), "recordAll"); r != Elm::JsonTape::kNone) {
+        gRecordAll = doc.at(r).boolean;
+    }
     gResultsFd = ::open(text("results").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     gLogFd = ::open(text("log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (gResultsFd < 0 || gLogFd < 0) {
@@ -466,32 +669,7 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    if (!gOpt.replay.empty()) {
-        std::string ready = readFile(gOpt.replay + "/ready.txt");
-        while (!ready.empty() && (ready.back() == '\n' || ready.back() == '\r')) {
-            ready.pop_back();
-        }
-        const std::string recorded = readFile(gOpt.replay + "/worker.results");
-        gRecordedLog = readFile(gOpt.replay + "/worker.log");
-        std::size_t consumed = 0;
-        for (const Frames::Frame& f : Frames::decodeFrames(recorded, consumed)) {
-            if (f.header.kind == Frames::FrameKind::Record || f.header.kind == Frames::FrameKind::Pass) {
-                gRecorded[f.header.id].emplace_back(f.header, std::string(f.payload));
-            } else if (f.header.kind == Frames::FrameKind::PassRun) {
-                // Split a recorded pass run into one-id runs.
-                uint64_t n = Frames::getU64(reinterpret_cast<const unsigned char*>(f.payload.data()));
-                for (uint64_t k = 0; k < n; ++k) {
-                    Frames::Header h = f.header;
-                    h.id = f.header.id + static_cast<int64_t>(k);
-                    std::string payload;
-                    Frames::appendU64(payload, 1);
-                    Frames::appendU64(payload, 0);
-                    gRecorded[h.id].emplace_back(h, payload);
-                }
-            }
-        }
-        line("ready " + ready);
-    } else {
+    {
         const uint64_t plain = gOpt.plain ? *gOpt.plain : gOpt.count;
         std::string table = "{\"kind\":\"" + gOpt.kind + "\",\"plain\":" + std::to_string(plain) + ",\"suites\":[";
         if (gOpt.count > plain) {
@@ -548,9 +726,18 @@ int main(int argc, char** argv) {
             }
             const uint32_t subs = gOpt.multi.count(a) ? gOpt.multi[a] : 1;
             std::string json = "[";
-            for (uint32_t s = 0; s < subs; ++s) {
-                json += std::string(s ? "," : "") + "[\"t" + std::to_string(a) + (s > 0 ? "." + std::to_string(s) : "") +
-                        "\",\"fake\"]";
+            if (gOpt.fixture) {
+                Elm::EcoTest::JsonWriter w(json);
+                w.beginArray();
+                for (const std::string& label : fixtureTests().at(static_cast<std::size_t>(a)).labels) {
+                    w.string(label);
+                }
+                w.end();
+            } else {
+                for (uint32_t s = 0; s < subs; ++s) {
+                    json += std::string(s ? "," : "") + "[\"t" + std::to_string(a) +
+                            (s > 0 ? "." + std::to_string(s) : "") + "\",\"fake\"]";
+                }
             }
             json += "]";
             Frames::Header h;

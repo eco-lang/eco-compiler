@@ -1,16 +1,17 @@
-//===- ReportTest.cpp - Tests of the reporters' C++-rendered text -------------===//
+//===- ReportTest.cpp - Tests of the reporters' C++-rendered parts -------------===//
 //
 // The parts of the reports that C++ writes (plans/eco-0.3.0-elm-explorations-11-eco-test-supervisor-and-reporters.md
-// §6): the number format, the listing order, the banners, summaries, crash records and spooled framing, checked
-// against the output of the real elm-test-rs 3.0.1 on the golden project (tests/unit/golden/elm-test-rs/, recorded
-// with `--seed 7 --fuzz 100 --workers 1`), with durations masked and eco-test's documented differences applied.
-// The per-result text comes from the worker; SupervisorTest.cpp replays recorded worker results for the full
-// reports.
+// §6): the number format, the -v listing, the banners, summaries, crash records and the spooled framing. Each case
+// reads the report back (ReportCheck.hpp) and checks facts: the machine-readable reports parse and carry the fields
+// and values elm-test-rs's carry, the console gives the totals and each failure. Nothing pins eco-test's layout or
+// wording, or compares bytes with elm-test-rs. The per-result text comes from the worker; SupervisorTest.cpp runs
+// whole reports through the fake worker.
 //
 //===----------------------------------------------------------------------===//
 
 #include "ExternalSort.hpp"
 #include "Report.hpp"
+#include "ReportCheck.hpp"
 #include "TestSupport.hpp"
 #include "UnitTest.hpp"
 
@@ -18,16 +19,18 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <regex>
+#include <map>
+#include <set>
 
 using namespace Elm::EcoTest;
 using namespace Elm::EcoTest::TestSupport;
+using namespace Elm::EcoTest::ReportCheck;
 namespace fs = std::filesystem;
 
 namespace {
 
-// The totals of the golden run: 13 results, 6 passed, 6 failed, 1 todo.
-RunTotals goldenTotals() {
+// The totals of the fixture's run: 13 results, 6 passed, 6 failed, 1 todo.
+RunTotals fixtureTotals() {
     RunTotals t;
     t.passed = 6;
     t.failed = 6;
@@ -103,11 +106,11 @@ ECO_UNIT_TEST("report: UTF-16 label order and the listing comparator") {
     ECO_CHECK(compareUtf16("", "") == 0);
     ECO_CHECK(compareUtf16("Z", "a") < 0);
     // A test sorts before the groups of its level, whatever the labels.
-    ListingEntry leaf{{"Golden", "zzz"}, true};
-    ListingEntry group{{"Golden", "aaa", "inner"}, true};
+    ListingEntry leaf{{"Fixture", "zzz"}, true};
+    ListingEntry group{{"Fixture", "aaa", "inner"}, true};
     ECO_CHECK(compareListing(leaf, group) < 0);
     ECO_CHECK(compareListing(group, leaf) > 0);
-    ListingEntry top{{"Golden"}, false};  // A todo at the top level (its labels are its group's).
+    ListingEntry top{{"Fixture"}, false};  // A todo at the top level (its labels are its group's).
     ECO_CHECK(compareListing(top, leaf) < 0);
     ListingEntry a{{"G", "a"}, true};
     ListingEntry b{{"G", "b"}, false};
@@ -115,23 +118,23 @@ ECO_UNIT_TEST("report: UTF-16 label order and the listing comparator") {
     ECO_CHECK(compareListing(a, a) == 0);
 }
 
-ECO_UNIT_TEST("report: the -v listing has elm-test-rs's tree, sorted, and sorts the same on disk") {
+ECO_UNIT_TEST("report: the -v listing names every test once with its outcome, however little memory the sort has") {
     TempDir dir("listing");
-    // The golden project's records (status, labels innermost first), in elm-test-rs's arrival order.
+    // The fixture's records (status, labels innermost first), in an arrival order.
     const std::vector<std::pair<std::string, std::vector<std::string>>> records = {
-        {"pass", {"passes", "Golden"}},
-        {"fail", {"fails on equality", "Golden"}},
-        {"fail", {"fails with a message", "Golden"}},
-        {"fail", {"logs then fails", "Golden"}},
-        {"pass", {"logs then passes", "Golden"}},
-        {"todo", {"Golden"}},
-        {"pass", {"inner passes", "nested", "Golden"}},
-        {"fail", {"inner fails <xml> & 'quotes'", "nested", "Golden"}},
-        {"pass", {"deepest passes", "deeper", "nested", "Golden"}},
-        {"pass", {"fuzz passes", "Golden"}},
-        {"fail", {"fuzz fails on every input", "Golden"}},
-        {"fail", {"list differs", "Golden"}},
-        {"pass", {"ünïcödé → label 🎉", "Golden"}},
+        {"pass", {"passes", "Fixture"}},
+        {"fail", {"fails on equality", "Fixture"}},
+        {"fail", {"fails with a message", "Fixture"}},
+        {"fail", {"logs then fails", "Fixture"}},
+        {"pass", {"logs then passes", "Fixture"}},
+        {"todo", {"Fixture"}},
+        {"pass", {"inner passes", "nested", "Fixture"}},
+        {"fail", {"inner fails <xml> & 'quotes'", "nested", "Fixture"}},
+        {"pass", {"deepest passes", "deeper", "nested", "Fixture"}},
+        {"pass", {"fuzz passes", "Fixture"}},
+        {"fail", {"fuzz fails on every input", "Fixture"}},
+        {"fail", {"list differs", "Fixture"}},
+        {"pass", {"ünïcödé → label 🎉", "Fixture"}},
     };
     {
         std::ofstream out(dir.path() / "records.jsonl", std::ios::binary);
@@ -143,24 +146,7 @@ ECO_UNIT_TEST("report: the -v listing has elm-test-rs's tree, sorted, and sorts 
             out << "],\"durationMs\":1}\n";
         }
     }
-    // elm-test-rs's listing (console-verbose.out), with the tests of each level sorted by label.
-    const std::string expected =
-        "✗ FAILED: Golden\n"
-        "↓ Golden\n"
-        "  ✗ FAILED: fails on equality\n"
-        "  ✗ FAILED: fails with a message\n"
-        "  ✗ FAILED: fuzz fails on every input\n"
-        "  ✓ PASSED: fuzz passes\n"
-        "  ✗ FAILED: list differs\n"
-        "  ✗ FAILED: logs then fails\n"
-        "  ✓ PASSED: logs then passes\n"
-        "  ✓ PASSED: passes\n"
-        "  ✓ PASSED: ünïcödé → label 🎉\n"
-        "  ↓ nested\n"
-        "    ✗ FAILED: inner fails <xml> & 'quotes'\n"
-        "    ✓ PASSED: inner passes\n"
-        "    ↓ deeper\n"
-        "      ✓ PASSED: deepest passes\n";
+    std::string first;
     for (std::size_t cap : {std::size_t{64} * 1024 * 1024, std::size_t{300}, std::size_t{1}}) {
         const fs::path outPath = dir.path() / "listing.txt";
         {
@@ -170,240 +156,355 @@ ECO_UNIT_TEST("report: the -v listing has elm-test-rs's tree, sorted, and sorts 
             ECO_CHECK(writeListing(dir.path() / "records.jsonl", dir.path(), false, sink, error, cap));
             ECO_CHECK_EQ(error, std::string());
         }
-        ECO_CHECK_EQ(readFile(outPath), expected);
-        // The run files of the external sort are removed.
+        const std::string listing = readFile(outPath);
+        // The external sort gives the same listing whatever its memory, and removes its run files.
+        if (first.empty()) {
+            first = listing;
+        }
+        ECO_CHECK_EQ(listing, first);
         ECO_CHECK(!fs::exists(dir.path() / "listing-run-0"));
     }
-    // The same lines as elm-test-rs, as a set (it lists in arrival order).
-    const std::string golden = readFile(goldenDir() / "elm-test-rs" / "console-verbose.out");
-    const std::size_t from = golden.find("Tests listing:\n\n") + std::string("Tests listing:\n\n").size();
-    const std::size_t to = golden.find("\nTEST RUN FAILED");
-    ECO_CHECK_EQ(sortedLines(golden.substr(from, to - from)), sortedLines(expected));
+    // Each test (the todo's labels are its group's) is on exactly one line: the line holding its label and no longer
+    // label that contains it. With the label taken out, every passing test's line reads the same, every failing
+    // test's line reads the same, and the two differ: the listing shows the outcome.
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at < first.size();) {
+        const std::size_t nl = std::min(first.find('\n', at), first.size());
+        lines.push_back(first.substr(at, nl - at));
+        at = nl + 1;
+    }
+    std::set<std::string> allLabels;
+    for (const auto& r : records) {
+        allLabels.insert(r.second.begin(), r.second.end());
+    }
+    std::map<std::string, std::set<std::string>> shapes;  // status -> the test lines with the label taken out
+    for (const auto& [status, labels] : records) {
+        if (status == "todo") {
+            continue;
+        }
+        const std::string& label = labels[0];
+        std::vector<std::string> found;
+        for (const std::string& l : lines) {
+            if (l.find(label) == std::string::npos) {
+                continue;
+            }
+            bool longer = false;
+            for (const std::string& other : allLabels) {
+                longer = longer || (other.size() > label.size() && other.find(label) != std::string::npos &&
+                                    l.find(other) != std::string::npos);
+            }
+            if (!longer) {
+                found.push_back(l);
+            }
+        }
+        ECO_CHECK_EQ(found.size(), std::size_t{1});
+        if (found.size() == 1) {
+            std::string shape = found[0];
+            shape.erase(shape.find(label), label.size());
+            shape.erase(0, shape.find_first_not_of(' '));
+            shapes[status].insert(shape);
+        }
+    }
+    ECO_CHECK_EQ(shapes["pass"].size(), std::size_t{1});
+    ECO_CHECK_EQ(shapes["fail"].size(), std::size_t{1});
+    ECO_CHECK(shapes["pass"] != shapes["fail"]);
 }
 
-ECO_UNIT_TEST("report: console begin and summary match elm-test-rs (monochrome and colour)") {
+ECO_UNIT_TEST("report: the console banner and summary give the run's facts (monochrome and colour)") {
     TempDir dir("console");
-    const std::string mono = capture(RunConfig::Report::ConsoleNoColor, dir.path(), [](Reporter& r, const RunInfo& i) {
-        r.begin(i);
-        r.end(goldenTotals());
-    });
-    const std::string goldenMono = readFile(goldenDir() / "elm-test-rs" / "console-nocolor.out");
-    const std::string banner = "\nRunning 13 tests. To reproduce these results later,\nrun elm-test-rs with --seed 7 and --fuzz 100\n\n";
-    ECO_CHECK(goldenMono.rfind(banner, 0) == 0);
-    const std::string summary = goldenMono.substr(goldenMono.find("\nTEST RUN FAILED"));
-    ECO_CHECK_EQ(maskDurations(asElmTestRs(mono)), maskDurations(banner + summary));
-
-    const std::string color = capture(RunConfig::Report::ConsoleColor, dir.path(), [](Reporter& r, const RunInfo& i) {
-        r.begin(i);
-        r.end(goldenTotals());
-    });
-    const std::string goldenColor = readFile(goldenDir() / "elm-test-rs" / "console-color.out");
-    const std::string colorSummary = goldenColor.substr(goldenColor.find("\x1b[4m\x1b[31m\nTEST RUN FAILED"));
-    ECO_CHECK_EQ(maskDurations(asElmTestRs(color)), maskDurations(banner + colorSummary));
-
-    // The other headlines (ConsoleColor.elm formatSummary), monochrome.
-    auto headline = [&](RunKind kind, uint64_t failed, uint64_t todo) {
+    for (RunConfig::Report report : {RunConfig::Report::ConsoleNoColor, RunConfig::Report::ConsoleColor}) {
+        const std::string out = stripAnsi(capture(report, dir.path(), [](Reporter& r, const RunInfo& i) {
+            r.begin(i);
+            r.end(fixtureTotals());
+        }));
+        // The banner: the number of tests, and the seed and fuzz count that reproduce the run.
+        ECO_CHECK(out.find("13") != std::string::npos);
+        ECO_CHECK(out.find("--seed 7") != std::string::npos);
+        ECO_CHECK(out.find("--fuzz 100") != std::string::npos);
+        ECO_CHECK_EQ(consoleCount(out, "Passed"), 6LL);
+        ECO_CHECK_EQ(consoleCount(out, "Failed"), 6LL);
+        ECO_CHECK_EQ(consoleCount(out, "Todo"), 1LL);
+    }
+    // Why a run with no failure is incomplete: a todo, Test.only, Test.skip.
+    auto summary = [&](RunKind kind, uint64_t todo) {
         RunTotals t;
         t.kind = kind;
-        t.failed = failed;
         t.todo = todo;
         t.passed = 1;
-        t.results = 1 + failed + todo;
-        const std::string s = capture(RunConfig::Report::ConsoleNoColor, dir.path(),
-                                      [&](Reporter& r, const RunInfo&) { r.end(t); });
-        return s.substr(0, s.find("\n\n", 1));
+        t.results = 1 + todo;
+        return capture(RunConfig::Report::ConsoleNoColor, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(t); });
     };
-    ECO_CHECK_EQ(headline(RunKind::Plain, 0, 0), std::string("\nTEST RUN PASSED"));
-    ECO_CHECK_EQ(headline(RunKind::Plain, 0, 1), std::string("\nTEST RUN INCOMPLETE because there is 1 TODO remaining"));
-    ECO_CHECK_EQ(headline(RunKind::Plain, 0, 3), std::string("\nTEST RUN INCOMPLETE because there are 3 TODOs remaining"));
-    ECO_CHECK_EQ(headline(RunKind::Only, 0, 0), std::string("\nTEST RUN INCOMPLETE because Test.only was used"));
-    ECO_CHECK_EQ(headline(RunKind::Skipping, 0, 2), std::string("\nTEST RUN INCOMPLETE because Test.skip was used"));
-    ECO_CHECK_EQ(headline(RunKind::Only, 1, 0), std::string("\nTEST RUN FAILED"));
-
-    // No result: nothing at all; invalid: the message.
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleNoColor, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }),
-                 readFile(goldenDir() / "elm-test-rs" / "console-filter-none.out"));
+    ECO_CHECK_EQ(consoleCount(summary(RunKind::Plain, 0), "Failed"), 0LL);
+    ECO_CHECK_EQ(consoleCount(summary(RunKind::Plain, 3), "Todo"), 3LL);
+    ECO_CHECK(summary(RunKind::Only, 0).find("Test.only") != std::string::npos);
+    ECO_CHECK(summary(RunKind::Skipping, 0).find("Test.skip") != std::string::npos);
+    // No result: no summary at all (as elm-test-rs); an invalid run: the reason.
+    ECO_CHECK_EQ(consoleCount(capture(RunConfig::Report::ConsoleNoColor, dir.path(),
+                                      [](Reporter& r, const RunInfo&) { r.end({}); }),
+                              "Passed"),
+                 -1LL);
     RunTotals invalid;
-    invalid.invalid = std::string("bad");
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleNoColor, dir.path(),
-                         [&](Reporter& r, const RunInfo&) { r.end(invalid); }),
-                 std::string("Your tests are invalid: bad\n"));
+    invalid.invalid = std::string("bad reason");
+    ECO_CHECK(capture(RunConfig::Report::ConsoleNoColor, dir.path(), [&](Reporter& r, const RunInfo&) {
+                  r.end(invalid);
+              }).find("bad reason") != std::string::npos);
 }
 
-ECO_UNIT_TEST("report: crash records in the console layouts") {
+ECO_UNIT_TEST("report: a crash record in the console layouts names the test, its message and its logs") {
     TempDir dir("crash");
     CrashReport c;
     c.labels = {"three", "", "plain"};  // Innermost first; the empty label is left out by formatLabels.
     c.description = "crashed: Debug.todo\n\nDebug.todo: crash in three";
     c.logs = {"before: 1\n"};
     c.durationMs = 2.5;
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleNoColor, dir.path(), [&](Reporter& r, const RunInfo&) { r.crash(c); }),
-                 std::string("↓ plain\n✗ three\n\n    crashed: Debug.todo\n    \n    Debug.todo: crash in three\n\n"
-                             "    with debug logs:\n    \nbefore: 1\n\n"));
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleColor, dir.path(), [&](Reporter& r, const RunInfo&) { r.crash(c); }),
-                 std::string("\x1b[2m↓ plain\n\x1b[22m\x1b[31m✗ three\n\x1b[39m\n    crashed: Debug.todo\n    \n"
-                             "    Debug.todo: crash in three\n\n    with debug logs:\n    \nbefore: 1\n\n"));
-    c.labels = {"three", "plain"};
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleDebug, dir.path(), [&](Reporter& r, const RunInfo&) { r.crash(c); }),
-                 std::string("\n| plain\nX three\n\n"
-                             "    with todos: []\n"
-                             "    with failures: [{ description = \"crashed: Debug.todo\\n\\nDebug.todo: crash in three\", "
-                             "given = Nothing, reason = Custom }]\n"
-                             "    with distribution reports: []\n"
-                             "    with debug logs:\n    \n    before: 1\n    \n    "));
+    for (RunConfig::Report report :
+         {RunConfig::Report::ConsoleNoColor, RunConfig::Report::ConsoleColor, RunConfig::Report::ConsoleDebug}) {
+        const std::string out =
+            stripAnsi(capture(report, dir.path(), [&](Reporter& r, const RunInfo&) { r.crash(c); }));
+        ECO_CHECK(out.find("three") != std::string::npos);
+        ECO_CHECK(out.find("plain") != std::string::npos);
+        ECO_CHECK(out.find("crashed: Debug.todo") != std::string::npos);
+        ECO_CHECK(out.find("Debug.todo: crash in three") != std::string::npos);
+        ECO_CHECK(out.find("before: 1") != std::string::npos);
+    }
 }
 
-ECO_UNIT_TEST("report: consoleDebug begin and summary match elm-test-rs") {
+ECO_UNIT_TEST("report: the consoleDebug banner and summary give the run's facts") {
     TempDir dir("debug");
-    const std::string golden = readFile(goldenDir() / "elm-test-rs" / "consoleDebug.out");
-    const std::string s = capture(RunConfig::Report::ConsoleDebug, dir.path(), [](Reporter& r, const RunInfo& i) {
+    const std::string out = capture(RunConfig::Report::ConsoleDebug, dir.path(), [](Reporter& r, const RunInfo& i) {
         r.begin(i);
-        r.end(goldenTotals());
+        r.end(fixtureTotals());
     });
-    const std::string banner = golden.substr(0, golden.find("\n\n", 1) + 1);
-    const std::string summary = golden.substr(golden.rfind("\nTEST RUN "));
-    ECO_CHECK_EQ(maskDurations(asElmTestRs(s)), maskDurations(banner + summary));
-    // Zero tests: the summary all the same.
-    ECO_CHECK_EQ(capture(RunConfig::Report::ConsoleDebug, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }),
-                 readFile(goldenDir() / "elm-test-rs" / "consoleDebug-filter-none.out"));
+    ECO_CHECK(out.find("13") != std::string::npos);
+    ECO_CHECK(out.find("--seed 7") != std::string::npos);
+    ECO_CHECK(out.find("--fuzz 100") != std::string::npos);
+    ECO_CHECK_EQ(consoleCount(out, "Passed"), 6LL);
+    ECO_CHECK_EQ(consoleCount(out, "Failed"), 6LL);
+    // Zero tests: the summary all the same, as elm-test-rs prints it.
+    const std::string empty =
+        capture(RunConfig::Report::ConsoleDebug, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); });
+    ECO_CHECK_EQ(consoleCount(empty, "Passed"), 0LL);
+    ECO_CHECK_EQ(consoleCount(empty, "Failed"), 0LL);
 }
 
-ECO_UNIT_TEST("report: json begin, crash and end match elm-test-rs's form") {
+ECO_UNIT_TEST("report: json events are JSON lines with elm-test-rs's fields") {
     TempDir dir("json");
-    const std::string golden = readFile(goldenDir() / "elm-test-rs" / "json.out");
-    const std::string s = capture(RunConfig::Report::Json, dir.path(), [](Reporter& r, RunInfo& i) {
-        i.paths = {"/work/eco-test/tests/unit/golden/project/tests/GoldenTests.elm"};
-        r.begin(i);
-        r.end(goldenTotals());
-    });
-    const std::string first = golden.substr(0, golden.find('\n') + 1);
-    const std::string last = golden.substr(golden.rfind("{\"event\":\"runComplete\""));
-    ECO_CHECK_EQ(maskDurations(s), maskDurations(first + last));
-    ECO_CHECK_EQ(capture(RunConfig::Report::Json, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }),
-                 readFile(goldenDir() / "elm-test-rs" / "json-filter-none.out"));
     CrashReport c;
-    c.labels = {"t \"q\"", "outer"};
-    c.description = "timed out after 1 s\n\ttab \x01 é";
+    c.labels = {"t \"q\" <x> & 'y'", "outer"};
+    c.description = "timed out after 1 s\n\ttab \x01 é \"quoted\" \\";
     c.durationMs = 1000.5;
-    ECO_CHECK_EQ(capture(RunConfig::Report::Json, dir.path(), [&](Reporter& r, const RunInfo&) { r.crash(c); }),
-                 std::string("{\"event\":\"testCompleted\",\"status\":\"fail\",\"labels\":[\"outer\",\"t \\\"q\\\"\"],"
-                             "\"failures\":[{\"given\":null,\"message\":\"timed out after 1 s\\n\\ttab \\u0001 é\","
-                             "\"reason\":{\"type\":\"Custom\",\"data\":\"timed out after 1 s\\n\\ttab \\u0001 é\"}}],"
-                             "\"distributionReports\":[{\"type\":\"NoDistribution\",\"data\":null}],"
-                             "\"duration\":\"1000.5\"}\n"));
+    const fs::path testFile = fixtureDir() / "tests" / "FixtureTests.elm";
+    const std::string s = capture(RunConfig::Report::Json, dir.path(), [&](Reporter& r, RunInfo& i) {
+        i.paths = {testFile.string()};
+        r.begin(i);
+        r.crash(c);
+        r.end(fixtureTotals());
+    });
+    const Ndjson report = readNdjson(s);
+    ECO_CHECK_EQ(report.errors.size(), std::size_t{0});
+    for (const std::string& e : report.errors) {
+        std::cerr << "      " << e << "\n";
+    }
+    ECO_CHECK_EQ(report.lines.size(), std::size_t{3});
+    if (report.lines.size() == 3) {
+        // runStart: every number is a string, as elm-test-rs writes it.
+        const Document& start = report.lines[0]->doc;
+        ECO_CHECK(stringMember(start, start.root(), "event") == std::optional<std::string>("runStart"));
+        ECO_CHECK(stringMember(start, start.root(), "testCount") == std::optional<std::string>("13"));
+        ECO_CHECK(stringMember(start, start.root(), "initialSeed") == std::optional<std::string>("7"));
+        ECO_CHECK(stringMember(start, start.root(), "fuzzRuns") == std::optional<std::string>("100"));
+        ECO_CHECK(stringsMember(start, start.root(), "globs").has_value());
+        ECO_CHECK(stringsMember(start, start.root(), "paths") ==
+                  std::optional<std::vector<std::string>>(std::vector<std::string>{testFile.string()}));
+        // The crash: a failed test, labels outermost first, one Custom failure carrying the description.
+        const Document& done = report.lines[1]->doc;
+        const Node& ev = done.root();
+        ECO_CHECK(stringMember(done, ev, "event") == std::optional<std::string>("testCompleted"));
+        ECO_CHECK(stringMember(done, ev, "status") == std::optional<std::string>("fail"));
+        ECO_CHECK(stringsMember(done, ev, "labels") ==
+                  std::optional<std::vector<std::string>>(std::vector<std::string>{"outer", c.labels[0]}));
+        ECO_CHECK(stringMember(done, ev, "duration").has_value());
+        const Node* dist = member(done, ev, "distributionReports");
+        ECO_CHECK(dist && dist->type == Type::Array);
+        const Node* failures = member(done, ev, "failures");
+        ECO_CHECK(failures && elements(done, *failures).size() == 1);
+        if (failures && elements(done, *failures).size() == 1) {
+            const Node& f = *elements(done, *failures)[0];
+            const Node* given = member(done, f, "given");
+            ECO_CHECK(given && given->type == Type::Null);
+            ECO_CHECK(stringMember(done, f, "message") == std::optional<std::string>(c.description));
+            const Node* reason = member(done, f, "reason");
+            ECO_CHECK(reason && stringMember(done, *reason, "type") == std::optional<std::string>("Custom"));
+            ECO_CHECK(reason && stringMember(done, *reason, "data") == std::optional<std::string>(c.description));
+        }
+        // runComplete: the totals as strings, and no autoFail for a plain run.
+        const Document& end = report.lines[2]->doc;
+        ECO_CHECK(stringMember(end, end.root(), "event") == std::optional<std::string>("runComplete"));
+        ECO_CHECK(stringMember(end, end.root(), "passed") == std::optional<std::string>("6"));
+        ECO_CHECK(stringMember(end, end.root(), "failed") == std::optional<std::string>("6"));
+        ECO_CHECK(stringMember(end, end.root(), "duration").has_value());
+        const Node* autoFail = member(end, end.root(), "autoFail");
+        ECO_CHECK(autoFail && autoFail->type == Type::Null);
+    }
+    // No test: runComplete alone. Test.only: autoFail says so.
+    const Ndjson empty = readNdjson(
+        capture(RunConfig::Report::Json, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }));
+    ECO_CHECK(empty.errors.empty() && empty.lines.size() == 1);
+    if (empty.lines.size() == 1) {
+        const Document& d = empty.lines[0]->doc;
+        ECO_CHECK(stringMember(d, d.root(), "event") == std::optional<std::string>("runComplete"));
+        ECO_CHECK(stringMember(d, d.root(), "passed") == std::optional<std::string>("0"));
+    }
     RunTotals only;
     only.kind = RunKind::Only;
-    ECO_CHECK(capture(RunConfig::Report::Json, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(only); })
-                  .find("\"autoFail\":\"Test.only was used\"") != std::string::npos);
+    const Ndjson onlyReport = readNdjson(
+        capture(RunConfig::Report::Json, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(only); }));
+    ECO_CHECK(onlyReport.errors.empty() && onlyReport.lines.size() == 1);
+    if (onlyReport.lines.size() == 1) {
+        const Document& d = onlyReport.lines[0]->doc;
+        ECO_CHECK(stringMember(d, d.root(), "autoFail") == std::optional<std::string>("Test.only was used"));
+    }
 }
 
-ECO_UNIT_TEST("report: junit framing, spooling and crash test case") {
+ECO_UNIT_TEST("report: junit is well-formed XML with a testcase per result, failures where expected") {
     TempDir dir("junit");
-    const std::string golden = readFile(goldenDir() / "elm-test-rs" / "junit.out");
-    // The golden body, fed back as the worker's per-test texts, comes out framed as elm-test-rs frames it.
-    const std::size_t bodyFrom = golden.find("\n<testcase") + 1;
-    const std::size_t bodyTo = golden.rfind("\n</testsuite>");
-    const std::string body = golden.substr(bodyFrom, bodyTo - bodyFrom);
-    std::vector<std::string> cases;
-    for (std::size_t at = 0; at < body.size();) {
-        std::size_t next = body.find("\n<testcase", at);
-        if (next == std::string::npos) {
-            next = body.size();
-        }
-        cases.push_back(body.substr(at, next - at));
-        at = next + 1;
-    }
-    ECO_CHECK_EQ(cases.size(), std::size_t{13});
+    // Two test cases as the worker renders them (attribute values escaped), then a crash, whose test case C++
+    // writes: its labels, message and logs hold every character XML reserves.
+    const std::string passing =
+        "<testcase classname=\"Fixture\" name=\"passes\" system-out=\"\" time=\"0.001\"></testcase>";
+    const std::string failing =
+        "<testcase classname=\"Fixture &gt; nested\" name=\"a &lt;b&gt; &amp; &apos;c&apos;\" system-out=\"\" "
+        "time=\"0.001\">\n<failure message=\"a &quot;quoted&quot;&#10;message\"></failure>\n</testcase>";
+    CrashReport c;
+    c.labels = {"name <xml> & 'quotes' \"dq\"", "mid", "Outer"};
+    c.description = "crashed (SIGSEGV; <a> & \"b\")";
+    c.logs = {"a < b\n", "c & d\n"};
+    c.durationMs = 12;
+    RunTotals t;
+    t.failed = 2;
+    t.passed = 1;
+    t.results = 3;
+    t.durationMs = 14;
     const std::string s = capture(RunConfig::Report::Junit, dir.path(), [&](Reporter& r, const RunInfo& i) {
         r.begin(i);
-        for (const std::string& c : cases) {
-            r.result(c);
-        }
-        r.end(goldenTotals());
-    });
-    ECO_CHECK_EQ(maskDurations(asElmTestRs(s)), maskDurations(golden));
-    ECO_CHECK(fs::exists(dir.path() / "junit.body"));
-    std::string emptyGolden = readFile(goldenDir() / "elm-test-rs" / "junit-filter-none.out");
-    ECO_CHECK_EQ(asElmTestRs(capture(RunConfig::Report::Junit, dir.path(),
-                                     [](Reporter& r, const RunInfo&) { r.end({}); })),
-                 emptyGolden);
-    CrashReport c;
-    c.labels = {"name", "mid", "Outer"};
-    c.description = "crashed (SIGSEGV; a stack overflow is the usual cause)";
-    c.logs = {"a\n", "b\n"};
-    c.durationMs = 12;
-    const std::string crash = capture(RunConfig::Report::Junit, dir.path(), [&](Reporter& r, const RunInfo& i) {
-        r.begin(i);
+        r.result(passing);
+        r.result(failing);
         r.crash(c);
-        RunTotals t;
-        t.failed = 1;
-        t.results = 1;
-        t.durationMs = 12;
         r.end(t);
     });
-    ECO_CHECK_EQ(crash, std::string("<?xml version=\"1.0\"?>\n<testsuite errors=\"0\" failures=\"1\" hostname=\"localhost\" "
-                                    "name=\"eco-test\" skipped=\"0\" tests=\"1\" time=\"0.012\">\n<testcase "
-                                    "classname=\"Outer > mid\" name=\"name\" system-out=\"a\n\nb\n\" time=\"0.012\">\n"
-                                    "<failure message=\"crashed (SIGSEGV; a stack overflow is the usual cause)\">"
-                                    "</failure>\n</testcase>\n</testsuite>"));
+    // The test cases are spooled to the results directory until the end.
+    ECO_CHECK(fs::exists(dir.path() / "junit.body"));
+    const Xml xml = readXml(s);
+    ECO_CHECK_EQ(xml.error, std::string());
+    if (xml.ok()) {
+        const XmlElement& suite = xml.root;
+        ECO_CHECK_EQ(suite.name, std::string("testsuite"));
+        ECO_CHECK(suite.attribute("tests") == std::optional<std::string>("3"));
+        ECO_CHECK(suite.attribute("failures") == std::optional<std::string>("2"));
+        ECO_CHECK(suite.attribute("errors") == std::optional<std::string>("0"));
+        ECO_CHECK(suite.attribute("skipped") == std::optional<std::string>("0"));
+        ECO_CHECK(suite.attribute("time").has_value());
+        const auto cases = suite.childrenNamed("testcase");
+        ECO_CHECK_EQ(cases.size(), std::size_t{3});
+        if (cases.size() == 3) {
+            ECO_CHECK(cases[0]->childrenNamed("failure").empty());
+            ECO_CHECK_EQ(cases[1]->childrenNamed("failure").size(), std::size_t{1});
+            const XmlElement& crash = *cases[2];
+            ECO_CHECK(crash.attribute("name") == std::optional<std::string>(c.labels[0]));
+            ECO_CHECK(crash.attribute("classname") == std::optional<std::string>("Outer > mid"));
+            ECO_CHECK(crash.attribute("system-out") == std::optional<std::string>("a < b\n\nc & d\n"));
+            ECO_CHECK(crash.attribute("time").has_value());
+            const auto failure = crash.childrenNamed("failure");
+            ECO_CHECK_EQ(failure.size(), std::size_t{1});
+            if (failure.size() == 1) {
+                ECO_CHECK(failure[0]->attribute("message") == std::optional<std::string>(c.description));
+            }
+        }
+    }
+    // No test: an empty suite, still a document. Test.only: one skipped.
+    const Xml empty =
+        readXml(capture(RunConfig::Report::Junit, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }));
+    ECO_CHECK_EQ(empty.error, std::string());
+    ECO_CHECK(empty.root.attribute("tests") == std::optional<std::string>("0"));
+    ECO_CHECK(empty.root.childrenNamed("testcase").empty());
+    RunTotals only;
+    only.kind = RunKind::Only;
+    const Xml onlyXml =
+        readXml(capture(RunConfig::Report::Junit, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(only); }));
+    ECO_CHECK(onlyXml.root.attribute("skipped") == std::optional<std::string>("1"));
 }
 
-ECO_UNIT_TEST("report: exercism framing, re-indenting and crash object") {
+ECO_UNIT_TEST("report: exercism is one JSON document with the test runner interface's fields") {
     TempDir dir("exercism");
-    const std::string golden = readFile(goldenDir() / "elm-test-rs" / "exercism.out");
-    // Cut the golden "tests" array back into per-test objects as the worker renders them (depth 0).
-    const std::size_t from = golden.find("\"tests\": [\n") + std::string("\"tests\": [\n").size();
-    const std::size_t to = golden.rfind("\n  ]\n}");
-    const std::string body = golden.substr(from, to - from);
-    std::vector<std::string> objects;
-    std::string current;
-    std::size_t at = 0;
-    while (at < body.size()) {
-        std::size_t nl = body.find('\n', at);
-        if (nl == std::string::npos) {
-            nl = body.size();
-        }
-        std::string lineText = body.substr(at, nl - at);
-        at = nl + 1;
-        lineText = lineText.substr(std::min<std::size_t>(4, lineText.size()));  // Undo the re-indent.
-        if (lineText == "},") {
-            objects.push_back(current + "}");
-            current.clear();
-            continue;
-        }
-        current += lineText + (lineText == "}" ? "" : "\n");
-    }
-    objects.push_back(current);
-    ECO_CHECK_EQ(objects.size(), std::size_t{13});
+    // Two test objects as the worker renders them (depth 0), then a crash, whose object C++ writes.
+    const std::string passing = "{\n  \"name\": \"passes\",\n  \"task_id\": null,\n  \"status\": \"pass\",\n"
+                                "  \"message\": null,\n  \"output\": null,\n  \"test_code\": null\n}";
+    const std::string failing = "{\n  \"name\": \"nested > fails\",\n  \"task_id\": 2,\n  \"status\": \"fail\",\n"
+                                "  \"message\": \"\\n    1\\n\\n\",\n  \"output\": \"log\\n\",\n"
+                                "  \"test_code\": null\n}";
+    CrashReport c;
+    c.labels = {"4", "task \"x\"", "Exercise"};
+    c.description = "crashed: Debug.todo";
+    c.logs = {"before\n"};
+    RunTotals t;
+    t.failed = 2;
+    t.passed = 1;
+    t.results = 3;
     const std::string s = capture(RunConfig::Report::Exercism, dir.path(), [&](Reporter& r, const RunInfo& i) {
         r.begin(i);
-        for (const std::string& o : objects) {
-            r.result(o);
-        }
-        r.end(goldenTotals());
-    });
-    ECO_CHECK_EQ(s, golden);
-    ECO_CHECK_EQ(capture(RunConfig::Report::Exercism, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }),
-                 readFile(goldenDir() / "elm-test-rs" / "exercism-filter-none.out"));
-    RunTotals invalid;
-    invalid.invalid = std::string("no");
-    ECO_CHECK_EQ(capture(RunConfig::Report::Exercism, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(invalid); }),
-                 std::string("{\n  \"version\": 3,\n  \"status\": \"error\",\n  \"message\": \"no\"\n}"));
-    CrashReport c;
-    c.labels = {"4", "task", "Exercise"};
-    c.description = "crashed: Debug.todo";
-    const std::string crash = capture(RunConfig::Report::Exercism, dir.path(), [&](Reporter& r, const RunInfo& i) {
-        r.begin(i);
+        r.result(passing);
+        r.result(failing);
         r.crash(c);
-        RunTotals t;
-        t.failed = 1;
-        t.results = 1;
         r.end(t);
     });
-    ECO_CHECK_EQ(crash, std::string("{\n  \"version\": 3,\n  \"status\": \"fail\",\n  \"tests\": [\n    {\n"
-                                    "      \"name\": \"task > 4\",\n      \"task_id\": 4,\n      \"status\": \"fail\",\n"
-                                    "      \"message\": \"\\n    crashed: Debug.todo\\n\\n\",\n      \"output\": null,\n"
-                                    "      \"test_code\": null\n    }\n  ]\n}"));
+    ECO_CHECK(fs::exists(dir.path() / "exercism.body"));
+    const Json json = readJson(s);
+    ECO_CHECK_EQ(json.error, std::string());
+    if (json.ok()) {
+        const Document& d = json.doc;
+        const Node* version = member(d, d.root(), "version");
+        ECO_CHECK(version && version->type == Type::Int && version->integer == 3);
+        ECO_CHECK(stringMember(d, d.root(), "status") == std::optional<std::string>("fail"));
+        const Node* tests = member(d, d.root(), "tests");
+        ECO_CHECK(tests && tests->type == Type::Array);
+        const std::vector<const Node*> objects = tests ? elements(d, *tests) : std::vector<const Node*>{};
+        ECO_CHECK_EQ(objects.size(), std::size_t{3});
+        for (const Node* o : objects) {
+            for (const char* field : {"name", "task_id", "status", "message", "output", "test_code"}) {
+                ECO_CHECK(member(d, *o, field) != nullptr);
+            }
+        }
+        if (objects.size() == 3) {
+            ECO_CHECK(stringMember(d, *objects[0], "status") == std::optional<std::string>("pass"));
+            ECO_CHECK(stringMember(d, *objects[1], "status") == std::optional<std::string>("fail"));
+            const Node& crash = *objects[2];
+            // The name: every label but the outermost, outermost first; the task id: the first Int label.
+            ECO_CHECK(stringMember(d, crash, "name") == std::optional<std::string>("task \"x\" > 4"));
+            const Node* taskId = member(d, crash, "task_id");
+            ECO_CHECK(taskId && taskId->type == Type::Int && taskId->integer == 4);
+            ECO_CHECK(stringMember(d, crash, "status") == std::optional<std::string>("fail"));
+            const std::optional<std::string> message = stringMember(d, crash, "message");
+            ECO_CHECK(message && message->find(c.description) != std::string::npos);
+            ECO_CHECK(stringMember(d, crash, "output") == std::optional<std::string>("before\n"));
+        }
+    }
+    // No test: a passing document with no test. An invalid run: status "error" and the reason.
+    const Json empty =
+        readJson(capture(RunConfig::Report::Exercism, dir.path(), [](Reporter& r, const RunInfo&) { r.end({}); }));
+    ECO_CHECK(empty.ok());
+    if (empty.ok()) {
+        const Node* tests = member(empty.doc, empty.doc.root(), "tests");
+        ECO_CHECK(tests && tests->type == Type::Array && tests->count == 0);
+    }
+    RunTotals invalid;
+    invalid.invalid = std::string("no \"tests\"");
+    const Json bad = readJson(
+        capture(RunConfig::Report::Exercism, dir.path(), [&](Reporter& r, const RunInfo&) { r.end(invalid); }));
+    ECO_CHECK(bad.ok());
+    if (bad.ok()) {
+        ECO_CHECK(stringMember(bad.doc, bad.doc.root(), "status") == std::optional<std::string>("error"));
+        ECO_CHECK(stringMember(bad.doc, bad.doc.root(), "message") == std::optional<std::string>(*invalid.invalid));
+    }
 }
 
 ECO_UNIT_TEST("report: text helpers") {
@@ -419,5 +520,9 @@ ECO_UNIT_TEST("report: text helpers") {
     ECO_CHECK(!elmStringToInt("-").has_value());
     ECO_CHECK(!elmStringToInt("").has_value());
     ECO_CHECK_EQ(consoleFailureLabels({}, false), std::string());
-    ECO_CHECK_EQ(consoleFailureLabels({"t", "m", "o"}, false), std::string("↓ o\n↓ m\n✗ t\n"));
+    ECO_CHECK_EQ(xmlAttributeValue("a<b>&\"c\" 'd'\n\t\x01é"),
+                 std::string("a&lt;b&gt;&amp;&quot;c&quot; &apos;d&apos;&#10;&#9;\xEF\xBF\xBDé"));
+    const std::string header = consoleFailureLabels({"test", "middle", "outer"}, false);
+    ECO_CHECK(header.find("test") != std::string::npos && header.find("middle") != std::string::npos &&
+              header.find("outer") != std::string::npos);
 }

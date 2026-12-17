@@ -197,7 +197,10 @@ propToString : Value -> String
 propToString value =
     case value of
         StrNode str ->
-            str
+            -- eco: escaped, so that a label or message with `<`, `&` or `"` gives well-formed XML (upstream writes
+            -- the string as it is). eco-test's ReportJunit.cpp escapes its crash records the same way
+            -- (xmlAttributeValue).
+            escapeAttribute str
 
         IntNode n ->
             String.fromInt n
@@ -210,6 +213,52 @@ propToString value =
 
         _ ->
             ""
+
+
+{-| eco: an attribute value, escaped: the five reserved characters as entities, tab, line feed and carriage return
+as character references (so a parser keeps them), and the other control characters, which XML 1.0 cannot hold, as
+U+FFFD.
+-}
+escapeAttribute : String -> String
+escapeAttribute str =
+    String.toList str
+        |> List.map escapeChar
+        |> String.concat
+
+
+escapeChar : Char -> String
+escapeChar c =
+    case c of
+        '&' ->
+            "&amp;"
+
+        '<' ->
+            "&lt;"
+
+        '>' ->
+            "&gt;"
+
+        '"' ->
+            "&quot;"
+
+        '\'' ->
+            "&apos;"
+
+        '\n' ->
+            "&#10;"
+
+        '\r' ->
+            "&#13;"
+
+        '\t' ->
+            "&#9;"
+
+        _ ->
+            if Char.toCode c < 0x20 then
+                "\u{FFFD}"
+
+            else
+                String.fromChar c
 
 
 boolToString : Bool -> String

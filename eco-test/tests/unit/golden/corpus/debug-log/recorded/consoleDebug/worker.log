@@ -1,5 +1,0 @@
-in a passing test: 4
-in a failing test: 4
-values: [{ a = 1, b = "x" },{ a = 2, b = "y\n" }]
-first: 1
-second: 1

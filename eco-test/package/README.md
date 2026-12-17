@@ -36,9 +36,11 @@ Each file starts with a header naming its source. The modules are renamed from `
 - `Reporter.Junit` exposes `encodeTestResult`, the `<testcase>` of one result;
 - `Reporter.Exercism` exposes `ExercismResult`, `toExercismResult` and `encodeExercismResult`, the entry of one
   result;
-- `Result` exposes `encodeDistributionReport`.
+- `Result` exposes `encodeDistributionReport`;
+- `Vendor.XmlEncode` escapes attribute values (`escapeAttribute`), so a JUnit label or message with `<`, `&` or `"`
+  gives well-formed XML; upstream writes them as they are (2026-12-17).
 
-None changes what the reporters print. The worker renders each result with these per-result functions, and
+Apart from that escaping, none changes what the reporters print. The worker renders each result with these per-result functions, and
 eco-test's supervisor assembles the run's report from them as the reporters' `onEnd` does.
 
 ## Tests

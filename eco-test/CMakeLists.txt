@@ -118,11 +118,11 @@ add_executable(eco-test-unit EXCLUDE_FROM_ALL
     ${ECO_TEST_CORE_SOURCES})
 eco_test_configure(eco-test-unit)
 target_include_directories(eco-test-unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
-# The supervisor tests start the fake worker, and replay the golden recordings of tests/unit/golden/.
+# The supervisor tests start the fake worker; its --fixture mode plays the results of tests/unit/fixture/.
 add_dependencies(eco-test-unit eco-test-fake-worker)
 target_compile_definitions(eco-test-unit PRIVATE
     ECO_TEST_FAKE_WORKER="$<TARGET_FILE:eco-test-fake-worker>"
-    ECO_TEST_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/golden")
+    ECO_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/fixture")
 
 # Installs eco-test and the eco/test package into a bundle, under `component` (Bundle, BundleDarwin or
 # BundleWindows): bin/eco-test next to bin/eco (`eco test` looks for it there), and the package's Elm sources
