@@ -462,6 +462,9 @@ for (const [label, args] of [["development", []], ["--optimize", ["--optimize"]]
 // other values too; a Hashed holding a tensor goes through HashedDebug.js, then TensorDebug.js.
 // test/eco-elm-explorations's dependencies (eco/experimental needs elm/bytes and linear-algebra).
 const EXPLORATIONS_ELM_JSON = JSON.parse(fs.readFileSync(path.join(REPO, "test/eco-elm-explorations/elm.json"), "utf8"));
+// That project also depends on eco/test (eco-test/package), which ships with eco, not the registry.
+const EXPLORATIONS_PACKAGES = SYSTEM_PACKAGE.concat(
+    ["--local-package", "eco/test=" + path.join(REPO, "eco-test", "package")]);
 
 const TENSOR_DEBUG_MAIN = `port module Main exposing (main)
 
@@ -513,7 +516,7 @@ const TENSOR_DEBUG_EXPECTED = [
 ];
 
 test("a development build prints a tensor in the Tensor form, nested and inside a Hashed", async () => {
-  const js = compile(TENSOR_DEBUG_MAIN, SYSTEM_PACKAGE, EXPLORATIONS_ELM_JSON);
+  const js = compile(TENSOR_DEBUG_MAIN, EXPLORATIONS_PACKAGES, EXPLORATIONS_ELM_JSON);
   assert.strictEqual(count(js, "\nvar _KernelOverride_tensorStockToAnsiString = _Debug_toAnsiString;"), 1,
     "TensorDebug.js must be emitted once");
   assert.strictEqual(count(js, "\nvar _KernelOverride_stockToAnsiString = _Debug_toAnsiString;"), 1,

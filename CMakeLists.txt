@@ -1962,15 +1962,20 @@ endif()
 # eco-test/tests/supervisor/stage1-eco.sh as the compiler (Stage 1 plus eco-boot-native), not the native `eco`,
 # whose build is the whole bootstrap; the eco-test-compat targets run it with the native `eco`.
 set(_full_eco_test_compat)
+# Stage 1 has no bundled packages beside it, and the corpus's `tensor` entry depends on eco/system and
+# eco/experimental: name their sources (eco-test itself supplies eco/test).
+set(ECO_TEST_STAGE1_PACKAGES
+    --local-package eco/system=${CMAKE_SOURCE_DIR}/system-kernel
+    --local-package eco/experimental=${CMAKE_SOURCE_DIR}/experimental-kernel)
 if(NOT WIN32 AND TARGET eco-test AND TARGET eco-boot-native)
     set(_full_eco_test_compat
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target eco-test
         COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
             python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target native
-            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS}
+            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_STAGE1_PACKAGES} ${ECO_TEST_COMPAT_ARGS}
         COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
             python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target js
-            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS})
+            --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_STAGE1_PACKAGES} ${ECO_TEST_COMPAT_ARGS})
 endif()
 # The MAX smoke test (runtime/src/max, test/max), when ECO_MAX turned MAX on.
 set(_full_max_smoke)
@@ -2082,7 +2087,7 @@ if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target eco-test jvm-jdk
             COMMAND ${CMAKE_COMMAND} -E env ECO_BUILD=${CMAKE_BINARY_DIR}
                 python3 ${CMAKE_SOURCE_DIR}/eco-test/tests/compat/compare.py --target jvm
-                --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_COMPAT_ARGS})
+                --compiler ${CMAKE_SOURCE_DIR}/eco-test/tests/supervisor/stage1-eco.sh ${ECO_TEST_STAGE1_PACKAGES} ${ECO_TEST_COMPAT_ARGS})
     endif()
     add_custom_target(full-jvm
         # Rebuild the front end: Stage 1 (guida.js) from scratch, the JVM tools where stale.
