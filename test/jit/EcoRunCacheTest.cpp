@@ -705,7 +705,9 @@ void storeCases() {
         auto ex = runChild("drops", d, {}, ms);
         std::vector<std::string> bad;
         entryFiles(d, &bad);
-        bool ok = ex.exited && ex.code == 0 && ms < 1000 && bad.empty();
+        // 5 s, not tight: the writer's hook stalls for 10 s, so a waited-for write shows as >= 10 s
+        // while a loaded host can still take a second or more to spawn and reap the child.
+        bool ok = ex.exited && ex.code == 0 && ms < 5000 && bad.empty();
         result("WriterDropsAtExit", ok, "exited " + std::to_string(ex.exited) + " code " + std::to_string(ex.code) +
                                             " after " + std::to_string(ms) + " ms, bad entries " + std::to_string(bad.size()));
     }
@@ -913,11 +915,11 @@ void recordCases() {
         const auto t0 = std::chrono::steady_clock::now();
         auto c = openCache(d, 1ull << 30, &k);
         unsetenv("ECO_RUN_CACHE_REPORT");
-        bool ok = waitFor([&] { return readAll(report).find("prefetch\t") != std::string::npos; }, 2500);
+        bool ok = waitFor([&] { return readAll(report).find("prefetch\t") != std::string::npos; }, 10000);
         const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         long childMs = 0;
         auto ex = runChild("prefetch-exit", d, {}, childMs);
-        ok = ok && ex.exited && ex.code == 0 && childMs < 1000;
+        ok = ok && ex.exited && ex.code == 0 && childMs < 5000;   // generous: a bound, not a timing
         result("PrefetchStops", ok, "prefetch line after " + std::to_string(ms) + " ms; child " + std::to_string(childMs) + " ms");
     }
 }

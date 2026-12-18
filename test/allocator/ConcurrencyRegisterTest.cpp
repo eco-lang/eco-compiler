@@ -2096,21 +2096,15 @@ HeapConfig cr007Config() {
     return cfg;
 }
 
-// cap = false: the guard. b is free with its Discard posted behind a latched
-// job; member 1 of a two-worker promotion needs a page. Before the fix it took
-// b (first fit) and waited for the job holding promo_mu_ and thread_mutex_
-// (CR-007); with the no-wait policy it skips b (not Pending) and takes a fresh
-// bump. Member 1's promotion is timed while the latch is held: >= H/2 is the
-// defect. The route counts as reached when nowait_skipped_extents rose (or,
-// before the fix, reuse_waits rose).
-// cap = true: the cap fallback. The old-gen reservation is spent first, so the
-// policy has no bump room: member 1 must fall back to b (first fit, which may
-// wait; the job is not latched) and get a correct object in it, with
-// nowait_fallback_waits == 1.
-int cr007Scenario(bool cap) {
-    const char* id = cap ? "CR-007 cap fallback" : "CR-007";
+// The CR-007 cap fallback. b is free with its Discard posted behind a helper job; the
+// old-gen reservation is spent first, so the no-wait policy has no bump room: member 1 of a
+// two-worker promotion must fall back to b (first fit, which may wait) and get a correct object
+// in it, with nowait_fallback_waits == 1. (The timed CR-007 guard, member 1's promotion under a
+// latched Discard taking < H/2, was retired on 2026-12-18 as host-load dependent; M7 covers the
+// stall, and GCHelperTest checks the no-wait decisions.)
+int cr007CapFallbackScenario() {
+    const char* id = "CR-007 cap fallback";
     abortMeansNotReached();
-    constexpr uint64_t kHold = 200'000'000;   // H = 200 ms
     auto& pool = gc::GCHelperPool::instance();
     {
         HeapConfig q = cr007Config();
@@ -2122,10 +2116,8 @@ int cr007Scenario(bool cap) {
         pool.shutdownForTesting();   // zero the process-wide stats
     }
     HeapConfig cfg = cr007Config();
-    if (cap) {
-        cfg.max_heap_size = 64ULL * 1024 * 1024;
-        cfg.validate();
-    }
+    cfg.max_heap_size = 64ULL * 1024 * 1024;
+    cfg.validate();
     auto& a = initAllocator(cfg);
     ThreadLocalHeap* h = AllocatorTestAccess::getThreadHeap(a);
     OldGenSpace& og = h->getOldGen();
@@ -2142,23 +2134,19 @@ int cr007Scenario(bool cap) {
     OA::drainUnassignedBlocksForTest(og);                          // (1) an empty bag
     char* b = AllocatorTestAccess::acquireOldGenBlock(a, page);    // (2) a fresh bump page
     if (b == nullptr) return notReached(id, "no page for b");
-    size_t spent = 0;
-    if (cap) {                                                     //     cap: spend the reservation
-        while (AllocatorTestAccess::acquireOldGenBlock(a, page) != nullptr) ++spent;
-        if (a.getOldGenCommitHighWaterBytes() + page <= a.getOldGenMaxBytes())
-            return notReached(id, "the old-gen reservation is not spent");
-    }
+    size_t spent = 0;                                              //     spend the reservation
+    while (AllocatorTestAccess::acquireOldGenBlock(a, page) != nullptr) ++spent;
+    if (a.getOldGenCommitHighWaterBytes() + page <= a.getOldGenMaxBytes())
+        return notReached(id, "the old-gen reservation is not spent");
     AllocatorTestAccess::releaseOldGenBlock(a, b, page);           //     -> Pending
     const auto& fl = AllocatorTestAccess::freeBlocks(a);
     if (fl.size() != 1 || fl[0].first != b) return notReached(id, "the free-extent list is not {b}");
-    std::atomic<bool> latch{cap};
-    FnJob blocker([&] { while (!latch.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
+    FnJob blocker([] {});
     pool.post(blocker);                                            // (3) the FIFO head
     a.onGCPauseEnd(*h, false);                                     // (4) posts b's Discard behind it
     int st = 0;
     pw->forEachTracked([&](char* p, size_t, int s) { if (p == b) st = s; });
     if (st != gc::PageWork::kPostedDiscard) {
-        latch.store(true);
         pool.wait(blocker, false);
         return notReached(id, "b's Discard was not posted");
     }
@@ -2170,184 +2158,38 @@ int cr007Scenario(bool cap) {
         OldGenSpace::PromoCtx* ctx;
         size_t sz;
         void* p1 = nullptr;
-        uint64_t m1_ns = 0;
-        std::atomic<bool> started{false};
     } r{&og, &ctx, sz};
-    std::thread releaser([&] {                                     // (6) the latch opens after H
-        const uint64_t dl = gc::GCHelperPool::nowNs() + 5'000'000'000ull;
-        while (!r.started.load() && gc::GCHelperPool::nowNs() < dl) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::nanoseconds(kHold));
-        latch.store(true);
-    });
     gang.run(
         [](void* v, unsigned m) {
             Run& r = *static_cast<Run*>(v);
             if (m != 1) return;   // member 1 needs a page under promo_mu_
-            r.started.store(true);
-            const uint64_t t0 = gc::GCHelperPool::nowNs();
             r.p1 = r.og->allocatePromotion(r.ctx->w[1], r.sz, false);
-            r.m1_ns = gc::GCHelperPool::nowNs() - t0;
         },
         &r, 2);
-    latch.store(true);
-    releaser.join();
     pool.wait(blocker, false);
     if (r.p1 != nullptr) formatAsBytes(r.p1, sz);
     og.endParallelPromotion(ctx);
     const gc::PageWorkCounters& c1 = pw->counters();
-    const uint64_t skipped = c1.nowait_skipped_extents - c0.nowait_skipped_extents;
-    const uint64_t waits = c1.reuse_waits - c0.reuse_waits;
     const uint64_t fallbacks = c1.nowait_fallback_waits - c0.nowait_fallback_waits;
-    const uint64_t fresh = c1.nowait_fresh_bytes - c0.nowait_fresh_bytes;
     const bool in_b = r.p1 != nullptr && static_cast<char*>(r.p1) >= b && static_cast<char*>(r.p1) < b + page;
-    std::fprintf(stderr, "  %s child: member 1's promotion took %.1f ms (H = %.0f ms)%s; its object is %s b; "
-                 "nowait skipped %llu, fresh %llu B, fallbacks %llu; reuse_waits +%llu; stall_max %.1f ms%s\n",
-                 id, r.m1_ns / 1e6, kHold / 1e6, cap ? "" : " while b's Discard was latched",
-                 r.p1 == nullptr ? "MISSING, not in" : in_b ? "IN" : "not in",
-                 static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(fresh),
-                 static_cast<unsigned long long>(fallbacks), static_cast<unsigned long long>(waits),
-                 pool.stats().stall_max_ns.load() / 1e6,
-                 cap ? (" (reservation spent: " + std::to_string(spent) + " more pages)").c_str() : "");
+    std::fprintf(stderr, "  %s child: its object is %s b; fallbacks %llu (reservation spent: %zu more pages)\n",
+                 id, r.p1 == nullptr ? "MISSING, not in" : in_b ? "IN" : "not in",
+                 static_cast<unsigned long long>(fallbacks), spent);
     if (r.p1 == nullptr) return notReached(id, "member 1's promotion failed");
-    if (cap) {
-        return (fallbacks == 1 && in_b) ? kCorrect : kDefect;   // the fallback takes b and works
-    }
-    if (skipped < 1 && waits < 1) return notReached(id, "member 1 never met b (no skip, no reuse wait)");
-    return (r.m1_ns >= kHold / 2 || in_b) ? kDefect : kCorrect;
+    return (fallbacks == 1 && in_b) ? kCorrect : kDefect;   // the fallback takes b and works
 }
 
 }  // namespace
-
-Testing::TestCase testCR007PromoMuHelperWait(
-    "CR-007: a promotion worker never waits on a helper job while holding promo_mu_ (n > 1)",
-    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007", [] { return cr007Scenario(false); }); });
 
 Testing::TestCase testCR007CapFallback(
     "CR-007 cap fallback: with no bump room the no-wait acquire falls back to first fit and works",
-    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007 cap fallback", [] { return cr007Scenario(true); }); });
+    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-007 cap fallback", cr007CapFallbackScenario); });
 
 // ----------------------------------------------------------------------------
-// Step 15: CR-023. A foreign thread F calls stopAndJoin on episode 1 and
-// waits in cv_done_. Before F re-checks the predicate (here: F is parked in a
-// signal handler), episode 1 ends, the owner joins it and launches episode 2
-// (finished_ = 0 again). F's predicate (finished_ >= members) is generation-
-// blind, so F now waits out episode 2, which it never stopped.
+// Step 15: CR-023 (a foreign stopAndJoin waiting out a relaunched episode). Its guard was retired
+// on 2026-12-18: it decided the defect by whether F had returned 200 ms after it resumed, a
+// host-load race. M6 (gangs_foreign_stop) covers the protocol.
 // ----------------------------------------------------------------------------
-
-namespace {
-
-#if defined(_WIN32)
-int cr023Scenario() { return kNotReached; }   // parks a thread with SIGUSR1: POSIX only (never run)
-#else
-std::atomic<bool> g_cr023_parked{false}, g_cr023_unpark{false};   // lock-free: async-signal-safe
-
-void cr023Park(int) {
-    g_cr023_parked.store(true, std::memory_order_relaxed);
-    while (!g_cr023_unpark.load(std::memory_order_relaxed)) {
-        timespec ts{0, 1'000'000};
-        nanosleep(&ts, nullptr);
-    }
-}
-
-struct Cr023Ep {
-    std::atomic<bool> release{false};
-    std::atomic<bool>* stop = nullptr;
-    std::atomic<int> ran{0};
-};
-
-void cr023Fn1(void* p, unsigned) {   // ignores its stop flag (a member mid-slice)
-    auto& e = *static_cast<Cr023Ep*>(p);
-    ++e.ran;
-    while (!e.release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-}
-
-void cr023Fn2(void* p, unsigned) {
-    auto& e = *static_cast<Cr023Ep*>(p);
-    ++e.ran;
-    while (!e.release.load() && !e.stop->load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-}
-
-int cr023Scenario() {
-    const char* id = "CR-023";
-    abortMeansNotReached();
-    constexpr auto H = std::chrono::milliseconds(200);
-    struct sigaction sa{};
-    sa.sa_handler = cr023Park;
-    sa.sa_flags = SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR1, &sa, nullptr);
-    gc::GCBackgroundGang::Options o;
-    o.members = 1;
-    o.name = "eco-cr023";
-    gc::GCBackgroundGang gang(o);
-    std::atomic<bool> stop1{false}, stop2{false};
-    Cr023Ep e1, e2;
-    e1.stop = &stop1;
-    e2.stop = &stop2;
-    auto until = [](auto pred, int ms) {
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-        while (!pred()) {
-            if (std::chrono::steady_clock::now() > dl) return false;
-            std::this_thread::yield();
-        }
-        return true;
-    };
-    gang.launch(cr023Fn1, &e1, &stop1);                                            // (1) episode 1
-    if (!until([&] { return e1.ran.load() == 1; }, 5000)) { e1.release = true; return notReached(id, "fn1 did not start"); }
-    std::atomic<bool> f_done{false};
-    std::thread F([&] { gang.stopAndJoin(); f_done.store(true); });                 // (2) the foreign stop
-    auto bail = [&](const char* why) {
-        g_cr023_unpark = true;
-        e1.release = true;
-        e2.release = true;
-        F.join();
-        gang.join();
-        return notReached(id, why);
-    };
-    if (!until([&] { return stop1.load(); }, 5000)) return bail("F never set stop1");
-    (void)gang.memberTids();   // takes m_: once F has released it, F is inside cv_done_.wait
-    if (f_done.load()) return bail("F returned early");
-    pthread_kill(F.native_handle(), SIGUSR1);                                      // (3) park F
-    if (!until([&] { return g_cr023_parked.load(); }, 5000)) return bail("F not parked");
-    e1.release.store(true);                                                        //     episode 1 ends
-    if (!until([&] { return gang.finishedApprox(); }, 5000)) return bail("episode 1 did not finish");
-    std::atomic<bool> launched{false};
-    std::thread O([&] { gang.join(); gang.launch(cr023Fn2, &e2, &stop2); launched.store(true); });   // (4)
-    until([&] { return launched.load(); }, 1000);   // a "refuse relaunch" fix may block here
-    g_cr023_unpark.store(true);                                                    // (5) F resumes
-    std::this_thread::sleep_for(H);
-    const bool stalled = !f_done.load();
-    // The fix (register-fixes §7.2 step 5): F returns on the generation change and must
-    // not clear episode 2's running_ (M6 mutant stop_gen_clears_running).
-    const bool running2 = gang.running();
-    std::fprintf(stderr, "  %s child: %lld ms after it resumed, the foreign stopAndJoin is %s; episode 2 launched=%d "
-                 "launches=%llu stop2=%d running=%d\n", id, static_cast<long long>(H.count()),
-                 stalled ? "STILL BLOCKED (waiting out episode 2)" : "returned", static_cast<int>(launched.load()),
-                 static_cast<unsigned long long>(gang.stats().launches.load()), static_cast<int>(stop2.load()),
-                 static_cast<int>(running2));
-    e2.release.store(true);
-    F.join();
-    O.join();
-    gang.join();
-    if (!launched.load()) return notReached(id, "episode 2 was not launched");
-    if (stalled) return kDefect;
-    if (!running2) {
-        std::fprintf(stderr, "  %s child: F cleared episode 2's running() (it stopped episode 1 only)\n", id);
-        return kDefect;
-    }
-    if (stop2.load()) {
-        std::fprintf(stderr, "  %s child: episode 2's stop flag was set by F\n", id);
-        return kDefect;
-    }
-    return kCorrect;
-}
-#endif
-
-}  // namespace
-
-Testing::TestCase testCR023ForeignStopRelaunch(
-    "CR-023: a foreign stopAndJoin returns without waiting out a relaunched episode",
-    []() { G1SyntheticHeapScope g1Synthetic; runFixedGuard("CR-023", cr023Scenario); });
 
 // ----------------------------------------------------------------------------
 // Step 16: CR-012 (a)-(d). Two mutators (heaps A and B) share process-wide

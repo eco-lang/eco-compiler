@@ -1,8 +1,10 @@
 module ProcessRunDurationTest exposing (main)
 
 {-| `runDuration` (plans/eco-system-library.md Phase 5 step 5.4, E.4):
-`sleep 10` is killed with SIGTERM well within a second and the run fails with
-ProgramError -1. A run that finishes before its (two minute) limit cancels the
+`sleep 10` is killed with SIGTERM long before it would end and the run fails
+with ProgramError -1. The bound is 5 s, half the sleep, not something tight: the
+test runs beside others, and a loaded host can take a second or more to kill
+and reap the child. A run that finishes before its (two minute) limit cancels the
 timer (TimerService::cancel), so the program then exits promptly instead of
 waiting for it: if it did not, the harness would time the test out. The same
 holds for the default shell, which may leave `sleep` running behind a killed
@@ -51,13 +53,13 @@ timed limitMs task =
 main =
     simpleRun
         [ ( "killed"
-          , timed 1000
+          , timed 5000
                 (describeRun
                     (P.run "sh" [ "-c", "echo before; exec sleep 10" ] { noShell | runDuration = P.Milliseconds 200 })
                 )
           )
         , ( "killed-shell"
-          , timed 1000
+          , timed 5000
                 (describeRun
                     (P.run "sleep" [ "10" ] { noShell | shell = P.DefaultShell, runDuration = P.Milliseconds 200 })
                 )

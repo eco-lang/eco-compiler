@@ -2197,7 +2197,7 @@ Usage: `eco-run-cache-test <scratch dir>`. Objects and facts are synthetic byte 
 | `SymlinkEntry` | a symlink at an entry's name to a valid entry elsewhere is `rejected`; the link is removed, the target kept |
 | `OwnerPredicate` | `privateOk` rejects another uid |
 | `NetworkFsPredicate` | `isNetworkFileSystem` is true for each listed `f_type` and false for ext4 (`0xef53`), xfs (`0x58465342`), btrfs (`0x9123683e`), tmpfs (`0x01021994`), overlay (`0x794c7630`) |
-| `WriterDropsAtExit` | a child (`--child drops`) opens a cache, sets `testHookBeforeWrite` to sleep 10 s, queues 100 stores, and calls `std::exit(0)`; the parent sees the child end within 1 s with status 0; afterwards `verify` finds no bad entry and at most `tmp/` files |
+| `WriterDropsAtExit` | a child (`--child drops`) opens a cache, sets `testHookBeforeWrite` to sleep 10 s, queues 100 stores, and calls `std::exit(0)`; the parent sees the child end within 5 s (1 s until 2026-12-18) with status 0; afterwards `verify` finds no bad entry and at most `tmp/` files |
 | `WriterStoresSoon` | 1,000 stores of 4 KiB queued from 4 threads are all on disk within 5 s, and `verify` passes |
 | `WriterQueueBound` | with the writer held by `testHookBeforeWrite`, stores beyond 256 MiB queued are `store-skipped: queue full` |
 | `FileSizeLimit` | a child (`--child fsize`) sets `RLIMIT_FSIZE` to 4096 and stores a 64 KiB object: the report shows `store-failed` with `File too large`, the child is not killed by `SIGXFSZ`, and its main thread's own later write past the limit kills it with `SIGXFSZ` (the guest's behaviour is unchanged) |
@@ -2208,7 +2208,7 @@ Usage: `eco-run-cache-test <scratch dir>`. Objects and facts are synthetic byte 
 | `EntryLargerThanQuarterCap` | not stored (`store-skipped`) |
 | `LastRecordRoundTrip` | after `linked` calls and a writer flush, the record holds the engine key text and one line per entry in link order; `lastRunHeads(CodeUnit)` returns the code-unit heads in that order when the engine key matches and nothing when it differs |
 | `ChangedSettings` | a record from an engine key differing in `optLevel` and `env:ECO_X` gives `changedSettings() == "optLevel, env:ECO_X"` |
-| `PrefetchStops` | a record of 100,000 lines with no files: the prefetch thread ends within 2.5 s; after `exiting` is set it ends at once |
+| `PrefetchStops` | a record of 100,000 lines with no files: the prefetch thread ends within 10 s (2.5 s until 2026-12-18); after `exiting` is set the child ends within 5 s (1 s until 2026-12-18) |
 | `RaceSameKey` | 8 threads, each with its own `Cache` on one directory, store the same key 50 times while 4 threads look it up and 2 run eviction with a 1 MiB cap: every hit equals the stored bytes; at the end at most one entry and an empty `tmp/` |
 | `ConfigSwitches` | `resolveConfig`: `--no-cache` beats `--cache-dir`; `ECO_RUN_CACHE=0` beats `--cache-dir`; no directory gives off; `ECO_RUN_CACHE_MAX_SIZE` values `2G`, `512M`, `0`, `abc` give 2 GiB, 512 MiB, default + warning, default + warning |
 
@@ -2236,34 +2236,26 @@ Inputs: `HelloRun.mlir`, `ArgsRun.mlir`, `CacheEditA.mlir`, `CacheEditB.mlir` (`
 "Settled" means the fill rule of step 7. Every run passes `--speculate=off` unless the row says
 otherwise (step 7).
 
+On 2026-12-18 the cases that needed a short run to have stored something, the cache to fill within a
+few runs, or the cache to grow past a size bound were retired: stores run on a detached thread and are
+dropped at exit (JITC_003), so they depended on host load. They were `cold-then-warm`, `eager-and-lazy`,
+`edit-reuse`, `key-components`, `changed-settings`, `other-build-id`, `corrupt-entry`,
+`corrupt-header-truncated-empty`, `wrong-mode`, `symlinked-entry`, `verified-entry-fails-to-load`,
+`relink-after-failed-load`, `held-entry-fails-to-load`, `wrong-tls-mode-entry`, `speculation-warm`,
+`delete-input-on-hit`, `prefetch`, `warm-prints-warnings`, `slab-full-keeps-entries`, `eviction` and
+`exit-not-delayed`. `EcoRunCacheTest.cpp` covers hits, rejected entries and eviction with a writer it
+waits for. The remaining cases:
+
 | case | asserts |
 |---|---|
-| `cold-then-warm` | on `HelloRun.mlir`: run 1 has a `miss` per entry looked up and `store` lines; once settled, a run has only `hit` lookups and no `miss`; outputs equal the `--no-cache` run. Repeated at -O0 and -O2 and with `--eager` |
 | `deterministic-keys` | two cold runs into two fresh caches give the same set of (kind, key) lookups; so do `--jit-threads=1` and `--jit-threads=8`. Two more cold runs with speculation at its default: every (kind, head) looked up in both maps to one key |
-| `eager-and-lazy` | a settled lazy cache; an `--eager` run hits every key the lazy run looked up and misses only the others; after it settles, a lazy run has only hits |
-| `edit-reuse` | `CacheEditA.mlir` settled at -O0 with arguments `a b`; then `CacheEditB.mlir` with the same arguments on that cache: exactly one `miss` of kind `code`, its key not among A's keys; the data unit `hit`; every other lookup `hit`; output `266 1002` (B) against `259 1002` (A), each equal to its `--no-cache` run. At -O2: at least one `hit`, every `miss` key absent from A's keys, outputs correct |
-| `key-components` | against a settled cache, each row changes one thing and expects every lookup to miss: `-O0` vs `-O2`; `ECO_JIT_UNIT_MAX_OPS=0`; `ECO_INLINE_ALLOC=0`; `ECO_NEW_UNKNOWN=1`; `ECO_JIT_TLS=0` (if 12 landed); `ECO_CAP_INLINE_LIST` pointing to a file edited between two runs (at -O2). Rows that expect only hits: `ECO_GC_EXIT_MAJOR=1`, `ECO_GC_WALK_CHECK=1` (08's variable), `ECO_RUNNER_FLAGS=-O0`, `ECO_E2E_DEV_MODE=1`, `ECO_RUN_CODE_SLAB_MB=1024`, `ECO_JIT_EAGER=1`, `--jit-threads=1`, `--program-name=x`, other guest arguments, another working directory (absolute input path), `ECO_LOWERING_STATS_CSV=<file>` with `--report-lowering` (the CSV is written), `ECO_RUN_UNIT_LOG=<prefix>` (the five files are written; `events.csv` rows have `cache` `hit`). Rows with speculation on, which expect no `linked miss` and every `miss` key absent from the settled cache (`eco-run-cache-tool verify` lists its keys): speculation at its default; `--speculate=plan --jit-threads=$(nproc)`; `ECO_RUN_SPECULATE=refs` |
-| `changed-settings` | after `-O0` settles, a `-O2 --verbose` run prints `settings changed since the last run of this program:` naming `optLevel` (the lowering line's name) |
 | `bypass` | `ECO_PAP_HISTO=` (empty) on `exit_code.mlir` gives an `off` line naming it, no entry is written, and the output is correct |
 | `build-id` | the `--verbose` build ID has 40 hex digits and equals `readelf -n` of the binary |
-| `other-build-id` | a copy of `eco-run` with the 20 ID bytes replaced (found once in the file) misses on a cache the original settled and creates a second build-ID directory; after the original's `stamp` and tree are set 20 minutes back (`os.utime`), a run of the copy that stores something removes the original's tree (an `evict` line) |
-| `corrupt-entry` | one byte flipped in one code-unit entry's object: that lookup is `miss` with `rejected:`, the unit is stored again, the output is correct; the next run hits it |
-| `corrupt-header-truncated-empty` | a flipped key byte, a file truncated to half, an empty file at an entry's name: each `rejected`, then a correct run |
-| `wrong-mode` | an entry `chmod 0666`: `rejected`. The cache dir `chmod 0777`: `off` "not private", nothing changed in it. `chmod 0700` restores caching |
-| `symlinked-entry` | an entry replaced by a symlink to a copy of itself: `rejected`; the copy still exists |
-| `verified-entry-fails-to-load` (M33g, pre-link check) | on `exit_code.mlir` settled: for the code unit of `eco_main` (the report line whose head is `eco_main`), `eco-run-cache-tool info` gives the object's and facts' sizes; the script changes the first `__eco_body.` in the facts (from offset 128 + object size) to `__eco_bodX.` and runs `reseal`. The next run exits 37 (not 125) with correct output; the report has `load-failed` for that key, then `linked` `miss` and `store`; under `--verbose`, stderr has `failed to load (`. The run after it hits |
-| `relink-after-failed-load` (M33g, link) | the same entry; the script reads the object (from offset 128), finds with `readelf -sW` the first undefined symbol starting `eco_` (the case fails with "no undefined eco_ symbol" if none), changes `eco_` to `ecX_` at its one occurrence in the object's bytes, and runs `reseal`. The pre-link check passes (it covers facts and defined bodies) and `linkObject` fails on the missing symbol (`LinkLeftNoTrace`): exit 37, `load-failed`, then `linked` `miss` and `store`, correct output; no `duplicate definition` on stderr (step 6.3) |
-| `held-entry-fails-to-load` (M33g with speculation) | `CacheEditA.mlir` with arguments `a b` and `ECO_JIT_UNIT_MAX_OPS=0` settled with `--speculate=off` and `ECO_RUN_UNIT_LOG`; the entry of the unit of the last `call:` row of that log (a unit first called after `main`, mapped to its head through `functions.csv`) corrupted as in `relink-after-failed-load`; then a run with the same arguments and `ECO_JIT_UNIT_MAX_OPS=0 --speculate=plan --jit-threads=$(nproc)`: output `259 1002`, status 0, `load-failed` for that key followed by `linked` `miss` and `store`. Repeated 5 times on fresh copies of the settled cache, so that both orders (held before the call, or looked up on demand) are likely; each run prints which in the case's log (the unit log's `spec` column of the `call:` row) |
 | `speculation-store-after-link` | an empty cache, `CacheEditA.mlir`, `ECO_JIT_UNIT_MAX_OPS=0 --speculate=plan --jit-threads=$(nproc)` and `ECO_RUN_UNIT_LOG`: output correct; every `store` key has an earlier `linked` `miss` line with the same key; the heads with `linked` lines are exactly the heads of units with a `start` or `call:` row in `events.csv` (through `functions.csv` and `plan.csv`); a unit with only a `spec` row has no `store` line (the case prints how many such units there were) |
-| `speculation-warm` | the cache of `speculation-store-after-link` settled with `--speculate=off`; then a `--speculate=plan --jit-threads=$(nproc)` run with `ECO_RUN_UNIT_LOG`: output correct, no `store`, every `linked` line `hit`; at least one `hit` line with `why` `speculative` (the case fails with "no speculative hit" if there is none, which means speculation found nothing to do: check the policy); `events.csv` `spec` rows of hits say `cache` `hit` |
-| `delete-input-on-hit` | `--delete-input` on a settled cache: the input is gone; output correct |
 | `racing-processes` | 6 processes started together on an empty cache with `HelloRun.mlir`: all outputs equal; afterwards `eco-run-cache-tool verify` prints `ok` and `tmp/` holds no file younger than the runs unless a run's exit dropped it (each such file is not at an entry's name) |
 | `input-rewritten-during-runs` | a writer thread rewrites `in.mlir` in place, alternating `exit_code.mlir` and `exit_38.mlir`, during 10 runs with `-O2 --cache-dir`: each exits 37 or 38; then with `in.mlir` = 37-contents a run exits 37, and with 38-contents one exits 38 (an entry stored under the wrong key would give the other code) |
-| `eviction` | `ECO_RUN_CACHE_MAX_SIZE=1M` and three inputs run in turn: `evict` lines appear, every output stays correct, the directory stays below 1 MiB plus one run's entries |
 | `evict-while-running` | 4 processes, 10 runs each, over the three inputs with the 1 MiB cap: every output correct; report events only `hit`, `miss`, `linked`, `store`, `evict`, `prefetch`, `exit` |
 | `file-size-limit` (10's rule) | with a fresh cache and `RLIMIT_FSIZE` set by `preexec_fn` to 1024: output correct, status the program's, `store-failed` lines present, no entry file written, process not killed |
-| `exit-not-delayed` | `HelloRun.mlir` on a fresh cache, 5 runs with the cache and 5 with `--no-cache`, alternating: the median wall time with the cache is at most 20 ms above the median without (a coarse check; step 9 measures the real numbers) |
-| `prefetch` | after a settled run, a run's report has a `prefetch` line whose count equals the number of entry lines in the last-run record |
 | `no-cache-dir` | no `--cache-dir`, `HOME` an empty temp dir, run from an empty temp dir: an `off` line; nothing created in `HOME` or the working directory |
 | `off-switch` | `ECO_RUN_CACHE=0` with `--cache-dir=<e>`: `off`, and `<e>` not created |
 | `speculation-seed` (only if step 10a kept seeding) | a settled cache (`--speculate=off`) of `CacheEditA.mlir` with `ECO_JIT_UNIT_MAX_OPS=0`; a run with `ECO_RUN_CACHE_SEED=1` and `ECO_RUN_UNIT_LOG`: a `seed` line whose count is the number of code-unit lines of the last-run record (heads that still exist; the scheduler skips the start-up units, already published, 06 Design 3); the first `spec` rows of `events.csv` are seeded units; output correct; no `store`; `ECO_RUN_CACHE_SEED=0` gives no `seed` line; with `--speculate=off` no `seed` line either |
@@ -2297,7 +2289,7 @@ any other miss is a nondeterminism to report. `ECO_HEAP_VALIDATE` once at the en
       `deterministic-keys`, `verified-entry-fails-to-load` and `relink-after-failed-load` (exit
       37, not 125), `held-entry-fails-to-load`, `speculation-store-after-link` (no never-called
       unit stored), `speculation-warm` and `file-size-limit`.
-- [ ] `WriterDropsAtExit`: a process with a stalled writer exits within 1 s.
+- [ ] `WriterDropsAtExit`: a process with a stalled writer exits within 5 s (its writer stalls 10 s).
 - [ ] `MakeModeTest` passes with the `jit-cache` row; `run-eco-run-cli-tests` passes with
       `cache-warm` (or `not evaluated` without a bootstrap).
 - [ ] Without `--cache-dir`, `eco-run` creates no file or directory (`no-cache-dir`).

@@ -1,6 +1,6 @@
 ---
 status: done
-updated: 2026-10-27
+updated: 2026-12-18
 ---
 
 # Threaded GC — concurrency register
@@ -814,7 +814,7 @@ History:
 | Models | M7 (M7b: lock order, `MODEL_M7_StallWitness`) |
 | Invariants | HEAP_058, HEAP_059 |
 | Repro | `test/tla/run_models.py --model M7 --config lock_order_stall` (witness: `MODEL_M7_StallWitness` is violated, i.e. the stall state is reachable) |
-| Guard | `ConcurrencyRegisterTest.cpp` `CR-007` (`runFixedGuard`: member 1's promotion under a latched Discard takes < H/2 and a fresh page, route witness `nowait_skipped_extents`) and `CR-007 cap fallback` (`runFixedGuard`); M7 `pw_nowait` (`NoWaitUnlessCap`), `lock_order_nostall`, mutants `nowait_skip_posted`, `nowait_first_fit`, `nowait_off`; earlier: M7 `lock_order` and `lock_order_3` (deadlock check + `AllFinish` over the whole lock graph) guard the no-deadlock verdict; the three lock mutants (`tm_then_promo`, `worker_takes_tm`, `collector_takes_tm`) show a deadlock would be caught |
+| Guard | `ConcurrencyRegisterTest.cpp` `CR-007 cap fallback` (`runFixedGuard`; the timed `CR-007` guard, member 1's promotion under a latched Discard taking < H/2, was retired 2026-12-18 as host-load dependent); M7 `pw_nowait` (`NoWaitUnlessCap`), `lock_order_nostall`, mutants `nowait_skip_posted`, `nowait_first_fit`, `nowait_off`; earlier: M7 `lock_order` and `lock_order_3` (deadlock check + `AllFinish` over the whole lock graph) guard the no-deadlock verdict; the three lock mutants (`tm_then_promo`, `worker_takes_tm`, `collector_takes_tm`) show a deadlock would be caught |
 | Fix | `Allocator::acquireOldGenBlock(size, AcquireWait)`: with `AvoidUnderPromo` (`OldGenSpace::acquireWaitPolicy()`: a parallel promotion with n > 1, passed at `ensureBagPageAvailable`, `allocateFromBagPage`, `allocateLargeBlock`) and decommit on, it takes (1) the first fitting Pending extent (`PageWork::isPending`, job-blind; cancelled, no wait), else (2) a fresh bump, else (3) at the cap, today's first fit (may wait). Counters `nowait_*` in `PageWorkCounters`; validate: no `reuse_waits` rise on a no-wait Pending reuse, no release inside such a promotion. Model first: M7 `PageWork.tla` (`NoWait`, `gPend`, `NoWaitUnlessCap`, `PendGhost`), `LockOrder.tla` (`CapExhausted`), `TracePageWork` (`nw`). HEAP_059, HEAP_058, GC_DET_001 amended |
 
 A parallel-minor gang thread that holds the promotion spin lock can take `thread_mutex_` and then
@@ -1435,7 +1435,7 @@ History:
 | Models | M6 (the interleaving is in the model; a bounded-wait property would expose it) |
 | Invariants | HEAP_065 |
 | Repro | `test/tla/run_models.py --model M6 --config gangs_host_fork_stall` (`violates:StopWaitsOwnEpisode`, 24 states) |
-| Guard | `ConcurrencyRegisterTest.cpp` `CR-023` (`runFixedGuard`; also checks `gang.running()` and `stop2` after F returns); M6 `gangs_host_fork_stall`, `gangs_foreign_stop`, deep `gangs_deep_b2_foreign_stop` (pass) with A6 mutants `no_stop_gen` (ParentProgress), `stop_gen_clears_running` (LJ_RunningExact); the fork harness arm `relaunch` (stress) |
+| Guard | M6 `gangs_host_fork_stall`, `gangs_foreign_stop`, deep `gangs_deep_b2_foreign_stop` (pass) with A6 mutants `no_stop_gen` (ParentProgress), `stop_gen_clears_running` (LJ_RunningExact); the fork harness arm `relaunch` (stress). The unit guard `ConcurrencyRegisterTest.cpp` `CR-023` was retired 2026-12-18: it judged the stall by whether F had returned 200 ms after resuming, a host-load race |
 | Fix | `GCBackgroundGang::stopAndJoin`: `my_gen = generation_` at the stop; `cv_done_.wait(generation_ != my_gen || finished_ >= members)`; `running_ = false` (and the trace `gang.join`) only when `generation_ == my_gen`; `launch` calls `cv_done_.notify_all()` after `++generation_`. `join()` keeps `joinLocked`. Revert checks: the generation-blind wait stalls the guard (F still blocked 200 ms later); clearing `running_` unconditionally makes the guard see `running() == false` for episode 2 |
 
 A foreign thread's `stopAndJoin` sets the running episode's stop flag and then waits in

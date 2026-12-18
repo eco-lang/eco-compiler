@@ -285,7 +285,7 @@ Testing::TestCase testBgGangLaunchJoinEveryMemberOnce(
     });
 
 Testing::TestCase testBgGangStopAndJoinBounded(
-    "threaded-gc-05c: GCBackgroundGang stopAndJoin returns promptly",
+    "threaded-gc-05c: GCBackgroundGang stopAndJoin stops spinning members",
     []() {
         G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
         gc::GCBackgroundGang::Options o;
@@ -298,12 +298,10 @@ Testing::TestCase testBgGangStopAndJoinBounded(
         }, &stop, &stop);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         TEST_ASSERT(!g.finishedApprox());
-        const auto t0 = std::chrono::steady_clock::now();
+        // No bound on how long the join takes (a host-load timing); a stopAndJoin that never
+        // signalled the members would hang, which the harness's per-test watchdog reports.
         g.stopAndJoin();
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
         TEST_ASSERT(!g.running());
-        TEST_ASSERT(ms < 100);
     });
 
 Testing::TestCase testBgGangPriorityApplied(

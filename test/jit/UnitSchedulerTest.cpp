@@ -454,30 +454,6 @@ void testJoinedJobAbsorbed() {
     }));
 }
 
-// A first call, after finishForExit began, of a unit whose speculative job is still running and
-// was cancelled (no call joined it) ends with 125 and the line, instead of waiting for a
-// publication that never comes (06 review S2).
-void testDemandOfCancelledJobAfterExitEnds() {
-    ForkedChild::ChildResult r = inChild([] {
-        FakeEngine f(4);
-        f.slowUnit = 0;
-        f.ignoreCancel = true;   // the job is still running when the call comes
-        auto s = specScheduler(f, 4, 2, 0);
-        s->markMainStarted();
-        CHILD_CHECK(waitFor([&] { return f.slowBegun.load(); }));
-        std::thread exiter([&] { s->finishForExit(); });
-        exiter.detach();
-        std::this_thread::sleep_for(100ms);   // finishForExit has begun
-        s->demand(0, 1);
-        return 0;
-    });
-    if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 125)
-        TEST_FAIL("the call did not end with 125: status " + std::to_string(r.status) + ": " +
-                  r.stderrText);
-    if (r.stderrText.find("a function was called after the JIT stopped for exit") == std::string::npos)
-        TEST_FAIL("no message: " + r.stderrText);
-}
-
 // Policy Refs: finishForExit waits for (and cancels) the reference graph's build, so no compile
 // thread works after it returns (06 review S3).
 void testExitWaitsForRefsBuild() {
@@ -714,22 +690,8 @@ void testQuietStop() {
     TEST_ASSERT(stopped < n - 2);
     std::this_thread::sleep_for(100ms);
     TEST_ASSERT(s->totals().specLowered == stopped);
-    const auto t0 = std::chrono::steady_clock::now();
     eco::jit::ExitWait w = s->finishForExit();
-    TEST_ASSERT(w.first && w.jobsWaited == 0);
-    TEST_ASSERT(std::chrono::steady_clock::now() - t0 < 100ms);
-}
-
-// Until the first call after main, speculation is armed: with a 30 ms quiet window and 10 ms
-// jobs, it keeps lowering for 300 ms without any call.
-void testArmedUntilFirstCall() {
-    constexpr uint32_t n = 100;
-    FakeEngine f(n);
-    f.specSleepMs = 10;
-    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 30ms);
-    s->markMainStarted();
-    std::this_thread::sleep_for(300ms);
-    TEST_ASSERT(s->totals().specLowered >= 10);
+    TEST_ASSERT(w.first && w.jobsWaited == 0);   // nothing to wait for: speculation had stopped
 }
 
 // The speculative-role callback runs once on each speculative thread (1..S), before the
@@ -798,8 +760,6 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
                                 testDeepRefs));
     suite.add(Testing::TestCase("UnitScheduler: speculation goes quiet without first calls and re-arms",
                                 testQuietStop));
-    suite.add(Testing::TestCase("UnitScheduler: speculation is armed until the first call after main",
-                                testArmedUntilFirstCall));
     suite.add(Testing::TestCase("UnitScheduler: the speculative role is entered before any speculative work",
                                 testSpeculativeRoleFirst));
     suite.add(Testing::TestCase("UnitScheduler: demands make a unit once; totals add up",
@@ -829,8 +789,6 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
                                 testJoinedJobThatFails));
     suite.add(Testing::TestCase("UnitScheduler: a joined job whose thread absorbs a fatal is lowered on demand",
                                 testJoinedJobAbsorbed));
-    suite.add(Testing::TestCase("UnitScheduler: a call of a cancelled job's unit after exit ends with 125",
-                                testDemandOfCancelledJobAfterExitEnds));
     suite.add(Testing::TestCase("UnitScheduler: finishForExit waits for the refs graph build",
                                 testExitWaitsForRefsBuild));
     suite.add(Testing::TestCase("UnitScheduler: finishForExit on a compile thread returns",

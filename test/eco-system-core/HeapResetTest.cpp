@@ -358,8 +358,15 @@ int scenarioReset07() {
 
     resetHeap();
     HttpSrv::httpTablesSubscriptionsChanged();   // reaches tables(): runs resetTables
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));   // the reactor posts the old ServerClosed
+    // The reactor posts the old ServerClosed in its own time: drain until the count is back to the
+    // base, or give up after 5 s (a defect leaves it above the base for ever). A fixed sleep before a
+    // single drain raced the reactor thread under host load.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     runDrainSources();
+    while (s.pendingAsync() != base && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        runDrainSources();
+    }
 
     const int after = s.pendingAsync();
     std::printf("pendingAsync %d before, %d with a closing server and an in-flight respond, %d after the reset "

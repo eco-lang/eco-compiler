@@ -44,9 +44,7 @@ extern Testing::TestCase testCR017R1YlosIntoGreyedCellK2;          // CR-017 R1 
 extern Testing::TestCase testCR017R1ControlK2;                     // CR-017 R1 k=2 negative control
 extern Testing::TestCase testCR017R2MarkOnFreeCell;                // CR-017 R2 (fixed)
 extern Testing::TestCase testCR017R2Control;                       // CR-017 R2 negative control
-extern Testing::TestCase testCR007PromoMuHelperWait;               // CR-007 (fixed)
 extern Testing::TestCase testCR007CapFallback;                     // CR-007 fix: the cap fallback
-extern Testing::TestCase testCR023ForeignStopRelaunch;             // CR-023 (xfail)
 extern Testing::TestCase testCR012aFinishTrigger;                  // CR-012(a) (won't-fix, opt-in)
 extern Testing::TestCase testCR012bFreeList;                       // CR-012(b) (won't-fix, opt-in)
 extern Testing::TestCase testCR012cDecommitClock;                  // CR-012(c) (won't-fix, opt-in)

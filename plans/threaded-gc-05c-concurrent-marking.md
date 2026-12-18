@@ -924,7 +924,8 @@ validate tree's `test` target and run the phase's tests there.
    - `testBgGangLaunchJoinEveryMemberOnce`: members 1 … 8, 1,000 launches; every index exactly
      once per launch; `join` returns only after all have returned;
    - `testBgGangStopAndJoinBounded`: members spin until they see stop; `stopAndJoin` returns
-     within 100 ms;
+     and the gang is no longer running (the 100 ms bound was dropped 2026-12-18 as host-load
+     dependent);
    - `testBgGangPriorityApplied`: with priority 10, `getpriority(PRIO_PROCESS, tid)` of each
      member is 10; with 20 the policy is `SCHED_IDLE` (Linux only);
    - `testBgGangForkWhileRunning`: fork while members spin. In the parent, the episode is

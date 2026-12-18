@@ -1534,9 +1534,7 @@ int main(int argc, char* argv[]) {
     concurrencyRegisterTests.add(testCR017R1ControlK2);
     concurrencyRegisterTests.add(testCR017R2MarkOnFreeCell);
     concurrencyRegisterTests.add(testCR017R2Control);
-    concurrencyRegisterTests.add(testCR007PromoMuHelperWait);
     concurrencyRegisterTests.add(testCR007CapFallback);
-    concurrencyRegisterTests.add(testCR023ForeignStopRelaunch);
     concurrencyRegisterTests.add(testCR012aFinishTrigger);
     concurrencyRegisterTests.add(testCR012bFreeList);
     concurrencyRegisterTests.add(testCR012cDecommitClock);

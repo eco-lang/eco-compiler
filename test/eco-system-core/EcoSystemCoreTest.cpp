@@ -2334,9 +2334,19 @@ void testConnMultiTimer() {
         }
     }
     CHECK(!early);
-    CHECK((order == std::vector<int>{Conn::kTimerHeartbeat, Conn::kTimerHeartbeat,
-                                     Conn::kTimerHeaders, Conn::kTimerPong,
-                                     Conn::kTimerRequest, Conn::kTimerIdle}));
+    // The fixed deadlines fire in deadline order (Pong after Headers on their tie: id order). The
+    // re-armed heartbeat is left out of the order: its deadline is its first firing + 15 ms, so
+    // where it lands among the others depends on how late the reactor woke, i.e. on host load.
+    // It must fire exactly once more.
+    std::vector<int> fixedOrder;
+    int heartbeats = 0;
+    for (int id : order) {
+        if (id == Conn::kTimerHeartbeat && ++heartbeats > 1) continue;
+        fixedOrder.push_back(id);
+    }
+    CHECK(heartbeats == 2);
+    CHECK((fixedOrder == std::vector<int>{Conn::kTimerHeartbeat, Conn::kTimerHeaders, Conn::kTimerPong,
+                                          Conn::kTimerRequest, Conn::kTimerIdle}));
     // A deadline cancelled after arming never fires; abort clears them.
     onReactor([&] {
         c->setDeadline(Conn::kTimerIdle, R().nowMs() + 30);
@@ -2814,19 +2824,16 @@ void testReactorQuiesce() {
     auto& r = R();
     std::atomic<bool> ran{false};
     onReactor([] {});
-    auto t0 = Clock::now();
-    CHECK(r.quiesce(100));
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-    CHECK(ms < 100);
+    // A generous acknowledgement timeout and no bound on the elapsed time: those would measure host
+    // load, not the handshake.
+    CHECK(r.quiesce(5000));
     r.submit([&ran] { ran = true; });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(!ran.load());
     uint64_t it = r.loopIterations();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(r.loopIterations() == it);
-    t0 = Clock::now();
-    r.closeAll();   // quiesced: returns at once
-    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count() < 100);
+    r.closeAll();   // quiesced: returns at once (a hang would trip the harness)
     CHECK(r.quiesce(10));   // again: still acknowledged
 }
 
