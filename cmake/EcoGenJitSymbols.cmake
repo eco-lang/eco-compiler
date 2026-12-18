@@ -43,8 +43,10 @@ foreach(_a IN LISTS _archives)
         string(STRIP "${_class}" _class)
         string(STRIP "${_type}" _type)
         string(STRIP "${_section}" _section)
-        if(OBJECT_FORMAT STREQUAL "MACHO")
-            string(REGEX REPLACE "^_" "" _name "${_name}")
+        # Mach-O prefixes one underscore. Strip exactly one: REGEX REPLACE "^_" strips them all
+        # (CMP0186 OLD), turning __eco_safepoint_poll into a nonexistent eco_safepoint_poll.
+        if(OBJECT_FORMAT STREQUAL "MACHO" AND _name MATCHES "^_")
+            string(SUBSTRING "${_name}" 1 -1 _name)
         endif()
         if(NOT _name MATCHES "${_prefix_re}")
             continue()

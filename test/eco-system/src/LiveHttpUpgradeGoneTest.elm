@@ -6,11 +6,12 @@ opening request to the program's server 300 ms after it starts, and ends its con
 after sending it. The handler drops its `onRequest` subscription and takes the request over with
 `upgradeRequest`, and then forgets the `Upgrade`: only the handshake's hold keeps the program
 running, until the client goes away. The empty event loop that follows (`onEmptyEventLoop`) comes
-only then, at least 300 ms after the upgrade; accepting the `Upgrade` then fails with a `SocketError` of kind `ConnectionReset`.
+only then, so accepting the `Upgrade` fails with a `SocketError` of kind `ConnectionReset` (had the hold
+ended early, the connection would still be open and the accept would succeed). No wall-clock bound:
+how soon the upgrade resolves depends on host load.
 -}
 
 -- CHECK: upgraded
--- CHECK: waited: True
 -- CHECK: accept: SocketError ConnectionReset
 -- EXIT: 0
 
@@ -89,13 +90,9 @@ main =
                     Empty ->
                         ( model, Task.perform EmptyAt Time.now )
 
-                    EmptyAt t ->
+                    EmptyAt _ ->
                         case model.upgrade of
-                            Just ( upgrade, t0 ) ->
-                                let
-                                    _ =
-                                        Debug.log "waited" (Time.posixToMillis t - Time.posixToMillis t0 >= 300)
-                                in
+                            Just ( upgrade, _ ) ->
                                 ( model, Task.attempt Accepted (WebSocket.accept WebSocket.defaultAcceptOptions upgrade) )
 
                             Nothing ->

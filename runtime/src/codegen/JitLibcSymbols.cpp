@@ -15,6 +15,7 @@
 
 #if defined(_WIN32)
 extern "C" void __chkstk();   // the stack probe of frames over 4 KiB
+extern "C" int _fltused;      // data, not a function: MSVC's "uses floating point" marker (CRT-defined)
 #endif
 
 namespace {
@@ -66,6 +67,7 @@ const SymbolEntry kLibcSymbols[] = {
     ECO_LIBCALL(memset_pattern16, &::memset_pattern16),
 #elif defined(_WIN32)
     ECO_LIBCALL(__chkstk, &::__chkstk),
+    ECO_LIBCALL(_fltused, &::_fltused),
 #endif
 };
 
