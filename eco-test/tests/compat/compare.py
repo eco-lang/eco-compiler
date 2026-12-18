@@ -143,6 +143,11 @@ def run_elm_test_rs(args, cwd, extra):
     if not args.online:
         cmd.append("--offline")
     code, out, err, secs = run(cmd + extra, cwd)
+    if not args.online and code != 0 and "Failed to solve dependencies" in err:
+        # A package home without a fixture's dependency (a fresh CI ELM_HOME lacks
+        # elm-explorations/test 2.2.1): fetch it once online; later runs find it offline.
+        code, out, err, more = run([c for c in cmd if c != "--offline"] + extra, cwd)
+        secs += more
     return Run(code, out, err, secs)
 
 

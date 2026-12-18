@@ -119,6 +119,9 @@ struct Piped {
     }
 };
 
+// The frames' payloads are views into `data`: it must outlive them, so a temporary is refused (a dangling view read
+// freed memory, which glibc left intact and macOS reused).
+std::vector<F::Frame> framesOf(std::string&& data) = delete;
 std::vector<F::Frame> framesOf(const std::string& data) {
     std::size_t consumed = 0;
     auto frames = F::decodeFrames(data, consumed);
@@ -237,7 +240,8 @@ void test_logs_resume_labels() {
 
     const std::string log = readFile(dir / "log-0.txt");
     check(log == "seen: 1\nseen: 2\n", "the log file holds the capture");
-    auto frames = framesOf(readFile(dir / "results-0.bin"));
+    const std::string results = readFile(dir / "results-0.bin");
+    auto frames = framesOf(results);
     check(frames.size() == 3, "Record, RangeDone, Labels");
     check(frames[0].header.kind == F::FrameKind::Record && frames[0].header.sub == 1 &&
               frames[0].header.logOffset == 0 && frames[0].header.logBytes == log.size(),
@@ -371,7 +375,8 @@ void test_end_of_input() {
     p.closeInput();
     check(p.io->next().kind == Command::Stop, "end of input is Stop");
     p.line();   // done 1
-    auto frames = framesOf(readFile(dir / "results-0.bin"));
+    const std::string results = readFile(dir / "results-0.bin");
+    auto frames = framesOf(results);
     check(frames.size() == 2 && frames[0].header.kind == F::FrameKind::PassRun, "flushed before Stop");
     // And no config at all: start sees end of input.
     Piped q;
@@ -390,7 +395,8 @@ void test_atexit_flush() {
         {}, "", input);
     check(r.exitCode == 1, "the child exits 1 (got " + std::to_string(r.exitCode) + "): " + r.output);
     check(r.output.find(std::string(F::kLineMarker) + "ready 5 {}") != std::string::npos, "the child announced");
-    auto frames = framesOf(readFile(dir / "results-0.bin"));
+    const std::string results = readFile(dir / "results-0.bin");
+    auto frames = framesOf(results);
     check(frames.size() == 2, "the PassRun and the Record before the crash, got " + std::to_string(frames.size()));
     check(frames[0].header.kind == F::FrameKind::PassRun && frames[0].header.id == 0 && payloadU64(frames[0], 0) == 1,
           "PassRun 0");

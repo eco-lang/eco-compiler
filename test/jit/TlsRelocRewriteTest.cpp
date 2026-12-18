@@ -366,7 +366,7 @@ void testOtherAddendRefused() {
 }  // namespace
 
 void registerTlsRelocRewriteTests(Testing::TestSuite& suite) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(__ELF__)   // the cases compile for the host and parse ELF (Windows emits COFF)
     suite.add(Testing::TestCase("TlsRelocRewrite/accepted", testAccepted));
     suite.add(Testing::TestCase("TlsRelocRewrite/highRegister", testHighRegister));
     suite.add(Testing::TestCase("TlsRelocRewrite/unchanged", testUnchanged));

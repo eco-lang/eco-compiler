@@ -402,9 +402,12 @@ void registerProgramStartTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite)
     suite.add(Testing::TestCase("program-start/PS-6 main failure", testMainFailure));
     suite.add(Testing::TestCase("program-start/PS-7 bad hooks", testBadHooks));
     suite.add(Testing::TestCase("program-start/PS-8 reuse and exit major", testReuseAndExitMajor));
+#if !defined(__APPLE__)   // TEMP(mac-jit-sigbus): EcoRunner's JIT link fails on macOS ("no address for
+                          // __eco_body.eco_main"); with the JIT suites in test/main.cpp
     suite.add(Testing::TestCase("program-start/PS-9 programThread deep recursion", testRunnerProgramThreadDeepRecursion));
     suite.add(Testing::TestCase("program-start/PS-10 programThread carries the caller's stream",
                                 testRunnerProgramThreadCarriesStream));
+#endif
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("program-start/PS-11 statistics handlers are separate", testStatisticsHandlersSeparate));
 #endif

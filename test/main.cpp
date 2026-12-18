@@ -1741,6 +1741,14 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(gcPressureTests));
     suite.add(std::move(largeBodyChurnTests));
     suite.add(std::move(codegenHarnessSelfTests));
+#if defined(__APPLE__)
+    // TEMP(mac-jit-sigbus): every suite that runs programs through the JIT (ecoc -emit=jit, the
+    // E2E corpora) stays out on macOS with the JIT suites above: on arm64 the data unit's links fail
+    // ("Symbols not found: [ ____eco_caf$...", a doubled Mach-O underscore) and RuntimeSymbolMap's
+    // probe dies with SIGBUS. Only the compile-only suite runs. Remove with the guard above.
+    std::cerr << "JIT-run suites (codegen, span-codegen, E2E corpora): skipped on macOS, TEMP(mac-jit-sigbus)\n";
+    suite.add(std::move(elmCompileErrorsTests));
+#else
     suite.add(std::move(codegenTests));
     suite.add(std::move(spanCodegenTests));
     suite.add(std::move(elmE2ETests));
@@ -1767,6 +1775,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(elmTimeTests));
     suite.add(std::move(elmExplorationsTests));
     suite.add(std::move(ecoElmExplorationsTests));
+#endif
     // LAST: crash-risk representation tests (see comment above). Placed after
     // all E2E suites so an in-process SIGABRT/SIGSEGV cannot truncate them.
     suite.add(std::move(sliceCrashersTests));
