@@ -699,6 +699,11 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
         Thread &self = *threads_[(size_t)tlThreadNumber];
         if (!self.speculative || self.unit == UINT32_MAX)
             return;
+        // Before anything is published: whoever sees specFatal or the unit's failure sees the
+        // thread noted (the crash report lists it as parked). Under the lock, so beforePark must
+        // not take it (noteCrashReporterParked only writes this thread's slot).
+        if (beforePark)
+            beforePark(reason);
         const uint32_t u = self.unit;
         self.unit = UINT32_MAX;
         self.speculative = false;
@@ -710,8 +715,6 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
         stateCv_.notify_all();
         queueCv_.notify_all();
     }
-    if (beforePark)
-        beforePark(reason);
     // Parked for ever: LLVM's fatal-error handler must not return, and this
     // thread's stack may hold LLVM state that cannot be unwound.
     for (;;)

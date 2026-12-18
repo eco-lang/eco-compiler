@@ -315,9 +315,10 @@ public:
 
     // On a compile thread whose current job is speculative and hit an LLVM
     // fatal error: marks the unit speculation-failed (or queues it for the
-    // first call that waits for it), finishes the job, calls
-    // `beforePark(reason)` (when given, outside the lock) and parks the thread
-    // for ever. Returns at once on any other thread, without calling it.
+    // first call that waits for it), finishes the job and parks the thread for
+    // ever. `beforePark(reason)` (when given) runs first, under the scheduler's
+    // lock and before any of that is visible, so it must not call back into the
+    // scheduler. Returns at once on any other thread, without calling it.
     void absorbFatalOnThisThread(void (*beforePark)(const char *reason) = nullptr,
                                  const char *reason = nullptr);
 

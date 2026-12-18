@@ -217,8 +217,12 @@ stuff_version() { ls "$P/eco-stuff" | head -n 1; }
 
 # ---- cases ----
 
-# warm: the first build fills the package cache; its stderr may hold the download line.
+# warm: the first build fills the package cache; its stderr may hold the download line. A failed
+# download (a GitHub 5xx or a cut-off zipball) is retried once: the network is not under test.
 run warm "$ECO" run --optimize "$LOCAL" src/Hello.elm
+if [ "$(rc_of warm)" != 0 ] && grep -q 'PROBLEM DOWNLOADING PACKAGE' "$P/warm.err"; then
+    run warm "$ECO" run --optimize "$LOCAL" src/Hello.elm
+fi
 out=$(filt_out "$P/warm.out")
 [ "$(rc_of warm)" = 0 ] && [ "$out" = hello ] \
     && result warm 0 1 "" || result warm 0 0 "rc $(rc_of warm); stdout '$out'; stderr $(head -c 400 "$P/warm.err")"
