@@ -48,6 +48,8 @@ Dockerfile
 
 # Documentation and plans (not needed for build)
 *.md
+# ...except the notices runtime/jvm packs into eco-runtime.jar (its configure requires the file)
+!THIRD_PARTY_NOTICES.md
 plans/
 
 # Claude Code directory
