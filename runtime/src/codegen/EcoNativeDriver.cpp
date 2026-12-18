@@ -1492,10 +1492,25 @@ int relocatableLink(const std::vector<std::string> &objectFiles,
 // C ABI implementation: `EcoNativeAPI.h` gives the contracts.
 //===----------------------------------------------------------------------===//
 
+namespace {
+// Returns whether this eco may write native output, and if not, says why on standard error. False
+// only in a bundle built with ECO_BUNDLE_NATIVE_OUTPUT=OFF (the jar-only eco-jvm bundle,
+// plans/jvm-static-bundle.md J9), which ships no native link inputs.
+bool nativeOutputAvailable() {
+    if (eco::config::nativeOutput)
+        return true;
+    llvm::errs() << "Error: this eco bundle writes .jar output only (it carries no native link "
+                    "inputs): give --output=<name>.jar\n";
+    return false;
+}
+} // namespace
+
 extern "C" int eco_native_lower_and_link(const char *mlirPath,
                                           const char *outputPath,
                                           const char *rootModule, int optLevel,
                                           int splitCodegen, int parallelOpt) {
+    if (!nativeOutputAvailable())
+        return 1;
     eco::EcoNativeOptions opts;
     if (rootModule != nullptr)
         opts.rootModule = rootModule;
@@ -1511,6 +1526,8 @@ extern "C" int eco_native_lower_and_link(const char *mlirPath,
 extern "C" int eco_native_lower_and_link_bytes(const char *mlirBytes,
                                                 size_t mlirLen,
                                                 const char *outputPath) {
+    if (!nativeOutputAvailable())
+        return 1;
     eco::EcoNativeOptions opts;
     return eco::compileMlirBytesToExecutable(mlirBytes, mlirLen, outputPath,
                                               opts);

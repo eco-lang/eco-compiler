@@ -1,6 +1,7 @@
 # Build directories
 build/
 build-static/
+build-static-jvm/
 debug/
 build-profile/
 
@@ -16,6 +17,10 @@ build-profile/
 # rebuild eco from scratch (~36 min).
 ccache-bundle/
 dist/
+# docker/build-jvm-dist.sh's output (plans/jvm-static-bundle.md).
+# The build-dist scripts' counters: they change every run.
+.build-number
+.build-number-jvm
 .pnpm-store/
 heap-profiles/
 .serena/

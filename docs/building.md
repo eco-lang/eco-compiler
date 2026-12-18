@@ -137,6 +137,17 @@ mangle it.
 docker/build-dist.sh        # → dist/eco-0.2.0~b<N>.g<hash>-x86_64-linux-musl.tar.gz, ...
 ```
 
+**Experimental: the bundle with JVM output.** `docker/build-jvm-dist.sh` builds
+a separate bundle, `eco-jvm`, whose only binary is `bin/eco-jvm`: the static
+`eco`, which here writes `.jar` output only (`docker/jvm-build.Dockerfile`,
+preset `release-jvm`). It is built by hand
+only; CI and `build-dist.sh` never build it. See
+[jvm-backend.md](jvm-backend.md#the-static-bundle-with-jvm-output-experimental).
+
+```bash
+docker/build-jvm-dist.sh    # → dist/eco-jvm-0.2.0~b<N>.g<hash>-x86_64-linux-musl.tar.gz, ...
+```
+
 ### 3. Running the dev image interactively
 
 ```bash

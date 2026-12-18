@@ -68,13 +68,14 @@ sha256() { # stdin -> hex
 
 # The platforms a JDK is pinned for: the JDK_SHA256_<this> keys, and the os/architecture names
 # api.adoptium.net uses for each.
-jdk_platforms="LINUX_X64 LINUX_AARCH64 MAC_AARCH64 WINDOWS_X64"
+jdk_platforms="LINUX_X64 LINUX_AARCH64 MAC_AARCH64 WINDOWS_X64 ALPINE_X64"
 adoptium_os_arch() {
     case "$1" in
         LINUX_X64) echo "linux x64" ;;
         LINUX_AARCH64) echo "linux aarch64" ;;
         MAC_AARCH64) echo "mac aarch64" ;;
         WINDOWS_X64) echo "windows x64" ;;
+        ALPINE_X64) echo "alpine-linux x64" ;;
         *) die "no Adoptium platform for $1" ;;
     esac
 }

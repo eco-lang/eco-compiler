@@ -56,7 +56,8 @@ option(ECO_FRONTEND_ONLY
 #   ECO_JVM_BACKEND     the JDK, eco-runtime.jar (the Java runtime and kernels), the C++ JVM lowering,
 #                       eco-jvmc and the JVM gates. With ECO_NATIVE_BACKEND on as well, the native
 #                       `eco` links the JVM driver, so `eco make --output=x.jar` lowers in process.
-# Presets: `build` (both), `native` (JVM off), `jvm` (native off); `release` turns the JVM off.
+# Presets: `build` (both), `native` (JVM off), `jvm` (native off); `release` turns the JVM off, and
+# `release-jvm` (the experimental bundle with JVM output, plans/jvm-static-bundle.md) back on.
 option(ECO_NATIVE_BACKEND "Configure the native backend (runtime, C++ kernels, LLVM lowering, eco)" ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_eco_jvm_default ON)
@@ -73,6 +74,23 @@ elseif(NOT ECO_NATIVE_BACKEND AND NOT ECO_JVM_BACKEND)
         "configure with -DECO_FRONTEND_ONLY=ON for the front end alone")
 endif()
 message(STATUS "Backends: native ${ECO_NATIVE_BACKEND}, JVM ${ECO_JVM_BACKEND}")
+
+# The static musl bundle's binaries (plans/jvm-static-bundle.md, J8). ECO_BUNDLE_EXE_NAME is the
+# name eco is installed under in bin/; ECO_BUNDLE_TOOLS installs eco-run and eco-test (and the
+# eco/test package) beside it. The experimental eco-jvm bundle (preset release-jvm) ships bin/eco-jvm
+# alone, so `eco run` and `eco test` there report that eco-run or eco-test is not installed.
+set(ECO_BUNDLE_EXE_NAME "eco" CACHE STRING "Name of the eco binary in the static bundle's bin/")
+if(NOT ECO_BUNDLE_EXE_NAME MATCHES "^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    message(FATAL_ERROR "ECO_BUNDLE_EXE_NAME '${ECO_BUNDLE_EXE_NAME}' is not a plain file name")
+endif()
+option(ECO_BUNDLE_TOOLS "Install eco-run and eco-test in the static bundle" ON)
+# ECO_BUNDLE_NATIVE_OUTPUT OFF (J9): the bundle carries no native link inputs (no ld.lld, libc,
+# runtime and kernel archives, crt objects or embedding headers), and eco refuses native output
+# (EcoBootConfig.h nativeOutput). Needs ECO_JVM_BACKEND, as then jars are the only output.
+option(ECO_BUNDLE_NATIVE_OUTPUT "Ship native link inputs in the static bundle; eco makes native output" ON)
+if(NOT ECO_BUNDLE_NATIVE_OUTPUT AND NOT ECO_JVM_BACKEND)
+    message(FATAL_ERROR "ECO_BUNDLE_NATIVE_OUTPUT=OFF needs ECO_JVM_BACKEND=ON: eco would have no output")
+endif()
 
 if(ECO_NATIVE_BACKEND)
     include(LLVMLibunwind)
@@ -825,65 +843,69 @@ if(ECO_STATIC_MUSL)
     # FetchContent (libcurl headers, CURL CMake config, libcurl.pc, etc.).
     # Without this, those land in the bundle and bloat it from ~50 MB to ~98 MB.
 
-    # System static archives + LLVM libunwind. Variables come from
-    # runtime/src/codegen/CMakeLists.txt's Stage B.5 query block.
-    install(FILES
-        ${ECO_LIBC_A} ${ECO_LIBCXX_A} ${ECO_LIBCXXABI_A}
-        ${LLVM_LIBUNWIND_LIBRARY} ${ECO_COMPILER_RT_BUILTINS_A}
-        ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY} ${ECO_LIBZ_A}
-        DESTINATION lib/eco-runtime
-        COMPONENT Bundle)
-
-    # mimalloc's single object file, linked ahead of libc.a in every program eco builds
-    # (eco::config::mimallocObjStatic; plans/bundle-runtime-performance.md, B).
-    install(FILES $<TARGET_OBJECTS:mimalloc-obj>
-            DESTINATION lib/eco-runtime
-            RENAME mimalloc.o
-            COMPONENT Bundle)
-
-    # LLVM libc's memory functions as one object file, linked ahead of libc.a in every program
-    # eco builds (eco::config::memfuncsObjStatic; plans/bundle-runtime-performance.md, D).
-    install(FILES $<TARGET_OBJECTS:eco-memfuncs-obj>
-            DESTINATION lib/eco-runtime
-            RENAME memfuncs.o
-            COMPONENT Bundle)
-
-    # crt objects.
-    install(FILES
-        ${ECO_CRT1_O_STATIC} ${ECO_CRTI_O} ${ECO_CRTN_O}
-        ${ECO_CRTBEGIN_O_STATIC} ${ECO_CRTEND_O_STATIC}
-        DESTINATION lib/eco-runtime/crt
-        COMPONENT Bundle)
-
-    # Bundled static linker, built statically by the Stage 1 LLVM image.
-    install(PROGRAMS ${ECO_BUNDLED_LD_LLD}
+    # Native link inputs, for programs eco builds: none in a jar-only bundle
+    # (ECO_BUNDLE_NATIVE_OUTPUT OFF, plans/jvm-static-bundle.md J9).
+    if(ECO_BUNDLE_NATIVE_OUTPUT)
+        # System static archives + LLVM libunwind. Variables come from
+        # runtime/src/codegen/CMakeLists.txt's Stage B.5 query block.
+        install(FILES
+            ${ECO_LIBC_A} ${ECO_LIBCXX_A} ${ECO_LIBCXXABI_A}
+            ${LLVM_LIBUNWIND_LIBRARY} ${ECO_COMPILER_RT_BUILTINS_A}
+            ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY} ${ECO_LIBZ_A}
             DESTINATION lib/eco-runtime
             COMPONENT Bundle)
 
-    # Project static archives. Collect them all then install in one call.
-    set(_eco_project_targets
-        EcoEntryStatic EcoRuntimeStatic EcoNativeDriverStatic)
-    foreach(mod ${ECO_ELM_KERNEL_MODS})
-        list(APPEND _eco_project_targets ElmKernel_${mod})
-    endforeach()
-    foreach(mod ${ECO_KERNEL_MODS})
-        list(APPEND _eco_project_targets EcoKernel_${mod})
-    endforeach()
-    foreach(mod ${ECO_SYSTEM_MODS})
-        list(APPEND _eco_project_targets EcoSystem_${mod})
-    endforeach()
-    foreach(mod ${ECO_EXPERIMENTAL_MODS})
-        list(APPEND _eco_project_targets EcoExperimental_${mod})
-    endforeach()
-    foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
-        list(APPEND _eco_project_targets ElmExplorations_${mod})
-    endforeach()
-    foreach(mod ${ECO_TEST_MODS})
-        list(APPEND _eco_project_targets EcoTest_${mod})
-    endforeach()
-    install(TARGETS ${_eco_project_targets}
-            ARCHIVE DESTINATION lib/eco-runtime/project
+        # mimalloc's single object file, linked ahead of libc.a in every program eco builds
+        # (eco::config::mimallocObjStatic; plans/bundle-runtime-performance.md, B).
+        install(FILES $<TARGET_OBJECTS:mimalloc-obj>
+                DESTINATION lib/eco-runtime
+                RENAME mimalloc.o
+                COMPONENT Bundle)
+
+        # LLVM libc's memory functions as one object file, linked ahead of libc.a in every program
+        # eco builds (eco::config::memfuncsObjStatic; plans/bundle-runtime-performance.md, D).
+        install(FILES $<TARGET_OBJECTS:eco-memfuncs-obj>
+                DESTINATION lib/eco-runtime
+                RENAME memfuncs.o
+                COMPONENT Bundle)
+
+        # crt objects.
+        install(FILES
+            ${ECO_CRT1_O_STATIC} ${ECO_CRTI_O} ${ECO_CRTN_O}
+            ${ECO_CRTBEGIN_O_STATIC} ${ECO_CRTEND_O_STATIC}
+            DESTINATION lib/eco-runtime/crt
             COMPONENT Bundle)
+
+        # Bundled static linker, built statically by the Stage 1 LLVM image.
+        install(PROGRAMS ${ECO_BUNDLED_LD_LLD}
+                DESTINATION lib/eco-runtime
+                COMPONENT Bundle)
+
+        # Project static archives. Collect them all then install in one call.
+        set(_eco_project_targets
+            EcoEntryStatic EcoRuntimeStatic EcoNativeDriverStatic)
+        foreach(mod ${ECO_ELM_KERNEL_MODS})
+            list(APPEND _eco_project_targets ElmKernel_${mod})
+        endforeach()
+        foreach(mod ${ECO_KERNEL_MODS})
+            list(APPEND _eco_project_targets EcoKernel_${mod})
+        endforeach()
+        foreach(mod ${ECO_SYSTEM_MODS})
+            list(APPEND _eco_project_targets EcoSystem_${mod})
+        endforeach()
+        foreach(mod ${ECO_EXPERIMENTAL_MODS})
+            list(APPEND _eco_project_targets EcoExperimental_${mod})
+        endforeach()
+        foreach(mod ${ECO_EXPLORATIONS_KERNEL_MODS})
+            list(APPEND _eco_project_targets ElmExplorations_${mod})
+        endforeach()
+        foreach(mod ${ECO_TEST_MODS})
+            list(APPEND _eco_project_targets EcoTest_${mod})
+        endforeach()
+        install(TARGETS ${_eco_project_targets}
+                ARCHIVE DESTINATION lib/eco-runtime/project
+                COMPONENT Bundle)
+    endif()
 
     # The licence notices of the third-party code in the archives above (md4c, SRELL) and in the
     # runtime jar (commonmark-java): THIRD_PARTY_NOTICES.md (plans/eco-0.3.0-elm-explorations-07).
@@ -891,12 +913,14 @@ if(ECO_STATIC_MUSL)
             DESTINATION share/eco
             COMPONENT Bundle)
 
-    # Vendored statics from FetchContent. libcurl_static is created in
-    # the top-level FetchContent block at the start of this file; zip
-    # comes from eco-kernel's libzip vendoring.
-    install(TARGETS libcurl_static zip
-            ARCHIVE DESTINATION lib/eco-runtime
-            COMPONENT Bundle)
+    if(ECO_BUNDLE_NATIVE_OUTPUT)
+        # Vendored statics from FetchContent. libcurl_static is created in
+        # the top-level FetchContent block at the start of this file; zip
+        # comes from eco-kernel's libzip vendoring.
+        install(TARGETS libcurl_static zip
+                ARCHIVE DESTINATION lib/eco-runtime
+                COMPONENT Bundle)
+    endif()
 
     # eco/kernel Elm package — the source the bundled `eco` resolves when
     # user code does `import Eco.MVar`/`Eco.Hash`/etc. via the
@@ -957,16 +981,20 @@ if(ECO_STATIC_MUSL)
                 REGEX "/src/eco-experimental(/|$)" EXCLUDE)
 
     # eco-test and the eco/test package (eco-test/CMakeLists.txt, eco_test_install_bundle).
-    eco_test_install_bundle(Bundle)
+    if(ECO_BUNDLE_TOOLS)
+        eco_test_install_bundle(Bundle)
+    endif()
 
-    # The embedding headers, for hosts that link a program built as a library (`.so`/`.node`):
-    # <prefix>/include/eco/eco_embed.h (C) and eco_embed.hpp (C++20). plans/native-bytes-ports-2.md §2.12.
-    install(DIRECTORY ${CMAKE_SOURCE_DIR}/runtime/include/eco/
-            DESTINATION include/eco
-            COMPONENT Bundle
-            FILES_MATCHING
-                PATTERN "*.h"
-                PATTERN "*.hpp")
+    if(ECO_BUNDLE_NATIVE_OUTPUT)
+        # The embedding headers, for hosts that link a program built as a library (`.so`/`.node`):
+        # <prefix>/include/eco/eco_embed.h (C) and eco_embed.hpp (C++20). plans/native-bytes-ports-2.md §2.12.
+        install(DIRECTORY ${CMAKE_SOURCE_DIR}/runtime/include/eco/
+                DESTINATION include/eco
+                COMPONENT Bundle
+                FILES_MATCHING
+                    PATTERN "*.h"
+                    PATTERN "*.hpp")
+    endif()
 
     # The example projects: examples/system (Hello plus the eco/system examples), examples/benchmarks
     # and examples/cpp-ports (an Elm program in a C++ host). Elm sources, elm.json files, the
@@ -986,56 +1014,75 @@ if(ECO_STATIC_MUSL)
                 REGEX "/eco-stuff(/|$)" EXCLUDE
                 REGEX "/build(/|$)" EXCLUDE)
 
-    # Stage D: merge the Debian-built glibc output-runtime tree into the
-    # bundle. ECO_GLIBC_RUNTIME_TREE points at the tree staged by the
-    # eco-glibc-runtime-tree target of a glibc-host configure (COPY
-    # --from=glibc-runtime in docker/static-build.Dockerfile). The bundle
-    # stays buildable without it — eco then refuses .so/.node outputs with
-    # the capability error in EcoNativeDriver.cpp. Declared BEFORE the
-    # ECO_BUNDLE_STRIP rule below so its GLOB_RECURSE (which already spans
-    # lib/eco-runtime recursively) covers the glibc/ subtree at strip time.
-    # See plans/stage-d-hybrid-link-profiles.md (step 3).
-    if(ECO_GLIBC_RUNTIME_TREE)
-        if(NOT EXISTS "${ECO_GLIBC_RUNTIME_TREE}")
-            message(FATAL_ERROR
-                "ECO_GLIBC_RUNTIME_TREE does not exist: ${ECO_GLIBC_RUNTIME_TREE}")
-        endif()
-        install(DIRECTORY ${ECO_GLIBC_RUNTIME_TREE}/
-                DESTINATION lib/eco-runtime/glibc
+    # The JVM backend's runtime jar, which `eco make --output=x.jar` copies into every program jar:
+    # <prefix>/lib/eco-runtime/jvm/eco-runtime.jar, where eco looks for it beside its own
+    # lib/eco-runtime (EcoJvmNativeAPI.cpp). Only in a bundle with the JVM backend (preset
+    # release-jvm; plans/jvm-static-bundle.md). jvm-runtime is not in ALL, so it must be built
+    # before `package`: docker/jvm-build.Dockerfile does.
+    if(ECO_JVM_BACKEND)
+        install(CODE "
+            if(NOT EXISTS \"${ECO_JVM_RUNTIME_JAR}\")
+                message(FATAL_ERROR \"${ECO_JVM_RUNTIME_JAR} is missing: build the jvm-runtime target before installing or packaging a bundle with the JVM backend\")
+            endif()
+        " COMPONENT Bundle)
+        install(FILES ${ECO_JVM_RUNTIME_JAR}
+                DESTINATION lib/eco-runtime/jvm
                 COMPONENT Bundle)
-        message(STATUS "Eco bundle: Stage D glibc output runtime from ${ECO_GLIBC_RUNTIME_TREE}")
-    else()
-        message(STATUS "Eco bundle: no ECO_GLIBC_RUNTIME_TREE — .so/.node outputs disabled in this bundle")
+        message(STATUS "Eco bundle: JVM output (lib/eco-runtime/jvm/eco-runtime.jar)")
     endif()
 
-    # Strip debug info from every bundled archive AND crt object. The bundled
-    # static ld.lld is built without zlib support (LLVM_ENABLE_ZLIB=OFF inherited
-    # from the LLVM base image), so it cannot decompress the ELFCOMPRESS_ZLIB
-    # .debug_* sections in Alpine's musl libc.a / crt objects / openssl statics;
-    # stripping removes those sections entirely. CPACK_STRIP_FILES only handles
-    # executables and .so's, not static archives or .o files.
-    #
-    # Two correctness details — both previously let compressed sections reach the
-    # bundle, surfacing only once a real (zlib-less) static ld.lld shipped:
-    #   - Glob *.o as well as *.a: the crt objects (crt1/crti/crtn,
-    #     clang_rt.crtbegin/end) are .o and were never covered.
-    #   - Prefix with $ENV{DESTDIR}: under CPack the staged tree lives at
-    #     $ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}; globbing the bare prefix matched
-    #     nothing during packaging, so the .a shipped unstripped.
-    if(ECO_BUNDLE_STRIP)
-        install(CODE "
-            set(_eco_rt \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/eco-runtime\")
-            file(GLOB_RECURSE _bundle_objs \"\${_eco_rt}/*.a\" \"\${_eco_rt}/*.o\")
-            foreach(_o \${_bundle_objs})
-                execute_process(
-                    COMMAND ${CMAKE_STRIP} --strip-debug \${_o}
-                    RESULT_VARIABLE _eco_strip_rc)
-                if(NOT _eco_strip_rc EQUAL 0)
-                    message(FATAL_ERROR
-                        \"Stage C: strip --strip-debug failed on \${_o} (rc=\${_eco_strip_rc})\")
-                endif()
-            endforeach()
-        " COMPONENT Bundle)
+    if(ECO_BUNDLE_NATIVE_OUTPUT)
+        # Stage D: merge the Debian-built glibc output-runtime tree into the
+        # bundle. ECO_GLIBC_RUNTIME_TREE points at the tree staged by the
+        # eco-glibc-runtime-tree target of a glibc-host configure (COPY
+        # --from=glibc-runtime in docker/static-build.Dockerfile). The bundle
+        # stays buildable without it — eco then refuses .so/.node outputs with
+        # the capability error in EcoNativeDriver.cpp. Declared BEFORE the
+        # ECO_BUNDLE_STRIP rule below so its GLOB_RECURSE (which already spans
+        # lib/eco-runtime recursively) covers the glibc/ subtree at strip time.
+        # See plans/stage-d-hybrid-link-profiles.md (step 3).
+        if(ECO_GLIBC_RUNTIME_TREE)
+            if(NOT EXISTS "${ECO_GLIBC_RUNTIME_TREE}")
+                message(FATAL_ERROR
+                    "ECO_GLIBC_RUNTIME_TREE does not exist: ${ECO_GLIBC_RUNTIME_TREE}")
+            endif()
+            install(DIRECTORY ${ECO_GLIBC_RUNTIME_TREE}/
+                    DESTINATION lib/eco-runtime/glibc
+                    COMPONENT Bundle)
+            message(STATUS "Eco bundle: Stage D glibc output runtime from ${ECO_GLIBC_RUNTIME_TREE}")
+        else()
+            message(STATUS "Eco bundle: no ECO_GLIBC_RUNTIME_TREE — .so/.node outputs disabled in this bundle")
+        endif()
+
+        # Strip debug info from every bundled archive AND crt object. The bundled
+        # static ld.lld is built without zlib support (LLVM_ENABLE_ZLIB=OFF inherited
+        # from the LLVM base image), so it cannot decompress the ELFCOMPRESS_ZLIB
+        # .debug_* sections in Alpine's musl libc.a / crt objects / openssl statics;
+        # stripping removes those sections entirely. CPACK_STRIP_FILES only handles
+        # executables and .so's, not static archives or .o files.
+        #
+        # Two correctness details — both previously let compressed sections reach the
+        # bundle, surfacing only once a real (zlib-less) static ld.lld shipped:
+        #   - Glob *.o as well as *.a: the crt objects (crt1/crti/crtn,
+        #     clang_rt.crtbegin/end) are .o and were never covered.
+        #   - Prefix with $ENV{DESTDIR}: under CPack the staged tree lives at
+        #     $ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}; globbing the bare prefix matched
+        #     nothing during packaging, so the .a shipped unstripped.
+        if(ECO_BUNDLE_STRIP)
+            install(CODE "
+                set(_eco_rt \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/eco-runtime\")
+                file(GLOB_RECURSE _bundle_objs \"\${_eco_rt}/*.a\" \"\${_eco_rt}/*.o\")
+                foreach(_o \${_bundle_objs})
+                    execute_process(
+                        COMMAND ${CMAKE_STRIP} --strip-debug \${_o}
+                        RESULT_VARIABLE _eco_strip_rc)
+                    if(NOT _eco_strip_rc EQUAL 0)
+                        message(FATAL_ERROR
+                            \"Stage C: strip --strip-debug failed on \${_o} (rc=\${_eco_strip_rc})\")
+                    endif()
+                endforeach()
+            " COMPONENT Bundle)
+        endif()
     endif()
 endif()
 
@@ -1521,9 +1568,17 @@ if(ECO_STATIC_MUSL)
     endif()
     message(STATUS "Eco bundle version: ${ECO_PACKAGE_VERSION}")
 
-    set(CPACK_PACKAGE_NAME "eco")
+    # The bundle's name: `eco`, or `eco-jvm` for the experimental bundle with JVM output (preset
+    # release-jvm, docker/jvm-build.Dockerfile; plans/jvm-static-bundle.md). It names the archives,
+    # the .deb file and the Debian package.
+    set(ECO_BUNDLE_NAME "eco" CACHE STRING
+        "Name of the CPack bundle: archives <name>-<version>-x86_64-linux-musl, <name>_<version>_amd64.deb")
+    if(NOT ECO_BUNDLE_NAME MATCHES "^[a-z0-9][a-z0-9.+-]*$")
+        message(FATAL_ERROR "ECO_BUNDLE_NAME '${ECO_BUNDLE_NAME}' is not a valid Debian package name")
+    endif()
+    set(CPACK_PACKAGE_NAME "${ECO_BUNDLE_NAME}")
     set(CPACK_PACKAGE_VERSION "${ECO_PACKAGE_VERSION}")
-    set(CPACK_PACKAGE_FILE_NAME "eco-${ECO_PACKAGE_VERSION}-x86_64-linux-musl")
+    set(CPACK_PACKAGE_FILE_NAME "${ECO_BUNDLE_NAME}-${ECO_PACKAGE_VERSION}-x86_64-linux-musl")
     # DEB joins TGZ;ZIP for v0.1.0 (plans/release-bundle-v0.1.0.md). The
     # per-generator install prefix is set in cmake/CPackProjectConfig.cmake.
     set(CPACK_GENERATOR "TGZ;ZIP;DEB")
@@ -1549,7 +1604,7 @@ if(ECO_STATIC_MUSL)
 
     # Debian package metadata. Static binary → empty Depends. /usr/local
     # prefix is set per-generator in cmake/CPackProjectConfig.cmake.
-    set(CPACK_DEBIAN_PACKAGE_NAME         "eco")
+    set(CPACK_DEBIAN_PACKAGE_NAME         "${ECO_BUNDLE_NAME}")
     set(CPACK_DEBIAN_PACKAGE_VERSION      "${CPACK_PACKAGE_VERSION}")
     set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER
@@ -1558,9 +1613,22 @@ if(ECO_STATIC_MUSL)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS      "")
     set(CPACK_DEBIAN_PACKAGE_DESCRIPTION
         "Eco - Elm compiler with static AOT runtime (experimental Stage B MUSL build)")
+    if(ECO_JVM_BACKEND)
+        string(APPEND CPACK_PACKAGE_DESCRIPTION_SUMMARY ", with JVM (.jar) output")
+        string(APPEND CPACK_DEBIAN_PACKAGE_DESCRIPTION ", with experimental JVM (.jar) output")
+    endif()
     # Bundle component → single .deb (no -bundle suffix in the filename).
-    set(CPACK_DEBIAN_BUNDLE_FILE_NAME     "eco_${ECO_PACKAGE_VERSION}_amd64.deb")
-    set(CPACK_DEBIAN_BUNDLE_PACKAGE_NAME  "eco")
+    set(CPACK_DEBIAN_BUNDLE_FILE_NAME     "${ECO_BUNDLE_NAME}_${ECO_PACKAGE_VERSION}_amd64.deb")
+    set(CPACK_DEBIAN_BUNDLE_PACKAGE_NAME  "${ECO_BUNDLE_NAME}")
+    # Every bundle installs /usr/local/lib/eco-runtime and /usr/local/share/eco, so another
+    # bundle's package takes the place of eco's. It provides eco only if it installs bin/eco.
+    if(NOT ECO_BUNDLE_NAME STREQUAL "eco")
+        set(CPACK_DEBIAN_PACKAGE_CONFLICTS "eco")
+        set(CPACK_DEBIAN_PACKAGE_REPLACES  "eco")
+        if(ECO_BUNDLE_EXE_NAME STREQUAL "eco")
+            set(CPACK_DEBIAN_PACKAGE_PROVIDES "eco")
+        endif()
+    endif()
 
     # Per-generator overrides (DEB → /usr/local prefix + Debian-style file
     # name). Loaded by CPack once per generator with ${CPACK_GENERATOR} set.

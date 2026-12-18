@@ -18,6 +18,7 @@ if(CPACK_GENERATOR STREQUAL "DEB")
     # Debian filename convention: <name>_<version>_<arch>.deb (underscores,
     # not dashes). Overrides the default CPACK_PACKAGE_FILE_NAME used by
     # TGZ/ZIP. CPACK_PACKAGE_VERSION is injected by CPack from the top-level
-    # CMakeLists.txt (derived from version.txt / -DECO_VERSION_OVERRIDE).
-    set(CPACK_PACKAGE_FILE_NAME "eco_${CPACK_PACKAGE_VERSION}_amd64")
+    # CMakeLists.txt (derived from version.txt / -DECO_VERSION_OVERRIDE); the name is the
+    # Debian package's (ECO_BUNDLE_NAME: eco, or eco-jvm for plans/jvm-static-bundle.md).
+    set(CPACK_PACKAGE_FILE_NAME "${CPACK_DEBIAN_PACKAGE_NAME}_${CPACK_PACKAGE_VERSION}_amd64")
 endif()

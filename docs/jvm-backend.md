@@ -56,7 +56,8 @@ cmake --preset build
 (`build-jvm`, `ECO_NATIVE_BACKEND=OFF`): it builds the front end, `eco-jvmc` and
 the jar, and compiles none of the native runtime, kernels or LLVM code
 generation. `cmake --preset native` (`build-native`) is the opposite, and the
-`release` preset has no JVM backend.
+`release` preset has no JVM backend (`release-jvm`, the experimental bundle
+with JVM output, does: see "The static bundle with JVM output" below).
 
 None of the JVM targets is in `ALL`, and the JDK is downloaded only when one
 of them is built. The pinned JDK is Eclipse Temurin `27.0.1.1+4`
@@ -153,6 +154,35 @@ default on macOS and Windows) reports `JVM output is not available in this eco
 (rc=-1)`.
 
 Running a jar needs JDK 27 or later; making one needs no JDK.
+
+### The static bundle with JVM output (experimental)
+
+The release bundle's `eco` is built without the JVM backend. A separate bundle,
+`eco-jvm`, has the same fully static musl `eco` with the JVM lowering linked
+in, installed as `bin/eco-jvm`, plus the runtime jar at
+`lib/eco-runtime/jvm/eco-runtime.jar`, so `eco-jvm make --output=app.jar`
+works from an installed bundle. It writes jars only: it carries no native
+link inputs, so `eco-jvm make` refuses a native executable, `.so` or `.node`
+output, and it has no `eco-run` or `eco-test`, so `eco-jvm run` and
+`eco-jvm test` are not available. It is built by hand, never by CI:
+
+```bash
+docker/build-jvm-dist.sh
+# → dist/eco-jvm-<version>-x86_64-linux-musl.{tar.gz,zip}, dist/eco-jvm_<version>_amd64.deb
+```
+
+The `.deb` package is named `eco-jvm`. Both packages install
+`/usr/local/lib/eco-runtime` and `/usr/local/share/eco`, so `eco-jvm`
+conflicts with and replaces `eco`. To go back to the standard package, remove it first
+(`dpkg -r eco-jvm`). `docker/jvm-build.Dockerfile` builds with
+the preset `release-jvm` (`release` with `ECO_JVM_BACKEND=ON` and
+`ECO_BUNDLE_NAME`/`ECO_BUNDLE_EXE_NAME=eco-jvm`, `ECO_BUNDLE_TOOLS=OFF`,
+`ECO_BUNDLE_NATIVE_OUTPUT=OFF`) on Alpine. There `javac` is Temurin's musl JDK,
+pinned as `JDK_SHA256_ALPINE_X64` in `deps/versions.env` (which
+`cmake/EcoJdk.cmake` also fetches on any musl host). A plain `docker build -f
+docker/jvm-build.Dockerfile --build-arg LLVM_IMAGE=... .` also runs the smoke
+tests: jars made on Alpine and on a glibc host, run there by the JVM, and
+`run-eco-jar-output-tests`. The plan is `plans/jvm-static-bundle.md`.
 
 ## Running one program by hand
 
@@ -658,8 +688,9 @@ the file-system and process kernels.
 ## Limitations
 
 - `eco make --output=x.jar` is tested from the JavaScript-hosted compiler
-  and a native `eco`; the jar itself is not installed by the packaging yet
-  (`lib/eco-runtime/jvm/eco-runtime.jar` is where a bundle must put it).
+  and a native `eco`. Only the experimental `eco-jvm` bundle installs the jar
+  (`lib/eco-runtime/jvm/eco-runtime.jar`; "The static bundle with JVM output"
+  above); the release bundle does not.
 - Built and tested on Linux x86-64. The JDK is also pinned for Linux aarch64,
   macOS arm64 and Windows x64, but the backend is not tested there, and
   the `jvm-e2e*` targets do not exist on Windows. The kernels make no native

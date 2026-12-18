@@ -1142,8 +1142,19 @@ eco_apply_unified_link(eco)
 # COMPONENT Bundle isolates this install rule from MLIR/FetchContent's
 # auto-generated install rules — see the matching comment in the top-level
 # CMakeLists.txt.
-if(ECO_STATIC_MUSL)
+if(ECO_STATIC_MUSL AND ECO_BUNDLE_EXE_NAME STREQUAL "eco")
     install(TARGETS eco RUNTIME DESTINATION bin COMPONENT Bundle)
+elseif(ECO_STATIC_MUSL)
+    # Another name (ECO_BUNDLE_EXE_NAME, eco-jvm in the release-jvm bundle). install(TARGETS)
+    # cannot rename, and CPack strips only what install(TARGETS) installs, so the strip is here.
+    install(PROGRAMS $<TARGET_FILE:eco> DESTINATION bin RENAME ${ECO_BUNDLE_EXE_NAME}
+            COMPONENT Bundle)
+    install(CODE "execute_process(COMMAND \"${CMAKE_STRIP}\" -s
+                      \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/${ECO_BUNDLE_EXE_NAME}\"
+                      RESULT_VARIABLE _rc)
+                  if(NOT _rc EQUAL 0)
+                      message(FATAL_ERROR \"strip of bin/${ECO_BUNDLE_EXE_NAME} failed\")
+                  endif()" COMPONENT Bundle)
 elseif(APPLE)
     # M4 Darwin bundle: install Stage 9's unified eco binary under bin/eco
     # next to the project archives at lib/eco-runtime/project/. Same shape
@@ -1166,7 +1177,9 @@ endif()
 # install(PROGRAMS), so CPack's strip does not remove the two GDB JIT symbols the Release
 # POST_BUILD strip kept (runtime/src/jit/EcoRun.cmake). On Windows eco-run.exe, unverified (master
 # ruling M31 U2).
-if(TARGET eco-run AND ECO_STATIC_MUSL)
+if(TARGET eco-run AND ECO_STATIC_MUSL AND NOT ECO_BUNDLE_TOOLS)
+    # No eco-run in this bundle (ECO_BUNDLE_TOOLS OFF: the release-jvm bundle).
+elseif(TARGET eco-run AND ECO_STATIC_MUSL)
     install(PROGRAMS $<TARGET_FILE:eco-run> DESTINATION bin COMPONENT Bundle)
 elseif(TARGET eco-run AND APPLE)
     install(PROGRAMS $<TARGET_FILE:eco-run> DESTINATION bin COMPONENT BundleDarwin)

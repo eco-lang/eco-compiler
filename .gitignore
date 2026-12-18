@@ -17,6 +17,8 @@ heap-profiles/
 .pnpm-store/
 dist/
 .build-number
+# docker/build-jvm-dist.sh (plans/jvm-static-bundle.md)
+.build-number-jvm
 .claude
 .serena
 projects/

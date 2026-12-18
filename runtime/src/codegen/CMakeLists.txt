@@ -1504,6 +1504,14 @@ else()
 endif()
 string(APPEND ECO_BOOT_CONFIG_CONTENT "// --- Stage B.5: musl/libc++/compiler-rt paths (ECO_STATIC_MUSL) ---\n")
 string(APPEND ECO_BOOT_CONFIG_CONTENT "inline constexpr bool ecoStaticMusl = ${ECO_STATIC_MUSL_BOOL};\n")
+# Whether eco may lower to native code (ECO_BUNDLE_NATIVE_OUTPUT, top-level CMakeLists.txt): false in
+# a bundle that ships no native link inputs (the jar-only eco-jvm bundle, plans/jvm-static-bundle.md
+# J9), so `eco make` refuses native output instead of linking against build-tree paths.
+if(ECO_BUNDLE_NATIVE_OUTPUT)
+    string(APPEND ECO_BOOT_CONFIG_CONTENT "inline constexpr bool nativeOutput = true;\n")
+else()
+    string(APPEND ECO_BOOT_CONFIG_CONTENT "inline constexpr bool nativeOutput = false;\n")
+endif()
 if(ECO_STATIC_MUSL)
     # Compute basenames once for the install tree.
     get_filename_component(_libcxx_name "${ECO_LIBCXX_A}" NAME)

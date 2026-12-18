@@ -197,6 +197,20 @@
         "ECO_LINK_WITH_BFD": "OFF",
         "ECO_JVM_BACKEND": "OFF"
       }
+    },
+    {
+      "name": "release-jvm",
+      "inherits": "release",
+      "displayName": "Release with JVM output (static musl, experimental)",
+      "description": "The release preset with ECO_JVM_BACKEND=ON: the static musl eco also writes .jar output, and the bundle (eco-jvm-<version>-x86_64-linux-musl) carries bin/eco-jvm (no eco-run, eco-test) and lib/eco-runtime/jvm/eco-runtime.jar; jar output only, no native link inputs. Built ad hoc by docker/build-jvm-dist.sh (docker/jvm-build.Dockerfile), not by CI. See plans/jvm-static-bundle.md.",
+      "binaryDir": "${sourceDir}/build-static-jvm",
+      "cacheVariables": {
+        "ECO_JVM_BACKEND": "ON",
+        "ECO_BUNDLE_NAME": "eco-jvm",
+        "ECO_BUNDLE_EXE_NAME": "eco-jvm",
+        "ECO_BUNDLE_TOOLS": "OFF",
+        "ECO_BUNDLE_NATIVE_OUTPUT": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -253,6 +267,11 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "jobs": 0
+    },
+    {
+      "name": "release-jvm",
+      "configurePreset": "release-jvm",
       "jobs": 0
     }
   ]

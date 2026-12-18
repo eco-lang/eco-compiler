@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-13
-remaining: "Verify `eco make --output=x.jar` on a full-bootstrap `eco` (run-eco-jar-output-tests); host 2 was checked only on an eco-quick-style binary linked from Stage-1 MLIR. Add the install/CPack rule for lib/eco-runtime/jvm/eco-runtime.jar. Optional: a --via-eco mode of the E2E runner. Everything else is done (close-out 2026-12-13)."
+updated: 2026-12-18
+remaining: "Verify `eco make --output=x.jar` on a full-bootstrap `eco` (run-eco-jar-output-tests); host 2 was checked only on an eco-quick-style binary linked from Stage-1 MLIR. The install/CPack rule for lib/eco-runtime/jvm/eco-runtime.jar exists for the experimental eco-jvm bundle (plans/jvm-static-bundle.md, whose Docker build also runs run-eco-jar-output-tests on a full-bootstrap static eco). Optional: a --via-eco mode of the E2E runner. Everything else is done (close-out 2026-12-13)."
 ---
 
 # JVM phase 2 — 08: `eco make --output=x.jar`

@@ -129,7 +129,13 @@ if(NOT ECO_JDK_HOME STREQUAL "")
 else()
     # The pinned Temurin archive for this host.
     # Row: Adoptium os, architecture, archive extension, deps/versions.env JDK_SHA256_<key>.
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    # A musl host (Alpine, e.g. docker/jvm-build.Dockerfile's builder) cannot run the glibc
+    # Temurin build: it takes Temurin's alpine-linux build of the same release. The JDK runs on
+    # the build host, so the test is the host's C library, not ECO_STATIC_MUSL.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+       AND EXISTS "/lib/ld-musl-x86_64.so.1")
+        set(_row alpine-linux x64 tar.gz ALPINE_X64)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
         set(_row linux x64 tar.gz LINUX_X64)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         set(_row linux aarch64 tar.gz LINUX_AARCH64)
