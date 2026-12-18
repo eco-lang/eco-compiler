@@ -971,12 +971,16 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
         l=$(grep '^eco-run: ' "$WORK/crash-compile-thread-speculative.out" | head -1)
         result crash-compile-thread-speculative "$(echo "$l" | grep -q '^eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering .* (speculative)$' \
             && gdb_terminated crash-compile-thread-speculative && echo 1 || echo 0)" "first '$l'"
+        # The call runs with the scheduler locked: otherwise the other compile thread runs during it and
+        # can stop the process mid-call (the parked note is then never written).
         gdb_crash crash-parked-listed -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete \
-            -ex 'call (void)eco::run::noteCrashReporterParked("injected")' -ex "$PASSSEGV" -ex 'signal SIGSEGV' \
+            -ex 'set scheduler-locking on' -ex 'call (void)eco::run::noteCrashReporterParked("injected")' \
+            -ex 'set scheduler-locking off' -ex "$PASSSEGV" -ex 'signal SIGSEGV' \
             --args "$R" -O2 --speculate=plan --jit-threads=2 "$SLEEP"
         result crash-parked-listed "$(in_order "$WORK/crash-parked-listed.out" ' on a JIT compile thread while lowering .* \(speculative\)$' \
             '^eco-run: compile thread [0-9]+: parked after LLVM error: injected \(while lowering .*, speculative\)$' \
-            && gdb_terminated crash-parked-listed && echo 1 || echo 0)" "$(grep '^eco-run: ' "$WORK/crash-parked-listed.out" | tr '\n' '|')"
+            && gdb_terminated crash-parked-listed && echo 1 || echo 0)" \
+            "$(grep -E '^eco-run: |^(warning|Error|No symbol|Cannot|The program)' "$WORK/crash-parked-listed.out" | tr '\n' '|')"
     else
         result crash-compile-thread-speculative 0 "SleepRun did not compile"
         result crash-parked-listed 0 "SleepRun did not compile"
