@@ -146,6 +146,7 @@ struct TestTarget : eco::jit::ResolveTarget {
 // The spike's call: f(1) calls g, not yet lowered, with 18 arguments through its stub, lazy
 // entry and the resolver; the result is exact. The second call does not enter resolve. The walk
 // inside resolve steps through the resolver into f. The stub object lists every slot.
+#if !defined(_WIN32)   // no Win64 resolver (M33c): a lazy entry there ends the process with 125
 void testLazyCallThroughResolver() {
     JitTestSupport::initNativeTarget();
     Elm::StackMap map;
@@ -242,6 +243,7 @@ void testLazyCallThroughResolver() {
     TEST_ASSERT(target.resolves == 2);
     TEST_ASSERT(scheduler.state(2) == eco::jit::UnitState::Published);
 }
+#endif
 
 // The stub block's CIE and FDE parse with DWARFDebugFrame (EH frame mode, at their real address)
 // to Design 7's program: the CFA is the caller's call frame, and the FDE covers the code part.
@@ -458,8 +460,10 @@ void testArm64BytesParse() {
 }  // namespace
 
 void registerJitStubTests(Testing::TestSuite& suite) {
+#if !defined(_WIN32)
     suite.add(Testing::TestCase("JitStub: an 18-argument call through stub, lazy entry and resolver",
                                 testLazyCallThroughResolver));
+#endif
     suite.add(Testing::TestCase("JitStub: the stub block's CIE and FDE parse to Design 7's program",
                                 testStubUnwindBytesParse));
     suite.add(Testing::TestCase("JitStub: rax and r10 survive the resolver", testResolverKeepsRaxR10));

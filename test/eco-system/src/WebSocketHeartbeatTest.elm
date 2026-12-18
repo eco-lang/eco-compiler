@@ -5,8 +5,9 @@ of 100 ms / 200 ms: a raw server that stops answering gets a ping, then a Close 
 client reports `Abnormal` (its readable fails "heartbeat ETIMEDOUT"); `ping` measures a round
 trip, and fails `ECANCELED` once the connection is closed; a frame that trickles in for longer
 than interval + timeout keeps the connection alive (liveness is counted in bytes); and a client
-that does not read for a second while over 1 024 messages wait (reading paused) does not time
-out.
+that does not read for 3.5 s while over 1 024 messages wait (reading paused) does not time out.
+That case has its own 1 s / 2 s heartbeat: with 100 ms / 200 ms, draining the 1 100 messages on a
+loaded host could outlast the 300 ms window; the pause still outlasts interval + timeout.
 -}
 
 -- CHECK: silent peer: Failed: heartbeat ETIMEDOUT | Abnormal "" clean False | raw ping 8 | close 1001 ""
@@ -34,6 +35,11 @@ main =
 fast : WebSocket.ConnectOptions -> WebSocket.ConnectOptions
 fast o =
     { o | heartbeat = Just { interval = 100, timeout = 200 } }
+
+
+slow : WebSocket.ConnectOptions -> WebSocket.ConnectOptions
+slow o =
+    { o | heartbeat = Just { interval = 1000, timeout = 2000 } }
 
 
 silentPeer : Socket.Listener -> Task String String
@@ -148,10 +154,10 @@ backpressure listener =
         )
         |> Task.andThen
             (\serverDone ->
-                W.connectWith fast listener
+                W.connectWith slow listener
                     |> Task.andThen
                         (\ws ->
-                            Process.sleep 1000
+                            Process.sleep 3500
                                 |> Task.andThen (\_ -> W.readMessages 1100 ws)
                                 |> Task.andThen
                                     (\got ->

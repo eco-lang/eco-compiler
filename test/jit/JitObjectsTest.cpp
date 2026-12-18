@@ -97,7 +97,7 @@ void testLinkTwoObjects() {
     CountingListener listener;
     auto e = makeObjectEngine(map, 64u << 20, &listener);
     const std::string a = compileIR(kObjectA), b = compileIR(kObjectB);
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(__ELF__)   // an ELF relocation type (COFF has IMAGE_REL_AMD64_REL32)
     if (!hasRelocation(a, "g", llvm::ELF::R_X86_64_PC32))
         TEST_FAIL("a hidden global declaration is not referenced by PC32");
 #endif
