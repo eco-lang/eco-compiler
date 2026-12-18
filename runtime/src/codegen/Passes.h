@@ -10,6 +10,8 @@
 #ifndef ECO_PASSES_H
 #define ECO_PASSES_H
 
+#include "llvm/ADT/StringRef.h"
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +23,23 @@ class MLIRContext;
 } // namespace mlir
 
 namespace eco {
+
+//===----------------------------------------------------------------------===//
+// Closure wrapper names
+//===----------------------------------------------------------------------===//
+
+// The name prefixes of the closure wrappers that the closure lowering (EcoToLLVMClosures.cpp)
+// makes: generic entries `__closure_wrapper_[typed_]<target>[_ri|_rf|_rc]` and saturated-call
+// entries `__closure_sat_<target>_n<N>[_ri|_rf|_rc]`. Each is an internal function that converts
+// its arguments and calls `<target>`; only evaluator descriptors (`__eco_evaldesc_*`) name them.
+// Names starting with `__` are the code generator's: no Elm function has one.
+inline constexpr llvm::StringLiteral kClosureWrapperPrefix = "__closure_wrapper_";
+inline constexpr llvm::StringLiteral kClosureSatEntryPrefix = "__closure_sat_";
+
+// Whether `name` is the name of a closure wrapper or saturated-call entry (see above).
+inline bool isClosureWrapperName(llvm::StringRef name) {
+    return name.starts_with(kClosureWrapperPrefix) || name.starts_with(kClosureSatEntryPrefix);
+}
 
 //===----------------------------------------------------------------------===//
 // Pass Declarations

@@ -2,6 +2,7 @@
 
 #include "EcoUnitPlan.h"
 #include "EcoSplit.h"
+#include "Passes.h"
 
 #include "Passes/EcoParallel.h"
 
@@ -451,7 +452,7 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
 }
 
 std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
-                                                 const std::atomic<bool> *cancel) {
+                                                 const std::atomic<bool> *cancel, uint8_t edgeKinds) {
     const auto &fns = plan.index.functions;
     std::vector<std::vector<llvm::StringRef>> members(plan.units.size());
     for (uint32_t u = 0; u < plan.units.size(); ++u)
@@ -460,7 +461,53 @@ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const 
     return referencedUnits(facts, members, [&](llvm::StringRef mlirName) -> uint32_t {
         auto it = plan.index.byName.find(mlirName == "main" ? "eco_main" : mlirName);
         return it == plan.index.byName.end() ? UINT32_MAX : fns[it->second].unit;
-    }, cancel);
+    }, cancel, edgeKinds);
+}
+
+std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
+                                                        const std::atomic<bool> *cancel, uint8_t edgeKinds) {
+    std::vector<std::vector<uint32_t>> refs = buildUnitRefs(facts, plan, cancel, edgeKinds);
+    const auto &fns = plan.index.functions;
+    const uint32_t units = (uint32_t)plan.units.size();
+    // Transparent: every member is a closure wrapper (one that holds its
+    // target as well is ordinary).
+    std::vector<char> transparent(units, 0);
+    for (uint32_t u = 0; u < units; ++u) {
+        const auto &members = plan.units[u].members;
+        transparent[u] = !members.empty() &&
+                         std::all_of(members.begin(), members.end(), [&](uint32_t m) {
+                             return isClosureWrapperName(fns[m].mlirName);
+                         });
+    }
+    std::vector<std::vector<uint32_t>> out(refs.size());
+    std::vector<uint32_t> seen(units, UINT32_MAX);   // last unit whose list reached it
+    for (uint32_t u = 0; u < refs.size(); ++u) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            break;
+        seen[u] = u;
+        std::vector<uint32_t> found, work;
+        auto reach = [&](uint32_t r) {
+            if (r < units && seen[r] != u) {
+                seen[r] = u;
+                work.push_back(r);
+            }
+        };
+        for (uint32_t r : refs[u])
+            reach(r);
+        while (!work.empty()) {
+            const uint32_t r = work.back();
+            work.pop_back();
+            if (!transparent[r]) {
+                found.push_back(r);
+                continue;
+            }
+            for (uint32_t t : refs[r])
+                reach(t);
+        }
+        std::sort(found.begin(), found.end());
+        out[u] = std::move(found);
+    }
+    return out;
 }
 
 } // namespace eco

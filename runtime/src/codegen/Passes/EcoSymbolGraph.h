@@ -61,6 +61,9 @@ namespace eco::symgraph {
  */
 enum EdgeKind : uint8_t { Call = 1, CallMismatch = 2, Address = 4 };
 
+// Every edge kind, as one set.
+inline constexpr uint8_t AllEdgeKinds = Call | CallMismatch | Address;
+
 // Returns whether an edge whose kinds are `kind` takes its target's address,
 // that is, whether it includes `CallMismatch` or `Address`.
 inline bool takesAddress(uint8_t kind) {

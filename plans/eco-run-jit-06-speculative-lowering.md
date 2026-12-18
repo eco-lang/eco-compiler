@@ -1,6 +1,6 @@
 ---
 status: partial
-updated: 2026-12-17
+updated: 2026-12-18
 remaining: "LZ-S on hello/run (plan 1.08 dev / 1.17 optimized, refs 1.21 / 1.49; bar 1.10; stop rule, breakdown reported); compiler rows (bootstrap); full gate and ECO_HEAP_VALIDATE on the user's go"
 ---
 
@@ -550,6 +550,8 @@ is a link failure of that unit, as on demand: the object is the same bytes.
 - Seeds sit above every anchor.
 - The graph is built on thread 1 at `markMainStarted`, so it costs the time to `main` nothing.
   Until it exists, `refs` takes nothing.
+- (2026-12-18) The graph `refs` follows is no longer `buildUnitRefs` itself: see "Wrappers
+  transparent, calls beyond the first step (2026-12-18)" at the end of this plan.
 
 ### 6. Threads
 
@@ -1848,3 +1850,65 @@ once. No existing test was changed.
 - Counting only calls of never-lowered units as re-arming (held hits excluded): not built; it would
   switch speculation off exactly when it is paying.
 - A hit-rate governor: not needed by the data.
+
+## Wrappers transparent, calls beyond the first step (2026-12-18)
+
+The user's choice from the static speculation-prediction study
+(`plans/eco-run-static-speculation-prediction.md`, techniques 4.1 and 4.2 combined by depth). Data,
+rules, raw rows and the patch as measured: `benchmarks/spec-predict-loop.md` and
+`benchmarks/spec-predict-loop/04-wrappers-depth/` (`NOTES.md`, `results.md`).
+
+### The rule
+
+- **Wrapper-only units are transparent.** A unit whose members are all closure wrappers or
+  saturated-call entries (`isClosureWrapperName`, `Passes.h`; the names `EcoToLLVMClosures.cpp`
+  builds from `kClosureWrapperPrefix` and `kClosureSatEntryPrefix`) is in no unit's `refs` list; a
+  reference to one counts as references to the units it refers to (its wrappers' targets),
+  followed through further such units. Such a unit is lowered on its first call only. Passing
+  through it adds no reference step. A unit that also holds a wrapper's target is ordinary.
+- **Depth-dependent edge kinds.** Offers at depth 1 (the references of a unit a first call
+  published, a start-up unit, or a seed) come from the graph over every symbol graph edge kind:
+  calls, closure creations (the `addressof` of an evaluator descriptor), other addresses taken, and
+  the functions globals' initialisers name. Offers at depths 2 and 3 (the references of a held
+  unit) come from a second graph over `kSpeculationDeepEdgeKinds` = `Call | CallMismatch` only
+  (`EcoUnitPlan.h`), so a closure created by code that has only been speculated is not followed.
+  A first call of a held unit still publishes it and offers its depth-1 list afresh.
+- **Unchanged:** `kSpeculationReach` = 3, the quiet stop, the queue order (anchor, depth, unit id),
+  seeds, policy `plan`, the unit plan (CGEN_106), cache keys, AOT output, and the unit log's `refs`
+  (`buildUnitRefs` over every kind).
+
+### Code
+
+- `referencedUnits` (`EcoSplit.{h,cpp}`) and `buildUnitRefs` (`EcoUnitPlan.{h,cpp}`) take an
+  edge-kind set (default `symgraph::AllEdgeKinds`, `EcoSymbolGraph.h`); a global is entered only
+  over `Address`, so the call-only set enters none.
+- `buildSpeculationRefs(facts, plan, cancel, edgeKinds)` (`EcoUnitPlan.{h,cpp}`): `buildUnitRefs`
+  with wrapper-only units contracted.
+- Scheduler: `SpeculationOptions::buildDeepRefs` (optional), built right after `buildRefs` on
+  speculative thread 1 under the same rules (unlocked, `cancel`, `std::bad_alloc` drops both);
+  `offerRefsLocked` reads `refs_` at depth 1 and `deepRefs_` deeper (`refs_` at every depth when
+  no deep builder was given). No new lock, wait or thread role.
+- Engine (`EcoLazyEngine.cpp`): `buildRefs` = `buildSpeculationRefs` over every kind,
+  `buildDeepRefs` = over `kSpeculationDeepEdgeKinds`.
+- Tests: `JitSpec/RefsWrappersGraph`, `JitSpec/RefsWrappersRun`, `JitSpec/RefsDeepGraph`,
+  `JitSpec/RefsDeepEdgeKinds`, `JitSpec/RefsDeepRun` (`test/jit/JitSpeculationTest.cpp`) and
+  `UnitScheduler: refs follows the deep graph beyond the first step`
+  (`test/jit/UnitSchedulerTest.cpp`).
+- Docs: HEAP_103, `design_docs/theory/backend/native-drivers.md` (The JIT), `docs/eco-run.md`,
+  `docs/options.md`.
+
+### Measured (llvm_assertions=OFF, 12 CPUs; against the tree before)
+
+| | before | after |
+|---|---|---|
+| optimized compiler self-build wall (mean of 2) | 143.16 s | 137.98 s |
+| its speculative units / never called | 36,940 / 27,626 | 16,117 / 7,623 |
+| its wasted speculative CPU-s | 116.5 | 70.5 |
+| jit-core against AOT (26 workloads, -O2) | 1.071 | 1.052 |
+| ten Bench workloads: speculative units / unused | 3,742 / 3,218 | 1,421 / 1,049 |
+| Hello at -O2 (`hello/run:opt`), median exit | 0.183 s | 0.195 s |
+
+The study's acceptance rule failed this rule only on that Hello probe (by 3 ms over its limit of
+0.192 s); the user accepted that cost. Outputs were identical in every row. Rules that cut further
+(direct calls at every depth; closure creations only where the closure is applied, plus cold
+arms) were slower on the self-build and on Hello.

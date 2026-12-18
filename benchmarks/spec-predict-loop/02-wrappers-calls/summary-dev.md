@@ -1,0 +1,61 @@
+## 02-wrappers-calls: summary (dev)
+
+Raw folder: `/tmp/ecorun/predloop/02-wrappers-calls`
+
+### D1: jit-core short runs against AOT (26 workloads x 3 processes, median of process medians)
+
+| row | alloc | closure | numeric | kernel | **overall** | > 1.10 | spread (min-max proc gm) | ok |
+|---|---|---|---|---|---|---|---|---|
+| baseline o2 | 1.079 | 1.088 | 1.050 | 1.064 | **1.071** | 4 | 1.049-1.100 | True |
+| baseline p4 | 1.041 | 0.990 | 1.036 | 1.020 | **1.024** | 2 | 1.006-1.044 | True |
+| baseline o0 | 1.054 | 1.038 | 1.030 | 1.051 | **1.045** | 0 | 1.028-1.071 | True |
+| 02-wrappers-calls o2 | 1.038 | 1.017 | 1.037 | 1.030 | **1.032** | 4 | 1.015-1.066 | True |
+
+### D2: speculation accounting on Bench workloads (report counters; unit-log timing)
+
+json-long = `json=25000 --warmup 262 --runs 10` (the bound round's probe); the others `--warmup 1 --runs 5` at D1 size. spec = speculative units lowered (report), used / unused (report), CPU-s = speculative CPU / unused CPU (report), pauses = lazy pauses (report), spec end = last speculative job lowered after main, warm-up end = the same before the first long gap in first calls (log).
+
+| workload | row | plan units | first-called | run s | spec | used | unused | spec CPU-s | wasted CPU-s | pauses s (n) | spec end s | warm-up end s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| json-long | baseline | 6652 | 84 | 17.82 | 478 | 51 | 427 | 3.79 | 2.99 | 0.65 (84) | 16.57 | 0.78 |
+| json-long | 02-wrappers-calls | 6652 | 84 | 18.12 | 96 | 34 | 62 | 1.46 | 0.65 | 0.84 (84) | 16.89 | 0.68 |
+| json | baseline | 6652 | 84 | 2.25 | 341 | 52 | 289 | 1.94 | 1.13 | 0.64 (84) | 1.03 | 1.03 |
+| json | 02-wrappers-calls | 6652 | 84 | 2.48 | 101 | 39 | 62 | 1.60 | 0.64 | 0.88 (84) | 1.26 | 1.26 |
+| expr-parser | baseline | 6652 | 139 | 2.93 | 569 | 70 | 499 | 2.94 | 1.98 | 0.91 (139) | 1.70 | 1.70 |
+| expr-parser | 02-wrappers-calls | 6652 | 139 | 3.17 | 148 | 49 | 99 | 1.82 | 0.78 | 1.20 (139) | 1.94 | 1.94 |
+| word-freq | baseline | 6652 | 107 | 2.93 | 433 | 64 | 369 | 2.92 | 1.99 | 0.90 (107) | 1.69 | 1.69 |
+| word-freq | 02-wrappers-calls | 6652 | 107 | 3.04 | 131 | 59 | 72 | 2.03 | 0.79 | 1.08 (107) | 1.81 | 1.81 |
+| string-search-split-rope | baseline | 6652 | 87 | 2.61 | 381 | 52 | 329 | 2.71 | 1.73 | 0.82 (87) | 1.39 | 1.39 |
+| string-search-split-rope | 02-wrappers-calls | 6652 | 87 | 2.66 | 95 | 34 | 61 | 1.64 | 0.70 | 0.96 (87) | 1.46 | 1.46 |
+| bytes-dynamic | baseline | 6652 | 85 | 2.62 | 369 | 54 | 315 | 2.40 | 1.54 | 0.72 (85) | 1.38 | 1.38 |
+| bytes-dynamic | 02-wrappers-calls | 6652 | 85 | 2.77 | 97 | 36 | 61 | 1.61 | 0.62 | 0.90 (85) | 1.52 | 1.52 |
+| dict | baseline | 6652 | 77 | 2.89 | 346 | 45 | 301 | 2.34 | 1.58 | 0.70 (77) | 1.65 | 1.65 |
+| dict | 02-wrappers-calls | 6652 | 77 | 2.97 | 88 | 33 | 55 | 1.45 | 0.65 | 0.83 (77) | 1.75 | 1.75 |
+| hashed-spine | baseline | 6652 | 75 | 2.21 | 330 | 50 | 280 | 2.01 | 1.14 | 0.63 (75) | 0.96 | 0.96 |
+| hashed-spine | 02-wrappers-calls | 6652 | 75 | 2.33 | 87 | 29 | 58 | 1.41 | 0.66 | 0.80 (75) | 1.11 | 1.11 |
+| list-prepend-append | baseline | 6652 | 78 | 2.38 | 324 | 47 | 277 | 2.09 | 1.23 | 0.63 (78) | 1.11 | 1.11 |
+| list-prepend-append | 02-wrappers-calls | 6652 | 78 | 2.46 | 92 | 34 | 58 | 1.45 | 0.64 | 0.81 (78) | 1.21 | 1.21 |
+| binary-trees | baseline | 6652 | 74 | 2.55 | 319 | 44 | 275 | 1.99 | 1.23 | 0.59 (74) | 1.32 | 1.32 |
+| binary-trees | 02-wrappers-calls | 6652 | 74 | 2.79 | 85 | 31 | 54 | 1.48 | 0.63 | 0.83 (74) | 1.52 | 1.52 |
+| mandelbrot | baseline | 6652 | 76 | 3.09 | 330 | 46 | 284 | 2.00 | 1.19 | 0.62 (76) | 1.85 | 0.89 |
+| mandelbrot | 02-wrappers-calls | 6652 | 76 | 3.21 | 82 | 27 | 55 | 1.33 | 0.63 | 0.76 (76) | 1.95 | 0.77 |
+| **sum of the 10** | baseline | | | | 3742 | 524 | 3218 | 23.34 | 14.74 | 7.16 | | |
+| **sum of the 10** | 02-wrappers-calls | | | | 1006 | 371 | 635 | 15.82 | 6.75 | 9.04 | | |
+
+### D3: start-up probes (lazy, median of 5 when under 10 s)
+
+| probe | row | to main s | first output s | exit s (median) | walls | RSS kB | spec units | unused | spec CPU-s | unused CPU-s | pauses s | exit wait s | first-called | out / file digest |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| hello/run:dev | baseline | 0.029 | 0.077 | 0.091 | 0.088 0.095 0.094 0.078 0.091 | 90092 | 56 | 29 | 0.085 | 0.027 | 0.050 | 0.0000 | - | 7f83b1657ff1fc53 / - |
+| hello/run:dev | 02-wrappers-calls | 0.028 | 0.086 | 0.102 | 0.104 0.098 0.097 0.102 0.104 | 87880 | 22 | 2 | 0.070 | 0.002 | 0.064 | 0.0000 | - | 7f83b1657ff1fc53 / - |
+| hello/run:opt | baseline | 0.035 | 0.172 | 0.183 | 0.176 0.184 0.183 0.186 0.178 | 96316 | 48 | 30 | 0.254 | 0.049 | 0.136 | 0.0001 | - | 7f83b1657ff1fc53 / - |
+| hello/run:opt | 02-wrappers-calls | 0.038 | 0.204 | 0.217 | 0.205 0.235 0.217 0.216 0.241 | 94112 | 16 | 2 | 0.246 | 0.003 | 0.167 | 0.0007 | - | 7f83b1657ff1fc53 / - |
+| bench/list:dev | baseline | 0.983 | 1.128 | 1.158 | 1.158 1.141 1.165 1.169 1.129 | 361172 | 217 | 186 | 0.404 | 0.180 | 0.142 | 0.0048 | - | e14cb19ded684318 / - |
+| bench/list:dev | 02-wrappers-calls | 0.960 | 1.118 | 1.147 | 1.178 1.186 1.147 1.147 1.135 | 363016 | 45 | 23 | 0.264 | 0.067 | 0.158 | 0.0000 | - | e14cb19ded684318 / - |
+| bench/list:opt | baseline | 1.229 | 1.689 | 1.713 | 1.711 1.766 1.711 1.721 1.713 | 429500 | 173 | 153 | 0.911 | 0.434 | 0.458 | 0.0006 | - | e14cb19ded684318 / - |
+| bench/list:opt | 02-wrappers-calls | 1.245 | 1.784 | 1.815 | 1.779 1.815 1.842 1.818 1.801 | 438768 | 45 | 26 | 1.077 | 0.426 | 0.537 | 0.0006 | - | e14cb19ded684318 / - |
+| bench/ep1:dev | baseline | 1.002 | 1.670 | 1.704 | 1.728 1.756 1.692 1.704 1.681 | 553100 | 961 | 789 | 1.108 | 0.722 | 0.268 | 0.0013 | - | f4c658940ffc3ef3 / - |
+| bench/ep1:dev | 02-wrappers-calls | 0.992 | 1.731 | 1.776 | 1.816 1.782 1.771 1.767 1.776 | 565892 | 152 | 42 | 0.417 | 0.081 | 0.377 | 0.0000 | - | f4c658940ffc3ef3 / - |
+| bench/ep1:opt | baseline | 1.243 | 2.356 | 2.396 | 2.366 2.396 2.406 2.367 2.421 | 647816 | 606 | 535 | 2.790 | 1.689 | 0.962 | 0.0025 | - | f4c658940ffc3ef3 / - |
+| bench/ep1:opt | 02-wrappers-calls | 1.201 | 2.541 | 2.648 | 2.688 2.641 2.648 2.710 2.632 | 627688 | 143 | 108 | 1.621 | 0.680 | 1.282 | 0.0002 | - | f4c658940ffc3ef3 / - |
+

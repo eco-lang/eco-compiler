@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -851,6 +852,372 @@ void testRefsRun() {
     });
 }
 
+// main makes a closure of @Target (eco.papCreate, one Int captured) and applies it only if @flag
+// (0) is not zero. The lowering gives @Target's closure wrapper and its saturated-call entry
+// (`__closure_wrapper_typed_Target_ri`, `__closure_sat_Target_n1_ri`), named by the evaluator
+// descriptor main refers to. "Target" sorts before both, so the plan places it first and each
+// wrapper is a unit of its own: main reaches @Target only through wrapper-only units.
+const char *kClosureWrappers = R"mlir(
+module {
+  eco.global @keep
+  llvm.mlir.global internal @flag(0 : i64) : i64
+  func.func @Target(%a: i64, %b: i64) -> i64 {
+    %s = arith.addi %a, %b : i64
+    return %s : i64
+  }
+  func.func @main() -> i64 {
+    %i5 = arith.constant 5 : i64
+    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
+      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
+    eco.store_global %pap, @keep
+    %p = llvm.mlir.addressof @flag : !llvm.ptr
+    %f = llvm.load volatile %p : !llvm.ptr -> i64
+    %z = arith.constant 0 : i64
+    %on = arith.cmpi ne, %f, %z : i64
+    %r = scf.if %on -> i64 {
+      %k = eco.load_global @keep
+      %v = "eco.papExtend"(%k, %i5) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
+      scf.yield %v : i64
+    } else {
+      scf.yield %z : i64
+    }
+    return %r : i64
+  }
+}
+)mlir";
+
+// RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
+// unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
+void testRefsWrappersGraph() {
+    inChild([] {
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        mlir::DialectRegistry registry;
+        eco::registerRequiredDialects(registry);
+        mlir::MLIRContext ctx(registry);
+        eco::loadRequiredDialects(ctx);
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(kClosureWrappers, &ctx);
+        CHILD_CHECK(module);
+        CHILD_CHECK(mlir::succeeded(
+            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
+        eco::prepareSplitSource(*module);
+        auto plan = eco::buildUnitPlan(*module, 0);
+        CHILD_CHECK(plan);
+        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
+        CHILD_CHECK(facts);
+        for (const char *n : {"eco_main", "Target", "__closure_wrapper_typed_Target_ri",
+                              "__closure_sat_Target_n1_ri"})
+            CHILD_CHECK(plan->index.byName.count(n));
+        auto unitOf = [&](const char *n) {
+            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
+        };
+        const int m = unitOf("eco_main"), t = unitOf("Target");
+        const int w = unitOf("__closure_wrapper_typed_Target_ri"), s = unitOf("__closure_sat_Target_n1_ri");
+        CHILD_CHECK(plan->units[w].members.size() == 1 && plan->units[s].members.size() == 1);
+        CHILD_CHECK(t != m && t != w && t != s);
+        auto has = [](const std::vector<uint32_t> &r, int u) {
+            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
+        };
+        const auto full = eco::buildUnitRefs(**facts, *plan);
+        CHILD_CHECK(has(full[m], w) && has(full[m], s) && !has(full[m], t));
+        const auto spec = eco::buildSpeculationRefs(**facts, *plan);
+        CHILD_CHECK(spec.size() == plan->units.size());
+        for (const auto &r : spec) {
+            CHILD_CHECK(!has(r, w) && !has(r, s));
+            CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
+        }
+        CHILD_CHECK(has(spec[m], t));
+        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));   // a called wrapper offers its target
+        return 0;
+    });
+}
+
+std::mutex gSpecRootsMutex;
+std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
+void specRootsHook(const char *root) {
+    if (eco::jit::currentLoweringReason() == LowerReason::Speculative) {
+        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
+        gSpecRoots.emplace_back(root);
+    }
+}
+
+// RefsWrappersRun: under policy refs a wrapper-only unit is never lowered speculatively, and the
+// target behind it is (main reaches @Target only through its wrappers). Without the rule the
+// wrappers are offered first and @Target only once a wrapper is held.
+void testRefsWrappersRun() {
+    inChild([&] {
+        eco::jit::LoadOptions o;
+        o.optLevel = 0;
+        o.jitThreads = 2;
+        o.speculate = SpeculatePolicy::Refs;
+        o.compileThreadHooks.unitBegins = &specRootsHook;
+        auto p = load(kClosureWrappers, o);
+        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
+        auto lowered = [](const std::string &n) {
+            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
+            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
+        };
+        p.engine->markMainStarted();
+        CHILD_CHECK(waitFor([&] { return lowered("Target"); }, 30000ms));
+        p.finishForExit();   // main is not run: speculation needs only main's start
+        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
+        for (const std::string &root : gSpecRoots)
+            CHILD_CHECK(root.rfind("__closure_", 0) != 0);
+        return 0;
+    });
+}
+
+// main makes a closure of @Target and, only when @flag (0) is not zero, calls @Called and
+// applies the closure; @Called makes a closure of @DeepTarget and, only when @flag is not zero,
+// calls @Deeper. No call is certain, so each function is a unit of its own, and each closure's
+// wrappers (named after their targets, which sort first) are units of their own.
+const char *kDeepRefs = R"mlir(
+module {
+  eco.global @keep
+  eco.global @keep2
+  llvm.mlir.global internal @flag(0 : i64) : i64
+  func.func @Target(%a: i64, %b: i64) -> i64 {
+    %s = arith.addi %a, %b : i64
+    return %s : i64
+  }
+  func.func @DeepTarget(%a: i64, %b: i64) -> i64 {
+    %s = arith.subi %a, %b : i64
+    return %s : i64
+  }
+  func.func @Deeper(%a: i64) -> i64 {
+    %s = arith.muli %a, %a : i64
+    return %s : i64
+  }
+  func.func @Called(%a: i64) -> i64 {
+    %pap = "eco.papCreate"(%a) {slot_kinds = array<i8: 1>, function = @DeepTarget,
+      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
+    eco.store_global %pap, @keep2
+    %p = llvm.mlir.addressof @flag : !llvm.ptr
+    %f = llvm.load volatile %p : !llvm.ptr -> i64
+    %z = arith.constant 0 : i64
+    %on = arith.cmpi ne, %f, %z : i64
+    %r = scf.if %on -> i64 {
+      %d = func.call @Deeper(%a) : (i64) -> i64
+      scf.yield %d : i64
+    } else {
+      scf.yield %a : i64
+    }
+    return %r : i64
+  }
+  func.func @main() -> i64 {
+    %i5 = arith.constant 5 : i64
+    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
+      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
+    eco.store_global %pap, @keep
+    %p = llvm.mlir.addressof @flag : !llvm.ptr
+    %f = llvm.load volatile %p : !llvm.ptr -> i64
+    %z = arith.constant 0 : i64
+    %on = arith.cmpi ne, %f, %z : i64
+    %r = scf.if %on -> i64 {
+      %c = func.call @Called(%f) : (i64) -> i64
+      %k = eco.load_global @keep
+      %v = "eco.papExtend"(%k, %c) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
+      scf.yield %v : i64
+    } else {
+      scf.yield %z : i64
+    }
+    return %r : i64
+  }
+}
+)mlir";
+
+// RefsDeepGraph: the graph over every edge kind (the policy's first step) and the one over
+// kSpeculationDeepEdgeKinds (later steps), both with wrapper-only units transparent. main's
+// first-step list holds @Called (a call) and @Target (a closure creation, through its wrappers);
+// its deep list only @Called. @Called's first-step list holds @Deeper and @DeepTarget, its deep
+// list only @Deeper. A wrapper of @DeepTarget, published by a call, calls its target, so its deep
+// list holds @DeepTarget. No list of either graph names a wrapper-only unit.
+void testRefsDeepGraph() {
+    inChild([] {
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        mlir::DialectRegistry registry;
+        eco::registerRequiredDialects(registry);
+        mlir::MLIRContext ctx(registry);
+        eco::loadRequiredDialects(ctx);
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(kDeepRefs, &ctx);
+        CHILD_CHECK(module);
+        CHILD_CHECK(mlir::succeeded(
+            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
+        eco::prepareSplitSource(*module);
+        auto plan = eco::buildUnitPlan(*module, 0);
+        CHILD_CHECK(plan);
+        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
+        CHILD_CHECK(facts);
+        for (const char *n : {"eco_main", "Called", "Target", "DeepTarget", "Deeper",
+                              "__closure_wrapper_typed_DeepTarget_ri", "__closure_sat_DeepTarget_n1_ri",
+                              "__closure_wrapper_typed_Target_ri", "__closure_sat_Target_n1_ri"})
+            CHILD_CHECK(plan->index.byName.count(n));
+        auto unitOf = [&](const char *n) {
+            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
+        };
+        const int m = unitOf("eco_main"), c = unitOf("Called"), t = unitOf("Target"),
+                  dt = unitOf("DeepTarget"), d = unitOf("Deeper");
+        const int wrappers[] = {unitOf("__closure_wrapper_typed_DeepTarget_ri"),
+                                unitOf("__closure_sat_DeepTarget_n1_ri"),
+                                unitOf("__closure_wrapper_typed_Target_ri"),
+                                unitOf("__closure_sat_Target_n1_ri")};
+        for (int w : wrappers)
+            CHILD_CHECK(plan->units[w].members.size() == 1);
+        CHILD_CHECK(m != c && m != t && m != dt && m != d && c != dt && c != d && dt != d);
+        auto has = [](const std::vector<uint32_t> &r, int u) {
+            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
+        };
+        const auto first = eco::buildSpeculationRefs(**facts, *plan);
+        const auto deep = eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::kSpeculationDeepEdgeKinds);
+        CHILD_CHECK(first.size() == plan->units.size() && deep.size() == plan->units.size());
+        for (const auto *graph : {&first, &deep})
+            for (const auto &r : *graph) {
+                for (int w : wrappers)
+                    CHILD_CHECK(!has(r, w));
+                CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
+            }
+        CHILD_CHECK(has(first[m], c) && has(first[m], t));
+        CHILD_CHECK(has(deep[m], c) && !has(deep[m], t));
+        CHILD_CHECK(has(first[c], d) && has(first[c], dt));
+        CHILD_CHECK((deep[c] == std::vector<uint32_t>{(uint32_t)d}));
+        CHILD_CHECK(has(deep[wrappers[0]], dt) && has(deep[wrappers[1]], dt));
+        return 0;
+    });
+}
+
+// main reaches @called by a direct call, @mismatched by an indirect call through its address
+// whose function type differs from @mismatched's (the shape of a known closure's fast call),
+// @taken only by storing its address, and @viaGlobal only through the global @desc's initialiser.
+// The calls are in a branch taken only when @flag is not zero, so none is certain.
+const char *kEdgeKinds = R"mlir(
+module {
+  llvm.mlir.global internal @flag(0 : i64) : i64
+  llvm.mlir.global internal @slot() : !llvm.ptr {
+    %z = llvm.mlir.zero : !llvm.ptr
+    llvm.return %z : !llvm.ptr
+  }
+  llvm.mlir.global internal @desc() : !llvm.ptr {
+    %f = llvm.mlir.addressof @viaGlobal : !llvm.ptr
+    llvm.return %f : !llvm.ptr
+  }
+  llvm.func @called(%x: i64) -> i64 {
+    llvm.return %x : i64
+  }
+  llvm.func @mismatched(%x: i64) -> i64 {
+    llvm.return %x : i64
+  }
+  llvm.func @taken(%x: i64) -> i64 {
+    llvm.return %x : i64
+  }
+  llvm.func @viaGlobal(%x: i64) -> i64 {
+    llvm.return %x : i64
+  }
+  llvm.func @main() -> i64 {
+    %p = llvm.mlir.addressof @flag : !llvm.ptr
+    %f = llvm.load volatile %p : !llvm.ptr -> i64
+    %zero = llvm.mlir.constant(0 : i64) : i64
+    %t = llvm.mlir.addressof @taken : !llvm.ptr
+    %s = llvm.mlir.addressof @slot : !llvm.ptr
+    llvm.store volatile %t, %s : !llvm.ptr, !llvm.ptr
+    %on = llvm.icmp "ne" %f, %zero : i64
+    llvm.cond_br %on, ^call, ^skip
+  ^call:
+    %a = llvm.call @called(%f) : (i64) -> i64
+    %m = llvm.mlir.addressof @mismatched : !llvm.ptr
+    %b = llvm.call %m(%f) : !llvm.ptr, (i64) -> i32
+    %bx = llvm.zext %b : i32 to i64
+    %d = llvm.mlir.addressof @desc : !llvm.ptr
+    %fp = llvm.load %d : !llvm.ptr -> !llvm.ptr
+    %c = llvm.call %fp(%f) : !llvm.ptr, (i64) -> i64
+    %ab = llvm.add %a, %bx : i64
+    %r = llvm.add %ab, %c : i64
+    llvm.return %r : i64
+  ^skip:
+    llvm.return %zero : i64
+  }
+}
+)mlir";
+
+// RefsDeepEdgeKinds: the deep graph follows direct calls, matched or not, and nothing else: main's
+// deep list is exactly @called's and @mismatched's units, not @taken's (address only) or
+// @viaGlobal's (a global's initialiser); its first-step list and buildUnitRefs name all four.
+void testRefsDeepEdgeKinds() {
+    inChild([] {
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        mlir::DialectRegistry registry;
+        eco::registerRequiredDialects(registry);
+        mlir::MLIRContext ctx(registry);
+        eco::loadRequiredDialects(ctx);
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(kEdgeKinds, &ctx);
+        CHILD_CHECK(module);
+        CHILD_CHECK(mlir::succeeded(
+            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
+        eco::prepareSplitSource(*module);
+        auto plan = eco::buildUnitPlan(*module, 0);
+        CHILD_CHECK(plan);
+        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
+        CHILD_CHECK(facts);
+        for (const char *n : {"eco_main", "called", "mismatched", "taken", "viaGlobal"})
+            CHILD_CHECK(plan->index.byName.count(n));
+        auto unitOf = [&](const char *n) {
+            return (uint32_t)plan->index.functions[plan->index.byName.lookup(n)].unit;
+        };
+        const uint32_t m = unitOf("eco_main");
+        std::vector<uint32_t> all = {unitOf("called"), unitOf("mismatched"), unitOf("taken"),
+                                     unitOf("viaGlobal")};
+        std::vector<uint32_t> calls = {unitOf("called"), unitOf("mismatched")};
+        std::sort(all.begin(), all.end());
+        std::sort(calls.begin(), calls.end());
+        CHILD_CHECK(eco::buildUnitRefs(**facts, *plan)[m] == all);
+        CHILD_CHECK(eco::buildSpeculationRefs(**facts, *plan)[m] == all);
+        CHILD_CHECK(eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::kSpeculationDeepEdgeKinds)[m] ==
+                    calls);
+        return 0;
+    });
+}
+
+// RefsDeepRun: under policy refs (reach 3), main's references are followed whatever their kind
+// (@Called, a call; @Target, a closure creation), and the references of held @Called only where
+// they are calls: @Deeper is lowered speculatively, @DeepTarget, which @Called only makes a
+// closure of, and every wrapper never are. With every kind followed at every step @DeepTarget is
+// offered at depth 2 with @Deeper.
+void testRefsDeepRun() {
+    inChild([&] {
+        {
+            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
+            gSpecRoots.clear();
+        }
+        eco::jit::LoadOptions o;
+        o.optLevel = 0;
+        o.jitThreads = 2;
+        o.speculate = SpeculatePolicy::Refs;
+        o.compileThreadHooks.unitBegins = &specRootsHook;
+        auto p = load(kDeepRefs, o);
+        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
+        auto lowered = [](const std::function<bool(const std::string &)> &match) {
+            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
+            return std::any_of(gSpecRoots.begin(), gSpecRoots.end(), match);
+        };
+        auto named = [&](const char *n) {
+            return lowered([n](const std::string &r) { return r == n; });
+        };
+        auto unwanted = [](const std::string &root) {
+            return root == "DeepTarget" || root.rfind("__closure_", 0) == 0;
+        };
+        p.engine->markMainStarted();
+        CHILD_CHECK(waitFor([&] { return named("Called") && named("Target") && named("Deeper"); },
+                            30000ms));
+        // main is not run, so no first call arms the quiet stop: anything else offered would be
+        // lowered within milliseconds of @Deeper.
+        CHILD_CHECK(!waitFor([&] { return lowered(unwanted); }, 1000ms));
+        p.finishForExit();
+        CHILD_CHECK(!lowered(unwanted));
+        return 0;
+    });
+}
+
 }  // namespace
 
 void registerJitSpeculationTests(Testing::TestSuite& suite) {
@@ -871,4 +1238,9 @@ void registerJitSpeculationTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitSpec/Seeds", testSeeds));
     suite.add(Testing::TestCase("JitSpec/RefsGraph", testRefsGraph));
     suite.add(Testing::TestCase("JitSpec/RefsRun", testRefsRun));
+    suite.add(Testing::TestCase("JitSpec/RefsWrappersGraph", testRefsWrappersGraph));
+    suite.add(Testing::TestCase("JitSpec/RefsWrappersRun", testRefsWrappersRun));
+    suite.add(Testing::TestCase("JitSpec/RefsDeepGraph", testRefsDeepGraph));
+    suite.add(Testing::TestCase("JitSpec/RefsDeepEdgeKinds", testRefsDeepEdgeKinds));
+    suite.add(Testing::TestCase("JitSpec/RefsDeepRun", testRefsDeepRun));
 }

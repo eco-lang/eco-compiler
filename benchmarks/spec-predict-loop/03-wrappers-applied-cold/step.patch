@@ -1,0 +1,1284 @@
+diff -ruN ref/runtime/src/codegen/CMakeLists.txt 03-wrappers-applied-cold/runtime/src/codegen/CMakeLists.txt
+--- ref/runtime/src/codegen/CMakeLists.txt	2026-12-17 07:54:20.256062200 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/CMakeLists.txt	2026-12-17 23:58:01.648329104 +0000
+@@ -765,6 +765,7 @@
+     EcoBackend.cpp
+     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
+     EcoUnitPlan.cpp  # plans/eco-run-jit-05-lazy-engine.md
++    EcoSpeculationHints.cpp  # benchmarks/spec-predict-loop.md, method 03
+     EcoUnitLowering.cpp  # plans/eco-run-jit-05-lazy-engine.md
+     EcoPipeline.cpp
+     LoweringStats.cpp
+diff -ruN ref/runtime/src/codegen/EcoSpeculationHints.cpp 03-wrappers-applied-cold/runtime/src/codegen/EcoSpeculationHints.cpp
+--- ref/runtime/src/codegen/EcoSpeculationHints.cpp	1970-01-01 00:00:00.000000000 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoSpeculationHints.cpp	2026-12-18 00:00:17.029165742 +0000
+@@ -0,0 +1,320 @@
++//===- EcoSpeculationHints.cpp - Eco-dialect facts for speculative lowering ===//
++//
++// One linear pass over the functions, in parallel, records each function's reference sites, the
++// uses of each closure it creates and of each of its parameters (applied, or passed to a defined
++// function's parameter), and which sites sit in cold arms. A serial fixpoint then propagates
++// "applied" backwards from a callee's parameter to the arguments passed to it, and the table is
++// assembled from the sites. See EcoSpeculationHints.h for the rules.
++//
++//===----------------------------------------------------------------------===//
++
++#include "EcoSpeculationHints.h"
++
++#include "Passes/EcoParallel.h"
++#include "Passes/EcoSymbolGraph.h"
++#include "dialect/EcoOps.h"
++
++#include "mlir/Dialect/Func/IR/FuncOps.h"
++#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++
++#include <algorithm>
++#include <vector>
++
++using namespace mlir;
++
++namespace eco {
++
++namespace {
++
++// A value passed as argument `pos` of a call of the defined function `callee`.
++struct Passed {
++    StringAttr callee;
++    uint32_t pos;
++};
++
++// How a closure value or a parameter is used: applied (by the rules of the header), or passed
++// to the parameters listed (whether those apply it is known only after the fixpoint).
++struct ValueUse {
++    bool applied = false;
++    llvm::SmallVector<Passed, 2> passed;
++};
++
++// One reference site: a direct call, or a closure creation with the use of its closure.
++struct Site {
++    StringAttr target;
++    bool closure = false;
++    bool cold = false;
++    ValueUse use;   // closures only
++};
++
++// What the pass records for one function.
++struct FunctionFacts {
++    StringAttr name;
++    std::vector<ValueUse> params;          // one per entry block argument
++    std::vector<Site> sites;
++    llvm::SmallVector<StringAttr, 4> kept;   // functions it names other than through a site
++};
++
++// The defined functions of the module, by name, with their parameter counts.
++using DefinedFunctions = llvm::DenseMap<StringAttr, uint32_t>;
++
++// Whether `op` is one of the eco operations that call a closure operand (`$callback`) for the
++// elements of a list, array or string.
++bool isCallbackOp(Operation *op) {
++    return isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp,
++               ListFilterOp, ListFoldlOp, ListFoldrOp, ListAnyOp, ListAllOp, ListSortWithOp,
++               ListFilterMapOp, ArrayMapOp, ArrayIndexedMapOp, ArrayInitializeOp, ArrayFoldlOp,
++               ArrayFoldrOp, StringFoldlOp, StringFoldrOp, StringAnyOp, StringAllOp, StringMapOp,
++               StringFilterOp, ParserIsSubCharOp>(op);
++}
++
++// Whether a call of `callee` crashes: the kernels behind `Debug.todo` and the compiler's
++// impossible-case crashes.
++bool isCrashCallee(llvm::StringRef callee) {
++    return callee.starts_with("Eco_Kernel_Crash_crash") || callee.starts_with("Elm_Kernel_Debug_todo");
++}
++
++// Whether a constructor of this name builds an error value.
++bool isErrorConstructor(llvm::StringRef name) {
++    return name == "Err" || name.contains("Error");
++}
++
++// Whether `op`, an operation directly in an arm, makes the arm cold.
++bool makesArmCold(Operation *op) {
++    if (isa<CrashOp, LLVM::UnreachableOp>(op))
++        return true;
++    if (auto call = dyn_cast<CallOp>(op)) {
++        auto callee = call.getCallee();
++        return callee && isCrashCallee(*callee);
++    }
++    if (auto c = dyn_cast<CustomConstructOp>(op)) {
++        auto name = c.getConstructor();
++        return name && isErrorConstructor(*name);
++    }
++    if (auto c = dyn_cast<CustomMakeOp>(op)) {
++        auto name = c.getConstructor();
++        return name && isErrorConstructor(*name);
++    }
++    return false;
++}
++
++// Follows `root` through the values it flows into unchanged (`eco.case` and `scf.if` results,
++// `scf.while` carried values) and returns how it is used.
++ValueUse useOf(Value root, const DefinedFunctions &defined) {
++    ValueUse out;
++    llvm::SmallVector<Value, 4> work{root};
++    llvm::SmallPtrSet<void *, 8> seen;
++    seen.insert(root.getAsOpaquePointer());
++    auto flowsTo = [&](Value v) {
++        if (seen.insert(v.getAsOpaquePointer()).second)
++            work.push_back(v);
++    };
++    while (!work.empty() && !out.applied) {
++        Value v = work.pop_back_val();
++        for (OpOperand &use : v.getUses()) {
++            Operation *op = use.getOwner();
++            const unsigned i = use.getOperandNumber();
++            if (isa<PapExtendOp>(op) || isCallbackOp(op)) {
++                out.applied = true;
++            } else if (auto call = dyn_cast<CallOp>(op)) {
++                auto callee = call.getCallee();
++                auto it = callee ? defined.find(call.getCalleeAttr().getAttr()) : defined.end();
++                if (it == defined.end() || i >= it->second)
++                    out.applied = true;   // a closure call, or a kernel: applied or unknown
++                else
++                    out.passed.push_back({it->first, i});
++            } else if (auto y = dyn_cast<YieldOp>(op)) {
++                if (auto c = dyn_cast<CaseOp>(y->getParentOp()); c && i < c->getNumResults())
++                    flowsTo(c->getResult(i));
++            } else if (auto y = dyn_cast<scf::YieldOp>(op)) {
++                Operation *parent = y->getParentOp();
++                if (isa<scf::IfOp>(parent) && i < parent->getNumResults())
++                    flowsTo(parent->getResult(i));
++                else if (auto w = dyn_cast<scf::WhileOp>(parent); w && i < w.getBeforeArguments().size())
++                    flowsTo(w.getBeforeArguments()[i]);
++            } else if (auto w = dyn_cast<scf::WhileOp>(op)) {
++                if (i < w.getBeforeArguments().size())
++                    flowsTo(w.getBeforeArguments()[i]);
++            } else if (auto c = dyn_cast<scf::ConditionOp>(op)) {
++                // Operand 0 is the condition; the others become the after region's arguments
++                // and the loop's results.
++                auto w = cast<scf::WhileOp>(c->getParentOp());
++                if (i >= 1 && i - 1 < w.getAfterArguments().size()) {
++                    flowsTo(w.getAfterArguments()[i - 1]);
++                    flowsTo(w->getResult(i - 1));
++                }
++            }
++            // Anything else stores, returns, captures or inspects the value: not applied.
++        }
++    }
++    if (out.applied)
++        out.passed.clear();
++    return out;
++}
++
++// Records the facts of `fn`.
++FunctionFacts factsOf(func::FuncOp fn, const DefinedFunctions &defined) {
++    FunctionFacts f;
++    f.name = fn.getSymNameAttr();
++    Block &entry = fn.getBody().front();
++    for (BlockArgument a : entry.getArguments())
++        f.params.push_back(useOf(a, defined));
++
++    llvm::DenseMap<Region *, bool> coldRegion;
++    auto armIsCold = [&](Region *r) {
++        auto [it, inserted] = coldRegion.try_emplace(r, false);
++        if (inserted)
++            for (Block &b : *r)
++                for (Operation &op : b)
++                    if (makesArmCold(&op)) {
++                        it->second = true;
++                        break;
++                    }
++        return it->second;
++    };
++    // Whether `op` sits, at any depth, in a cold arm of an `eco.case` or `scf.if`.
++    auto inColdArm = [&](Operation *op) {
++        for (Region *r = op->getParentRegion(); r; ) {
++            Operation *parent = r->getParentOp();
++            if (!parent || parent == fn.getOperation())
++                return false;
++            if (isa<CaseOp, scf::IfOp>(parent) && armIsCold(r))
++                return true;
++            r = parent->getParentRegion();
++        }
++        return false;
++    };
++
++    fn.getBody().walk([&](Operation *op) {
++        // The symbols this op names through a site, which the walk of its other references
++        // below skips.
++        llvm::SmallVector<StringAttr, 2> siteTargets;
++        if (auto call = dyn_cast<CallOp>(op)) {
++            if (auto callee = call.getCalleeAttr()) {
++                siteTargets.push_back(callee.getAttr());
++                f.sites.push_back({callee.getAttr(), false, inColdArm(op), {}});
++            }
++        } else if (auto pe = dyn_cast<PapExtendOp>(op)) {
++            if (auto fast = pe->getAttrOfType<FlatSymbolRefAttr>("_fast_evaluator")) {
++                siteTargets.push_back(fast.getAttr());
++                f.sites.push_back({fast.getAttr(), false, inColdArm(op), {}});
++            }
++        } else if (auto pc = dyn_cast<PapCreateOp>(op)) {
++            StringAttr t = pc.getFunctionAttr().getAttr();
++            siteTargets.push_back(t);
++            f.sites.push_back({t, true, inColdArm(op), useOf(pc.getResult(), defined)});
++        } else if (auto pg = dyn_cast<PapCreateGroupOp>(op)) {
++            const bool cold = inColdArm(op);
++            auto functions = pg.getFunctions();
++            for (unsigned i = 0; i < functions.size() && i < pg->getNumResults(); ++i) {
++                StringAttr t = cast<FlatSymbolRefAttr>(functions[i]).getAttr();
++                siteTargets.push_back(t);
++                f.sites.push_back({t, true, cold, useOf(pg->getResult(i), defined)});
++            }
++        }
++        symgraph::forEachSymbolRef(op, [&](SymbolRefAttr ref, bool) {
++            StringAttr root = ref.getRootReference();
++            if (!llvm::is_contained(siteTargets, root))
++                f.kept.push_back(root);
++        });
++    });
++    return f;
++}
++
++} // namespace
++
++SpeculationHints computeSpeculationHints(ModuleOp module) {
++    SpeculationHints hints;
++    std::vector<func::FuncOp> fns;
++    DefinedFunctions defined;
++    for (auto fn : module.getOps<func::FuncOp>()) {
++        if (fn.isExternal())
++            continue;
++        defined[fn.getSymNameAttr()] = fn.getBody().front().getNumArguments();
++        fns.push_back(fn);
++    }
++
++    std::vector<FunctionFacts> facts(fns.size());
++    forEachChunk(module.getContext(), fns.size(), [&](size_t lo, size_t hi) {
++        for (size_t i = lo; i < hi; ++i)
++            facts[i] = factsOf(fns[i], defined);
++    });
++
++    // Parameters, numbered flat: function i's parameter p is base[i] + p.
++    llvm::DenseMap<StringAttr, uint32_t> base;
++    uint32_t total = 0;
++    for (const FunctionFacts &f : facts) {
++        base[f.name] = total;
++        total += (uint32_t)f.params.size();
++    }
++    std::vector<char> applies(total, 0);
++    // Who passes a parameter on: an edge from the callee's parameter to the caller's.
++    std::vector<std::pair<uint32_t, uint32_t>> passedOn;
++    std::vector<uint32_t> work;
++    for (const FunctionFacts &f : facts) {
++        const uint32_t b = base[f.name];
++        for (uint32_t p = 0; p < f.params.size(); ++p) {
++            if (f.params[p].applied) {
++                applies[b + p] = 1;
++                work.push_back(b + p);
++            }
++            for (const Passed &to : f.params[p].passed)
++                passedOn.push_back({base[to.callee] + to.pos, b + p});
++        }
++    }
++    std::sort(passedOn.begin(), passedOn.end());
++    // The fixpoint: a parameter passed on to an applying parameter applies.
++    while (!work.empty()) {
++        const uint32_t q = work.back();
++        work.pop_back();
++        auto it = std::lower_bound(passedOn.begin(), passedOn.end(), std::make_pair(q, 0u));
++        for (; it != passedOn.end() && it->first == q; ++it)
++            if (!applies[it->second]) {
++                applies[it->second] = 1;
++                work.push_back(it->second);
++            }
++    }
++    auto applied = [&](const ValueUse &u) {
++        return u.applied || std::any_of(u.passed.begin(), u.passed.end(), [&](const Passed &p) {
++                   return applies[base[p.callee] + p.pos] != 0;
++               });
++    };
++
++    for (const FunctionFacts &f : facts) {
++        // Each target named by a site: whether some reference to it is kept.
++        llvm::SmallVector<std::pair<StringAttr, bool>, 8> targets;
++        llvm::DenseMap<StringAttr, unsigned> at;
++        for (const Site &s : f.sites) {
++            bool keep = !s.cold;
++            if (s.closure) {
++                ++hints.closureSites;
++                const bool a = applied(s.use);
++                hints.appliedClosureSites += a;
++                keep = keep && a;
++            }
++            hints.coldSites += s.cold;
++            auto [it, inserted] = at.try_emplace(s.target, (unsigned)targets.size());
++            if (inserted)
++                targets.push_back({s.target, keep});
++            else
++                targets[it->second].second |= keep;
++        }
++        llvm::SmallVector<StringAttr, 2> dropped;
++        for (const auto &[t, keep] : targets)
++            if (!keep && defined.count(t) && !llvm::is_contained(f.kept, t))
++                dropped.push_back(t);
++        if (dropped.empty())
++            continue;
++        hints.droppedPairs += dropped.size();
++        hints.dropped[f.name] = std::move(dropped);
++    }
++    return hints;
++}
++
++} // namespace eco
+diff -ruN ref/runtime/src/codegen/EcoSpeculationHints.h 03-wrappers-applied-cold/runtime/src/codegen/EcoSpeculationHints.h
+--- ref/runtime/src/codegen/EcoSpeculationHints.h	1970-01-01 00:00:00.000000000 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoSpeculationHints.h	2026-12-17 23:56:18.005564090 +0000
+@@ -0,0 +1,75 @@
++//===- EcoSpeculationHints.h - Eco-dialect facts for speculative lowering -===//
++//
++// The `refs` speculation policy of the lazy JIT (plans/eco-run-jit-06-speculative-lowering.md)
++// lowers ahead the units that called code refers to. Some references are unlikely to be taken,
++// and only the eco dialect still shows which: there a closure is an `eco.papCreate` whose uses
++// can be followed, and a `case` arm that crashes or builds an error is visible as such. Once
++// `runEcoToLLVMPipeline` has lowered the module in place, both are gone (a closure creation is
++// the address of an evaluator descriptor, an arm is a block). So the loader computes these facts
++// on the eco module before the pipeline and keeps them, by function name, in a side table; the
++// speculation graph builder (`buildSpeculationRefs`, EcoUnitPlan.h) reads the table and drops
++// the references it names. Nothing is written into the IR, so the lowered module, the unit plan
++// and every object are the same with or without the table (CGEN_106).
++//
++// A reference from a function `f` to a function `t` is one of these sites in `f`:
++//   - a direct call: `eco.call` with a `callee`, or a saturated `eco.papExtend` with a
++//     `_fast_evaluator`;
++//   - a closure creation: `eco.papCreate` (its `function`), or one sibling of an
++//     `eco.papCreateGroup`.
++// A site is *cold* when it sits inside an arm (a region of `eco.case` or `scf.if`), at any
++// depth, whose own operations (not those nested further) include a crash: `eco.crash`,
++// `llvm.unreachable`, or a call of `Eco_Kernel_Crash_crash*` or `Elm_Kernel_Debug_todo*`; or the
++// construction of an error value: `eco.construct.custom` or `eco.make.custom` whose `constructor`
++// is `Err` or contains `Error`. Only named constructors can be recognised: the constructor name
++// is optional, and a nullary constructor is a numbered constant without one.
++//
++// A closure is *applied* when its value, followed through `eco.case` and `scf.if` results and
++// `scf.while` carried values, is
++//   - the closure or an argument of an `eco.papExtend`, or of an `eco.call` without a callee
++//     (applied, or handed to code that is not known here);
++//   - an operand of a higher-order kernel operation (`eco.list.map` and the other list, array
++//     and string operations with a callback);
++//   - an argument of a call of a function the module only declares (a kernel);
++//   - an argument of a call of a defined function whose corresponding parameter that function
++//     applies, by the same rules, to a fixpoint over the program.
++// A closure that is only stored, returned or captured by another closure is not applied.
++//
++// The table lists, for each function, the functions it refers to only through sites that are
++// cold or closure creations that are not applied: every reference from it to them is dropped.
++// A function referred to also by a site that is kept, or by any other symbol reference in the
++// function (an attribute of another operation), is not listed.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef ECO_SPECULATION_HINTS_H
++#define ECO_SPECULATION_HINTS_H
++
++#include "EcoSplit.h"
++
++#include "mlir/IR/BuiltinOps.h"
++
++#include <cstdint>
++
++namespace eco {
++
++/**
++ * The eco-dialect facts the `refs` speculation graph uses, as the file comment sets them out.
++ */
++struct SpeculationHints {
++    // Per function, the functions all of whose references from it are dropped.
++    DroppedReferences dropped;
++    // What the analysis saw, for statistics: closure creation sites (each sibling of a group is
++    // one), those applied, sites in cold arms, and the (function, target) pairs dropped.
++    uint64_t closureSites = 0, appliedClosureSites = 0, coldSites = 0, droppedPairs = 0;
++};
++
++// Computes the hints of `module`, a whole program in the eco dialect before
++// `runEcoToLLVMPipeline`. Reads `module` without changing it; the functions are examined in
++// parallel on its context's thread pool. The names in the result are the module's symbol names,
++// which ordinary functions and lambdas keep through the pipeline; they are attributes of the
++// module's context and stay valid as long as it does.
++SpeculationHints computeSpeculationHints(mlir::ModuleOp module);
++
++} // namespace eco
++
++#endif // ECO_SPECULATION_HINTS_H
+diff -ruN ref/runtime/src/codegen/EcoSplit.cpp 03-wrappers-applied-cold/runtime/src/codegen/EcoSplit.cpp
+--- ref/runtime/src/codegen/EcoSplit.cpp	2026-12-17 02:21:38.918520805 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoSplit.cpp	2026-12-17 23:56:48.075526844 +0000
+@@ -13,6 +13,7 @@
+ #include "EcoSplit.h"
+ #include "dialect/EcoDialect.h"
+ #include "LoweringStats.h"
++#include "Passes.h"
+ 
+ #include "Passes/EcoCapHoistCore.h"
+ #include "Passes/EcoSymbolGraph.h"
+@@ -983,12 +984,77 @@
+ 
+ std::vector<std::vector<uint32_t>> referencedUnits(
+     const SplitFacts &F, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
+-    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel) {
++    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel,
++    const DroppedReferences *dropped) {
+     const symgraph::Graph &g = F.g;
+     std::vector<uint32_t> nodeUnit(F.n, UINT32_MAX);
+     for (uint32_t i = 0; i < F.n; ++i)
+         if (g.nodes[i].isFunc && g.nodes[i].isDef)
+             nodeUnit[i] = unitOf(g.nodes[i].name.getValue());
++    // `dropped` by graph node: each function's dropped targets, ascending.
++    llvm::DenseMap<uint32_t, llvm::SmallVector<uint32_t, 4>> droppedAt;
++    if (dropped) {
++        for (const auto &[from, targets] : *dropped) {
++            int i = g.lookup(from);
++            if (i < 0)
++                continue;
++            llvm::SmallVector<uint32_t, 4> nodes;
++            for (mlir::StringAttr t : targets)
++                if (int j = g.lookup(t); j >= 0)
++                    nodes.push_back((uint32_t)j);
++            if (nodes.empty())
++                continue;
++            llvm::sort(nodes);
++            droppedAt[(uint32_t)i] = std::move(nodes);
++        }
++    }
++    // The defined functions a global's references lead to, directly or
++    // through closure wrappers; empty when one of them leads elsewhere (to
++    // another global or symbol), so such a global is never dropped.
++    llvm::DenseMap<uint32_t, llvm::SmallVector<uint32_t, 4>> globalTargets;
++    auto targetsOfGlobal = [&](uint32_t gidx) -> const llvm::SmallVector<uint32_t, 4> & {
++        auto [it, inserted] = globalTargets.try_emplace(gidx);
++        if (!inserted)
++            return it->second;
++        llvm::SmallVector<uint32_t, 4> out;
++        bool opaque = false;
++        for (uint32_t e = g.outBegin[gidx]; e < g.outBegin[gidx + 1] && !opaque; ++e) {
++            const uint32_t t = g.outTarget[e];
++            const symgraph::Node &n = g.nodes[t];
++            if (!n.isFunc) {
++                opaque = true;
++            } else if (!n.isDef) {
++                continue;   // a declaration: no unit
++            } else if (!isClosureWrapperName(n.name.getValue())) {
++                out.push_back(t);
++            } else {
++                // A wrapper's own references: its target and declarations.
++                for (uint32_t e2 = g.outBegin[t]; e2 < g.outBegin[t + 1]; ++e2) {
++                    const symgraph::Node &w = g.nodes[g.outTarget[e2]];
++                    if (w.isFunc && w.isDef && !isClosureWrapperName(w.name.getValue()))
++                        out.push_back(g.outTarget[e2]);
++                }
++            }
++        }
++        if (opaque)
++            out.clear();
++        it->second = std::move(out);
++        return it->second;
++    };
++    // Whether member `m`'s reference to node `t` is dropped.
++    auto isDropped = [&](uint32_t m, uint32_t t) {
++        auto it = droppedAt.find(m);
++        if (it == droppedAt.end())
++            return false;
++        const auto &d = it->second;
++        auto listed = [&](uint32_t x) { return std::binary_search(d.begin(), d.end(), x); };
++        if (g.nodes[t].isFunc)
++            return listed(t);
++        if (!g.nodes[t].isGlobal)
++            return false;
++        const auto &ts = targetsOfGlobal(t);
++        return !ts.empty() && std::all_of(ts.begin(), ts.end(), listed);
++    };
+     std::vector<std::vector<uint32_t>> out(members.size());
+     std::vector<uint32_t> seenGlobal(F.n, UINT32_MAX);   // last unit that visited it
+     for (uint32_t u = 0; u < members.size(); ++u) {
+@@ -1011,7 +1077,8 @@
+             if (i < 0)
+                 continue;
+             for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
+-                take(g.outTarget[e]);
++                if (!isDropped((uint32_t)i, g.outTarget[e]))
++                    take(g.outTarget[e]);
+         }
+         while (!work.empty()) {
+             uint32_t gidx = work.back();
+diff -ruN ref/runtime/src/codegen/EcoSplit.h 03-wrappers-applied-cold/runtime/src/codegen/EcoSplit.h
+--- ref/runtime/src/codegen/EcoSplit.h	2026-12-17 02:21:45.610958224 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoSplit.h	2026-12-17 23:56:28.534251328 +0000
+@@ -77,7 +77,9 @@
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/OwningOpRef.h"
+ #include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/STLFunctionalExtras.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/Support/Error.h"
+ 
+@@ -180,6 +182,13 @@
+     mlir::ModuleOp module, bool imports, unsigned leafMaxOps,
+     unsigned soloThreshold);
+ 
++// References a reference graph does not follow, by the MLIR name of the
++// function that makes them: for each such function, the functions all of
++// whose references from it are dropped (`computeSpeculationHints`,
++// EcoSpeculationHints.h). The names are attributes of the module's context.
++using DroppedReferences =
++    llvm::DenseMap<mlir::StringAttr, llvm::SmallVector<mlir::StringAttr, 2>>;
++
+ // Returns the graph node index of each name in `names`, or UINT32_MAX for a
+ // name that is not a top-level symbol of the facts' module.
+ std::vector<uint32_t> splitFactsNodes(const SplitFacts &facts,
+@@ -192,10 +201,17 @@
+ // initialisers (the unit log's `refs`, plans/eco-run-jit-05-lazy-engine.md
+ // Design 18). `unitOf` gives a function's unit, or UINT32_MAX. Once `cancel`
+ // is set it stops before the next unit (the units not reached stay empty).
++//
++// With `dropped`, a member's own references to the functions listed for it
++// are not followed: neither a reference to such a function nor one to a
++// global every reference of which leads to defined functions all listed for
++// the member, directly or through closure wrappers (`isClosureWrapperName`)
++// - the evaluator descriptor a closure creation names. References made by
++// globals are always followed.
+ std::vector<std::vector<uint32_t>> referencedUnits(
+     const SplitFacts &facts, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
+     llvm::function_ref<uint32_t(llvm::StringRef)> unitOf,
+-    const std::atomic<bool> *cancel = nullptr);
++    const std::atomic<bool> *cancel = nullptr, const DroppedReferences *dropped = nullptr);
+ 
+ /**
+  * What `cloneUnitModule` builds.
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.cpp 03-wrappers-applied-cold/runtime/src/codegen/EcoUnitPlan.cpp
+--- ref/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-17 02:21:38.918520805 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-17 23:56:59.828293973 +0000
+@@ -2,6 +2,7 @@
+ 
+ #include "EcoUnitPlan.h"
+ #include "EcoSplit.h"
++#include "Passes.h"
+ 
+ #include "Passes/EcoParallel.h"
+ 
+@@ -451,7 +452,8 @@
+ }
+ 
+ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
+-                                                 const std::atomic<bool> *cancel) {
++                                                 const std::atomic<bool> *cancel,
++                                                 const DroppedReferences *dropped) {
+     const auto &fns = plan.index.functions;
+     std::vector<std::vector<llvm::StringRef>> members(plan.units.size());
+     for (uint32_t u = 0; u < plan.units.size(); ++u)
+@@ -460,7 +462,54 @@
+     return referencedUnits(facts, members, [&](llvm::StringRef mlirName) -> uint32_t {
+         auto it = plan.index.byName.find(mlirName == "main" ? "eco_main" : mlirName);
+         return it == plan.index.byName.end() ? UINT32_MAX : fns[it->second].unit;
+-    }, cancel);
++    }, cancel, dropped);
++}
++
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
++                                                        const DroppedReferences *dropped,
++                                                        const std::atomic<bool> *cancel) {
++    std::vector<std::vector<uint32_t>> refs = buildUnitRefs(facts, plan, cancel, dropped);
++    const auto &fns = plan.index.functions;
++    const uint32_t units = (uint32_t)plan.units.size();
++    // Transparent: every member is a closure wrapper (one that holds its
++    // target as well is ordinary).
++    std::vector<char> transparent(units, 0);
++    for (uint32_t u = 0; u < units; ++u) {
++        const auto &members = plan.units[u].members;
++        transparent[u] = !members.empty() &&
++                         std::all_of(members.begin(), members.end(), [&](uint32_t m) {
++                             return isClosureWrapperName(fns[m].mlirName);
++                         });
++    }
++    std::vector<std::vector<uint32_t>> out(refs.size());
++    std::vector<uint32_t> seen(units, UINT32_MAX);   // last unit whose list reached it
++    for (uint32_t u = 0; u < refs.size(); ++u) {
++        if (cancel && cancel->load(std::memory_order_relaxed))
++            break;
++        seen[u] = u;
++        std::vector<uint32_t> found, work;
++        auto reach = [&](uint32_t r) {
++            if (r < units && seen[r] != u) {
++                seen[r] = u;
++                work.push_back(r);
++            }
++        };
++        for (uint32_t r : refs[u])
++            reach(r);
++        while (!work.empty()) {
++            const uint32_t r = work.back();
++            work.pop_back();
++            if (!transparent[r]) {
++                found.push_back(r);
++                continue;
++            }
++            for (uint32_t t : refs[r])
++                reach(t);
++        }
++        std::sort(found.begin(), found.end());
++        out[u] = std::move(found);
++    }
++    return out;
+ }
+ 
+ } // namespace eco
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.h 03-wrappers-applied-cold/runtime/src/codegen/EcoUnitPlan.h
+--- ref/runtime/src/codegen/EcoUnitPlan.h	2026-12-17 02:21:45.610958224 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/EcoUnitPlan.h	2026-12-17 23:57:04.248582493 +0000
+@@ -27,6 +27,8 @@
+ #ifndef ECO_UNIT_PLAN_H
+ #define ECO_UNIT_PLAN_H
+ 
++#include "EcoSplit.h"
++
+ #include "mlir/IR/BuiltinOps.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/Support/Error.h"
+@@ -103,8 +105,25 @@
+ // speculation policy (plans/eco-run-jit-06-speculative-lowering.md Design 5).
+ // Reads the facts and the plan only; thread-safe. When `cancel` is set while
+ // it runs, it stops early and returns an incomplete graph (the caller drops it).
++// `dropped`, when given, removes members' references as `referencedUnits`
++// says (the unit log passes none).
+ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
+-                                                 const std::atomic<bool> *cancel = nullptr);
++                                                 const std::atomic<bool> *cancel = nullptr,
++                                                 const DroppedReferences *dropped = nullptr);
++
++// Returns the reference graph the `refs` speculation policy follows: `buildUnitRefs` with
++// closure-wrapper units made transparent. A unit whose members are all closure wrappers
++// (`isClosureWrapperName`) is in no unit's list; a reference to one counts as references to the
++// units it refers to (its wrappers' targets), followed through further such units. So a
++// wrapper-only unit is lowered only on demand, and the code behind it can still be speculated.
++// A unit that holds a wrapper's target as well is an ordinary unit. With `dropped` (the
++// eco-dialect hints, `computeSpeculationHints` in EcoSpeculationHints.h), the members' references
++// it lists are not followed (`referencedUnits`): closure creations whose closure is never applied
++// and references in arms that crash or build an error. The unit log's `refs` stays
++// `buildUnitRefs` without them. Thread-safe; `cancel` as for `buildUnitRefs`.
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
++                                                        const DroppedReferences *dropped = nullptr,
++                                                        const std::atomic<bool> *cancel = nullptr);
+ 
+ // Returns the certain-to-run callees of `func` (an `llvm.func` with a body),
+ // by symbol name, in block and op order, each once, whether or not they are
+diff -ruN ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp 03-wrappers-applied-cold/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp
+--- ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-16 15:24:44.816202511 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-17 23:54:32.198657839 +0000
+@@ -60,6 +60,7 @@
+ 
+ #include "../dialect/EcoDialect.h"
+ #include "../dialect/EcoOps.h"
++#include "../Passes.h"
+ #include "EcoToLLVMInternal.h"
+ 
+ #include "../../allocator/Heap.hpp"
+@@ -355,9 +356,9 @@
+         default: kindSuffix = ""; break;     // PK_Boxed
+     }
+     if (typedNewargs) {
+-        ("__closure_wrapper_typed_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + "typed_" + funcName + kindSuffix).toVector(wrapperName);
+     } else {
+-        ("__closure_wrapper_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + funcName + kindSuffix).toVector(wrapperName);
+     }
+ 
+     // In the pre-pass a wrapper may be logged but not built yet; its name is
+@@ -1500,7 +1501,7 @@
+         case 3: k = "_rc"; break;
+         default: k = ""; break;
+     }
+-    ("__closure_sat_" + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
++    (kClosureSatEntryPrefix + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
+ }
+ 
+ // Returns the LLVM type a converted function uses for a value of slot kind
+diff -ruN ref/runtime/src/codegen/Passes.h 03-wrappers-applied-cold/runtime/src/codegen/Passes.h
+--- ref/runtime/src/codegen/Passes.h	2026-12-05 22:28:24.238414067 +0000
++++ 03-wrappers-applied-cold/runtime/src/codegen/Passes.h	2026-12-17 23:54:32.182656795 +0000
+@@ -10,6 +10,8 @@
+ #ifndef ECO_PASSES_H
+ #define ECO_PASSES_H
+ 
++#include "llvm/ADT/StringRef.h"
++
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -23,6 +25,23 @@
+ namespace eco {
+ 
+ //===----------------------------------------------------------------------===//
++// Closure wrapper names
++//===----------------------------------------------------------------------===//
++
++// The name prefixes of the closure wrappers that the closure lowering (EcoToLLVMClosures.cpp)
++// makes: generic entries `__closure_wrapper_[typed_]<target>[_ri|_rf|_rc]` and saturated-call
++// entries `__closure_sat_<target>_n<N>[_ri|_rf|_rc]`. Each is an internal function that converts
++// its arguments and calls `<target>`; only evaluator descriptors (`__eco_evaldesc_*`) name them.
++// Names starting with `__` are the code generator's: no Elm function has one.
++inline constexpr llvm::StringLiteral kClosureWrapperPrefix = "__closure_wrapper_";
++inline constexpr llvm::StringLiteral kClosureSatEntryPrefix = "__closure_sat_";
++
++// Whether `name` is the name of a closure wrapper or saturated-call entry (see above).
++inline bool isClosureWrapperName(llvm::StringRef name) {
++    return name.starts_with(kClosureWrapperPrefix) || name.starts_with(kClosureSatEntryPrefix);
++}
++
++//===----------------------------------------------------------------------===//
+ // Pass Declarations
+ //===----------------------------------------------------------------------===//
+ 
+diff -ruN ref/runtime/src/jit/EcoLazyEngine.cpp 03-wrappers-applied-cold/runtime/src/jit/EcoLazyEngine.cpp
+--- ref/runtime/src/jit/EcoLazyEngine.cpp	2026-12-17 20:54:02.273917749 +0000
++++ 03-wrappers-applied-cold/runtime/src/jit/EcoLazyEngine.cpp	2026-12-17 23:57:21.149685661 +0000
+@@ -342,9 +342,13 @@
+     // again (Design 6).
+     spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
+     // Policy Refs: the reference graph, built on speculative thread 1 after
+-    // main (reads the split facts and the plan only).
++    // main (reads the split facts, the plan and the dropped references only).
++    // Closure-wrapper units are transparent in it, and the references the
++    // eco-dialect hints drop are not in it; the unit log's `refs` keep the
++    // full graph.
+     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
+-        return buildUnitRefs(*self->facts_, self->plan_, &cancel);
++        return buildSpeculationRefs(*self->facts_, self->plan_,
++                                    &self->options_.speculationDropped, &cancel);
+     };
+     e->scheduler_ = std::make_unique<UnitScheduler>(
+         units + 1, threads, kCompileThreadStackBytes, e->options_.compileThreadHooks,
+diff -ruN ref/runtime/src/jit/EcoLazyEngine.h 03-wrappers-applied-cold/runtime/src/jit/EcoLazyEngine.h
+--- ref/runtime/src/jit/EcoLazyEngine.h	2026-12-17 15:39:40.458730394 +0000
++++ 03-wrappers-applied-cold/runtime/src/jit/EcoLazyEngine.h	2026-12-17 23:57:21.149685661 +0000
+@@ -100,6 +100,9 @@
+     // resolves it), and the held-object budget (0: kDefaultSpeculationHeldBytes).
+     SpeculatePolicy speculate = SpeculatePolicy::Off;
+     uint64_t speculationHeldBytes = 0;
++    // The references the `refs` graph does not follow (`buildSpeculationRefs`), from the
++    // eco-dialect hints `loadProgram` computes before the pipeline; empty: none dropped.
++    DroppedReferences speculationDropped;
+ };
+ 
+ /**
+diff -ruN ref/runtime/src/jit/EcoProgramLoader.cpp 03-wrappers-applied-cold/runtime/src/jit/EcoProgramLoader.cpp
+--- ref/runtime/src/jit/EcoProgramLoader.cpp	2026-12-17 12:08:47.591256157 +0000
++++ 03-wrappers-applied-cold/runtime/src/jit/EcoProgramLoader.cpp	2026-12-17 23:57:21.149685661 +0000
+@@ -165,6 +165,13 @@
+             return loadError(LoweringStage::Parse, "Failed to parse or verify MLIR source");
+     }
+ 
++    // 1b. The eco-dialect facts of the `refs` speculation graph, which the
++    // pipeline lowers away (EcoSpeculationHints.h): kept by function name.
++    if (options.speculate == SpeculatePolicy::Refs) {
++        auto s = scope("speculation hints");
++        prepared.hints = eco::computeSpeculationHints(*module);
++    }
++
+     // 2. The executable's closed-world pipeline (CGEN_081).
+     if (!options.closedWorld)
+         return loadError(LoweringStage::Pipeline, "open world is not supported");
+@@ -212,6 +219,7 @@
+         return loadError(LoweringStage::Pipeline, llvm::toString(linker.takeError()));
+     LoadOptions withLinker = options;
+     withLinker.engine.linker = *linker;
++    withLinker.speculate = speculate;   // resolved: the hints are computed only for Refs
+ 
+     // 1-4. Parse, the pipeline, the plan.
+     auto prepared = prepareLoweringModule(std::move(mlir), withLinker);
+@@ -243,6 +251,7 @@
+     eo.threads = threads;
+     eo.eager = eager;
+     eo.speculate = speculate;
++    eo.speculationDropped = std::move(prepared->hints.dropped);
+     eo.speculationHeldBytes = options.speculationHeldBytes;
+     eo.verbose = options.verbose;
+     eo.fatalPrefix = options.fatalPrefix;
+diff -ruN ref/runtime/src/jit/EcoProgramLoader.h 03-wrappers-applied-cold/runtime/src/jit/EcoProgramLoader.h
+--- ref/runtime/src/jit/EcoProgramLoader.h	2026-12-17 07:34:18.213798738 +0000
++++ 03-wrappers-applied-cold/runtime/src/jit/EcoProgramLoader.h	2026-12-17 23:57:21.149685661 +0000
+@@ -23,6 +23,8 @@
+ #include "EcoObjectLowering.h"
+ #include "EcoUnitScheduler.h"
+ 
++#include "EcoSpeculationHints.h"
++
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/MLIRContext.h"
+ #include "mlir/IR/OwningOpRef.h"
+@@ -100,11 +102,15 @@
+     mlir::OwningOpRef<mlir::ModuleOp> module;   // frozen from here on
+     UnitPlan plan;
+     ObjectLoweringOptions lowering;
++    // The eco-dialect facts of the `refs` speculation graph (EcoSpeculationHints.h), computed
++    // before the pipeline only when `LoadOptions::speculate` is Refs; empty otherwise.
++    SpeculationHints hints;
+ };
+ 
+-// Steps 1-4 of `loadProgram` on `mlir`: parse and verify, the closed-world
+-// pipeline, `prepareSplitSource` and the unit plan (cap from
+-// ECO_JIT_UNIT_MAX_OPS), each timed in `options.stats`. Every failure is a
++// Steps 1-4 of `loadProgram` on `mlir`: parse and verify, the speculation
++// hints (when `options.speculate` is Refs), the closed-world pipeline,
++// `prepareSplitSource` and the unit plan (cap from ECO_JIT_UNIT_MAX_OPS),
++// each timed in `options.stats`. Every failure is a
+ // `LoweringError` naming its stage; a program without `main` is refused
+ // (stage Plan). Also used by `eco-jit-link-bench`
+ // (plans/eco-run-jit-11-jitlink.md, step 0).
+diff -ruN ref/test/jit/JitSpeculationTest.cpp 03-wrappers-applied-cold/test/jit/JitSpeculationTest.cpp
+--- ref/test/jit/JitSpeculationTest.cpp	2026-12-17 02:21:07.472465465 +0000
++++ 03-wrappers-applied-cold/test/jit/JitSpeculationTest.cpp	2026-12-18 00:02:01.579990048 +0000
+@@ -9,6 +9,7 @@
+ #include "../ForkedChild.hpp"
+ #include "../allocator/TestHelpers.hpp"
+ #include "../../runtime/src/codegen/EcoPipeline.h"
++#include "../../runtime/src/codegen/EcoSpeculationHints.h"
+ #include "../../runtime/src/codegen/EcoSplit.h"
+ #include "../../runtime/src/codegen/EcoUnitLowering.h"
+ #include "../../runtime/src/codegen/EcoUnitPlan.h"
+@@ -28,7 +29,9 @@
+ #include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <functional>
+ #include <map>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <thread>
+@@ -851,6 +854,388 @@
+     });
+ }
+ 
++// main makes a closure of @Target (eco.papCreate, one Int captured), stores it, and applies it
++// only if @flag (0) is not zero (an applied closure: the `refs` graph's hints keep it). The
++// lowering gives @Target's closure wrapper and its saturated-call entry
++// (`__closure_wrapper_typed_Target_ri`, `__closure_sat_Target_n1_ri`), named by the evaluator
++// descriptor main refers to. "Target" sorts before both, so the plan places it first and each
++// wrapper is a unit of its own: main reaches @Target only through wrapper-only units.
++const char *kClosureWrappers = R"mlir(
++module {
++  eco.global @keep
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @Target(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %v = "eco.papExtend"(%pap, %i5) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++      scf.yield %v : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
++// unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
++void testRefsWrappersGraph() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kClosureWrappers, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Target", "__closure_wrapper_typed_Target_ri",
++                              "__closure_sat_Target_n1_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const int m = unitOf("eco_main"), t = unitOf("Target");
++        const int w = unitOf("__closure_wrapper_typed_Target_ri"), s = unitOf("__closure_sat_Target_n1_ri");
++        CHILD_CHECK(plan->units[w].members.size() == 1 && plan->units[s].members.size() == 1);
++        CHILD_CHECK(t != m && t != w && t != s);
++        auto has = [](const std::vector<uint32_t> &r, int u) {
++            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
++        };
++        const auto full = eco::buildUnitRefs(**facts, *plan);
++        CHILD_CHECK(has(full[m], w) && has(full[m], s) && !has(full[m], t));
++        const auto spec = eco::buildSpeculationRefs(**facts, *plan);
++        CHILD_CHECK(spec.size() == plan->units.size());
++        for (const auto &r : spec) {
++            CHILD_CHECK(!has(r, w) && !has(r, s));
++            CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
++        }
++        CHILD_CHECK(has(spec[m], t));
++        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));   // a called wrapper offers its target
++        return 0;
++    });
++}
++
++std::mutex gSpecRootsMutex;
++std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
++void specRootsHook(const char *root) {
++    if (eco::jit::currentLoweringReason() == LowerReason::Speculative) {
++        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++        gSpecRoots.emplace_back(root);
++    }
++}
++
++// RefsWrappersRun: under policy refs a wrapper-only unit is never lowered speculatively, and the
++// target behind it is (main reaches @Target only through its wrappers). Without the rule the
++// wrappers are offered first and @Target only once a wrapper is held.
++void testRefsWrappersRun() {
++    inChild([&] {
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(kClosureWrappers, o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto lowered = [](const std::string &n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] { return lowered("Target"); }, 30000ms));
++        p.finishForExit();   // main is not run: speculation needs only main's start
++        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++        for (const std::string &root : gSpecRoots)
++            CHILD_CHECK(root.rfind("__closure_", 0) != 0);
++        return 0;
++    });
++}
++
++
++// Builds the speculation graph of the eco-dialect module `eco` the way the lazy engine does: the
++// hints from the eco module, then the pipeline, the plan and the split facts. Calls
++// `check(unitOf, full, spec)` with the unit of a function by name, the unit log's graph
++// (`buildUnitRefs`) and the graph the `refs` policy follows (`buildSpeculationRefs` with the
++// hints' dropped references); returns what it returns, or 1 when a step fails.
++int withHintGraph(const char *eco,
++                  const std::function<int(const std::function<int(const char *)> &,
++                                          const std::vector<std::vector<uint32_t>> &,
++                                          const std::vector<std::vector<uint32_t>> &)> &check) {
++    llvm::InitializeNativeTarget();
++    llvm::InitializeNativeTargetAsmPrinter();
++    mlir::DialectRegistry registry;
++    eco::registerRequiredDialects(registry);
++    mlir::MLIRContext ctx(registry);
++    eco::loadRequiredDialects(ctx);
++    auto module = mlir::parseSourceString<mlir::ModuleOp>(eco, &ctx);
++    CHILD_CHECK(module);
++    const eco::SpeculationHints hints = eco::computeSpeculationHints(*module);
++    CHILD_CHECK(mlir::succeeded(
++        eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++    eco::prepareSplitSource(*module);
++    auto plan = eco::buildUnitPlan(*module, 0);
++    CHILD_CHECK(plan);
++    auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++    CHILD_CHECK(facts);
++    auto unitOf = [&](const char *n) -> int {
++        auto it = plan->index.byName.find(n);
++        if (it == plan->index.byName.end()) {
++            std::fprintf(stderr, "no function %s\n", n);
++            return -1;
++        }
++        return (int)plan->index.functions[it->second].unit;
++    };
++    const auto full = eco::buildUnitRefs(**facts, *plan);
++    const auto spec = eco::buildSpeculationRefs(**facts, *plan, &hints.dropped);
++    CHILD_CHECK(spec.size() == plan->units.size());
++    return check(unitOf, full, spec);
++}
++
++bool hasUnit(const std::vector<uint32_t> &refs, int u) {
++    return u >= 0 && std::find(refs.begin(), refs.end(), (uint32_t)u) != refs.end();
++}
++
++// main makes two closures, each captured Int 5, under a volatile flag that is 0: one of @Applied,
++// which it stores in a global and applies to 5 itself, and one of @Stored, which it only stores.
++const char *kAppliedAndStored = R"mlir(
++module {
++  eco.global @keepA
++  eco.global @keepS
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @Applied(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @Stored(%a: i64, %b: i64) -> i64 {
++    %s = arith.subi %a, %b : i64
++    return %s : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pa = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Applied,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    %ps = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Stored,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pa, @keepA
++    eco.store_global %ps, @keepS
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %v = "eco.papExtend"(%pa, %i5) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++      scf.yield %v : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsAppliedClosure: the `refs` graph follows the creation of a closure that is applied and not
++// that of a closure that is only stored; the unit log's graph keeps both (through the wrappers).
++void testRefsAppliedClosure() {
++    inChild([] {
++        return withHintGraph(kAppliedAndStored, [](auto &unitOf, auto &full, auto &spec) {
++            const int m = unitOf("eco_main"), a = unitOf("Applied"), s = unitOf("Stored");
++            CHILD_CHECK(m >= 0 && a >= 0 && s >= 0 && a != m && s != m);
++            const int wa = unitOf("__closure_wrapper_typed_Applied_ri");
++            const int ws = unitOf("__closure_wrapper_typed_Stored_ri");
++            CHILD_CHECK(hasUnit(full[m], wa) && hasUnit(full[m], ws));
++            CHILD_CHECK(hasUnit(spec[m], a));
++            CHILD_CHECK(!hasUnit(spec[m], s));
++            return 0;
++        });
++    });
++}
++
++// main makes closures of @ViaParam and @KeptOnly (each captured Int 5) and, under a volatile flag
++// that is 0, passes the first to @apply1, which passes its parameter on to @apply2, which applies
++// it; and the second to @keepIt, which stores its parameter.
++const char *kParamApplied = R"mlir(
++module {
++  eco.global @kept
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @ViaParam(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @KeptOnly(%a: i64, %b: i64) -> i64 {
++    %s = arith.subi %a, %b : i64
++    return %s : i64
++  }
++  func.func @apply2(%c: !eco.value, %x: i64) -> i64 {
++    %v = "eco.papExtend"(%c, %x) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++    return %v : i64
++  }
++  func.func @apply1(%c: !eco.value, %x: i64) -> i64 {
++    %v = "eco.call"(%c, %x) <{callee = @apply2}> : (!eco.value, i64) -> i64
++    return %v : i64
++  }
++  func.func @keepIt(%c: !eco.value, %x: i64) -> i64 {
++    eco.store_global %c, @kept
++    return %x : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pv = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @ViaParam,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    %pk = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @KeptOnly,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %v = "eco.call"(%pv, %i5) <{callee = @apply1}> : (!eco.value, i64) -> i64
++      %w = "eco.call"(%pk, %v) <{callee = @keepIt}> : (!eco.value, i64) -> i64
++      scf.yield %w : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsParamApplied: a closure passed to a function that passes the parameter on to one that
++// applies it is followed (the fixpoint over parameters); one passed to a function that only
++// stores it is not. The direct calls are followed either way.
++void testRefsParamApplied() {
++    inChild([] {
++        return withHintGraph(kParamApplied, [](auto &unitOf, auto &full, auto &spec) {
++            const int m = unitOf("eco_main"), v = unitOf("ViaParam"), k = unitOf("KeptOnly");
++            const int a1 = unitOf("apply1"), keep = unitOf("keepIt");
++            CHILD_CHECK(m >= 0 && v >= 0 && k >= 0 && a1 >= 0 && keep >= 0);
++            CHILD_CHECK(v != m && k != m && a1 != m && keep != m);
++            CHILD_CHECK(hasUnit(full[m], a1) && hasUnit(full[m], keep));
++            CHILD_CHECK(hasUnit(spec[m], a1) && hasUnit(spec[m], keep));
++            CHILD_CHECK(hasUnit(spec[m], v));
++            CHILD_CHECK(!hasUnit(spec[m], k));
++            return 0;
++        });
++    });
++}
++
++// main switches on a volatile flag (0) with three arms: the first calls @Cold and @Both and then
++// crashes (Eco_Kernel_Crash_crash_Int); the second calls @ErrCold and builds an `Err`; the
++// third, the default, calls @Warm and @Both.
++const char *kColdArms = R"mlir(
++module {
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func private @Eco_Kernel_Crash_crash_Int(!eco.value) -> i64
++  func.func @Cold(%a: i64) -> i64 {
++    %c = arith.constant 1 : i64
++    %s = arith.addi %a, %c : i64
++    return %s : i64
++  }
++  func.func @ErrCold(%a: i64) -> i64 {
++    %c = arith.constant 2 : i64
++    %s = arith.addi %a, %c : i64
++    return %s : i64
++  }
++  func.func @Warm(%a: i64) -> i64 {
++    %c = arith.constant 3 : i64
++    %s = arith.addi %a, %c : i64
++    return %s : i64
++  }
++  func.func @Both(%a: i64) -> i64 {
++    %c = arith.constant 4 : i64
++    %s = arith.addi %a, %c : i64
++    return %s : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %r = "eco.case"(%f) ({
++      %c = "eco.call"(%i5) <{callee = @Cold}> : (i64) -> i64
++      %b = "eco.call"(%c) <{callee = @Both}> : (i64) -> i64
++      %m = "eco.string_literal"() {value = "unreachable"} : () -> !eco.value
++      %x = "eco.call"(%m) <{callee = @Eco_Kernel_Crash_crash_Int}> : (!eco.value) -> i64
++      "eco.yield"(%x) : (i64) -> ()
++    }, {
++      %e = "eco.call"(%i5) <{callee = @ErrCold}> : (i64) -> i64
++      %err = eco.construct.custom(%e) <tag = 1, size = 1, constructor = "Err", slot_kinds = [1]> : (i64) -> !eco.value
++      eco.store_global %err, @kept
++      "eco.yield"(%e) : (i64) -> ()
++    }, {
++      %w = "eco.call"(%i5) <{callee = @Warm}> : (i64) -> i64
++      %b = "eco.call"(%w) <{callee = @Both}> : (i64) -> i64
++      "eco.yield"(%b) : (i64) -> ()
++    }) {case_kind = "int", tags = array<i64: 1, 2, 0>} : (i64) -> i64
++    return %r : i64
++  }
++  eco.global @kept
++}
++)mlir";
++
++// RefsColdArms: references inside an arm that crashes or builds an `Err` are dropped; one that is
++// also made from another arm is kept.
++void testRefsColdArms() {
++    inChild([] {
++        return withHintGraph(kColdArms, [](auto &unitOf, auto &full, auto &spec) {
++            const int m = unitOf("eco_main"), c = unitOf("Cold"), e = unitOf("ErrCold");
++            const int w = unitOf("Warm"), b = unitOf("Both");
++            CHILD_CHECK(m >= 0 && c >= 0 && e >= 0 && w >= 0 && b >= 0);
++            CHILD_CHECK(c != m && e != m && w != m && b != m);
++            CHILD_CHECK(hasUnit(full[m], c) && hasUnit(full[m], e));
++            CHILD_CHECK(hasUnit(spec[m], w) && hasUnit(spec[m], b));
++            CHILD_CHECK(!hasUnit(spec[m], c));
++            CHILD_CHECK(!hasUnit(spec[m], e));
++            return 0;
++        });
++    });
++}
++
++// RefsHintsRun: the loader computes the hints and the engine's graph uses them. kAppliedAndStored
++// under policy refs: @Applied is lowered speculatively; @Stored, reached only through a closure
++// that is never applied, is not lowered in the second that follows.
++void testRefsHintsRun() {
++    inChild([&] {
++        {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            gSpecRoots.clear();
++        }
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(kAppliedAndStored, o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto lowered = [](const std::string &n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] { return lowered("Applied"); }, 30000ms));
++        std::this_thread::sleep_for(1000ms);
++        CHILD_CHECK(!lowered("Stored"));
++        p.finishForExit();   // main is not run: speculation needs only main's start
++        return 0;
++    });
++}
++
+ }  // namespace
+ 
+ void registerJitSpeculationTests(Testing::TestSuite& suite) {
+@@ -871,4 +1256,10 @@
+     suite.add(Testing::TestCase("JitSpec/Seeds", testSeeds));
+     suite.add(Testing::TestCase("JitSpec/RefsGraph", testRefsGraph));
+     suite.add(Testing::TestCase("JitSpec/RefsRun", testRefsRun));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersGraph", testRefsWrappersGraph));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersRun", testRefsWrappersRun));
++    suite.add(Testing::TestCase("JitSpec/RefsAppliedClosure", testRefsAppliedClosure));
++    suite.add(Testing::TestCase("JitSpec/RefsParamApplied", testRefsParamApplied));
++    suite.add(Testing::TestCase("JitSpec/RefsColdArms", testRefsColdArms));
++    suite.add(Testing::TestCase("JitSpec/RefsHintsRun", testRefsHintsRun));
+ }
+diff -ruN ref/design_docs/theory/backend/native-drivers.md 03-wrappers-applied-cold/design_docs/theory/backend/native-drivers.md
+--- ref/design_docs/theory/backend/native-drivers.md	2026-12-17 20:54:44.984743146 +0000
++++ 03-wrappers-applied-cold/design_docs/theory/backend/native-drivers.md	2026-12-18 00:02:08.672452982 +0000
+@@ -85,7 +85,7 @@
+ 
+ ## The JIT
+ 
+-The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
++The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (a unit of closure wrappers only is not speculated on its own: a reference to it counts as a reference to the functions it wraps, so the wrapper is lowered on demand; and references that facts of the eco dialect, read before the pipeline lowers it, show to be unlikely are not followed: the creation of a closure that is never applied, and a reference inside a `case` arm that crashes or builds an error; with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
+ 
+ The collector finds roots through stack maps and by unwinding the stack, so JIT code must be visible to both. Every object is linked into one reserved code slab, so references between objects always reach. The code of all units is packed together from the slab's bottom and their data from its top, so the code that runs together shares pages and cache lines as it does in an executable; a page that already holds running code is briefly writable while the next unit is linked, which is safe only because the one thread that runs JIT code is waiting for that unit or has not started. and before any slot points into a unit the JIT adds the unit's stack map section to the runtime's map and registers its unwind tables with LLVM's unwinder. On Linux the objects are linked with LLVM's JITLink (`ECO_JIT_LINKER=rtdyld` selects the older RuntimeDyld): a memory manager over the slab packs them as above, each link is one object with one lookup, and an allocation action registers the unit's whole unwind section with LLVM libunwind's dynamic-section entry point. The data unit is linked as a few slices of at most 2,000 globals, because JITLink's symbol checks in an LLVM built with assertions grow faster than linearly with a graph's symbols. Under JITLink on Linux x86-64 the units also reach the nursery bump state and the root-stack cursor as AOT code does, through initial-exec TLS instead of a runtime call: before linking, each object's initial-exec references to those two thread-local words become plain GOT loads, and the JIT defines the two names as constants holding their offsets from the thread pointer, which the host executable's own static linker fixed (`ECO_JIT_TLS=0` keeps the calls; RuntimeDyld, which binds initial-exec references wrongly, always does). Elsewhere RuntimeDyld links the objects and the unwind tables are registered one frame description at a time, because LLVM's unwinder takes single frame descriptions from `__register_frame`; on Apple's ARM machines the JIT also undoes an address shift that RuntimeDyld applies to those descriptions. Without these steps the collector misses roots in JIT frames, and deeply recursive programs corrupt their heap. A unit that fails to lower after the program started ends the process with status 125 and one line naming the function, since the program cannot go on without it.
+ 
+--- ref/design_docs/invariants.csv	2026-12-17 20:54:40.984478522 +0000
++++ 03-wrappers-applied-cold/design_docs/invariants.csv	2026-12-18 00:02:08.672452982 +0000
+@@ -962,7 +962,7 @@
+ CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-run-jit-11-jitlink.md). When EcoJIT links with JITLink (ECO_JIT_LINKER=rtdyld|jitlink, selectJITLinker: the default on Linux x86-64, RuntimeDyld elsewhere until a Mac run and always on Windows) it implements the lazy engine's linkObject unchanged but for the link itself. Each unit object (a start-up, pinned or lazy unit, never the stub block, which is bytes with absolute symbols) is linked by one EcoJIT linkObject call made while the caller holds the engine's link lock, under a ResourceTracker of its own, with one lookup of its anchors on the calling thread (InPlaceTaskDispatcher), never a batch of units in one lookup, so a link's stack use is bounded, no other thread's unit is linked inside it, and the link materialises exactly one graph (LinkRecord checkComplete). The one exception is the data unit, which under JITLink is lowered as slices of at most kJITLinkDataSliceGlobals global definitions (ObjectLoweringOptions dataSliceGlobals, step 0's configuration B, because JITLink's per-graph symbol checks grow faster than linearly when LLVM has assertions) that refer to each other's globals: EcoJIT linkDataObjects links the slices, which hold data and no code, together with one lookup, as one link of several graphs, before any unit. Every allocation comes from the engine's one code slab through the packed JITLink memory manager (makeSlabJITLinkMemoryManager, SlabLayout Packed: code segments packed from the slab's bottom with CodeSlab allocateCode, data from its top with allocateData, as the RuntimeDyld engine packs), so PC32 references from units to the data unit and slot loads reach, and each allocation is finalised alone and synchronously. Because packed code shares pages, two graphs with code are never in flight at once: one graph's finalisation seals pages another may still be fixing up. Finalisation seals the code read-execute and coherent (CodeSlab sealCode) and then runs the allocation actions, among them eco's eh-frame registration (Linux: eco_jit_register_eh_frame_section calling LLVM libunwind __unw_add_dynamic_eh_frame_section, or per FDE when a section is not one CIE group, through LLVM's EHFrameRegistrationPlugin with eco's actions, never LLVM's stock registrar), while LinkRecordPlugin keeps .llvm_stackmaps and .init_array alive through pruning and records each graph's sections and symbols after fixups. After the lookup returns linkObject adds the stack map section to Elm::StackMap (borrowed slab bytes) and then calls the JitObjectListener objectLinked listeners, all before the lazy engine writes any slot of the unit (M33f). An allocation abandoned after placement fills its code with traps and seals it, so code published before it stays executable. Any failure before the section is added removes the tracker, which runs the unwind deregistration, leaves no section and no event, and lets the same object be linked again. EcoJIT teardown removes every stack map section before it destroys the JIT, whose resources' deallocation deregisters the unwind data, and only then frees the slab. The engine uses the inactive platform (no stock eh-frame plugin, no initializers: the lazy engine runs .init_array itself). linkPlugins (15's tooling) are made once at engine creation, before any link, and are refused under RuntimeDyld;runtime/src/jit/EcoJITLink.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/JitLinkTest.cpp, test/jit/JitObjectEventsTest.cpp
+ CGEN_104;MLIR_Codegen;JitHostTls;enforced;JIT CODE READS THE HOST'S TLS WORDS ONLY THROUGH STATIC-TLS OFFSETS (added via plans/eco-run-jit-12-tls-fast-paths.md). An EcoJIT engine runs objects lowered with EcoBackendJob::inlineTls only when its linker is JITLink and eco::jit::decideHostTls gave offsets: Linux x86-64 ELF, not static musl unless built with ECO_JIT_TLS_MUSL, never RuntimeDyld, never with ECO_JIT_TLS=0. The offsets are the static linker's own GOTTPOFF values of eco_tl_bump_state and eco_tl_root_sp, checked on the deciding thread against thread pointer plus offset. On such an engine EcoJIT::linkObject and EcoJIT::linkDataObjects first rewrite (through EcoJITOptions::objectTransform, after any transform the caller gave) each R_X86_64_GOTTPOFF against those two names, only in the form movq disp(%rip) with addend -4, into R_X86_64_GOTPCREL, and refuse every other relocation against them, every other thread-local relocation, symbol or section, and any definition of them. An engine without hostTls (RuntimeDyld, ECO_JIT_TLS=0, macOS, Windows, any other EcoJIT::create caller) runs refuseInlineTlsRelocations instead, so an object with any thread-local reference is refused before the linker sees it, never linked silently wrong. The accepted instruction forms are movq and addq disp(%rip) in an executable section, and the program thread re-checks the offsets before it runs JIT code (exit 125 on a mismatch). Only glibc or a checked static musl build gets the form. registerSymbols defines both names as absolute symbols whose values are the offsets. The words stay written only by Allocator::setThreadHeap and the inline root-stack code, and only the mutator runs compiled code. The rewrite runs on every object the lazy engine links (each unit on the compile thread that links it at its first call and the data unit slices up front) and the data unit carries no TLS reference. The stub block is bytes written by the engine with no relocation and never passes through linkObject. One deterministic function decides once per run: eco::jit::objectLoweringOptionsFor sets ObjectLoweringOptions::jitInlineTls (which lowerUnitModule copies into EcoBackendJob::inlineTls and refuses with the Linker flavour) and eco::jit::loadProgram sets EcoJITOptions::hostTls from the same decision and refuses a run where the two disagree. The per-unit object cache key holds the value through UnitRequest;runtime/src/jit/EcoJitTls.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoProgramLoader.cpp, runtime/src/codegen/EcoUnitLowering.cpp, runtime/src/codegen/EcoTlsSymbols.h, HEAP_034, CGEN_103, CGEN_106
+ HEAP_102;Runtime_Heap;JitLazyResolve;enforced;A stub whose slot still points at its lazy entry jumps (never calls) to __eco_jit_resolver so the caller's return address is at the stack pointer on entry and the resolver first builds a standard frame record (x86-64 push rbp then mov rsp to rbp, arm64 stp x29 x30) with CFI describing it until it is popped before the final jump. The resolver saves every argument register (x86-64 rdi rsi rdx rcx r8 r9 rax r10 xmm0-7, arm64 x0-x8 q0-q7) and calls eco_jit_resolve(index) on the mutator. The mutator only waits: lowering and linking run on compile threads (never on the mutator stack). eco_jit_resolve never allocates on the Elm heap and never reaches a safepoint so no collection starts while the mutator is parked (collections run only on the mutator: Allocator.cpp minorGC and shouldCollectAtSafepoint use tl_heap_ and background markers never wait for the mutator). A compile thread never calls the allocator and holds no lock the mutator or a collector needs, compile threads may lower while the mutator runs (JitSpeculativeLowering) but every link and publication happens before main or while the mutator is parked, which linkAndPublish checks (a MutatorParked scope: resolve holds one, a link after start without one aborts). Links are serialised (one object per lookup with one ResourceTracker removed on failure). The code sections of all objects are packed in the code slab (CodeSlab::allocateCode, data from the slab's top), so a link makes pages that may hold published code writable until the object's finalizeMemory seals them read-execute, this is sound because JIT code runs only on the mutator (one mutator, HEAP_007) and a link runs only before main or while the mutator waits in the resolver for that unit: anything that would link while the mutator runs JIT code must first give such units pages of their own or a dual mapping (speculation, plan 06, never links ahead). Each link first makes the pages its object can take writable (CodeSlab::prepareLink, so an allocation inside RuntimeDyld cannot fail on a protection change) and every page holding code is executable again when the link ends whether it succeeded or failed (CodeSlab::endLink, a failed object's unsealed code is filled with traps and sealed by its memory manager). Links are preceded by a slab capacity check because RuntimeDyld aborts instead of reporting a full slab. A failure before a unit is reachable (the per-unit symbol check, which also refuses an undefined __eco_body name, the GC-leaf ledger check, the link, addSection) leaves no trace of the unit and leaves earlier code executable, so it can be linked again. A unit is published in this order: linked and relocated in the code slab, then its unwind data registered and the instruction cache made coherent and its stack map section added (Ownership::Borrow) by the engine itself (never from ORC listener timing) in any order among these three, then the object listeners called once on the compile thread then its initialisers run then each slot written with one release store then all of the unit's recording done then the mutator released and it executes a core-serialising instruction before jumping to the body (the units linked before main are covered by the same instruction in stackMapsComplete). Published units are never freed until the engine is destroyed. After finishForExit returns no compile thread lowers or links or records anything, speculative jobs have stopped at a cancellation point, and compile threads stay blocked until the engine is destroyed, exits through std::exit call finishForExit first (eco_run_before_exit_hook), a call of a function not in flight after finishForExit prints one line and exits 125. A failure after the guest started (including an LLVM or MLIR error diagnostic and a full slab) goes to the host's lateFailure or prints one line naming the requesting function then flushes stdio and exits 125, and an initialiser that calls through a stub ends the run the same way before or after main, a speculative job's failure is not reported (JitSpeculativeLowering). The engine itself installs no LLVM fatal-error handler: EcoRunner and ecoc install installDefaultFatalHandlers and eco-run its own and each absorbs a fatal error of a speculative job and ends any other by the same one line and exit 125. The engine's MLIR context has multithreading enabled and every dialect loaded before compile threads start (plans/eco-run-jit-05-lazy-engine.md);EcoJitResolver.cpp|EcoLazyEngine.cpp|EcoUnitScheduler.cpp|EcoJIT.cpp|CodeSlab.cpp|StackMap.cpp
+-HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
++HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main (buildSpeculationRefs: the unit log's buildUnitRefs with every unit whose members are all closure wrappers or saturated-call entries made transparent - no unit refers to one and a reference to one counts as references to the units it refers to - so such a unit is lowered only on demand - and without the references the eco-dialect hints drop (computeSpeculationHints in EcoProgramLoader before the pipeline and carried by function name in a side table and never in the IR: closure creations whose closure is never applied and references in case arms that crash or build an Err or *Error* value))) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
+ JITC_001;Runtime;JitCache;enforced;ECO-RUN OBJECT CACHE KEY AND HIT (plans/eco-run-jit-13-warm-start-cache.md). An entry holds the object of one code unit or of the data unit of the lazy engine (under JITLink one entry per data slice eco-data.<k>) together with the unit's facts (body names and GC-leaf report and external names and the warnings its lowering printed) that linkAndPublish needs. The stub block is never cached. Its key is BLAKE3 of the engine key (the eco-run build ID and the build IDs of its loaded shared libraries and the LLVM version and the target triple CPU and features and every field of ObjectLoweringOptions and EcoObjectCodegenOptions guarded by field counts (the effective ECO_JIT_UNIT_MAX_OPS and dataSliceGlobals and functionSections and jitInlineTls among them) and the lazy call-form version and the JIT linker and inline-TLS flavour and TLS offsets the run actually uses and every ECO_* variable not classified run-only in EcoRunCacheEnv.def with names and values escaped) together with the entry kind and the content digest (BLAKE3 of the unit module printed in generic form with locations and nothing elided: the same module object that is then lowered, so the hidden visibility of its declarations is covered) and every field of UnitRequest guarded by a field count. Run-only settings (--eager --jit-threads --speculate ECO_RUN_SPECULATE ECO_JIT_EAGER ECO_RUN_UNIT_LOG) are not keyed. A hit is used only when the header key equals the computed key and the BLAKE3 of object and facts equals the stored digest on the heap buffers then handed to the engine, the facts decode and name the unit's bodies and the object defines them (for data every non-local global its module defines). Any failed check is a miss that lowers afresh. A verified entry whose pre-link check fails or whose link fails without trace (LinkLeftNoTrace) is deleted and its unit lowered afresh on the same thread (M33g). Cached objects are the bytes lowerUnitModule returned and are linked only through linkObject or linkDataObjects, so the TLS rewrite of CGEN_104 runs on hit and miss alike. A present variable of the bypass class turns the cache off for the run;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoUnitDigest.cpp, runtime/src/jit/EcoUnitLoweringKey.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/jit/EcoUnitDigestTest.cpp, test/eco-run/run_cache_test.py
+ JITC_002;Runtime;JitCache;enforced;ECO-RUN CACHE ENVIRONMENT CLASSES (plans/eco-run-jit-13-warm-start-cache.md). In the built lowering archives (EcoPasses EcoDialect EcoNativeDriverStatic) no ECO_* name is run-only unless listed as audited in EcoRunCacheEnv.def (ECO_RUN_* never is: M23) apart from names a host file compiled into the archive reads (ECO_RUN: eco's launcher), and every name with a diagnostic suffix (_DUMP _STATS _CENSUS _CENSUS_OPS _REPORT _DEBUG _TRACE _VALIDATE _TIMES) is of the bypass class. In the engine driver and cache archives every ECO_* name is ECO_RUN_* or ECO_JIT_* or classified (ECO_JIT_EAGER is run-only by the lazy contract). Every file read in the lowering sources is at a listed site, so a new file-valued input is classified. Checked by test/scripts/check-run-cache-env.py in check and full, whose fixture test shows each rule failing;runtime/src/jit/EcoRunCacheEnv.def, test/scripts/check-run-cache-env.py, test/scripts/check-run-cache-env-test.sh
+ JITC_003;Runtime;JitCache;enforced;ECO-RUN CACHE STORE (plans/eco-run-jit-13-warm-start-cache.md). An entry is one file under the cache directory, written by a single detached writer thread to a temporary file and published by rename only after the engine linked and published its unit and only while the process's keyed ECO_* environment still equals the one the engine key was computed from. Every file operation after the cache opened is relative to one descriptor of the cache directory and every name opened for reading is opened without blocking. A unit lowered or found by a speculative job (sub-plan 06) is queued for storing only when its first call linked it, so a unit that is never called is never stored. Compile threads only enqueue and never wait for the writer. The writer blocks every signal for itself (so SIGXFSZ makes its writes fail with EFBIG without killing the process, and report writes on other threads take back the SIGXFSZ they raise) and is never joined: on every exit path of eco-run a flag is set without taking any lock and pending writes are dropped, so the cache never delays the guest's start or the process exit. No lock is shared between processes. An entry is read into owned heap buffers and verified before use. A rejected entry is unlinked only while its name still refers to the inode that was checked. Eviction runs in the writer when idle and bounded and removes only names of the store's own patterns. A cache directory not owned by the effective user or writable by group or others or on a network file system turns the cache off. An entry that is not a regular file owned by that user without group or other write permission or is a symlink is rejected;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoLazyEngine.cpp, runtime/src/jit/EcoRunDriver.cpp, test/jit/EcoRunCacheTest.cpp, test/eco-run/run_cache_test.py

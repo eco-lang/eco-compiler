@@ -497,6 +497,12 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             o.optLevel = static_cast<unsigned>(a[2] - '0');
             continue;
         }
+        // `eco`'s --optimize level; the later of it and -O<n> wins. eco-run cannot change the
+        // front-end mode (its input is built) and cannot see Debug uses, so it refuses nothing.
+        if (a == "--optimize") {
+            o.optLevel = 2;
+            continue;
+        }
         if (a == "--eager") {
             o.eager = true;
             continue;
@@ -606,7 +612,11 @@ std::string usageText() {
     s += "Every argument after the first -- goes to the guest, verbatim.\n";
     s += "\n";
     s += "options:\n";
-    s += "  -O0 | -O1 | -O2 | -O3     level of every unit (default 2)\n";
+    s += "  -O0 | -O1 | -O2 | -O3     level of every unit (default 0, as eco's dev mode)\n";
+    s += "  --optimize                same as -O2, as eco's optimized mode (the later of it and\n";
+    s += "                            -O<n> wins). The level only: the input MLIR is already\n";
+    s += "                            built, so the front-end mode is the one it was built in,\n";
+    s += "                            and Debug uses are not refused as eco make --optimize does\n";
     s += "  --jit-threads=<n>         compile threads, 0..256; 0 = min(available CPUs, " +
          std::to_string(jit::kDefaultJitThreadsCap) + ") (default 0)\n";
     s += "  --eager                   lower and link every unit before main\n";

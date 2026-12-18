@@ -262,8 +262,11 @@ void UnitScheduler::offerRefsLocked(uint32_t unit, uint32_t anchor, uint32_t dep
             publishedBeforeRefs_.push_back({unit, anchor});
         return;
     }
-    if (unit < refs_.size())
-        noteReferencesLocked(anchor, depth, unit, refs_[unit]);
+    // Depth 1 (a published unit or a seed): the first graph; deeper (a held
+    // unit's references): the deep graph, when there is one.
+    const auto &graph = depth > 1 && deepRefsBuilt_ ? deepRefs_ : refs_;
+    if (unit < graph.size())
+        noteReferencesLocked(anchor, depth, unit, graph[unit]);
 }
 
 void UnitScheduler::threadMain(int number) {
@@ -302,16 +305,22 @@ void UnitScheduler::threadMain(int number) {
                 refsBuilding_ = true;
                 ++inFlight_;
                 lock.unlock();
-                std::vector<std::vector<uint32_t>> graph;
+                std::vector<std::vector<uint32_t>> graph, deep;
                 try {
                     if (speculation_.buildRefs)
                         graph = speculation_.buildRefs(refsCancel_);
+                    if (speculation_.buildDeepRefs)
+                        deep = speculation_.buildDeepRefs(refsCancel_);
                 } catch (const std::bad_alloc &) {
                     graph.clear();   // no graph: Refs speculates nothing (HEAP_103)
+                    deep.clear();
                 }
                 lock.lock();
-                if (!closing_)
+                if (!closing_) {
                     refs_ = std::move(graph);
+                    deepRefs_ = std::move(deep);
+                    deepRefsBuilt_ = (bool)speculation_.buildDeepRefs;
+                }
                 refsReady_ = true;
                 for (auto [u, anchor] : publishedBeforeRefs_)
                     offerRefsLocked(u, anchor, 1);
@@ -422,7 +431,8 @@ void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int numbe
         heldBytes_ += outcome.heldBytes;
         heldNs_ += ns;
         totals_.heldPeakBytes = std::max(totals_.heldPeakBytes, heldBytes_);
-        // Policy Refs: a held unit's references come next, one level deeper.
+        // Policy Refs: a held unit's references come next, one level deeper
+        // (from the deep graph, when there is one).
         offerRefsLocked(u, anchorOf_[u], depthOf_[u] + 1);
         if (demanded_[u]) {
             // Joined: thread 0 publishes it; the job stays in flight.

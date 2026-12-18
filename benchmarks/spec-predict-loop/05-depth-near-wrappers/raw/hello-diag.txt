@@ -1,0 +1,34 @@
+## ref: rc 0, first output 0.176 s, exit 0.182 s, main at 0.041 s (log clock), load 1.09 -> 1.09
+- before first output: first calls 23; served by speculation 18 (pauses 0.066 s); demand-lowered 5: 1 wrapper-only units (pauses 0.002 s), 4 other (pauses 0.060 s); all pauses 0.129 s
+- whole run: first calls 23; served by speculation 18 (pauses 0.066 s); demand-lowered 5: 1 wrapper-only units (pauses 0.002 s), 4 other (pauses 0.060 s); all pauses 0.129 s
+- speculative jobs 50, of them wrapper-only 33, never called 32
+- demand-lowered before first output (unit, kind, pause ms, head):
+     62 wrapper    2.3  __closure_wrapper_typed_Hello_main_dollar_flagsDecoder_$_1
+     22 code      49.1  Hello_main_dollar_flagsDecoder_$_1 (+6)
+     23 code       2.3  Json_Encode_null_$_3
+      7 code       7.2  Hello_lambda_14$cap
+     20 code       1.5  Hello_lambda_33$cap
+## 04: rc 0, first output 0.180 s, exit 0.192 s, main at 0.038 s (log clock), load 1.09 -> 1.09
+- before first output: first calls 23; served by speculation 14 (pauses 0.073 s); demand-lowered 9: 7 wrapper-only units (pauses 0.015 s), 2 other (pauses 0.052 s); all pauses 0.141 s
+- whole run: first calls 23; served by speculation 14 (pauses 0.073 s); demand-lowered 9: 7 wrapper-only units (pauses 0.015 s), 2 other (pauses 0.052 s); all pauses 0.141 s
+- speculative jobs 26, of them wrapper-only 0, never called 12
+- demand-lowered before first output (unit, kind, pause ms, head):
+     62 wrapper    4.4  __closure_wrapper_typed_Hello_main_dollar_flagsDecoder_$_1
+     22 code      50.1  Hello_main_dollar_flagsDecoder_$_1 (+6)
+     23 code       2.4  Json_Encode_null_$_3
+     51 wrapper    2.2  __closure_wrapper_typed_Hello_lambda_18$cap
+     33 wrapper    1.6  __closure_sat_Hello_lambda_16_n1
+     54 wrapper    1.6  __closure_wrapper_typed_Hello_lambda_21
+     61 wrapper    1.9  __closure_wrapper_typed_Hello_lambda_35$cap
+     59 wrapper    1.8  __closure_wrapper_typed_Hello_lambda_30$cap
+     56 wrapper    1.8  __closure_wrapper_typed_Hello_lambda_24$cap
+## 05: rc 0, first output 0.167 s, exit 0.179 s, main at 0.033 s (log clock), load 1.29 -> 1.29
+- before first output: first calls 23; served by speculation 18 (pauses 0.077 s); demand-lowered 5: 2 wrapper-only units (pauses 0.005 s), 3 other (pauses 0.051 s); all pauses 0.132 s
+- whole run: first calls 23; served by speculation 18 (pauses 0.077 s); demand-lowered 5: 2 wrapper-only units (pauses 0.005 s), 3 other (pauses 0.051 s); all pauses 0.132 s
+- speculative jobs 38, of them wrapper-only 22, never called 20
+- demand-lowered before first output (unit, kind, pause ms, head):
+     62 wrapper    2.7  __closure_wrapper_typed_Hello_main_dollar_flagsDecoder_$_1
+     22 code      47.0  Hello_main_dollar_flagsDecoder_$_1 (+6)
+     23 code       2.3  Json_Encode_null_$_3
+     61 wrapper    1.9  __closure_wrapper_typed_Hello_lambda_35$cap
+     20 code       1.4  Hello_lambda_33$cap

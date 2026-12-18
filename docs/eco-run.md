@@ -34,7 +34,15 @@ program sees `[argv0, args...]`, where `argv0` is the `.elm` path as you typed i
 Without `--optimize`, `eco run` builds in dev mode: `-O0`, and the build's files in the `dev`
 folder under `eco-stuff/<version>/`. With `--optimize` it builds in optimized mode, which refuses
 uses of `Debug` unless `--debug` is also given, as for `eco make`. Every function is compiled at
-the level of the mode (or of `--opt-level`), lazily or not.
+the level of the mode (or of `--opt-level`), lazily or not: `eco run` always hands its level to
+`eco-run` as `-O<n>`.
+
+`eco-run` run directly has the same defaults: `-O0` unless told otherwise, and `--optimize` for
+`-O2` (see "`eco-run` as a tool"). It only sets the level: the MLIR it reads is already built, so
+dev or optimized mode of the front end is whatever the file was built with, and `eco-run
+--optimize` does not refuse a program that uses `Debug` (it cannot see such uses in MLIR), unlike
+`eco make --optimize`. For code as fast as `eco run --optimize` gives, build the MLIR with
+`eco make --optimize --output=x.mlir` and run `eco-run --optimize x.mlir`.
 
 ## Lazy lowering and `--eager`
 
@@ -64,7 +72,14 @@ that later first calls wait less or not at all. They only compile: a unit is lin
 becomes reachable, at its first call, on the thread that serves first calls.
 
 `--speculate=off|plan|refs` chooses the policy. `refs` (the default) takes first the units that
-the units called so far refer to; `plan` takes every unit in plan order; `off` takes none.
+the units called so far refer to; `plan` takes every unit in plan order; `off` takes none. From a
+function the program has called, `refs` follows every reference (a call, a closure it creates, any
+other function or global it names); from a unit it has only compiled ahead, it follows direct
+calls only, so the closures that speculated code would create are not compiled ahead. The small
+wrapper functions through which closures are applied are never compiled ahead on their own (each
+is compiled at its first call, which is quick); a reference to one counts as a reference to the
+function it wraps. On the compiler's own optimized build this spends about 40 % less CPU on code that is
+never called than following every reference at every step, and finishes about 4 % sooner.
 `ECO_RUN_SPECULATE` sets the policy when no option does; any other value is a start-up error that
 names the variable. Speculation is off with `--eager`, with one compile thread (`--jit-threads=1`,
 or one available CPU), and where lazy lowering is off. `eco-run --verbose` prints
@@ -339,7 +354,8 @@ writes it. Its options:
 
 | option | meaning |
 |---|---|
-| `-O0` .. `-O3` | the level every unit is compiled at (default 2) |
+| `-O0` .. `-O3` | the level every unit is compiled at (default 0, as `eco`'s dev mode) |
+| `--optimize` | the same as `-O2`, as `eco`'s optimized mode; of `--optimize` and `-O<n>`, the later wins. The level only: it does not change the front-end mode the MLIR was built in, and does not refuse `Debug` |
 | `--jit-threads=<n>` | compile threads, 0..256; 0 = the available CPUs, at most 8 (default 0) |
 | `--eager` | compile and link every unit before `main` |
 | `--speculate=off\|plan\|refs` | the speculation policy (default `refs`) |
@@ -354,5 +370,6 @@ writes it. Its options:
 | `--help`, `-h` | the usage text, with the environment variables |
 
 `--jit-threads` replaces the removed `--split=<n>` and `--parallel-opt=<n>`. Values are given only
-as `--name=value`; the last occurrence of an option wins; `-` as the input is refused. Without
+as `--name=value`; the last occurrence of an option wins (for the level, `--optimize` counts as
+`-O2`, so `--optimize -O1` is `-O1` and `-O1 --optimize` is `-O2`); `-` as the input is refused. Without
 `--verbose` or a report, `eco-run` prints nothing of its own on stdout or stderr.

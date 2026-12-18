@@ -1,0 +1,8 @@
+bench p< 0.005 drop 755 of 21015 hits lost 3 of 1077 urgent 0 waste cost saved 0.8%
+bench p< 0.01 drop 3609 of 21015 hits lost 37 of 1077 urgent 0 waste cost saved 8.8%
+bench p< 0.02 drop 7701 of 21015 hits lost 119 of 1077 urgent 0 waste cost saved 32.9%
+bench p< 0.05 drop 14956 of 21015 hits lost 306 of 1077 urgent 37 waste cost saved 68.2%
+hello p< 0.005 drop 1 of 63 hits lost 0 of 23 urgent 0 waste cost saved 1.6%
+hello p< 0.01 drop 2 of 63 hits lost 1 of 23 urgent 0 waste cost saved 1.6%
+hello p< 0.02 drop 5 of 63 hits lost 3 of 23 urgent 0 waste cost saved 34.6%
+hello p< 0.05 drop 13 of 63 hits lost 9 of 23 urgent 0 waste cost saved 38.3%

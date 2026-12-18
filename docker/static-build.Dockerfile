@@ -397,7 +397,8 @@ RUN cd /tmp/eco-smoke && test -x bin/eco-run \
  && echo "OK: eco run from the installed bundle"
 
 # eco-run runs a program like the static native build does (exit status and stdout), lazily
-# and eagerly (plans/eco-run-jit-07-host-binary.md, step 7). Built with --optimize both ways.
+# and eagerly (plans/eco-run-jit-07-host-binary.md, step 7). Built with --optimize both ways, and
+# eco-run lowers at --optimize (-O2), as the native build does; its own default is -O0.
 RUN cd /tmp/eco-smoke && mkdir -p jitsmoke/src && cd jitsmoke \
  && cp /eco/test/eco-system/elm.json elm.json \
  && printf '%s\n' 'module Main exposing (main)' '' 'import Stream' 'import System' \
@@ -416,10 +417,10 @@ RUN cd /tmp/eco-smoke && mkdir -p jitsmoke/src && cd jitsmoke \
     done \
  && ER=/eco/build-static/runtime/src/codegen/eco-run \
  && aot_rc=0 && { ./main-aot > aot.out || aot_rc=$?; } \
- && jit_rc=0 && { $ER main.mlir > jit.out || jit_rc=$?; } \
- && eag_rc=0 && { $ER --eager main.mlir > eag.out || eag_rc=$?; } \
+ && jit_rc=0 && { $ER --optimize main.mlir > jit.out || jit_rc=$?; } \
+ && eag_rc=0 && { $ER --optimize --eager main.mlir > eag.out || eag_rc=$?; } \
  && [ "$aot_rc" = "$jit_rc" ] && [ "$aot_rc" = "$eag_rc" ] && cmp aot.out jit.out && cmp aot.out eag.out \
- && $ER --verbose main.mlir 2>&1 >/dev/null | grep -q '^eco-run: lazy: on$' \
+ && $ER --optimize --verbose main.mlir 2>&1 >/dev/null | grep -q '^eco-run: lazy: on$' \
  && echo "OK: static musl eco-run runs the smoke program like the native build, lazy and eager (status $jit_rc)"
 
 # eco-run on JITLink in the static musl build (plans/eco-run-jit-11-jitlink.md, step 4): lazy units
@@ -430,7 +431,7 @@ RUN cd /tmp/eco-smoke && cp -r /eco/test/elm-bytes elmbytes && cd elmbytes \
  && for t in DecodeInsufficientBytesTest DecodeFailTest DecodeLoopTest; do \
       ../bin/eco make src/$t.elm --optimize --debug $L --output=$t.mlir \
       && ECO_JIT_LINKER=jitlink ECO_GC_WALK_CHECK=1 \
-         /eco/build-static/runtime/src/codegen/eco-run $t.mlir > $t.out 2>&1 \
+         /eco/build-static/runtime/src/codegen/eco-run --optimize $t.mlir > $t.out 2>&1 \
       && grep -q "^$t: " $t.out && ! grep -q -e FATAL -e '\[gc-fp\]' $t.out || exit 1; done \
  && echo "OK: static musl eco-run on JITLink"
 

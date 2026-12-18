@@ -1,0 +1,165 @@
+[0/2] Re-checking globbed directories...
+[1/5] Building CXX object runtime/src/codegen/CMakeFiles/eco-boot-native.dir/eco-boot.cpp.o
+[2/5] Linking CXX executable runtime/src/codegen/eco-boot-native
+[3/5] Building CXX object runtime/src/codegen/CMakeFiles/ecoc.dir/ecoc.cpp.o
+[4/5] Linking CXX executable runtime/src/codegen/ecoc
+[4/5] Running the eco-run host tests
+eco-run: compiling HelloRun
+eco-run: compiling ArgsRun
+eco-run: compiling ExitRun
+eco-run: compiling DeepRecursionRun
+eco-run: compiling GcChurnRun
+eco-run: compiling PipeRun
+eco-run: compiling ArgsTest
+eco-run: compiling HttpServerMethodsTest
+eco-run: compiling CacheEdit
+eco-run: compiling SleepRun
+eco-run: lowering HelloRun natively
+eco-run: lowering ArgsRun natively
+eco-run: lowering ExitRun natively
+eco-run: lowering DeepRecursionRun natively
+eco-run: lowering GcChurnRun natively
+eco-run: lowering PipeRun natively
+PASS eco-run/version
+PASS eco-run/help
+PASS eco-run/no-args
+PASS eco-run/unknown-option
+PASS eco-run/removed-options
+PASS eco-run/bad-opt-level
+PASS eco-run/bad-jit-threads
+PASS eco-run/jit-threads-bounds
+PASS eco-run/value-needs-equals
+PASS eco-run/cache-switches
+PASS eco-run/last-option-wins
+PASS eco-run/extra-positional
+PASS eco-run/stdin-path
+PASS eco-run/missing-file
+PASS eco-run/invalid-mlir
+PASS eco-run/lowering-failure
+PASS eco-run/link-failure
+PASS eco-run/mode-lazy
+PASS eco-run/mode-eager-flag
+PASS eco-run/mode-eager-env
+PASS eco-run/exit-code
+PASS eco-run/exit-code-eager
+PASS eco-run/exit-125-is-guest
+PASS eco-run/exit-255
+PASS eco-run/ready-file-unwritable
+PASS eco-run/init-globals-order-O0
+PASS eco-run/init-globals-order-O0-eager
+PASS eco-run/init-globals-order-O2
+PASS eco-run/init-globals-order-O2-eager
+PASS eco-run/late-lowering-failure
+PASS eco-run/late-lowering-failure-eager
+PASS eco-run/late-lowering-failure-speculate
+PASS eco-run/spec-failure-uncalled
+PASS eco-run/speculate-option
+PASS eco-run/bad-speculate
+PASS eco-run/speculate-verbose
+PASS eco-run/hello-O0
+PASS eco-run/hello-O2
+PASS eco-run/hello-eager
+PASS eco-run/hello-one-thread
+PASS eco-run/hello-speculate
+PASS eco-run/hello-parity
+PASS eco-run/args
+PASS eco-run/args-default-name
+PASS eco-run/args-parity
+PASS eco-run/args-test
+PASS eco-run/exit-set
+PASS eco-run/exit-now
+PASS eco-run/exit-now-125
+PASS eco-run/exit-now-speculate
+PASS eco-run/exit-parity
+deep-recursion: native overflow depth 2033286, about 33 bytes per frame
+PASS eco-run/deep-recursion
+PASS eco-run/stack-overflow-parity
+PASS eco-run/gc-small-nursery
+PASS eco-run/gc-small-nursery-parity
+PASS eco-run/gc-small-nursery-speculate
+PASS eco-run/pipe-closed
+PASS eco-run/bad-heap-config
+PASS eco-run/delete-input
+PASS eco-run/delete-input-after-read
+PASS eco-run/report-lowering
+PASS eco-run/report-lowering-eager
+PASS eco-run/report-lowering-env
+PASS eco-run/report-lowering-exit
+PASS eco-run/report-lowering-early-failure
+PASS eco-run/verbose
+PASS eco-run/quiet
+PASS eco-run/http-server-kernel
+PASS eco-run/perf-map
+PASS eco-run/perf-map-off
+PASS eco-run/perf-map-symlink
+PASS eco-run/perf-map-fsize
+Segmentation fault
+PASS eco-run/perf-map-lazy
+PASS eco-run/jitdump
+PASS eco-run/jitdump-fsize
+PASS eco-run/jitdump-rtdyld-warns
+PASS eco-run/crash-null
+PASS eco-run/crash-null-all-fp
+PASS eco-run/crash-null-eager
+PASS eco-run/crash-null-stubs
+PASS eco-run/crash-null-native-parity
+PASS eco-run/crash-report-off
+PASS eco-run/crash-no-llvm-handler
+Segmentation fault
+PASS eco-run/crash-sent-signal
+PASS eco-run/crash-overflow
+PASS eco-run/crash-null-init
+PASS eco-run/crash-overflow-init
+PASS eco-run/crash-long-name
+Segmentation fault
+Segmentation fault
+PASS eco-run/crash-null-cached
+PASS eco-run/crash-in-resolver
+PASS eco-run/crash-compile-thread
+PASS eco-run/crash-compile-thread-speculative
+PASS eco-run/crash-parked-listed
+PASS eco-run/gdb-names
+PASS eco-run/gdb-names-off
+PASS eco-run/version-matches-eco
+PASS eco-run/help-env
+PASS eco-run/lazy-platform-line
+PASS eco-run/cache-cold-then-warm
+PASS eco-run/cache-deterministic-keys
+PASS eco-run/cache-eager-and-lazy
+  edit-reuse -O0: 30 hits, missed ['CacheEdit_lambda_16']
+  edit-reuse -O2: 25 hits, 1 misses
+PASS eco-run/cache-edit-reuse
+PASS eco-run/cache-key-components
+PASS eco-run/cache-changed-settings
+PASS eco-run/cache-bypass
+PASS eco-run/cache-build-id
+PASS eco-run/cache-other-build-id
+PASS eco-run/cache-corrupt-entry
+PASS eco-run/cache-corrupt-header-truncated-empty
+PASS eco-run/cache-wrong-mode
+PASS eco-run/cache-symlinked-entry
+PASS eco-run/cache-verified-entry-fails-to-load
+PASS eco-run/cache-relink-after-failed-load
+  held-entry-fails-to-load: spec column of the call per run: ['held', 'held', 'held', 'held', 'held']
+PASS eco-run/cache-held-entry-fails-to-load
+PASS eco-run/cache-wrong-tls-mode-entry
+  speculation-store-after-link: 42 units lowered by speculation only, none stored
+PASS eco-run/cache-speculation-store-after-link
+PASS eco-run/cache-speculation-warm
+PASS eco-run/cache-delete-input-on-hit
+PASS eco-run/cache-racing-processes
+PASS eco-run/cache-input-rewritten-during-runs
+PASS eco-run/cache-eviction
+PASS eco-run/cache-evict-while-running
+PASS eco-run/cache-file-size-limit
+  exit-not-delayed: median 329.9 ms with a fresh cache, 307.1 ms without
+FAIL eco-run/cache-exit-not-delayed: 329.9 ms against 307.1 ms (dir /tmp/eco-run-cache-6y0kqti5)
+PASS eco-run/cache-prefetch
+PASS eco-run/cache-no-cache-dir
+PASS eco-run/cache-off-switch
+PASS eco-run/cache-warm-prints-warnings
+PASS eco-run/cache-slab-full-keeps-entries
+eco-run: 129 cases, 1 failed
+FAILED: CMakeFiles/run-eco-run-tests /work/build/CMakeFiles/run-eco-run-tests 
+cd /work/build && sh /work/test/eco-run/run-eco-run-tests.sh /work /work/build /work/build/runtime/src/codegen/eco-run /work/build/runtime/src/codegen/eco-boot-native /usr/bin/node 1 /work/build/runtime/src/codegen/eco-run-cache-tool
+ninja: build stopped: subcommand failed.

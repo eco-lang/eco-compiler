@@ -1,6 +1,6 @@
 ---
 status: partial
-updated: 2026-12-17
+updated: 2026-12-18
 remaining: "run-eco-run-cli-tests not evaluated (needs the bootstrapped native eco: the user's go for `cmake --build build --target bootstrap`); Stage 9b self-compile and `full` (incl. run-eco-run-front-tests inside it) on the user's go; macOS posix_spawn(SETEXEC) hand-over and the Windows launcher and refusal unverified (no Mac or Windows host)"
 ---
 
@@ -92,7 +92,7 @@ is not verified (`windows-low-priority`).
 - Its command-line rules (07 "Command line"): options only as `--name=value` or `-O0`..`-O3`;
   the first non-dash argument is the MLIR path; `--` ends options; every later argument is the
   guest's; the last occurrence of an option wins. `-O0`..`-O3` is the level of every unit
-  (default 2). `--jit-threads=<n>` (0..256, 0 automatic), `--eager` and `--speculate=off|plan|refs`
+  (default 2; default 0 and `--optimize` since 2026-12-18, see "eco-run's default level" below). `--jit-threads=<n>` (0..256, 0 automatic), `--eager` and `--speculate=off|plan|refs`
   (06's, added by 07) exist and this plan passes none of them; `--split` and `--parallel-opt`
   are removed (3.8; unknown options, 125, 07 case `removed-options`) and this plan never passes
   them. `--program-name` non-empty. `--cache-dir=<dir>` and `--no-cache` are accepted and
@@ -594,6 +594,29 @@ cannot find eco-run, the program that runs a compiled Elm program. Looked for:
 `--jit-threads`, `--eager` or `--speculate` (above). `--` is always sent, so a guest's `-O3` never reaches `eco-run`'s parser. The MLIR path is
 absolute (the root comes from `dirGetCurrentDirectory`, `Builder/Stuff.elm:187-193`), so it never
 starts with `-`.
+
+### eco-run's default level (decided 2026-12-18)
+
+`eco-run` run directly has `eco`'s defaults: `-O0` without a level, and `--optimize` for `-O2`
+(it was `-O2` by default before). Of `--optimize` and `-O0`..`-O3` the later wins, as for
+`--cache-dir` and `--no-cache` (07 "Command line", rule 4). `--optimize` sets only the level:
+`eco-run`'s input MLIR is already built, so it cannot change the front-end mode, and it does not
+refuse `Debug` as `eco make --optimize` does (it cannot see `Debug` uses in MLIR). No environment
+variable sets the level (`ECO_RUNNER_FLAGS` is EcoRunner's and `ecoc`'s, not `eco-run`'s).
+
+`eco run` is unaffected: `nativeSettings` (`Terminal/Make.elm`) always carries an Int level
+(`Config.devDefaults` 0, `Config.default` 2, or `--opt-level`), the kernel passes it to
+`eco_native_run_jit` as is, and `ecoRunArgv` sends `-O<n>` for every level >= 0; the
+`argv-contract` and `dev-argv` cases of `check-eco-run-cli.sh` check `-O2` and `-O0`.
+
+Every caller in the tree that ran `eco-run` without a level and meant `-O2` now names it:
+`test/eco-run/run-eco-run-tests.sh` (each run of a program, `-O2`), `test/eco-run/run_cache_test.py`
+(`-O2` first in every command), `docker/static-build.Dockerfile` (the smoke runs, `--optimize`) and
+the spec-predict harness (`benchmarks/spec-predict-loop.md` section 9a). The parity engine
+(`test/aot_e2e_main.cpp`), `check-eco-run-process.sh`, `eco-run-front.test.js`,
+`eco-run-cache-measure.py` and `eco-run-r14.py` already passed a level. Tests:
+`JitTooling/cliOptLevel` (the parser) and `opt-level` in `run-eco-run-tests.sh` (the
+`--verbose` level line).
 
 ### Replacing the process: `replaceProcess`
 

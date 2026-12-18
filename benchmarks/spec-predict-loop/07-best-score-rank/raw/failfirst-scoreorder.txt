@@ -1,0 +1,70 @@
+=== Eco Runtime GC Property-Based Tests ===
+Using seed: 1797565463693944972
+
+=== All Tests ===
+  === JitSpec ===
+- JitSpec/RefsScoreOrderRun
+  FAIL: JitSpec/RefsScoreOrderRun: child failed (status 256): check failed: rank[big] > rank[s1] && rank[big] > rank[s2] (line 1756)
+
+
+=== GC Statistics ===
+
+Allocation:
+  Objects allocated:                0
+  Bytes allocated:               0.00 MB
+
+Minor GC:
+  Minor GC cycles:                  0
+  Direct old-gen bytes:          0.00 MB
+  Debt minor requests:              0
+  Lg-body recover minor:            0
+  Lg-body recover major:            0
+  LOS allocs / frees:               0 / 0
+  LOS alloc bytes:               0.00 MB (objects 0.00 MB)
+  LOS blocks now / used:            0 / 0.00 MB
+  LOS blocks +/-:                   0 / 0  (fit misses 0, page-aligned 0)
+  Objects survived:                 0
+  Objects promoted:                 0
+  Bytes reclaimed:               0.00 MB
+  Nursery grow events:              0
+  Ensure slow calls:                0
+  Maximum nursery size:          0.00 MB
+
+
+Major GC:
+  Major GC cycles:                  0
+  Concurrent marks:                 0
+  Mark-sweeps completed:            0
+  Incremental marks:                0
+  Total work units:                 0
+  Occupancy triggers:               0
+  Alloc-fail triggers:              0
+  Global-pressure trig.:            0
+  Garbage-frac triggers:            0
+
+  (no major GC events recorded)
+  Old-gen in-use peak:           0.00 MB
+  Old-gen commit hiwtr:          0.00 MB
+  Lg-body sweep runs:               0
+  Lg-body sweep skips:              0  (0.0% of attempts; major/compact in flight)
+  Lg-body freed (minor):         0.00 MB
+  Lg-body deferred:              0.00 MB  (0.0% of attempts left to major GC)
+
+UTF-8 -> UTF-16 widen events:
+  Widen calls:                         0
+  Widened code units:                  0
+
+
+
+=== Test Summary ===
+
+Tests run:    1
+Tests passed: 0
+Tests failed: 1
+
+Failed tests:
+  - JitSpec/RefsScoreOrderRun
+
+To reproduce failures, run with: --seed 1797565463693944972
+
+Result: FAILED

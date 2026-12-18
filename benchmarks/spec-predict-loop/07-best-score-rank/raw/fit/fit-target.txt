@@ -1,0 +1,32 @@
+job cost by log2(ops) bucket (ms): {1: 1.3, 2: 1.7, 3: 1.8, 4: 2.2, 5: 2.8, 6: 6.8, 7: 12.4, 8: 22.0, 9: 35.2, 10: 47.7, 11: 136.1, 12: 76.0, 13: 233.7}
+
+fit on D2 runs only: 17782 rows; log-loss 0.1631
+  bias -3.367 {'d2': -2.497, 'd3': -2.961, 'wgen': 1.802, 'wsat': 0.233, 'cloonly': -0.868, 'caf': 1.353, 'lambda': 1.155, 'helper': 0.923, 'ctor': -0.624, 'lops': 2.247, 'lfanin': 1.235, 'lfanout': -1.286}
+  AUC D2 (in-sample): model 0.794  depth-only 0.725  05b-key 0.748
+  AUC D3 bench list: model 0.702  depth-only 0.644  05b-key 0.658
+  AUC D3 bench ep1: model 0.809  depth-only 0.739  05b-key 0.742
+  AUC D3 hello: model 0.407  depth-only 0.301  05b-key 0.388
+
+fit on every dev row: 21078 rows; log-loss 0.1648
+  bias -3.441 {'d2': -2.495, 'd3': -2.968, 'wgen': 1.8, 'wsat': 0.449, 'cloonly': -0.821, 'caf': 1.442, 'lambda': 1.246, 'helper': 0.933, 'ctor': -0.595, 'lops': 2.355, 'lfanin': 1.156, 'lfanout': -1.309}
+
+ordering within anchors, bench D2 (model fitted on every dev row):
+  05b (depth, rank, id)    hits in first 1/3/10  106/ 257/ 485  lead cost before a hit   888.9 ms  before an urgent hit (<50 ms, n 271)    25.2 ms
+  depth, score             hits in first 1/3/10  162/ 303/ 502  lead cost before a hit   904.3 ms  before an urgent hit (<50 ms, n 271)    27.4 ms
+  score                    hits in first 1/3/10  162/ 304/ 514  lead cost before a hit   888.1 ms  before an urgent hit (<50 ms, n 271)    28.8 ms
+  depth, score/cost        hits in first 1/3/10  154/ 252/ 462  lead cost before a hit   780.8 ms  before an urgent hit (<50 ms, n 271)    17.2 ms
+  score/cost               hits in first 1/3/10  155/ 253/ 463  lead cost before a hit   588.4 ms  before an urgent hit (<50 ms, n 271)    16.0 ms
+
+ordering within anchors, bench D3 (model fitted on every dev row):
+  05b (depth, rank, id)    hits in first 1/3/10   19/  43/  82  lead cost before a hit   491.0 ms  before an urgent hit (<50 ms, n 60)    27.9 ms
+  depth, score             hits in first 1/3/10   29/  47/  88  lead cost before a hit   475.3 ms  before an urgent hit (<50 ms, n 60)    24.6 ms
+  score                    hits in first 1/3/10   29/  48/  91  lead cost before a hit   406.4 ms  before an urgent hit (<50 ms, n 60)    24.4 ms
+  depth, score/cost        hits in first 1/3/10   27/  41/  79  lead cost before a hit   420.7 ms  before an urgent hit (<50 ms, n 60)    20.7 ms
+  score/cost               hits in first 1/3/10   27/  41/  79  lead cost before a hit   221.0 ms  before an urgent hit (<50 ms, n 60)    20.0 ms
+
+ordering within anchors, hello D3 (model fitted on every dev row):
+  05b (depth, rank, id)    hits in first 1/3/10    0/   3/  10  lead cost before a hit    76.0 ms  before an urgent hit (<50 ms, n 6)    13.7 ms
+  depth, score             hits in first 1/3/10    2/   3/  10  lead cost before a hit    84.4 ms  before an urgent hit (<50 ms, n 6)    12.2 ms
+  score                    hits in first 1/3/10    2/   3/  10  lead cost before a hit    86.9 ms  before an urgent hit (<50 ms, n 6)    18.1 ms
+  depth, score/cost        hits in first 1/3/10    3/   4/   9  lead cost before a hit    71.5 ms  before an urgent hit (<50 ms, n 6)     9.1 ms
+  score/cost               hits in first 1/3/10    3/   4/   9  lead cost before a hit    63.0 ms  before an urgent hit (<50 ms, n 6)    18.4 ms

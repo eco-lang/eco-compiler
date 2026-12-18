@@ -102,6 +102,13 @@ struct SpeculationOptions {
     // flight: `finishForExit` sets `cancel` and waits for it to return (its
     // result is then dropped), so it should check `cancel` now and then.
     std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildRefs;
+    // Policy Refs, optional: the graph followed beyond the first step. Offers at
+    // depth 1 (the references of a published unit or a seed) come from
+    // `buildRefs`' graph; offers at depth 2 and beyond (the references of a unit
+    // held at depth 1 or more) come from this one. Built right after `buildRefs`,
+    // on the same thread and under the same rules (`cancel`, in flight). Null:
+    // `buildRefs`' graph at every depth.
+    std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildDeepRefs;
     // Bounded speculation (plans/eco-run-jit-06-speculative-lowering.md, "Bounded
     // speculation (2026-12-17)"). Policy Refs offers a unit only within `reach` reference
     // steps of a unit a first call published (or a start-up unit or a seed); the first call
@@ -276,7 +283,9 @@ public:
     // the highest anchor first, then the smallest depth, then the smallest
     // unit id. The scheduler calls it itself when a unit is published (depth
     // 1, the anchor of the first call that published it; start-up units 0)
-    // and when a speculative job ends Held (the job's anchor, depth + 1).
+    // and when a speculative job ends Held (the job's anchor, depth + 1); those
+    // take `refs` from the `buildRefs` graph at depth 1 and from the
+    // `buildDeepRefs` graph, when given, deeper.
     // Nothing is offered at a depth beyond `SpeculationOptions::reach`.
     // Takes the mutex; a no-op for other policies.
     void noteReferences(uint32_t anchor, uint32_t depth, uint32_t unit,
@@ -381,9 +390,10 @@ private:
     uint32_t next_ = 0;                 // the `plan` cursor
     std::deque<uint32_t> seeds_;
     uint64_t heldBytes_ = 0, heldNs_ = 0;
-    // Policy Refs: the graph (once built), the heap of offered units, the
-    // anchor and depth each unit was offered or published with, the demand
-    // ordinals, and the units published before the graph existed.
+    // Policy Refs: the graphs (once built: depth 1 and, when given, deeper),
+    // the heap of offered units, the anchor and depth each unit was offered or
+    // published with, the demand ordinals, and the units published before the
+    // graphs existed.
     struct Offer {
         uint32_t anchor, depth, unit;
         // The heap's top is the highest anchor, then the smallest depth and id.
@@ -393,7 +403,8 @@ private:
             return unit > o.unit;
         }
     };
-    std::vector<std::vector<uint32_t>> refs_;
+    std::vector<std::vector<uint32_t>> refs_, deepRefs_;
+    bool deepRefsBuilt_ = false;   // buildDeepRefs was given and its graph is deepRefs_
     bool refsReady_ = false, refsBuilding_ = false;
     std::atomic<bool> refsCancel_{false};   // set by finishForExit while the graph is built
     std::vector<Offer> heap_;

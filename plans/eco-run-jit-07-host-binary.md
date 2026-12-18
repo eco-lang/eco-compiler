@@ -1,6 +1,6 @@
 ---
 status: partial
-updated: 2026-12-17
+updated: 2026-12-18
 remaining: "B-07: FAIL on bench/list, eco-run to main 1.310 s > bar 0.985 s (dev), 1.590 s > 1.203 s (optimized) (levers 05's and M17's); T-05 FAIL (run time geomean 1.311, lowering 1.70 dev / 1.25 optimized; levers 05, 08, 11, 12); LZ-S hello/run FAIL at T = 8 (1.24 / 1.25); step 5.1 and every compiler row (bootstrap); step 7's static musl Docker check (user); full gate on the user's go"
 ---
 
@@ -376,14 +376,15 @@ Rules:
 3. Options with a value are accepted only as `--name=value`; `--name` alone is an error ("option
    --name needs a value: --name=<...>").
 4. A repeated option: the last occurrence wins. `--cache-dir=<d>` and `--no-cache` override each
-   other the same way.
+   other the same way, and so do `--optimize` and `-O0`..`-O3` (2026-12-18).
 5. `--help`/`-h` and `--version` act when reached: print to stdout, exit 0.
 6. Any error: `eco-run: <message>` and `eco-run: try 'eco-run --help'` on stderr, exit 125.
 7. There is no `--split`, `--parallel-opt`, `--tier` or `--lazy`: they are unknown options.
 
 | option | value | field | effect |
 |---|---|---|---|
-| `-O0`..`-O3` | digit | `optLevel` (2) | level of every unit (IR optimiser and code generation, 05) |
+| `-O0`..`-O3` | digit | `optLevel` (0; 2 until 2026-12-18) | level of every unit (IR optimiser and code generation, 05) |
+| `--optimize` | | `optLevel` = 2 | `eco`'s optimized level (added 2026-12-18, plans/eco-run-jit-09-cli.md "eco-run's default level") |
 | `--jit-threads=<n>` | decimal, 0..256 (`kMaxJitThreads`) | `jitThreads` (0) | compile threads; 0 automatic: `min(Elm::gc::availableCpus(), kDefaultJitThreadsCap)`, at least 1 (05's rule with 06's CPU count; the cap is 05's constant, set by 06's SP-2, M35f); the effective count is printed under `--verbose` |
 | `--eager` | | `eager` | lower and link every unit before `main` (control mode, M33a); speculation off |
 | `--speculate=<p>` | `off` or `plan` (`refs` only if 06's step 11 keeps it) | `speculate` (empty: 06's default, `plan`; `refs` since 2026-12-17, U10) | 06's policy; resolved to off when eager or with one compile thread (06 Design 11) |

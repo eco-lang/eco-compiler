@@ -1,0 +1,27 @@
+Back-to-back hello/run:opt (spec-predict-startup.py, 5 runs each, median), development set only, 2026-12-18.
+Binaries: 05b = predloop-bin/05b-depth-near-wrappers-narrow; tN = /tmp/ecorun/predloop/07-best-score-rank/tuneN/eco-run.
+Limits (baseline): exit 0.192, first output 0.189.
+
+order: 05b, t2 (two rows each, same probe repeated)
+05b load 1.07 first 0.174 exit 0.186 | load 1.22 first 0.188 exit 0.198
+t2  load 1.22 first 0.216 exit 0.231 | load 1.22 first 0.194 exit 0.208
+
+order: 05b, t3, t4, 05b, t3, t4
+05b load 1.05 first 0.175 exit 0.186 pause 0.138
+t3  load 1.05 first 0.184 exit 0.195 pause 0.150
+t4  load 1.05 first 0.194 exit 0.205 pause 0.153
+05b load 1.13 first 0.175 exit 0.185 pause 0.133
+t3  load 1.13 first 0.190 exit 0.201 pause 0.147
+t4  load 1.13 first 0.190 exit 0.200 pause 0.155
+
+order: 05b, t5, 05b, t5
+05b load 1.26 first 0.169 exit 0.181 pause 0.135
+t5  load 1.24 first 0.189 exit 0.200 pause 0.153
+05b load 1.24 first 0.172 exit 0.182 pause 0.135
+t5  load 1.24 first 0.191 exit 0.203 pause 0.155
+
+order: 05b, t6, 05b, t6   (t6 = the frozen rule)
+05b load 1.08 first 0.175 exit 0.185 pause 0.139
+t6  load 1.08 first 0.173 exit 0.183 pause 0.138
+05b load 1.08 first 0.174 exit 0.185 pause 0.139
+t6  load 1.07 first 0.175 exit 0.185 pause 0.137

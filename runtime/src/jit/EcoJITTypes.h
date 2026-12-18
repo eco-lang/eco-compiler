@@ -95,6 +95,8 @@ enum class SpeculatePolicy : uint8_t {
     Off,    // nothing is lowered ahead
     Plan,   // every unit not yet started, in unit plan order
     Refs,   // the units the units called so far refer to, nearest the latest call first
+            // (by any reference one step out, by direct calls beyond; closure-wrapper
+            // units transparent: buildSpeculationRefs, EcoUnitPlan.h)
 };
 
 // Returns the policy's switch spelling: "off", "plan" or "refs" ("default"

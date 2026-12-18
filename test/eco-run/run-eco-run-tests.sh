@@ -20,6 +20,8 @@ USAGE="usage: run-eco-run-tests.sh <repo-root> <build-dir> <eco-run> <eco-boot-n
 ROOT=${1:?$USAGE}
 BUILD=${2:?$USAGE}
 R=${3:?$USAGE}
+# eco-run's default level is -O0 (2026-12-18); the cases were written against -O2, the old
+# default, so every run of a program names its level ("$R" -O2 unless the case is about another).
 BOOT=${4:?$USAGE}
 NODE=${5:?$USAGE}
 STATS=${6:?$USAGE}
@@ -182,7 +184,7 @@ result bad-jit-threads $ok "statuses$seen"
 
 ok=1; seen=
 for v in 0 256; do
-    run jit-threads-bounds "$R" --jit-threads=$v "$M/exit_code.mlir"
+    run jit-threads-bounds "$R" -O2 --jit-threads=$v "$M/exit_code.mlir"
     seen="$seen $(st jit-threads-bounds)"
     [ "$(st jit-threads-bounds)" = 37 ] || ok=0
 done
@@ -193,10 +195,10 @@ result value-needs-equals "$([ "$(st value-needs-equals)" = 125 ] && grep -q 'ne
     "status $(st value-needs-equals)"
 
 # cache-switches: --cache-dir and --no-cache, the later wins (sub-plan 13, Design 6)
-run cs1 "$R" --cache-dir="$WORK/c1" "$M/exit_code.mlir"
-run cs2 "$R" --no-cache "$M/exit_code.mlir"
-run cs3 "$R" --verbose --no-cache --cache-dir="$WORK/c2" "$M/exit_code.mlir"
-run cs4 "$R" --verbose --cache-dir="$WORK/c3" --no-cache "$M/exit_code.mlir"
+run cs1 "$R" -O2 --cache-dir="$WORK/c1" "$M/exit_code.mlir"
+run cs2 "$R" -O2 --no-cache "$M/exit_code.mlir"
+run cs3 "$R" -O2 --verbose --no-cache --cache-dir="$WORK/c2" "$M/exit_code.mlir"
+run cs4 "$R" -O2 --verbose --cache-dir="$WORK/c3" --no-cache "$M/exit_code.mlir"
 ok=1; seen=""
 for t in cs1 cs2 cs3 cs4; do
     [ "$(cat "$WORK/$t.rc")" = 37 ] || { ok=0; seen="$seen $t:rc=$(cat "$WORK/$t.rc")"; }
@@ -207,6 +209,21 @@ grep -q '^eco-run: cache: dir ' "$WORK/cs3.err" || { ok=0; seen="$seen cs3 no di
 grep -q '^eco-run: cache: off: --no-cache' "$WORK/cs4.err" || { ok=0; seen="$seen cs4 no off"; }
 [ ! -e "$WORK/c3" ] || { ok=0; seen="$seen c3 created"; }
 result cache-switches $ok "$seen"
+
+# opt-level: -O0 without a level (eco's dev mode), --optimize is -O2, and the later of --optimize
+# and -O<n> wins (plans/eco-run-jit-09-cli.md, 2026-12-18)
+run lv-default "$R" --verbose "$M/exit_code.mlir"
+run lv-optimize "$R" --verbose --optimize "$M/exit_code.mlir"
+run lv-optimize-O1 "$R" --verbose --optimize -O1 "$M/exit_code.mlir"
+run lv-O1-optimize "$R" --verbose -O1 --optimize "$M/exit_code.mlir"
+ok=1; seen=""
+for tw in lv-default:0 lv-optimize:2 lv-optimize-O1:1 lv-O1-optimize:2; do
+    t=${tw%:*}; w=${tw#*:}
+    { [ "$(st $t)" = 37 ] && grep -qx "eco-run: preparing $M/exit_code.mlir at -O$w" "$WORK/$t.err"; } \
+        || { ok=0; seen="$seen $t:rc=$(st $t),$(grep '^eco-run: preparing' "$WORK/$t.err" | sed 's/.* at //')"; }
+done
+grep -qF -- '--optimize' "$WORK/help.out" || { ok=0; seen="$seen help has no --optimize"; }
+result opt-level $ok "$seen"
 
 if have "$ARGS"; then
     run last-option-wins "$R" -O3 -O0 --jit-threads=3 --jit-threads=1 --program-name=a --program-name=b "$ARGS" -- x
@@ -226,37 +243,37 @@ result stdin-path "$([ "$(st stdin-path)" = 125 ] && echo 1 || echo 0)" "status 
 # ========== Failures before main: 125, one "eco-run: " line, no ready file ==========
 
 F=$(ready missing-file)
-run missing-file "$R" --ready-file="$F" "$WORK/none.mlir"
+run missing-file "$R" -O2 --ready-file="$F" "$WORK/none.mlir"
 result missing-file "$([ "$(st missing-file)" = 125 ] && grep -q '^eco-run: cannot read' "$WORK/missing-file.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st missing-file)"
 
 F=$(ready invalid-mlir)
-run invalid-mlir "$R" --ready-file="$F" "$M/invalid_syntax.mlir"
+run invalid-mlir "$R" -O2 --ready-file="$F" "$M/invalid_syntax.mlir"
 result invalid-mlir "$([ "$(st invalid-mlir)" = 125 ] && grep -q '^eco-run: cannot load' "$WORK/invalid-mlir.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st invalid-mlir)"
 
 F=$(ready lowering-failure)
-run lowering-failure "$R" --ready-file="$F" "$M/unlowerable_op.mlir"
+run lowering-failure "$R" -O2 --ready-file="$F" "$M/unlowerable_op.mlir"
 result lowering-failure "$([ "$(st lowering-failure)" = 125 ] && grep -q 'failed to legalize' "$WORK/lowering-failure.err" \
     && grep -q '^eco-run: lowering failed' "$WORK/lowering-failure.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st lowering-failure)"
 
 F=$(ready link-failure)
-run link-failure "$R" --ready-file="$F" "$M/undefined_symbol.mlir"
+run link-failure "$R" -O2 --ready-file="$F" "$M/undefined_symbol.mlir"
 result link-failure "$([ "$(st link-failure)" = 125 ] && grep '^eco-run: ' "$WORK/link-failure.err" | grep -q eco_run_test_no_such_function \
     && ! is_ready "$F" && echo 1 || echo 0)" "status $(st link-failure)"
 
 # ========== Modes ==========
 
-run mode-lazy "$R" --verbose "$M/exit_code.mlir"
+run mode-lazy "$R" -O2 --verbose "$M/exit_code.mlir"
 result mode-lazy "$([ "$(st mode-lazy)" = 37 ] && has_line mode-lazy "$(mode_line on)" && echo 1 || echo 0)" "status $(st mode-lazy)"
 
-run mode-eager-flag "$R" --verbose --eager "$M/exit_code.mlir"
+run mode-eager-flag "$R" -O2 --verbose --eager "$M/exit_code.mlir"
 result mode-eager-flag "$([ "$(st mode-eager-flag)" = 37 ] && has_line mode-eager-flag "$(mode_line 'off (--eager)')" && echo 1 || echo 0)" \
     "status $(st mode-eager-flag)"
 
-run mode-eager-env1 env ECO_JIT_EAGER=1 "$R" --verbose "$M/exit_code.mlir"
-run mode-eager-env0 env ECO_JIT_EAGER=0 "$R" --verbose "$M/exit_code.mlir"
+run mode-eager-env1 env ECO_JIT_EAGER=1 "$R" -O2 --verbose "$M/exit_code.mlir"
+run mode-eager-env0 env ECO_JIT_EAGER=0 "$R" -O2 --verbose "$M/exit_code.mlir"
 result mode-eager-env "$([ "$(st mode-eager-env1)" = 37 ] && [ "$(st mode-eager-env0)" = 37 ] \
     && has_line mode-eager-env1 "$(mode_line 'off (ECO_JIT_EAGER=1)')" && has_line mode-eager-env0 "$(mode_line on)" && echo 1 || echo 0)" \
     "statuses $(st mode-eager-env1) $(st mode-eager-env0)"
@@ -264,22 +281,22 @@ result mode-eager-env "$([ "$(st mode-eager-env1)" = 37 ] && [ "$(st mode-eager-
 # ========== Exit statuses and the ready file ==========
 
 F=$(ready exit-code)
-run exit-code "$R" --ready-file="$F" "$M/exit_code.mlir"
+run exit-code "$R" -O2 --ready-file="$F" "$M/exit_code.mlir"
 result exit-code "$([ "$(st exit-code)" = 37 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-code)"
 
 F=$(ready exit-code-eager)
-run exit-code-eager "$R" --ready-file="$F" --eager "$M/exit_code.mlir"
+run exit-code-eager "$R" -O2 --ready-file="$F" --eager "$M/exit_code.mlir"
 result exit-code-eager "$([ "$(st exit-code-eager)" = 37 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-code-eager)"
 
 F=$(ready exit-125-is-guest)
-run exit-125-is-guest "$R" --ready-file="$F" "$WORK/exit_125.mlir"
+run exit-125-is-guest "$R" -O2 --ready-file="$F" "$WORK/exit_125.mlir"
 result exit-125-is-guest "$([ "$(st exit-125-is-guest)" = 125 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-125-is-guest)"
 
 F=$(ready exit-255)
-run exit-255 "$R" --ready-file="$F" "$WORK/exit_255.mlir"
+run exit-255 "$R" -O2 --ready-file="$F" "$WORK/exit_255.mlir"
 result exit-255 "$([ "$(st exit-255)" = 255 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-255)"
 
-run ready-file-unwritable "$R" --ready-file="$WORK/no/such/dir/r" "$M/exit_code.mlir"
+run ready-file-unwritable "$R" -O2 --ready-file="$WORK/no/such/dir/r" "$M/exit_code.mlir"
 result ready-file-unwritable "$([ "$(st ready-file-unwritable)" = 125 ] && grep -q '^eco-run: cannot write' "$WORK/ready-file-unwritable.err" && echo 1 || echo 0)" \
     "status $(st ready-file-unwritable)"
 
@@ -303,7 +320,7 @@ late_lazy() {
     [ "$(st $1)" = 125 ] && [ "$(grep -c '^eco-run: cannot lower or link ' "$WORK/$1.err")" = 1 ] && is_failed "$2"
 }
 F=$(ready late-lowering-failure)
-run late-lowering-failure "$R" --ready-file="$F" --verbose "$L"
+run late-lowering-failure "$R" -O2 --ready-file="$F" --verbose "$L"
 if [ $LAZY = 1 ]; then
     order=$(awk '/^eco-run: guest main after/ { m = NR } /^eco-run: cannot lower or link / { f = NR }
                  END { print (m > 0 && f > m) ? 1 : 0 }' "$WORK/late-lowering-failure.err")
@@ -314,12 +331,12 @@ else
 fi
 
 F=$(ready late-lowering-failure-eager)
-run late-lowering-failure-eager "$R" --ready-file="$F" --verbose --eager "$L"
+run late-lowering-failure-eager "$R" -O2 --ready-file="$F" --verbose --eager "$L"
 result late-lowering-failure-eager "$(late_eager late-lowering-failure-eager "$F" && echo 1 || echo 0)" \
     "status $(st late-lowering-failure-eager), $(filt_err "$WORK/late-lowering-failure-eager.err" | tail -1)"
 
 F=$(ready late-lowering-failure-speculate)
-run late-lowering-failure-speculate "$R" --ready-file="$F" --speculate=plan --jit-threads=4 "$L"
+run late-lowering-failure-speculate "$R" -O2 --ready-file="$F" --speculate=plan --jit-threads=4 "$L"
 if [ $LAZY = 1 ]; then
     result late-lowering-failure-speculate "$(late_lazy late-lowering-failure-speculate "$F" && echo 1 || echo 0)" \
         "status $(st late-lowering-failure-speculate)"
@@ -332,7 +349,7 @@ if [ $LAZY = 1 ]; then
     # 06's fixture: @bad is reachable, never called; its speculative failure changes nothing. The
     # verbose exit line appears only if a speculative job reached @bad before exit (timing).
     F=$(ready spec-failure-uncalled)
-    run spec-failure-uncalled "$R" --ready-file="$F" --verbose --speculate=plan --jit-threads=4 \
+    run spec-failure-uncalled "$R" -O2 --ready-file="$F" --verbose --speculate=plan --jit-threads=4 \
         "$ROOT/test/codegen/jit_spec_failure_uncalled.mlir"
     ok=0
     if [ "$(st spec-failure-uncalled)" = 0 ] && is_ready "$F" \
@@ -350,27 +367,27 @@ fi
 
 ok=1; seen=
 for v in --speculate=off --speculate=plan --speculate=refs; do
-    run speculate-option "$R" "$v" "$M/exit_code.mlir"
+    run speculate-option "$R" -O2 "$v" "$M/exit_code.mlir"
     seen="$seen $(st speculate-option)"; [ "$(st speculate-option)" = 37 ] || ok=0
 done
-run speculate-option "$R" --speculate=off --speculate=plan "$M/exit_code.mlir"
+run speculate-option "$R" -O2 --speculate=off --speculate=plan "$M/exit_code.mlir"
 seen="$seen $(st speculate-option)"; [ "$(st speculate-option)" = 37 ] || ok=0
 result speculate-option $ok "statuses$seen"
 
-run bad-spec1 "$R" --speculate=fast "$M/exit_code.mlir"
-run bad-spec2 "$R" --speculate "$M/exit_code.mlir"
-run bad-spec3 env ECO_RUN_SPECULATE=fast "$R" "$M/exit_code.mlir"
-run bad-spec4 env ECO_RUN_SPECULATE= "$R" "$M/exit_code.mlir"
+run bad-spec1 "$R" -O2 --speculate=fast "$M/exit_code.mlir"
+run bad-spec2 "$R" -O2 --speculate "$M/exit_code.mlir"
+run bad-spec3 env ECO_RUN_SPECULATE=fast "$R" -O2 "$M/exit_code.mlir"
+run bad-spec4 env ECO_RUN_SPECULATE= "$R" -O2 "$M/exit_code.mlir"
 ok=1
 for t in bad-spec1 bad-spec2 bad-spec3 bad-spec4; do [ "$(st $t)" = 125 ] || ok=0; done
 grep -qF "eco-run: ECO_RUN_SPECULATE: expected off, plan or refs, got 'fast'" "$WORK/bad-spec3.err" || ok=0
 result bad-speculate $ok "statuses $(st bad-spec1) $(st bad-spec2) $(st bad-spec3) $(st bad-spec4)"
 
 if [ $LAZY = 1 ]; then
-    run sv1 "$R" --verbose --speculate=plan --jit-threads=2 "$M/exit_code.mlir"
-    run sv2 "$R" --verbose --eager --speculate=plan "$M/exit_code.mlir"
-    run sv3 "$R" --verbose --speculate=plan --jit-threads=1 "$M/exit_code.mlir"
-    run sv4 env ECO_RUN_SPECULATE=off "$R" --verbose --jit-threads=2 "$M/exit_code.mlir"
+    run sv1 "$R" -O2 --verbose --speculate=plan --jit-threads=2 "$M/exit_code.mlir"
+    run sv2 "$R" -O2 --verbose --eager --speculate=plan "$M/exit_code.mlir"
+    run sv3 "$R" -O2 --verbose --speculate=plan --jit-threads=1 "$M/exit_code.mlir"
+    run sv4 env ECO_RUN_SPECULATE=off "$R" -O2 --verbose --jit-threads=2 "$M/exit_code.mlir"
     ok=1
     for t in sv1 sv2 sv3 sv4; do [ "$(st $t)" = 37 ] || ok=0; done
     has_line sv1 'eco-run: speculate: plan' || ok=0
@@ -379,7 +396,7 @@ if [ $LAZY = 1 ]; then
     has_line sv4 'eco-run: speculate: off' || ok=0
     result speculate-verbose $ok "statuses $(st sv1) $(st sv2) $(st sv3) $(st sv4)"
 else
-    run sv1 "$R" --verbose "$M/exit_code.mlir"
+    run sv1 "$R" -O2 --verbose "$M/exit_code.mlir"
     result speculate-verbose "$([ "$(st sv1)" = 37 ] && has_line sv1 'eco-run: speculate: off (platform)' && echo 1 || echo 0)" "status $(st sv1)"
 fi
 
@@ -394,18 +411,18 @@ if have "$HELLO"; then
     result hello-O0 "$(hello_ok hello-O0 && echo 1 || echo 0)" "status $(st hello-O0), $(filt_err "$WORK/hello-O0.err" | head -1)"
     run hello-O2 "$R" -O2 "$HELLO"
     result hello-O2 "$(hello_ok hello-O2 && echo 1 || echo 0)" "status $(st hello-O2), $(filt_err "$WORK/hello-O2.err" | head -1)"
-    run hello-eager "$R" --eager "$HELLO"
+    run hello-eager "$R" -O2 --eager "$HELLO"
     result hello-eager "$(hello_ok hello-eager && echo 1 || echo 0)" "status $(st hello-eager)"
-    run hello-one-thread "$R" --jit-threads=1 "$HELLO"
+    run hello-one-thread "$R" -O2 --jit-threads=1 "$HELLO"
     result hello-one-thread "$(hello_ok hello-one-thread && echo 1 || echo 0)" "status $(st hello-one-thread)"
-    run hs1 "$R" --speculate=plan --jit-threads=4 "$HELLO"
-    run hs2 "$R" --speculate=off --jit-threads=4 "$HELLO"
-    run hs3 env ECO_JIT_UNIT_MAX_OPS=0 "$R" --speculate=plan --jit-threads=4 "$HELLO"
+    run hs1 "$R" -O2 --speculate=plan --jit-threads=4 "$HELLO"
+    run hs2 "$R" -O2 --speculate=off --jit-threads=4 "$HELLO"
+    run hs3 env ECO_JIT_UNIT_MAX_OPS=0 "$R" -O2 --speculate=plan --jit-threads=4 "$HELLO"
     result hello-speculate "$(hello_ok hs1 && hello_ok hs2 && hello_ok hs3 && echo 1 || echo 0)" \
         "statuses $(st hs1) $(st hs2) $(st hs3)"
     if have "$WORK/HelloRun.exe"; then
         run hello-native "$WORK/HelloRun.exe"
-        run hello-jit "$R" "$HELLO"
+        run hello-jit "$R" -O2 "$HELLO"
         ok=0
         if [ "$(st hello-native)" = "$(st hello-jit)" ] \
             && [ "$(filt_out "$WORK/hello-native.out")" = "$(filt_out "$WORK/hello-jit.out")" ] \
@@ -426,11 +443,11 @@ if have "$ARGS"; then
     filt_out "$WORK/args.out" > "$WORK/args.got"
     result args "$([ "$(st args)" = 0 ] && cmp -s "$WORK/args.exp" "$WORK/args.got" && echo 1 || echo 0)" \
         "status $(st args), got $(tr '\n' ' ' < "$WORK/args.got")"
-    run args-default-name "$R" "$ARGS" -- x
+    run args-default-name "$R" -O2 "$ARGS" -- x
     result args-default-name "$([ "$(filt_out "$WORK/args-default-name.out" | head -1)" = '[ArgsRun]' ] && echo 1 || echo 0)" \
         "first line '$(filt_out "$WORK/args-default-name.out" | head -1)'"
     if have "$WORK/ArgsRun.exe"; then
-        run args-jit "$R" --program-name="$WORK/ArgsRun.exe" "$ARGS" -- a b
+        run args-jit "$R" -O2 --program-name="$WORK/ArgsRun.exe" "$ARGS" -- a b
         run args-native "$WORK/ArgsRun.exe" a b
         result args-parity "$([ "$(filt_out "$WORK/args-jit.out")" = "$(filt_out "$WORK/args-native.out")" ] && echo 1 || echo 0)" \
             "eco-run '$(filt_out "$WORK/args-jit.out" | tr '\n' ' ')' native '$(filt_out "$WORK/args-native.out" | tr '\n' ' ')'"
@@ -442,7 +459,7 @@ else
 fi
 
 if have "$WORK/ArgsTest.mlir"; then
-    run args-test "$R" "$WORK/ArgsTest.mlir" -- a b
+    run args-test "$R" -O2 "$WORK/ArgsTest.mlir" -- a b
     cat "$WORK/args-test.out" "$WORK/args-test.err" > "$WORK/args-test.all"
     result args-test "$([ "$(st args-test)" = 0 ] && check_lines "$WORK/proj/src/ArgsTest.elm" "$WORK/args-test.all" && echo 1 || echo 0)" \
         "status $(st args-test)"
@@ -451,14 +468,14 @@ else
 fi
 
 if have "$EXITP"; then
-    run exit-set "$R" "$EXITP" -- set 3
+    run exit-set "$R" -O2 "$EXITP" -- set 3
     result exit-set "$([ "$(st exit-set)" = 3 ] && [ "$(filt_out "$WORK/exit-set.out")" = exiting ] && echo 1 || echo 0)" "status $(st exit-set)"
-    run exit-now "$R" "$EXITP" -- now 4
+    run exit-now "$R" -O2 "$EXITP" -- now 4
     result exit-now "$([ "$(st exit-now)" = 4 ] && [ "$(filt_out "$WORK/exit-now.out")" = exiting ] && echo 1 || echo 0)" "status $(st exit-now)"
     F=$(ready exit-now-125)
-    run exit-now-125 "$R" --ready-file="$F" "$EXITP" -- now 125
+    run exit-now-125 "$R" -O2 --ready-file="$F" "$EXITP" -- now 125
     result exit-now-125 "$([ "$(st exit-now-125)" = 125 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-now-125)"
-    run exit-now-speculate env ECO_LOWERING_STATS_CSV="$WORK/x.csv" "$R" --report-lowering --speculate=plan --jit-threads=4 "$EXITP" -- now 4
+    run exit-now-speculate env ECO_LOWERING_STATS_CSV="$WORK/x.csv" "$R" -O2 --report-lowering --speculate=plan --jit-threads=4 "$EXITP" -- now 4
     ok=0
     if [ "$(st exit-now-speculate)" = 4 ] && [ "$(filt_out "$WORK/exit-now-speculate.out")" = exiting ] \
         && [ "$(grep -c '=== eco-run lowering stats ===' "$WORK/exit-now-speculate.err")" = 1 ]; then
@@ -498,13 +515,13 @@ if have "$DEEP" "$WORK/DeepRecursionRun.exe"; then
     echo "deep-recursion: native overflow depth $D, about $((67108864 / D)) bytes per frame"
     half=$((D / 2))
     run deep-native "$WORK/DeepRecursionRun.exe" $half
-    run deep-lazy "$R" "$DEEP" -- $half
-    run deep-eager "$R" --eager "$DEEP" -- $half
+    run deep-lazy "$R" -O2 "$DEEP" -- $half
+    run deep-eager "$R" -O2 --eager "$DEEP" -- $half
     if [ $ok = 1 ] && [ "$(st deep-lazy)" = 0 ] && [ "$(st deep-eager)" = 0 ] \
         && [ "$(filt_out "$WORK/deep-lazy.out")" = "$(filt_out "$WORK/deep-native.out")" ] \
         && [ "$(filt_out "$WORK/deep-eager.out")" = "$(filt_out "$WORK/deep-native.out")" ]; then ok=1; else ok=0; fi
     result deep-recursion $ok "D $D, statuses native $(st deep-native) lazy $(st deep-lazy) eager $(st deep-eager)"
-    run over-jit "$R" "$DEEP" -- $((2 * D))
+    run over-jit "$R" -O2 "$DEEP" -- $((2 * D))
     run over-native "$WORK/DeepRecursionRun.exe" $((2 * D))
     result stack-overflow-parity "$([ "$(st over-jit)" -gt 128 ] && [ "$(st over-jit)" = "$(st over-native)" ] && echo 1 || echo 0)" \
         "statuses eco-run $(st over-jit) native $(st over-native)"
@@ -519,9 +536,9 @@ if have "$CHURN"; then
     ok=1; seen=
     for t in gc1 gc2 gc3; do
         case $t in
-            gc1) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" "$CHURN" ;;
-            gc2) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" --eager "$CHURN" ;;
-            gc3) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" --jit-threads=1 "$CHURN" ;;
+            gc1) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 "$CHURN" ;;
+            gc2) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --eager "$CHURN" ;;
+            gc3) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --jit-threads=1 "$CHURN" ;;
         esac
         seen="$seen $(st $t)"
         [ "$(st $t)" = 0 ] || ok=0
@@ -536,7 +553,7 @@ if have "$CHURN"; then
         run gc-native env ECO_HEAP_CONFIG="$NURSERY" "$WORK/GcChurnRun.exe"
         result gc-small-nursery-parity "$([ "$(st gc-native)" = "$(st gc1)" ] && [ "$(filt_out "$WORK/gc-native.out")" = "$(filt_out "$WORK/gc1.out")" ] && echo 1 || echo 0)" \
             "statuses native $(st gc-native) eco-run $(st gc1)"
-        run gc-spec env ECO_HEAP_CONFIG="$NURSERY" "$R" --speculate=plan --jit-threads=4 "$CHURN"
+        run gc-spec env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --speculate=plan --jit-threads=4 "$CHURN"
         result gc-small-nursery-speculate "$([ "$(st gc-spec)" = 0 ] && [ "$(filt_out "$WORK/gc-native.out")" = "$(filt_out "$WORK/gc-spec.out")" ] && echo 1 || echo 0)" \
             "status $(st gc-spec)"
     else
@@ -550,7 +567,7 @@ fi
 # A closed pipe: SIGPIPE is ignored (initProgramProcess), so a write fails with EPIPE, as in the
 # native executable.
 if have "$PIPE" "$WORK/PipeRun.exe"; then
-    { rc=0; "$R" "$PIPE" 2> /dev/null || rc=$?; echo $rc > "$WORK/pj.rc"; } | head -c 0
+    { rc=0; "$R" -O2 "$PIPE" 2> /dev/null || rc=$?; echo $rc > "$WORK/pj.rc"; } | head -c 0
     { rc=0; "$WORK/PipeRun.exe" 2> /dev/null || rc=$?; echo $rc > "$WORK/pn.rc"; } | head -c 0
     pj=$(cat "$WORK/pj.rc"); pn=$(cat "$WORK/pn.rc")
     result pipe-closed "$([ "$pj" = "$pn" ] && [ "$pj" != 141 ] && echo 1 || echo 0)" "statuses eco-run $pj native $pn"
@@ -562,12 +579,12 @@ fi
 
 if have "$HELLO"; then
     F=$(ready bad-heap-config)
-    run bad-heap-config env ECO_GC_THREAD=9 "$R" --ready-file="$F" "$HELLO"
+    run bad-heap-config env ECO_GC_THREAD=9 "$R" -O2 --ready-file="$F" "$HELLO"
     result bad-heap-config "$([ "$(st bad-heap-config)" = 125 ] && grep -q '^eco-run: invalid heap configuration' "$WORK/bad-heap-config.err" \
         && ! is_ready "$F" && [ ! -s "$WORK/bad-heap-config.out" ] && echo 1 || echo 0)" "status $(st bad-heap-config)"
 
     cp "$HELLO" "$WORK/del.mlir"
-    run delete-input env ECO_LOWERING_STATS_CSV="$WORK/del.csv" "$R" --report-lowering --delete-input "$WORK/del.mlir"
+    run delete-input env ECO_LOWERING_STATS_CSV="$WORK/del.csv" "$R" -O2 --report-lowering --delete-input "$WORK/del.mlir"
     ok=0
     if [ "$(st delete-input)" = 0 ] && [ "$(filt_out "$WORK/delete-input.out")" = 'Hello from eco-run' ] && [ ! -e "$WORK/del.mlir" ]; then
         ok=1
@@ -582,7 +599,7 @@ else
     result delete-input 0 "HelloRun did not compile"
 fi
 cp "$M/invalid_syntax.mlir" "$WORK/bad.mlir"
-run delete-input-after-read "$R" --delete-input "$WORK/bad.mlir"
+run delete-input-after-read "$R" -O2 --delete-input "$WORK/bad.mlir"
 result delete-input-after-read "$([ "$(st delete-input-after-read)" = 125 ] && [ ! -e "$WORK/bad.mlir" ] && echo 1 || echo 0)" \
     "status $(st delete-input-after-read)"
 
@@ -614,7 +631,7 @@ eco-run: units lowered before main
 EOF
 title_count() { grep -c '=== eco-run lowering stats ===' "$WORK/$1.err" || true; }
 if have "$HELLO"; then
-    run report-lowering env ECO_LOWERING_STATS_CSV="$WORK/r.csv" "$R" --report-lowering "$HELLO"
+    run report-lowering env ECO_LOWERING_STATS_CSV="$WORK/r.csv" "$R" -O2 --report-lowering "$HELLO"
     ok=1; why=
     [ "$(st report-lowering)" = 0 ] || { ok=0; why="$why status"; }
     [ "$(title_count report-lowering)" = 1 ] || { ok=0; why="$why title"; }
@@ -634,7 +651,7 @@ if have "$HELLO"; then
     fi
     result report-lowering $ok "failed:$why"
 
-    run report-lowering-eager env ECO_LOWERING_STATS_CSV="$WORK/e.csv" "$R" --eager --report-lowering "$HELLO"
+    run report-lowering-eager env ECO_LOWERING_STATS_CSV="$WORK/e.csv" "$R" -O2 --eager --report-lowering "$HELLO"
     ok=1; why=
     [ "$(st report-lowering-eager)" = 0 ] || { ok=0; why="$why status"; }
     for row in 'eco-run: units lowered after main' 'eco-run: lazy pauses' 'eco-run: lazy' 'eco-run: speculation' \
@@ -645,27 +662,27 @@ if have "$HELLO"; then
         || { ok=0; why="$why before!=units"; }
     result report-lowering-eager $ok "failed:$why"
 
-    run report-lowering-env env ECO_RUN_REPORT_LOWERING=1 "$R" "$HELLO"
+    run report-lowering-env env ECO_RUN_REPORT_LOWERING=1 "$R" -O2 "$HELLO"
     result report-lowering-env "$([ "$(st report-lowering-env)" = 0 ] && [ "$(title_count report-lowering-env)" = 1 ] && echo 1 || echo 0)" \
         "status $(st report-lowering-env), titles $(title_count report-lowering-env)"
 else
     for c in report-lowering report-lowering-eager report-lowering-env; do result $c 0 "HelloRun did not compile"; done
 fi
 if have "$EXITP"; then
-    run report-lowering-exit "$R" --report-lowering "$EXITP" -- now 4
+    run report-lowering-exit "$R" -O2 --report-lowering "$EXITP" -- now 4
     result report-lowering-exit "$([ "$(st report-lowering-exit)" = 4 ] && [ "$(title_count report-lowering-exit)" = 1 ] && echo 1 || echo 0)" \
         "status $(st report-lowering-exit), titles $(title_count report-lowering-exit)"
 else
     result report-lowering-exit 0 "ExitRun did not compile"
 fi
-run report-lowering-early-failure "$R" --report-lowering "$M/invalid_syntax.mlir"
+run report-lowering-early-failure "$R" -O2 --report-lowering "$M/invalid_syntax.mlir"
 result report-lowering-early-failure "$([ "$(st report-lowering-early-failure)" = 125 ] && [ "$(title_count report-lowering-early-failure)" = 0 ] && echo 1 || echo 0)" \
     "status $(st report-lowering-early-failure)"
 
 # ========== Verbose and quiet ==========
 
 if have "$HELLO"; then
-    run verbose "$R" --verbose "$HELLO"
+    run verbose "$R" -O2 --verbose "$HELLO"
     ok=1; why=
     [ "$(st verbose)" = 0 ] || { ok=0; why="$why status"; }
     for p in 'eco-run: preparing' 'eco-run: lazy: ' 'eco-run: prepared' 'eco-run: speculate: ' \
@@ -674,7 +691,7 @@ if have "$HELLO"; then
     done
     grep -q '^eco-run: JIT session error' "$WORK/verbose.err" && { ok=0; why="$why session-error"; }
     result verbose $ok "failed:$why"
-    run quiet "$R" "$HELLO"
+    run quiet "$R" -O2 "$HELLO"
     result quiet "$([ "$(st quiet)" = 0 ] && [ -z "$(filt_err "$WORK/quiet.err")" ] && echo 1 || echo 0)" \
         "status $(st quiet), stderr '$(filt_err "$WORK/quiet.err" | head -1)'"
 else
@@ -686,7 +703,7 @@ fi
 
 if have "$WORK/HttpServerMethodsTest.mlir"; then
     PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    run http-server-kernel env ECO_TEST_PORT="$PORT" "$R" "$WORK/HttpServerMethodsTest.mlir"
+    run http-server-kernel env ECO_TEST_PORT="$PORT" "$R" -O2 "$WORK/HttpServerMethodsTest.mlir"
     cat "$WORK/http-server-kernel.out" "$WORK/http-server-kernel.err" > "$WORK/http-server-kernel.all"
     result http-server-kernel "$([ "$(st http-server-kernel)" = 0 ] \
         && check_lines "$WORK/proj/src/HttpServerMethodsTest.elm" "$WORK/http-server-kernel.all" && echo 1 || echo 0)" \
@@ -700,7 +717,7 @@ fi
 OS=$(uname -s)
 # the status a SIGSEGV ends a process with here
 segv_ok() { if [ "$OS" = Linux ]; then [ "$1" = 139 ]; else [ "$1" -gt 128 ]; fi; }
-run linker-probe "$R" --verbose "$M/exit_code.mlir"
+run linker-probe "$R" -O2 --verbose "$M/exit_code.mlir"
 if grep -q '^eco-run: JIT linker: jitlink' "$WORK/linker-probe.err"; then JITLINK=1; else JITLINK=0; fi
 if command -v gdb > /dev/null 2>&1; then GDB=1; else GDB=0; fi
 UMIN=0
@@ -727,14 +744,14 @@ gdb_terminated() { grep -q 'Program terminated with signal SIGSEGV' "$WORK/$1.ou
 CN="$M/crash_null.mlir"
 
 if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
-    run_pid perf-map env ECO_RUN_PERF_MAP=1 "$R" "$M/exit_code.mlir"
+    run_pid perf-map env ECO_RUN_PERF_MAP=1 "$R" -O2 "$M/exit_code.mlir"
     PM="/tmp/perf-$pid.map"
     ok=0
     if [ "$(st perf-map)" = 37 ] && [ -f "$PM" ] && grep -qE '^[0-9a-f]+ [0-9a-f]+ eco_main$' "$PM" \
         && grep -qE ' __eco_body\.eco_main$' "$PM" && ! grep -qvE '^[0-9a-f]+ [0-9a-f]+ .+$' "$PM"; then ok=1; fi
     result perf-map $ok "status $(st perf-map), map $( [ -f "$PM" ] && wc -l < "$PM" || echo missing)"
     rm -f "$PM"
-    run_pid perf-map-off "$R" "$M/exit_code.mlir"
+    run_pid perf-map-off "$R" -O2 "$M/exit_code.mlir"
     result perf-map-off "$([ "$(st perf-map-off)" = 37 ] && [ ! -e "/tmp/perf-$pid.map" ] && echo 1 || echo 0)" \
         "status $(st perf-map-off)"
     rm -f "/tmp/perf-$pid.map"
@@ -742,7 +759,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
     # user's) is never followed or written through; the run warns once and goes on. The pid is
     # known in advance because exec keeps it.
     printf 'victim\n' > "$WORK/victim"
-    run_pid perf-map-symlink sh -c 'ln -sf "$1" "/tmp/perf-$$.map"; exec env ECO_RUN_PERF_MAP=1 "$2" "$3"' \
+    run_pid perf-map-symlink sh -c 'ln -sf "$1" "/tmp/perf-$$.map"; exec env ECO_RUN_PERF_MAP=1 "$2" -O2 "$3"' \
         sh "$WORK/victim" "$R" "$M/exit_code.mlir"
     result perf-map-symlink "$([ "$(st perf-map-symlink)" = 37 ] && printf 'victim\n' | cmp -s - "$WORK/victim" \
         && [ "$(grep -c "^eco-run: warning: cannot write /tmp/perf-$pid.map: " "$WORK/perf-map-symlink.err")" = 1 ] \
@@ -770,7 +787,7 @@ else
 fi
 if [ "$OS" = Linux ] && [ $JITLINK = 1 ]; then
     rm -rf "$WORK/jd"
-    run_pid jitdump env ECO_RUN_JITDUMP=1 JITDUMPDIR="$WORK/jd" "$R" "$M/exit_code.mlir"
+    run_pid jitdump env ECO_RUN_JITDUMP=1 JITDUMPDIR="$WORK/jd" "$R" -O2 "$M/exit_code.mlir"
     magic=$(od -A n -t x1 -N 4 "$WORK"/jd/.debug/jit/*/jit-$pid.dump 2>/dev/null | tr -s ' ' || true)
     # the dump holds code-load records, not only a header: main's body is named in one
     result jitdump "$([ "$(st jitdump)" = 37 ] && [ "$magic" = ' 44 54 69 4a' ] \
@@ -788,10 +805,10 @@ if [ "$OS" = Linux ] && [ $JITLINK = 1 ]; then
         "status $(st jitdump-fsize), $(first_err jitdump-fsize)"
     # JITLink is the default here; RuntimeDyld is still selectable (11), so the warning is checked
     # with it.
-    run jitdump-rtdyld-warns env ECO_JIT_LINKER=rtdyld ECO_RUN_JITDUMP=1 "$R" "$M/exit_code.mlir"
+    run jitdump-rtdyld-warns env ECO_JIT_LINKER=rtdyld ECO_RUN_JITDUMP=1 "$R" -O2 "$M/exit_code.mlir"
 elif [ "$OS" = Linux ]; then
     skip jitdump "RuntimeDyld"; skip jitdump-fsize "RuntimeDyld"
-    run jitdump-rtdyld-warns env ECO_RUN_JITDUMP=1 "$R" "$M/exit_code.mlir"
+    run jitdump-rtdyld-warns env ECO_RUN_JITDUMP=1 "$R" -O2 "$M/exit_code.mlir"
 fi
 if [ "$OS" = Linux ]; then
     result jitdump-rtdyld-warns "$([ "$(st jitdump-rtdyld-warns)" = 37 ] \
@@ -841,7 +858,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
         "an LLVM stack dump in crash-null's stderr"
     if have "$SLEEP"; then
         F=$(ready crash-sent-signal)
-        "$R" --ready-file="$F" "$SLEEP" > "$WORK/crash-sent-signal.out" 2> "$WORK/crash-sent-signal.err" & pid=$!
+        "$R" -O2 --ready-file="$F" "$SLEEP" > "$WORK/crash-sent-signal.out" 2> "$WORK/crash-sent-signal.err" & pid=$!
         i=0; while ! is_ready "$F" && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
         kill -SEGV $pid 2>/dev/null || true
         rc=0; wait $pid || rc=$?; echo $rc > "$WORK/crash-sent-signal.rc"
@@ -856,7 +873,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
         result crash-sent-signal 0 "SleepRun did not compile"
     fi
     if have "$DEEP" && [ -f "$WORK/over-native.rc" ] && [ -n "${D:-}" ]; then
-        run crash-overflow "$R" "$DEEP" -- $((2 * D))
+        run crash-overflow "$R" -O2 "$DEEP" -- $((2 * D))
         result crash-overflow "$([ "$(st crash-overflow)" = "$(st over-native)" ] && grep -q 'stack overflow' "$WORK/crash-overflow.err" \
             && grep -q ' \[jit\]$' "$WORK/crash-overflow.err" && echo 1 || echo 0)" \
             "status $(st crash-overflow) native $(st over-native), $(first_err crash-overflow)"
@@ -950,13 +967,13 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
 
     if have "$SLEEP"; then
         gdb_crash crash-compile-thread-speculative -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete -ex "$PASSSEGV" \
-            -ex 'signal SIGSEGV' --args "$R" --speculate=plan --jit-threads=2 "$SLEEP"
+            -ex 'signal SIGSEGV' --args "$R" -O2 --speculate=plan --jit-threads=2 "$SLEEP"
         l=$(grep '^eco-run: ' "$WORK/crash-compile-thread-speculative.out" | head -1)
         result crash-compile-thread-speculative "$(echo "$l" | grep -q '^eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering .* (speculative)$' \
             && gdb_terminated crash-compile-thread-speculative && echo 1 || echo 0)" "first '$l'"
         gdb_crash crash-parked-listed -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete \
             -ex 'call (void)eco::run::noteCrashReporterParked("injected")' -ex "$PASSSEGV" -ex 'signal SIGSEGV' \
-            --args "$R" --speculate=plan --jit-threads=2 "$SLEEP"
+            --args "$R" -O2 --speculate=plan --jit-threads=2 "$SLEEP"
         result crash-parked-listed "$(in_order "$WORK/crash-parked-listed.out" ' on a JIT compile thread while lowering .* \(speculative\)$' \
             '^eco-run: compile thread [0-9]+: parked after LLVM error: injected \(while lowering .*, speculative\)$' \
             && gdb_terminated crash-parked-listed && echo 1 || echo 0)" "$(grep '^eco-run: ' "$WORK/crash-parked-listed.out" | tr '\n' '|')"

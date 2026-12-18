@@ -42,7 +42,7 @@ using eco::jit::kMaxJitThreads;
  */
 struct Options {
     std::string inputPath;              // the MLIR file (text or bytecode)
-    unsigned optLevel = 2;              // -O0..-O3: the level of every unit
+    unsigned optLevel = 0;              // -O0..-O3 or --optimize (-O2): the level of every unit
     unsigned jitThreads = 0;            // --jit-threads; 0: automatic
     bool eager = false;                 // --eager
     bool eagerFromEnvironment = false;  // ECO_JIT_EAGER=1

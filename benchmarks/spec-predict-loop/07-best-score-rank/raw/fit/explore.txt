@@ -1,0 +1,122 @@
+rows 21078 positives 1100
+
+===== bench: rows 21015 positives 1077
+
+depth
+  1                            n   5428  hits   701  rate  12.9 %
+  2                            n   8629  hits   260  rate   3.0 %
+  3                            n   6958  hits   116  rate   1.7 %
+
+how (edge from the offering unit)
+  call                         n  15752  hits   473  rate   3.0 %
+  near                         n   1673  hits   335  rate  20.0 %
+  wrap                         n   3590  hits   269  rate   7.5 %
+
+target category
+  caf                          n   2075  hits    98  rate   4.7 %
+  ctor                         n     54  hits     0  rate   0.0 %
+  func                         n  12109  hits   327  rate   2.7 %
+  helper                       n    494  hits    20  rate   4.0 %
+  lambda                       n   4610  hits   297  rate   6.4 %
+  wgen                         n    785  hits   254  rate  32.4 %
+  wsat                         n    888  hits    81  rate   9.1 %
+
+depth x how
+  (1, 'call')                  n    165  hits    97  rate  58.8 %
+  (1, 'near')                  n   1673  hits   335  rate  20.0 %
+  (1, 'wrap')                  n   3590  hits   269  rate   7.5 %
+  (2, 'call')                  n   8629  hits   260  rate   3.0 %
+  (3, 'call')                  n   6958  hits   116  rate   1.7 %
+
+log2 ops
+  1                            n    103  hits    14  rate  13.6 %
+  10                           n    260  hits     0  rate   0.0 %
+  11                           n     39  hits    14  rate  35.9 %
+  12                           n     65  hits    26  rate  40.0 %
+  2                            n   1655  hits    82  rate   5.0 %
+  3                            n   2105  hits   247  rate  11.7 %
+  4                            n   2621  hits   160  rate   6.1 %
+  5                            n   2811  hits    36  rate   1.3 %
+  6                            n   2644  hits    74  rate   2.8 %
+  7                            n   2789  hits   155  rate   5.6 %
+  8                            n   1981  hits    91  rate   4.6 %
+  9                            n   3942  hits   178  rate   4.5 %
+
+static fan-in
+  1                            n   9140  hits   481  rate   5.3 %
+  2                            n   4012  hits   208  rate   5.2 %
+  3                            n   3679  hits   117  rate   3.2 %
+  4                            n   1294  hits    40  rate   3.1 %
+  5                            n    919  hits    21  rate   2.3 %
+  6                            n    440  hits    50  rate  11.4 %
+  7                            n    546  hits    18  rate   3.3 %
+  8                            n    985  hits   142  rate  14.4 %
+
+published fan-in at offer
+  0                            n  19177  hits   645  rate   3.4 %
+  1                            n   1838  hits   432  rate  23.5 %
+
+fan-out
+  0                            n   5228  hits   270  rate   5.2 %
+  1                            n   6962  hits   450  rate   6.5 %
+  2                            n   1698  hits    58  rate   3.4 %
+  3                            n   1140  hits    61  rate   5.4 %
+  4                            n   1421  hits    26  rate   1.8 %
+  5                            n    757  hits    17  rate   2.2 %
+  6                            n    499  hits    19  rate   3.8 %
+  7                            n    532  hits    26  rate   4.9 %
+  8                            n   2778  hits   150  rate   5.4 %
+
+===== hello: rows 63 positives 23
+
+depth
+  1                            n     49  hits    12  rate  24.5 %
+  2                            n     11  hits     9  rate  81.8 %
+  3                            n      3  hits     2  rate  66.7 %
+
+how (edge from the offering unit)
+  call                         n     14  hits    11  rate  78.6 %
+  near                         n     34  hits     7  rate  20.6 %
+  wrap                         n     15  hits     5  rate  33.3 %
+
+target category
+  caf                          n      3  hits     2  rate  66.7 %
+  func                         n     12  hits     8  rate  66.7 %
+  helper                       n      1  hits     1  rate 100.0 %
+  lambda                       n     13  hits     5  rate  38.5 %
+  wgen                         n     17  hits     6  rate  35.3 %
+  wsat                         n     17  hits     1  rate   5.9 %
+
+depth x how
+  (1, 'near')                  n     34  hits     7  rate  20.6 %
+  (1, 'wrap')                  n     15  hits     5  rate  33.3 %
+  (2, 'call')                  n     11  hits     9  rate  81.8 %
+  (3, 'call')                  n      3  hits     2  rate  66.7 %
+
+log2 ops
+  1                            n      1  hits     1  rate 100.0 %
+  2                            n     24  hits     2  rate   8.3 %
+  3                            n     19  hits     7  rate  36.8 %
+  4                            n      6  hits     2  rate  33.3 %
+  5                            n      1  hits     0  rate   0.0 %
+  6                            n      1  hits     1  rate 100.0 %
+  7                            n      5  hits     5  rate 100.0 %
+  8                            n      2  hits     2  rate 100.0 %
+  9                            n      4  hits     3  rate  75.0 %
+
+static fan-in
+  1                            n     45  hits    15  rate  33.3 %
+  2                            n     13  hits     6  rate  46.2 %
+  3                            n      4  hits     2  rate  50.0 %
+  4                            n      1  hits     0  rate   0.0 %
+
+published fan-in at offer
+  0                            n     29  hits    16  rate  55.2 %
+  1                            n     34  hits     7  rate  20.6 %
+
+fan-out
+  0                            n     17  hits    10  rate  58.8 %
+  1                            n     42  hits    10  rate  23.8 %
+  3                            n      1  hits     0  rate   0.0 %
+  6                            n      1  hits     1  rate 100.0 %
+  8                            n      2  hits     2  rate 100.0 %

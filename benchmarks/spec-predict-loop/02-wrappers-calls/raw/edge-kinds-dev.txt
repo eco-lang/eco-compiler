@@ -1,0 +1,15 @@
+plan mismatch heads: 0 of 6652
+binary-trees               called=74 | call: targets 69 called 41 (59%) nonwrapper 69 called 41 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 578 called 25 (4%) nonwrapper 0 called 0
+bytes-dynamic              called=85 | call: targets 79 called 46 (58%) nonwrapper 79 called 46 | mismatch-only: targets 3 called 3 (100%) nonwrapper 3 called 3 | address-only: targets 603 called 29 (5%) nonwrapper 0 called 0
+dict                       called=77 | call: targets 73 called 44 (60%) nonwrapper 73 called 44 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 582 called 25 (4%) nonwrapper 0 called 0
+expr-parser                called=139 | call: targets 139 called 77 (55%) nonwrapper 139 called 77 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 666 called 40 (6%) nonwrapper 0 called 0
+hashed-spine               called=75 | call: targets 73 called 42 (58%) nonwrapper 73 called 42 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 582 called 25 (4%) nonwrapper 0 called 0
+json-long                  called=84 | call: targets 82 called 48 (59%) nonwrapper 82 called 48 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 592 called 28 (5%) nonwrapper 0 called 0
+json                       called=84 | call: targets 82 called 48 (59%) nonwrapper 82 called 48 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 592 called 28 (5%) nonwrapper 0 called 0
+list-prepend-append        called=78 | call: targets 76 called 45 (59%) nonwrapper 76 called 45 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 582 called 25 (4%) nonwrapper 0 called 0
+mandelbrot                 called=76 | call: targets 72 called 43 (60%) nonwrapper 72 called 43 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 580 called 25 (4%) nonwrapper 0 called 0
+string-search-split-rope   called=87 | call: targets 87 called 53 (61%) nonwrapper 87 called 53 | mismatch-only: targets 3 called 2 (67%) nonwrapper 3 called 2 | address-only: targets 590 called 25 (4%) nonwrapper 0 called 0
+word-freq                  called=107 | call: targets 119 called 74 (62%) nonwrapper 119 called 74 | mismatch-only: targets 1 called 1 (100%) nonwrapper 1 called 1 | address-only: targets 608 called 25 (4%) nonwrapper 0 called 0
+TOTAL {'call': [951, 561, 951, 561], 'mismatch-only': [15, 14, 15, 14], 'address-only': [6555, 300, 0, 0]}
+units with mismatch edges: 139 edges 141 mismatch-only edges 140
+call edges 7394 address edges 4282

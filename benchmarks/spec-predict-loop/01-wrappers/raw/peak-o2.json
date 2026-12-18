@@ -1,0 +1,1568 @@
+{
+  "warmup": 1,
+  "runs": 5,
+  "sizes": "native",
+  "processes": 3,
+  "workloads": [
+    {
+      "name": "binary-trees",
+      "size": 1100,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 114,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 112,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 630.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 113,
+          "fastestMs": 112,
+          "wallMs": 2532.09641,
+          "peakKiB": 630824,
+          "ok": true,
+          "timesMs": [
+            119,
+            113,
+            112,
+            115,
+            112
+          ]
+        },
+        {
+          "medianMs": 116,
+          "fastestMs": 116,
+          "wallMs": 2567.372824,
+          "peakKiB": 631088,
+          "ok": true,
+          "timesMs": [
+            122,
+            116,
+            116,
+            116,
+            116
+          ]
+        },
+        {
+          "medianMs": 114,
+          "fastestMs": 113,
+          "wallMs": 2597.162707,
+          "peakKiB": 645208,
+          "ok": true,
+          "timesMs": [
+            129,
+            115,
+            114,
+            113,
+            113
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 113,
+      "ecoNativeMaxMs": 116
+    },
+    {
+      "name": "list-map",
+      "size": 2600000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 52,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 24,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 857.4,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 51,
+          "fastestMs": 24,
+          "wallMs": 2263.448077,
+          "peakKiB": 859212,
+          "ok": true,
+          "timesMs": [
+            85,
+            30,
+            61,
+            24,
+            51
+          ]
+        },
+        {
+          "medianMs": 55,
+          "fastestMs": 24,
+          "wallMs": 2216.170134,
+          "peakKiB": 877984,
+          "ok": true,
+          "timesMs": [
+            77,
+            26,
+            59,
+            24,
+            55
+          ]
+        },
+        {
+          "medianMs": 52,
+          "fastestMs": 24,
+          "wallMs": 2238.076373,
+          "peakKiB": 866812,
+          "ok": true,
+          "timesMs": [
+            72,
+            27,
+            61,
+            24,
+            52
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 51,
+      "ecoNativeMaxMs": 55
+    },
+    {
+      "name": "list-fold",
+      "size": 4400000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 40,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 32,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 776.7,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 40,
+          "fastestMs": 34,
+          "wallMs": 2125.634083,
+          "peakKiB": 795328,
+          "ok": true,
+          "timesMs": [
+            54,
+            34,
+            40,
+            36,
+            40
+          ]
+        },
+        {
+          "medianMs": 38,
+          "fastestMs": 32,
+          "wallMs": 2115.229652,
+          "peakKiB": 795232,
+          "ok": true,
+          "timesMs": [
+            45,
+            34,
+            42,
+            32,
+            38
+          ]
+        },
+        {
+          "medianMs": 40,
+          "fastestMs": 36,
+          "wallMs": 2132.961076,
+          "peakKiB": 772108,
+          "ok": true,
+          "timesMs": [
+            49,
+            36,
+            41,
+            38,
+            40
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 38,
+      "ecoNativeMaxMs": 40
+    },
+    {
+      "name": "list-prepend-append",
+      "size": 2000000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 69,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 50,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 948.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 75,
+          "fastestMs": 50,
+          "wallMs": 2388.402597,
+          "peakKiB": 948104,
+          "ok": true,
+          "timesMs": [
+            105,
+            91,
+            75,
+            55,
+            50
+          ]
+        },
+        {
+          "medianMs": 61,
+          "fastestMs": 56,
+          "wallMs": 2371.570854,
+          "peakKiB": 970808,
+          "ok": true,
+          "timesMs": [
+            105,
+            91,
+            61,
+            56,
+            58
+          ]
+        },
+        {
+          "medianMs": 69,
+          "fastestMs": 54,
+          "wallMs": 2434.41779,
+          "peakKiB": 947520,
+          "ok": true,
+          "timesMs": [
+            129,
+            79,
+            69,
+            54,
+            56
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 61,
+      "ecoNativeMaxMs": 75
+    },
+    {
+      "name": "dict",
+      "size": 350000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 151,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 145,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 741.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 154,
+          "fastestMs": 150,
+          "wallMs": 2930.997978,
+          "peakKiB": 755388,
+          "ok": true,
+          "timesMs": [
+            168,
+            154,
+            151,
+            154,
+            150
+          ]
+        },
+        {
+          "medianMs": 151,
+          "fastestMs": 147,
+          "wallMs": 2933.047153,
+          "peakKiB": 758888,
+          "ok": true,
+          "timesMs": [
+            163,
+            151,
+            147,
+            153,
+            148
+          ]
+        },
+        {
+          "medianMs": 149,
+          "fastestMs": 145,
+          "wallMs": 2910.127529,
+          "peakKiB": 748328,
+          "ok": true,
+          "timesMs": [
+            162,
+            152,
+            148,
+            149,
+            145
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 149,
+      "ecoNativeMaxMs": 154
+    },
+    {
+      "name": "set-algebra",
+      "size": 70000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 127,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 115,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 747.5,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 128,
+          "fastestMs": 125,
+          "wallMs": 2888.205889,
+          "peakKiB": 765444,
+          "ok": true,
+          "timesMs": [
+            140,
+            138,
+            125,
+            128,
+            128
+          ]
+        },
+        {
+          "medianMs": 127,
+          "fastestMs": 115,
+          "wallMs": 2833.8938,
+          "peakKiB": 735184,
+          "ok": true,
+          "timesMs": [
+            127,
+            127,
+            115,
+            125,
+            127
+          ]
+        },
+        {
+          "medianMs": 127,
+          "fastestMs": 125,
+          "wallMs": 2888.052455,
+          "peakKiB": 759148,
+          "ok": true,
+          "timesMs": [
+            154,
+            127,
+            127,
+            131,
+            125
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 127,
+      "ecoNativeMaxMs": 128
+    },
+    {
+      "name": "merkletrees",
+      "size": 16,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 192,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 184,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 819,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 192,
+          "fastestMs": 184,
+          "wallMs": 3120.482849,
+          "peakKiB": 818516,
+          "ok": true,
+          "timesMs": [
+            204,
+            193,
+            184,
+            192,
+            187
+          ]
+        },
+        {
+          "medianMs": 193,
+          "fastestMs": 185,
+          "wallMs": 3146.059467,
+          "peakKiB": 818444,
+          "ok": true,
+          "timesMs": [
+            205,
+            194,
+            185,
+            193,
+            185
+          ]
+        },
+        {
+          "medianMs": 191,
+          "fastestMs": 184,
+          "wallMs": 3131.329594,
+          "peakKiB": 838624,
+          "ok": true,
+          "timesMs": [
+            205,
+            191,
+            184,
+            193,
+            185
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 191,
+      "ecoNativeMaxMs": 193
+    },
+    {
+      "name": "ctor-tokens",
+      "size": 2000000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 31,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 24,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 771.7,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 33,
+          "fastestMs": 28,
+          "wallMs": 2215.194412,
+          "peakKiB": 790240,
+          "ok": true,
+          "timesMs": [
+            41,
+            30,
+            34,
+            33,
+            28
+          ]
+        },
+        {
+          "medianMs": 31,
+          "fastestMs": 27,
+          "wallMs": 2175.688113,
+          "peakKiB": 766336,
+          "ok": true,
+          "timesMs": [
+            41,
+            31,
+            33,
+            27,
+            29
+          ]
+        },
+        {
+          "medianMs": 30,
+          "fastestMs": 24,
+          "wallMs": 2229.270395,
+          "peakKiB": 785780,
+          "ok": true,
+          "timesMs": [
+            37,
+            36,
+            30,
+            24,
+            27
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 30,
+      "ecoNativeMaxMs": 33
+    },
+    {
+      "name": "hashed-spine",
+      "size": 2600000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 53,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 50,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 691.9,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 54,
+          "fastestMs": 50,
+          "wallMs": 2255.384776,
+          "peakKiB": 683480,
+          "ok": true,
+          "timesMs": [
+            56,
+            54,
+            50,
+            54,
+            52
+          ]
+        },
+        {
+          "medianMs": 53,
+          "fastestMs": 52,
+          "wallMs": 2302.821849,
+          "peakKiB": 700168,
+          "ok": true,
+          "timesMs": [
+            56,
+            53,
+            54,
+            53,
+            52
+          ]
+        },
+        {
+          "medianMs": 52,
+          "fastestMs": 50,
+          "wallMs": 2254.220353,
+          "peakKiB": 708556,
+          "ok": true,
+          "timesMs": [
+            53,
+            59,
+            52,
+            51,
+            50
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 52,
+      "ecoNativeMaxMs": 54
+    },
+    {
+      "name": "kernel-callbacks",
+      "size": 820000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 97,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 91,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 880.5,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 102,
+          "fastestMs": 99,
+          "wallMs": 2699.694451,
+          "peakKiB": 870048,
+          "ok": true,
+          "timesMs": [
+            117,
+            106,
+            102,
+            99,
+            99
+          ]
+        },
+        {
+          "medianMs": 94,
+          "fastestMs": 91,
+          "wallMs": 2670.864055,
+          "peakKiB": 901612,
+          "ok": true,
+          "timesMs": [
+            119,
+            95,
+            94,
+            94,
+            91
+          ]
+        },
+        {
+          "medianMs": 97,
+          "fastestMs": 92,
+          "wallMs": 2697.70642,
+          "peakKiB": 892304,
+          "ok": true,
+          "timesMs": [
+            117,
+            99,
+            95,
+            97,
+            92
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 94,
+      "ecoNativeMaxMs": 102
+    },
+    {
+      "name": "hot-lambda",
+      "size": 4100000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 116,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 112,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 623.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 115,
+          "fastestMs": 112,
+          "wallMs": 2702.787774,
+          "peakKiB": 637088,
+          "ok": true,
+          "timesMs": [
+            130,
+            122,
+            112,
+            115,
+            115
+          ]
+        },
+        {
+          "medianMs": 116,
+          "fastestMs": 113,
+          "wallMs": 2728.307406,
+          "peakKiB": 638100,
+          "ok": true,
+          "timesMs": [
+            146,
+            113,
+            117,
+            116,
+            115
+          ]
+        },
+        {
+          "medianMs": 120,
+          "fastestMs": 118,
+          "wallMs": 2732.464159,
+          "peakKiB": 626324,
+          "ok": true,
+          "timesMs": [
+            136,
+            122,
+            118,
+            120,
+            120
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 115,
+      "ecoNativeMaxMs": 120
+    },
+    {
+      "name": "cb-list-filter-pap",
+      "size": 450,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 72,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 65,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 632.8,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 71,
+          "fastestMs": 69,
+          "wallMs": 2442.532547,
+          "peakKiB": 641372,
+          "ok": true,
+          "timesMs": [
+            71,
+            72,
+            71,
+            69,
+            69
+          ]
+        },
+        {
+          "medianMs": 73,
+          "fastestMs": 70,
+          "wallMs": 2448.210104,
+          "peakKiB": 640952,
+          "ok": true,
+          "timesMs": [
+            76,
+            72,
+            73,
+            70,
+            74
+          ]
+        },
+        {
+          "medianMs": 72,
+          "fastestMs": 65,
+          "wallMs": 2458.080127,
+          "peakKiB": 647984,
+          "ok": true,
+          "timesMs": [
+            85,
+            74,
+            72,
+            66,
+            65
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 71,
+      "ecoNativeMaxMs": 73
+    },
+    {
+      "name": "array-map-captured",
+      "size": 600000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 32,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 27,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 733.9,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 32,
+          "fastestMs": 28,
+          "wallMs": 2260.96232,
+          "peakKiB": 736340,
+          "ok": true,
+          "timesMs": [
+            45,
+            32,
+            32,
+            28,
+            28
+          ]
+        },
+        {
+          "medianMs": 34,
+          "fastestMs": 29,
+          "wallMs": 2283.261258,
+          "peakKiB": 737224,
+          "ok": true,
+          "timesMs": [
+            34,
+            37,
+            35,
+            29,
+            29
+          ]
+        },
+        {
+          "medianMs": 31,
+          "fastestMs": 27,
+          "wallMs": 2255.78542,
+          "peakKiB": 751484,
+          "ok": true,
+          "timesMs": [
+            36,
+            32,
+            31,
+            28,
+            27
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 31,
+      "ecoNativeMaxMs": 34
+    },
+    {
+      "name": "dc-list-mapn",
+      "size": 1000000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 62,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 59,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 768.3,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 61,
+          "fastestMs": 61,
+          "wallMs": 2530.151186,
+          "peakKiB": 774188,
+          "ok": true,
+          "timesMs": [
+            76,
+            65,
+            61,
+            61,
+            61
+          ]
+        },
+        {
+          "medianMs": 62,
+          "fastestMs": 59,
+          "wallMs": 2529.553598,
+          "peakKiB": 779496,
+          "ok": true,
+          "timesMs": [
+            66,
+            63,
+            62,
+            60,
+            59
+          ]
+        },
+        {
+          "medianMs": 62,
+          "fastestMs": 61,
+          "wallMs": 2565.611624,
+          "peakKiB": 786700,
+          "ok": true,
+          "timesMs": [
+            67,
+            80,
+            62,
+            61,
+            61
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 61,
+      "ecoNativeMaxMs": 62
+    },
+    {
+      "name": "fib",
+      "size": 39,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 145,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 142,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 429.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 146,
+          "fastestMs": 142,
+          "wallMs": 2840.150485,
+          "peakKiB": 429488,
+          "ok": true,
+          "timesMs": [
+            156,
+            146,
+            146,
+            147,
+            142
+          ]
+        },
+        {
+          "medianMs": 145,
+          "fastestMs": 142,
+          "wallMs": 2803.34699,
+          "peakKiB": 434028,
+          "ok": true,
+          "timesMs": [
+            162,
+            148,
+            145,
+            142,
+            142
+          ]
+        },
+        {
+          "medianMs": 144,
+          "fastestMs": 144,
+          "wallMs": 2850.912537,
+          "peakKiB": 439364,
+          "ok": true,
+          "timesMs": [
+            162,
+            146,
+            144,
+            144,
+            144
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 144,
+      "ecoNativeMaxMs": 146
+    },
+    {
+      "name": "nbody",
+      "size": 440000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 121,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 119,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 641.7,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 121,
+          "fastestMs": 120,
+          "wallMs": 2771.789243,
+          "peakKiB": 631632,
+          "ok": true,
+          "timesMs": [
+            133,
+            122,
+            120,
+            121,
+            121
+          ]
+        },
+        {
+          "medianMs": 122,
+          "fastestMs": 120,
+          "wallMs": 2788.054809,
+          "peakKiB": 657068,
+          "ok": true,
+          "timesMs": [
+            136,
+            125,
+            122,
+            120,
+            122
+          ]
+        },
+        {
+          "medianMs": 120,
+          "fastestMs": 119,
+          "wallMs": 2745.913462,
+          "peakKiB": 645392,
+          "ok": true,
+          "timesMs": [
+            130,
+            121,
+            120,
+            119,
+            120
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 120,
+      "ecoNativeMaxMs": 122
+    },
+    {
+      "name": "mandelbrot",
+      "size": 2200,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 200,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 199,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 431.4,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 203,
+          "fastestMs": 200,
+          "wallMs": 3168.826851,
+          "peakKiB": 428400,
+          "ok": true,
+          "timesMs": [
+            216,
+            200,
+            200,
+            211,
+            203
+          ]
+        },
+        {
+          "medianMs": 200,
+          "fastestMs": 200,
+          "wallMs": 3139.213124,
+          "peakKiB": 441716,
+          "ok": true,
+          "timesMs": [
+            213,
+            200,
+            200,
+            200,
+            200
+          ]
+        },
+        {
+          "medianMs": 200,
+          "fastestMs": 199,
+          "wallMs": 3158.322211,
+          "peakKiB": 431216,
+          "ok": true,
+          "timesMs": [
+            221,
+            200,
+            199,
+            200,
+            200
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 200,
+      "ecoNativeMaxMs": 203
+    },
+    {
+      "name": "spectral-norm",
+      "size": 1400,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 101,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 98,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 437.6,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 101,
+          "fastestMs": 99,
+          "wallMs": 2695.406199,
+          "peakKiB": 444384,
+          "ok": true,
+          "timesMs": [
+            118,
+            104,
+            101,
+            99,
+            101
+          ]
+        },
+        {
+          "medianMs": 101,
+          "fastestMs": 98,
+          "wallMs": 2645.074008,
+          "peakKiB": 448144,
+          "ok": true,
+          "timesMs": [
+            113,
+            103,
+            98,
+            101,
+            98
+          ]
+        },
+        {
+          "medianMs": 101,
+          "fastestMs": 99,
+          "wallMs": 2659.157382,
+          "peakKiB": 442096,
+          "ok": true,
+          "timesMs": [
+            108,
+            102,
+            100,
+            101,
+            99
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 101,
+      "ecoNativeMaxMs": 101
+    },
+    {
+      "name": "matmul",
+      "size": 250,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 108,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 104,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 656.7,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 108,
+          "fastestMs": 106,
+          "wallMs": 2741.370227,
+          "peakKiB": 672480,
+          "ok": true,
+          "timesMs": [
+            147,
+            111,
+            108,
+            106,
+            107
+          ]
+        },
+        {
+          "medianMs": 110,
+          "fastestMs": 107,
+          "wallMs": 2704.838613,
+          "peakKiB": 652560,
+          "ok": true,
+          "timesMs": [
+            122,
+            110,
+            108,
+            107,
+            110
+          ]
+        },
+        {
+          "medianMs": 108,
+          "fastestMs": 104,
+          "wallMs": 2707.558676,
+          "peakKiB": 666812,
+          "ok": true,
+          "timesMs": [
+            124,
+            111,
+            108,
+            108,
+            104
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 108,
+      "ecoNativeMaxMs": 110
+    },
+    {
+      "name": "string-append",
+      "size": 300000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 87,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 79,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 831.4,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 87,
+          "fastestMs": 81,
+          "wallMs": 2564.569218,
+          "peakKiB": 851316,
+          "ok": true,
+          "timesMs": [
+            94,
+            81,
+            87,
+            83,
+            90
+          ]
+        },
+        {
+          "medianMs": 84,
+          "fastestMs": 79,
+          "wallMs": 2511.771233,
+          "peakKiB": 827836,
+          "ok": true,
+          "timesMs": [
+            95,
+            81,
+            85,
+            79,
+            84
+          ]
+        },
+        {
+          "medianMs": 90,
+          "fastestMs": 81,
+          "wallMs": 2566.788528,
+          "peakKiB": 845204,
+          "ok": true,
+          "timesMs": [
+            95,
+            81,
+            91,
+            84,
+            90
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 84,
+      "ecoNativeMaxMs": 90
+    },
+    {
+      "name": "string-search-split-rope",
+      "size": 2900,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 88,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 83,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 655.8,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 88,
+          "fastestMs": 86,
+          "wallMs": 2684.059818,
+          "peakKiB": 671552,
+          "ok": true,
+          "timesMs": [
+            103,
+            90,
+            86,
+            88,
+            86
+          ]
+        },
+        {
+          "medianMs": 85,
+          "fastestMs": 83,
+          "wallMs": 2724.258566,
+          "peakKiB": 669328,
+          "ok": true,
+          "timesMs": [
+            97,
+            87,
+            85,
+            83,
+            85
+          ]
+        },
+        {
+          "medianMs": 88,
+          "fastestMs": 86,
+          "wallMs": 2736.230264,
+          "peakKiB": 663964,
+          "ok": true,
+          "timesMs": [
+            112,
+            88,
+            90,
+            88,
+            86
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 85,
+      "ecoNativeMaxMs": 88
+    },
+    {
+      "name": "json",
+      "size": 25000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 68,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 65,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 680.3,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 67,
+          "fastestMs": 66,
+          "wallMs": 2447.32608,
+          "peakKiB": 696588,
+          "ok": true,
+          "timesMs": [
+            66,
+            67,
+            70,
+            67,
+            66
+          ]
+        },
+        {
+          "medianMs": 68,
+          "fastestMs": 65,
+          "wallMs": 2343.728854,
+          "peakKiB": 686332,
+          "ok": true,
+          "timesMs": [
+            69,
+            65,
+            68,
+            67,
+            68
+          ]
+        },
+        {
+          "medianMs": 68,
+          "fastestMs": 66,
+          "wallMs": 2337.46815,
+          "peakKiB": 676040,
+          "ok": true,
+          "timesMs": [
+            66,
+            67,
+            69,
+            68,
+            70
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 67,
+      "ecoNativeMaxMs": 68
+    },
+    {
+      "name": "base64",
+      "size": 770000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 121,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 110,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 957.1,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 121,
+          "fastestMs": 115,
+          "wallMs": 2830.579468,
+          "peakKiB": 980060,
+          "ok": true,
+          "timesMs": [
+            141,
+            129,
+            121,
+            121,
+            115
+          ]
+        },
+        {
+          "medianMs": 122,
+          "fastestMs": 110,
+          "wallMs": 2810.835644,
+          "peakKiB": 964124,
+          "ok": true,
+          "timesMs": [
+            136,
+            126,
+            122,
+            112,
+            110
+          ]
+        },
+        {
+          "medianMs": 119,
+          "fastestMs": 117,
+          "wallMs": 2830.077485,
+          "peakKiB": 968112,
+          "ok": true,
+          "timesMs": [
+            132,
+            122,
+            117,
+            117,
+            119
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 119,
+      "ecoNativeMaxMs": 122
+    },
+    {
+      "name": "word-freq",
+      "size": 220000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 124,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 116,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 726.3,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 124,
+          "fastestMs": 117,
+          "wallMs": 2927.95556,
+          "peakKiB": 726240,
+          "ok": true,
+          "timesMs": [
+            136,
+            135,
+            124,
+            118,
+            117
+          ]
+        },
+        {
+          "medianMs": 124,
+          "fastestMs": 122,
+          "wallMs": 2918.718915,
+          "peakKiB": 743732,
+          "ok": true,
+          "timesMs": [
+            124,
+            141,
+            124,
+            122,
+            123
+          ]
+        },
+        {
+          "medianMs": 124,
+          "fastestMs": 116,
+          "wallMs": 2947.991771,
+          "peakKiB": 735820,
+          "ok": true,
+          "timesMs": [
+            133,
+            136,
+            124,
+            116,
+            117
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 124,
+      "ecoNativeMaxMs": 124
+    },
+    {
+      "name": "bytes-dynamic",
+      "size": 840000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 105,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 80,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 1059.3,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 100,
+          "fastestMs": 83,
+          "wallMs": 2671.594052,
+          "peakKiB": 1076184,
+          "ok": true,
+          "timesMs": [
+            121,
+            100,
+            87,
+            105,
+            83
+          ]
+        },
+        {
+          "medianMs": 114,
+          "fastestMs": 85,
+          "wallMs": 2640.79188,
+          "peakKiB": 1084692,
+          "ok": true,
+          "timesMs": [
+            114,
+            116,
+            85,
+            117,
+            86
+          ]
+        },
+        {
+          "medianMs": 105,
+          "fastestMs": 80,
+          "wallMs": 2645.716644,
+          "peakKiB": 1058832,
+          "ok": true,
+          "timesMs": [
+            124,
+            116,
+            91,
+            105,
+            80
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 100,
+      "ecoNativeMaxMs": 114
+    },
+    {
+      "name": "seqdict-int",
+      "size": 200000,
+      "ok": true,
+      "elm": null,
+      "ecoJs": null,
+      "ecoNative": 85,
+      "ecoNativeMean": null,
+      "ecoNativeFastest": 78,
+      "ecoNativeTimes": null,
+      "elmPeakMiB": null,
+      "ecoJsPeakMiB": null,
+      "ecoNativePeakMiB": 782.2,
+      "ecoNativeProcs": [
+        {
+          "medianMs": 87,
+          "fastestMs": 79,
+          "wallMs": 2563.678209,
+          "peakKiB": 798836,
+          "ok": true,
+          "timesMs": [
+            93,
+            87,
+            94,
+            79,
+            83
+          ]
+        },
+        {
+          "medianMs": 85,
+          "fastestMs": 79,
+          "wallMs": 2573.295296,
+          "peakKiB": 795212,
+          "ok": true,
+          "timesMs": [
+            97,
+            85,
+            89,
+            79,
+            84
+          ]
+        },
+        {
+          "medianMs": 83,
+          "fastestMs": 78,
+          "wallMs": 2582.086598,
+          "peakKiB": 800988,
+          "ok": true,
+          "timesMs": [
+            93,
+            100,
+            78,
+            80,
+            83
+          ]
+        }
+      ],
+      "ecoNativeMinMs": 83,
+      "ecoNativeMaxMs": 87
+    }
+  ]
+}

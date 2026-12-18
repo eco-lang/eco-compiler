@@ -11,6 +11,7 @@
 #include "../allocator/TestHelpers.hpp"
 #include "../../runtime/src/jit/EcoLazyEngine.h"
 #include "../../runtime/src/jit/EcoProgramLoader.h"
+#include "../../runtime/src/jit/EcoRunDriver.h"
 #include "../../runtime/src/jit/JitCodeMap.h"
 #include "../../runtime/src/jit/JitCrashReport.h"
 #include "../../runtime/src/jit/JitTooling.h"
@@ -26,6 +27,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -393,9 +395,45 @@ void testParkedListed() {
 
 #endif
 
+// eco-run's level (plans/eco-run-jit-09-cli.md, 2026-12-18): -O0 by default as `eco`'s dev mode,
+// --optimize is -O2, and the later of --optimize and -O<n> wins.
+void testCliOptLevel() {
+    struct Row {
+        std::vector<const char *> args;
+        unsigned want;
+    };
+    const Row rows[] = {
+        {{"p.mlir"}, 0},
+        {{"--optimize", "p.mlir"}, 2},
+        {{"p.mlir", "--optimize"}, 2},
+        {{"--optimize", "-O1", "p.mlir"}, 1},
+        {{"-O1", "--optimize", "p.mlir"}, 2},
+        {{"-O3", "--optimize", "-O0", "p.mlir"}, 0},
+        {{"p.mlir", "--", "--optimize"}, 0},
+    };
+    for (const Row &row : rows) {
+        std::vector<const char *> argv{"eco-run"};
+        argv.insert(argv.end(), row.args.begin(), row.args.end());
+        eco::run::Options o;
+        eco::run::Command command;
+        std::string error;
+        std::string shown;
+        for (const char *a : row.args)
+            shown += std::string(" ") + a;
+        if (!eco::run::parseCommandLine(static_cast<int>(argv.size()), argv.data(), o, command, error))
+            TEST_FAIL("eco-run" + shown + ": " + error);
+        if (o.optLevel != row.want)
+            TEST_FAIL("eco-run" + shown + ": -O" + std::to_string(o.optLevel) + ", not -O" +
+                      std::to_string(row.want));
+    }
+    if (eco::run::usageText().find("--optimize") == std::string::npos)
+        TEST_FAIL("--help does not name --optimize");
+}
+
 } // namespace
 
 void registerJitToolingTests(Testing::TestSuite &suite) {
+    suite.add(Testing::TestCase("JitTooling/cliOptLevel", testCliOptLevel));
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("JitTooling/codeMapKeysPerProcess", testCodeMapKeysPerProcess));
     suite.add(Testing::TestCase("JitTooling/crashTwoThreads", testCrashTwoThreads));

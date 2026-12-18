@@ -341,10 +341,16 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     // work (the reference graph build included): it never takes other work
     // again (Design 6).
     spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
-    // Policy Refs: the reference graph, built on speculative thread 1 after
-    // main (reads the split facts and the plan only).
+    // Policy Refs: the reference graphs, built on speculative thread 1 after
+    // main (read the split facts and the plan only), with closure-wrapper
+    // units transparent: the first step from a called unit follows every
+    // reference, later steps direct calls only. The unit log's `refs` keep the
+    // full graph.
     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
-        return buildUnitRefs(*self->facts_, self->plan_, &cancel);
+        return buildSpeculationRefs(*self->facts_, self->plan_, &cancel);
+    };
+    spec.buildDeepRefs = [self](const std::atomic<bool> &cancel) {
+        return buildSpeculationRefs(*self->facts_, self->plan_, &cancel, kSpeculationDeepEdgeKinds);
     };
     e->scheduler_ = std::make_unique<UnitScheduler>(
         units + 1, threads, kCompileThreadStackBytes, e->options_.compileThreadHooks,

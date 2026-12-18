@@ -112,7 +112,15 @@ Flag syntax, from `compiler/src/Terminal/Terminal/Chomp.elm:404-442`: a value fl
 no object cache for `eco-run`), `--opt-level`/`-O` (the level every unit is lowered at),
 `--mono-engine`, `--mono-lss`, `--mono-lss-report`, `--inline-threshold`, `--inline-report`,
 `--borrow`. `--split-codegen` and `--parallel-opt` are accepted and ignored. The output-only flags
-(`--output`, `--report`, `--docs`, `--sourcemaps`, ...) are refused. See [eco-run.md](eco-run.md).
+(`--output`, `--report`, `--docs`, `--sourcemaps`, ...) are refused. `eco run` always passes its
+level to `eco-run` as `-O<n>` (`-O0` in dev mode, `-O2` with `--optimize`, or `--opt-level`'s). See
+[eco-run.md](eco-run.md).
+
+**`eco-run` run directly** (`eco-run --help`): the same default as `eco`, `-O0`; `--optimize` is
+`-O2`, and of `--optimize` and `-O0`..`-O3` the later wins. It sets the level only: the MLIR is
+already built in the front-end mode it was built in, and `eco-run --optimize` does not refuse
+`Debug` uses as `eco make --optimize` does (they cannot be seen in MLIR). `ECO_RUNNER_FLAGS` is not
+read by `eco-run`; no environment variable sets its level.
 
 **Other command flags**
 
@@ -444,7 +452,7 @@ The user page is [eco-run.md](eco-run.md); `eco-run --help` lists the options an
 |---|---|---|---|
 | `ECO_RUNNER_FLAGS` | blank-separated `-O0`..`-O3`, `--eager`, `--jit-threads=<n>` (0..256), `--speculate=off\|plan\|refs`; the last occurrence wins | Engine flags for every `EcoRunner` run and `ecoc -emit=jit` (not read by `eco-run`). Anything else fails every run with `ECO_RUNNER_FLAGS: <error>` | `runtime/src/jit/EcoProgramLoader.cpp` (`applyLoadFlags`) |
 | `ECO_JIT_EAGER` | exactly `1` | Lowers and links every unit before `main` (as `--eager`); the objects are the same as in lazy mode | `runtime/src/jit/EcoProgramLoader.cpp` |
-| `ECO_RUN_SPECULATE` | `off`, `plan` or `refs` (default `refs`) | Speculative lowering when no `--speculate` is given: after `main` starts, idle compile threads lower units nobody has called yet and keep the objects until a first call links them (plans/eco-run-jit-06-speculative-lowering.md); `plan` takes units in unit plan order, `refs` first the units that the units called so far refer to. Off in eager mode and with one compile thread. It changes no object, link or output. Anything else fails the load with `ECO_RUN_SPECULATE: expected off, plan or refs, got '<v>'` | `runtime/src/jit/EcoSpeculation.cpp` (`resolveSpeculatePolicy`) |
+| `ECO_RUN_SPECULATE` | `off`, `plan` or `refs` (default `refs`) | Speculative lowering when no `--speculate` is given: after `main` starts, idle compile threads lower units nobody has called yet and keep the objects until a first call links them (plans/eco-run-jit-06-speculative-lowering.md); `plan` takes units in unit plan order, `refs` first the units that the units called so far refer to (any reference one step from called code, direct calls only beyond; closure wrappers only on demand). Off in eager mode and with one compile thread. It changes no object, link or output. Anything else fails the load with `ECO_RUN_SPECULATE: expected off, plan or refs, got '<v>'` | `runtime/src/jit/EcoSpeculation.cpp` (`resolveSpeculatePolicy`) |
 | `ECO_JIT_UNIT_MAX_OPS` | decimal 0..4294967295; default 1024 | The unit plan's cap in MLIR ops; `0` (or `1`) puts every function in a unit of its own. Anything else is a load error naming the variable. Changes the objects | `runtime/src/codegen/EcoUnitPlan.cpp` (`unitMaxOpsFromEnvironment`) |
 | `ECO_JIT_LINKER` | `rtdyld` or `jitlink`; empty = unset; default `jitlink` on Linux x86-64, `rtdyld` elsewhere | The linker the JIT links its objects with (plans/eco-run-jit-11-jitlink.md). Under `jitlink` the data unit is linked as slices of at most 2,000 globals, which changes the data objects. `jitlink` on Windows, or on macOS before that plan's Mac step, and any other value fail the load (status 125 under `eco-run`): `ECO_JIT_LINKER is '<v>'; expected 'rtdyld' or 'jitlink'`. `eco-run --verbose` prints `eco-run: JIT linker: <rtdyld\|jitlink>` | `runtime/src/jit/EcoJITLink.cpp` (`selectJITLinker`) |
 | `ECO_JIT_TLS` | exactly `0` turns it off; anything else (`off`, `false`, `1`, empty, or unset) leaves the default; read once per process | Inline TLS in JIT units (plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104): on Linux x86-64 under `jitlink` the units read the nursery bump state and the root-stack cursor through the host's thread-pointer offsets, as AOT code does; `0`, `rtdyld`, macOS, Windows and static musl (unless built with `ECO_JIT_TLS_MUSL=ON`) keep the call form (`eco_bump_state()` and the root-stack calls). Changes every unit object. `eco-run --verbose` prints `eco-run: TLS fast paths: on` or `off (<reason>)` | `runtime/src/jit/EcoJitTls.cpp` (`decideHostTls`) |

@@ -983,7 +983,8 @@ std::vector<uint32_t> splitFactsNodes(const SplitFacts &facts,
 
 std::vector<std::vector<uint32_t>> referencedUnits(
     const SplitFacts &F, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
-    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel) {
+    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel,
+    uint8_t edgeKinds) {
     const symgraph::Graph &g = F.g;
     std::vector<uint32_t> nodeUnit(F.n, UINT32_MAX);
     for (uint32_t i = 0; i < F.n; ++i)
@@ -997,7 +998,10 @@ std::vector<std::vector<uint32_t>> referencedUnits(
         std::vector<char> refs;
         std::vector<uint32_t> found;
         std::vector<uint32_t> work;
-        auto take = [&](uint32_t t) {
+        auto take = [&](uint32_t e) {
+            if (!(g.outKind[e] & edgeKinds))
+                return;
+            const uint32_t t = g.outTarget[e];
             if (nodeUnit[t] != UINT32_MAX) {
                 if (nodeUnit[t] != u)
                     found.push_back(nodeUnit[t]);
@@ -1011,13 +1015,13 @@ std::vector<std::vector<uint32_t>> referencedUnits(
             if (i < 0)
                 continue;
             for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
-                take(g.outTarget[e]);
+                take(e);
         }
         while (!work.empty()) {
             uint32_t gidx = work.back();
             work.pop_back();
             for (uint32_t e = g.outBegin[gidx]; e < g.outBegin[gidx + 1]; ++e)
-                take(g.outTarget[e]);
+                take(e);
         }
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());

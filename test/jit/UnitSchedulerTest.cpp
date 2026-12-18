@@ -565,17 +565,21 @@ void testDemandAfterExitEnds() {
 }
 
 // A scheduler with the bounds of bounded speculation: `policy`, `threads - 1` speculative
-// threads, `reach` and `quiet`, and for Refs the reference graph `graph`.
+// threads, `reach` and `quiet`, and for Refs the reference graph `graph` and, when `deep` is
+// not empty, the graph followed beyond the first step.
 std::unique_ptr<UnitScheduler> boundedScheduler(FakeEngine &f, uint32_t units, unsigned threads,
                                                 eco::jit::SpeculatePolicy policy, uint32_t reach,
                                                 std::chrono::steady_clock::duration quiet,
-                                                std::vector<std::vector<uint32_t>> graph = {}) {
+                                                std::vector<std::vector<uint32_t>> graph = {},
+                                                std::vector<std::vector<uint32_t>> deep = {}) {
     eco::jit::SpeculationOptions spec;
     spec.policy = policy;
     spec.speculativeThreads = threads - 1;
     spec.reach = reach;
     spec.quiet = quiet;
     spec.buildRefs = [graph](const std::atomic<bool> &) { return graph; };
+    if (!deep.empty())
+        spec.buildDeepRefs = [deep](const std::atomic<bool> &) { return deep; };
     return std::make_unique<UnitScheduler>(
         units, threads, eco::jit::kCompileThreadStackBytes, eco::jit::CompileThreadHooks{},
         [&f](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *cancel) {
@@ -642,6 +646,43 @@ void testReachBound() {
     TEST_ASSERT(s->state(5) == UnitState::NotStarted);
     std::lock_guard<std::mutex> lock(f.orderMutex);
     TEST_ASSERT((f.specOrder == std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+// Policy Refs with a deep graph, reach 3: the references of a published unit come from the
+// first graph (depth 1), those of a held unit from the deep one (depths 2 and 3). Unit 0's first
+// call offers 1 and 2; held 1 offers only 3 (its deep list), not 4; held 3 offers only 5, not 6;
+// held 5 (depth 3) offers nothing (7 would be depth 4). The first call of held unit 3 offers its
+// first-graph list afresh at depth 1: 6 (5 is held already).
+void testDeepRefs() {
+    constexpr uint32_t n = 10;
+    std::vector<std::vector<uint32_t>> near(n), deep(n);
+    near[0] = {1, 2};
+    near[1] = {3, 4};
+    near[3] = {5, 6};
+    near[5] = {7};
+    deep[0] = {9};
+    deep[1] = {3};
+    deep[3] = {5};
+    deep[5] = {7};
+    FakeEngine f(n);
+    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 3,
+                              eco::jit::SpeculationOptions{}.quiet, near, deep);
+    s->markMainStarted();
+    s->demand(0, 0);
+    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
+    std::this_thread::sleep_for(150ms);
+    TEST_ASSERT(s->totals().specLowered == 4);
+    for (uint32_t u : {1u, 2u, 3u, 5u})
+        TEST_ASSERT(s->state(u) == UnitState::Held);
+    for (uint32_t u : {4u, 6u, 7u, 8u, 9u})
+        TEST_ASSERT(s->state(u) == UnitState::NotStarted);
+    s->demand(3, 3);   // a held unit's first call
+    TEST_ASSERT(s->state(3) == UnitState::Published && f.lowered[3] == 1);
+    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 5; }));
+    std::this_thread::sleep_for(150ms);
+    TEST_ASSERT(s->totals().specLowered == 5);
+    TEST_ASSERT(s->state(6) == UnitState::Held);
+    TEST_ASSERT(s->state(4) == UnitState::NotStarted && s->state(7) == UnitState::NotStarted);
 }
 
 // Every policy goes quiet: once `quiet` has passed since the latest first call, no new
@@ -753,6 +794,8 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
                                 testBoundDecisions));
     suite.add(Testing::TestCase("UnitScheduler: refs speculates only within reach of first calls",
                                 testReachBound));
+    suite.add(Testing::TestCase("UnitScheduler: refs follows the deep graph beyond the first step",
+                                testDeepRefs));
     suite.add(Testing::TestCase("UnitScheduler: speculation goes quiet without first calls and re-arms",
                                 testQuietStop));
     suite.add(Testing::TestCase("UnitScheduler: speculation is armed until the first call after main",

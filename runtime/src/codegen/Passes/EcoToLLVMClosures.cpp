@@ -60,6 +60,7 @@
 
 #include "../dialect/EcoDialect.h"
 #include "../dialect/EcoOps.h"
+#include "../Passes.h"
 #include "EcoToLLVMInternal.h"
 
 #include "../../allocator/Heap.hpp"
@@ -355,9 +356,9 @@ static LLVM::LLVMFuncOp getOrCreateWrapper(OpBuilder &rewriter, ModuleOp module,
         default: kindSuffix = ""; break;     // PK_Boxed
     }
     if (typedNewargs) {
-        ("__closure_wrapper_typed_" + funcName + kindSuffix).toVector(wrapperName);
+        (kClosureWrapperPrefix + "typed_" + funcName + kindSuffix).toVector(wrapperName);
     } else {
-        ("__closure_wrapper_" + funcName + kindSuffix).toVector(wrapperName);
+        (kClosureWrapperPrefix + funcName + kindSuffix).toVector(wrapperName);
     }
 
     // In the pre-pass a wrapper may be logged but not built yet; its name is
@@ -1500,7 +1501,7 @@ static void satEntryName(StringRef targetName, unsigned n, uint8_t resultKind,
         case 3: k = "_rc"; break;
         default: k = ""; break;
     }
-    ("__closure_sat_" + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
+    (kClosureSatEntryPrefix + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
 }
 
 // Returns the LLVM type a converted function uses for a value of slot kind

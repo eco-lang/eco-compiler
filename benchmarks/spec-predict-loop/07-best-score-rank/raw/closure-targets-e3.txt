@@ -1,0 +1,8 @@
+base-make-bench              closure-target units 16639; first-called 5072: by speculation 2911 (pauses 3.91 s), on demand 2161 (pauses 20.60 s); speculated never called 3636
+05b-make-bench               closure-target units 16639; first-called 5072: by speculation 3252 (pauses 4.21 s), on demand 1820 (pauses 18.37 s); speculated never called 3623
+06-make-bench                closure-target units 16639; first-called 5072: by speculation 3273 (pauses 4.56 s), on demand 1799 (pauses 18.39 s); speculated never called 3609
+07-make-bench                closure-target units 16639; first-called 5072: by speculation 3360 (pauses 4.88 s), on demand 1712 (pauses 17.79 s); speculated never called 3620
+base-make-hello              closure-target units 16639; first-called 3057: by speculation 1651 (pauses 2.54 s), on demand 1406 (pauses 13.31 s); speculated never called 2987
+05b-make-hello               closure-target units 16639; first-called 3057: by speculation 1880 (pauses 2.33 s), on demand 1177 (pauses 12.21 s); speculated never called 3045
+06-make-hello                closure-target units 16639; first-called 3057: by speculation 1919 (pauses 2.34 s), on demand 1138 (pauses 11.99 s); speculated never called 3047
+07-make-hello                closure-target units 16639; first-called 3057: by speculation 1964 (pauses 2.27 s), on demand 1093 (pauses 11.87 s); speculated never called 3118

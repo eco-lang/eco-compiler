@@ -1,0 +1,24 @@
+compiler-make-bench.opt.lazy.0.ulog        generic  7034/ 553  sat 10356/1312  creators 13869 fan>16: 173 (max 209)
+
+by creator fan-out bucket (<= b): near / first-called (%)
+  generic  <=      1:      5 /     3 ( 60.0 %)
+  generic  <=      2:    764 /   187 ( 24.5 %)
+  generic  <=      4:    980 /    58 (  5.9 %)
+  generic  <=      8:   1711 /   138 (  8.1 %)
+  generic  <=     16:   1560 /    98 (  6.3 %)
+  generic  <=     32:    889 /    56 (  6.3 %)
+  generic  <=     64:    650 /     9 (  1.4 %)
+  generic  <=    128:    401 /     4 (  1.0 %)
+  generic  <= 100000:     74 /     0 (  0.0 %)
+  sat      <=      2:    764 /    36 (  4.7 %)
+  sat      <=      4:   1508 /   213 ( 14.1 %)
+  sat      <=      8:   2510 /   288 ( 11.5 %)
+  sat      <=     16:   2272 /   267 ( 11.8 %)
+  sat      <=     32:   1456 /   165 ( 11.3 %)
+  sat      <=     64:   1066 /   207 ( 19.4 %)
+  sat      <=    128:    646 /    88 ( 13.6 %)
+  sat      <= 100000:    134 /    48 ( 35.8 %)
+
+lag from earliest creator's publication to the wrapper's first call (called near wrappers)
+  generic: n=553 p10 0.3 ms p50 19.1 ms p90 4817.6 ms; creator ordinal p50 2567 max 13853; creator fan p50 6 max 79
+  sat: n=1312 p10 0.3 ms p50 48.5 ms p90 2567.5 ms; creator ordinal p50 5952 max 13840; creator fan p50 11 max 209

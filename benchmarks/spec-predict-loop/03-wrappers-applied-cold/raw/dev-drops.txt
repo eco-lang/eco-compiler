@@ -1,0 +1,30 @@
+bench-opt  binary-trees               planmismatch=0 called=74 | 01 targets 318 hit 46 | 03 keeps 79 hit 42 (53%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  bytes-dynamic              planmismatch=0 called=85 | 01 targets 332 hit 53 | 03 keeps 91 hit 49 (54%) | drops 241 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  dict                       planmismatch=0 called=77 | 01 targets 322 hit 49 | 03 keeps 83 hit 45 (54%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  expr-parser                planmismatch=0 called=139 | 01 targets 400 hit 83 | 03 keeps 151 hit 78 (52%) | drops 249 hit 5 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_4907 Bench_lambda_56$cap Bench_lambda_68
+bench-opt  hashed-spine               planmismatch=0 called=75 | 01 targets 323 hit 47 | 03 keeps 84 hit 43 (51%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  json-long                  planmismatch=0 called=84 | 01 targets 332 hit 53 | 03 keeps 93 hit 49 (53%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  json                       planmismatch=0 called=84 | 01 targets 332 hit 53 | 03 keeps 93 hit 49 (53%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  list-prepend-append        planmismatch=0 called=78 | 01 targets 326 hit 50 | 03 keeps 87 hit 46 (53%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  mandelbrot                 planmismatch=0 called=76 | 01 targets 321 hit 48 | 03 keeps 82 hit 44 (54%) | drops 239 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  string-search-split-rope   planmismatch=0 called=87 | 01 targets 337 hit 59 | 03 keeps 99 hit 55 (56%) | drops 238 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+bench-opt  word-freq                  planmismatch=0 called=107 | 01 targets 367 hit 79 | 03 keeps 129 hit 75 (58%) | drops 238 hit 4 (2%) | 03-only 0
+    dropped but called: Bench_lambda_102$cap Bench_lambda_37$cap Bench_lambda_56$cap Bench_lambda_68
+TOTAL bench-opt: kept 1071 hit 575 (53.7%), dropped 2639 hit 45 (1.7%)
+hello-opt  ref                        planmismatch=0 called=23 | 01 targets 26 hit 16 | 03 keeps 20 hit 15 (75%) | drops 6 hit 1 (17%) | 03-only 0
+    dropped but called: Hello_lambda_33$cap
+TOTAL hello-opt: kept 20 hit 15 (75.0%), dropped 6 hit 1 (16.7%)
+# hints_ms=4.0425 pipeline_ms=708.624 closureSites=2636 applied=1230 coldSites=0 droppedPairs=1356 functionsWithDrops=855
+# hints_ms=3.21431 pipeline_ms=543.65 closureSites=2473 applied=1187 coldSites=0 droppedPairs=1236 functionsWithDrops=729
+# hints_ms=0.20142 pipeline_ms=13.5059 closureSites=17 applied=4 coldSites=0 droppedPairs=13 functionsWithDrops=9
+# hints_ms=0.109255 pipeline_ms=12.6973 closureSites=17 applied=4 coldSites=0 droppedPairs=13 functionsWithDrops=9

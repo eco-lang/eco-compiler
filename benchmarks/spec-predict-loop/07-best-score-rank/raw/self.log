@@ -1,0 +1,24 @@
+07-best-score-rank o2-1 rc=0 wall 142.7 rss_kb 10404032 load 1.48 -> 2.63 mlir 6df292a9630215d1 flags [] llvm_assertions=OFF erun_sha256=75eff23739a28763 cpus=12 2026-12-18 03:57:11
+       eco-run: speculative units lowered              201.29 s      -    29345
+       eco-run: speculative units unused               103.26 s      -    20876
+       eco-run: lazy pauses                             62.68 s      -    14340
+       eco-run: process start to guest main             17.72 s      -        1
+       eco-run: speculation exit wait                   3.20 ms      -        1
+       eco-run: speculation                             0.00 µs      -        2
+       eco-run: speculative units used                  0.00 µs      -     8469
+07-best-score-rank o2-2 rc=0 wall 140.69 rss_kb 10405420 load 1.35 -> 2.69 mlir 6df292a9630215d1 flags [] llvm_assertions=OFF erun_sha256=75eff23739a28763 cpus=12 2026-12-18 04:00:17
+       eco-run: speculative units lowered              202.58 s      -    29424
+       eco-run: speculative units unused               104.21 s      -    20896
+       eco-run: lazy pauses                             62.61 s      -    14340
+       eco-run: process start to guest main             17.10 s      -        1
+       eco-run: speculation exit wait                   3.35 ms      -        1
+       eco-run: speculation                             0.00 µs      -        2
+       eco-run: speculative units used                  0.00 µs      -     8528
+07-best-score-rank o0-1 rc=0 wall 147.98 rss_kb 10566396 load 1.38 -> 1.20 mlir 6df292a9630215d1 flags [-O0] llvm_assertions=OFF erun_sha256=75eff23739a28763 cpus=12 2026-12-18 04:03:28
+       eco-run: speculative units lowered               55.02 s      -    32622
+       eco-run: speculative units unused                26.76 s      -    19769
+       eco-run: process start to guest main             17.05 s      -        1
+       eco-run: lazy pauses                             16.71 s      -    17845
+       eco-run: speculation exit wait                   1.31 ms      -        1
+       eco-run: speculation                             0.00 µs      -        2
+       eco-run: speculative units used                  0.00 µs      -    12853

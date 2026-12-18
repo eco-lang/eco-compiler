@@ -1,6 +1,6 @@
 ---
 status: partial
-updated: 2026-12-17
+updated: 2026-12-18
 remaining: "D13's checklist (plans/eco-run-jit-15-tooling-and-release.md, Checklist state): Gate A, run-jit-run-e2e (glibc and musl bundle), ECO_HEAP_VALIDATE, the Docker, macOS and Windows CI runs and the workflow edits 15 proposes, bundle contents and sizes, the release notes; and every sub-plan's own remaining work"
 ---
 
@@ -534,7 +534,11 @@ Units are never freed; there is no removal event.
   (`kSpeculationMemoryFloor`), 32 MiB assumed per job (`kSpeculativeJobBytes`, step 9).
   **Bounded (2026-12-17, 06's "Bounded speculation"):** `refs` offers only units within
   `kSpeculationReach` = 3 reference steps of a unit a first call published (start-up units and
-  seeds count); under every policy no new job starts once the quiet window has passed since the
+  seeds count). **Narrowed (2026-12-18, 06's "Wrappers transparent, calls beyond the first step"):**
+  `refs` follows every reference one step from a unit a first call published (or a seed) and only
+  direct calls (`kSpeculationDeepEdgeKinds`) from a held unit; a unit of closure wrappers only is
+  never offered, a reference to it counting as references to its targets (`buildSpeculationRefs`,
+  HEAP_103). Under every policy no new job starts once the quiet window has passed since the
   latest first call after main (armed until the first one): `kSpeculationQuiet` = 100 ms or
   `kSpeculationQuietPercent` = 10 % of the time from main to that first call, whichever is longer.
   A later first call re-arms it; jobs in flight finish. Each speculative thread lowers its priority

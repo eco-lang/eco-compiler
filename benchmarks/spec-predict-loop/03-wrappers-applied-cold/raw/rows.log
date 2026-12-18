@@ -1,0 +1,138 @@
+== 03-wrappers-applied-cold dev stage start 2026-12-18 00:05:19 erun /home/dev/ecorun-keep/predloop-bin/03-wrappers-applied-cold/eco-run llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+== 03-wrappers-applied-cold peak-o2 start 2026-12-18 00:05:19 load 0.74 0.88 1.09 engine eco-run flags [--no-cache] variant o2 warmup 1 runs 5 procs 3 llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+   peak-o2 rc=0 end 00:09:05 225 s load 4.54 2.59 1.71 max-1min-load 5.33
+03-wrappers-applied-cold probe json-long rc=0 wall 17.872 load 1.45 -> 1.82 result json/25000/ok median 59 args [--warmup 262 --runs 10 json=25000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report            17.84 s      -        1
+    eco-run: speculative units lowered                2.21 s      -      139
+    eco-run: speculative units unused                 1.56 s      -      110
+    eco-run: units lowered after main                 1.30 s      -       84
+    eco-run: process start to guest main              1.20 s      -        1
+    eco-run: lazy pauses                           888.40 ms      -       84
+    speculation hints                                4.04 ms    0.1%       1
+    eco-run: speculation exit wait                 158.80 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       29
+  ulog plan_units=6652 first_called=84 run_s=17.842 main_s=1.198 last_call_s=16.642 spec_jobs=140 spec_held=139 spec_cancelled=1 spec_used=29 spec_unused=110 spec_cpu_s=2.207 spec_waste_s=1.561 lazy_calls=55 spec_end_s=16.641 spec_end_warm_s=0.891
+03-wrappers-applied-cold probe json rc=0 wall 2.5 load 1.31 -> 1.28 result json/25000/ok median 68 args [--warmup 1 --runs 5 json=25000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.47 s      -        1
+    eco-run: speculative units lowered                2.33 s      -      140
+    eco-run: speculative units unused                 1.56 s      -      110
+    eco-run: units lowered after main                 1.33 s      -       84
+    eco-run: process start to guest main              1.19 s      -        1
+    eco-run: lazy pauses                           874.95 ms      -       84
+    speculation hints                                4.00 ms    0.1%       1
+    eco-run: speculation exit wait                 143.68 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       30
+  ulog plan_units=6652 first_called=84 run_s=2.471 main_s=1.192 last_call_s=1.276 spec_jobs=141 spec_held=140 spec_cancelled=1 spec_used=30 spec_unused=110 spec_cpu_s=2.328 spec_waste_s=1.558 lazy_calls=54 spec_end_s=1.276 spec_end_warm_s=1.276
+03-wrappers-applied-cold probe mandelbrot rc=0 wall 3.301 load 1.28 -> 1.26 result mandelbrot/2200/ok median 199 args [--warmup 1 --runs 5 mandelbrot=2200] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             3.27 s      -        1
+    eco-run: speculative units lowered                2.19 s      -      126
+    eco-run: speculative units unused                 1.51 s      -      100
+    eco-run: units lowered after main                 1.24 s      -       76
+    eco-run: process start to guest main              1.21 s      -        1
+    eco-run: lazy pauses                           842.36 ms      -       76
+    speculation hints                                4.18 ms    0.1%       1
+    eco-run: speculation exit wait                 338.18 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       26
+  ulog plan_units=6652 first_called=76 run_s=3.274 main_s=1.208 last_call_s=2.064 spec_jobs=127 spec_held=126 spec_cancelled=1 spec_used=26 spec_unused=100 spec_cpu_s=2.183 spec_waste_s=1.503 lazy_calls=50 spec_end_s=2.054 spec_end_warm_s=0.956
+03-wrappers-applied-cold probe bytes-dynamic rc=0 wall 2.835 load 1.26 -> 1.26 result bytes-dynamic/840000/ok median 99 args [--warmup 1 --runs 5 bytes-dynamic=840000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.81 s      -        1
+    eco-run: speculative units lowered                2.39 s      -      136
+    eco-run: speculative units unused                 1.63 s      -      107
+    eco-run: units lowered after main                 1.37 s      -       85
+    eco-run: process start to guest main              1.26 s      -        1
+    eco-run: lazy pauses                           907.86 ms      -       85
+    speculation hints                                4.20 ms    0.1%       1
+    eco-run: speculation exit wait                 756.51 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       29
+  ulog plan_units=6652 first_called=85 run_s=2.805 main_s=1.257 last_call_s=1.544 spec_jobs=137 spec_held=136 spec_cancelled=1 spec_used=29 spec_unused=107 spec_cpu_s=2.389 spec_waste_s=1.624 lazy_calls=56 spec_end_s=1.548 spec_end_warm_s=1.548
+03-wrappers-applied-cold probe list-prepend-append rc=0 wall 2.587 load 1.26 -> 1.24 result list-prepend-append/2000000/ok median 62 args [--warmup 1 --runs 5 list-prepend-append=2000000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.56 s      -        1
+    eco-run: speculative units lowered                2.42 s      -      133
+    eco-run: speculative units unused                 1.70 s      -      106
+    eco-run: units lowered after main                 1.31 s      -       78
+    eco-run: process start to guest main              1.22 s      -        1
+    eco-run: lazy pauses                           895.09 ms      -       78
+    speculation hints                                4.25 ms    0.1%       1
+    eco-run: speculation exit wait                 641.73 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       27
+  ulog plan_units=6652 first_called=78 run_s=2.559 main_s=1.217 last_call_s=1.338 spec_jobs=134 spec_held=133 spec_cancelled=1 spec_used=27 spec_unused=106 spec_cpu_s=2.413 spec_waste_s=1.692 lazy_calls=51 spec_end_s=1.342 spec_end_warm_s=1.342
+03-wrappers-applied-cold probe expr-parser rc=0 wall 3.342 load 1.24 -> 1.22 result expr-parser/160/ok median 118 args [--warmup 1 --runs 5 expr-parser=160] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             3.31 s      -        1
+    eco-run: speculative units lowered                2.36 s      -      185
+    eco-run: units lowered after main                 1.75 s      -      139
+    eco-run: speculative units unused                 1.74 s      -      147
+    eco-run: lazy pauses                              1.37 s      -      139
+    eco-run: process start to guest main              1.21 s      -        1
+    speculation hints                                4.00 ms    0.1%       1
+    eco-run: speculation exit wait                 132.28 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       38
+  ulog plan_units=6652 first_called=139 run_s=3.312 main_s=1.215 last_call_s=2.095 spec_jobs=186 spec_held=185 spec_cancelled=1 spec_used=38 spec_unused=147 spec_cpu_s=2.355 spec_waste_s=1.737 lazy_calls=101 spec_end_s=2.094 spec_end_warm_s=2.094
+03-wrappers-applied-cold probe binary-trees rc=0 wall 2.906 load 1.22 -> 1.22 result binary-trees/1100/ok median 114 args [--warmup 1 --runs 5 binary-trees=1100] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.88 s      -        1
+    eco-run: speculative units lowered                2.18 s      -      124
+    eco-run: speculative units unused                 1.58 s      -       99
+    eco-run: process start to guest main              1.25 s      -        1
+    eco-run: units lowered after main                 1.24 s      -       74
+    eco-run: lazy pauses                           893.67 ms      -       74
+    speculation hints                                4.09 ms    0.1%       1
+    eco-run: speculation exit wait                  74.76 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       25
+  ulog plan_units=6652 first_called=74 run_s=2.875 main_s=1.251 last_call_s=1.621 spec_jobs=125 spec_held=124 spec_cancelled=1 spec_used=25 spec_unused=99 spec_cpu_s=2.18 spec_waste_s=1.575 lazy_calls=49 spec_end_s=1.621 spec_end_warm_s=1.621
+03-wrappers-applied-cold probe dict rc=0 wall 3.107 load 1.28 -> 1.28 result dict/350000/ok median 145 args [--warmup 1 --runs 5 dict=350000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             3.08 s      -        1
+    eco-run: speculative units lowered                2.27 s      -      124
+    eco-run: speculative units unused                 1.59 s      -      100
+    eco-run: units lowered after main                 1.29 s      -       77
+    eco-run: process start to guest main              1.20 s      -        1
+    eco-run: lazy pauses                           937.25 ms      -       77
+    speculation hints                                3.99 ms    0.1%       1
+    eco-run: speculation exit wait                 121.49 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       24
+  ulog plan_units=6652 first_called=77 run_s=3.078 main_s=1.205 last_call_s=1.871 spec_jobs=125 spec_held=124 spec_cancelled=1 spec_used=24 spec_unused=100 spec_cpu_s=2.262 spec_waste_s=1.587 lazy_calls=53 spec_end_s=1.87 spec_end_warm_s=1.87
+03-wrappers-applied-cold probe word-freq rc=0 wall 3.118 load 1.28 -> 1.26 result word-freq/220000/ok median 120 args [--warmup 1 --runs 5 word-freq=220000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             3.09 s      -        1
+    eco-run: speculative units lowered                2.50 s      -      161
+    eco-run: speculative units unused                 1.70 s      -      118
+    eco-run: units lowered after main                 1.66 s      -      107
+    eco-run: process start to guest main              1.22 s      -        1
+    eco-run: lazy pauses                              1.12 s      -      107
+    speculation hints                                4.47 ms    0.1%       1
+    eco-run: speculation exit wait                   1.08 ms      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       43
+  ulog plan_units=6652 first_called=107 run_s=3.086 main_s=1.223 last_call_s=1.859 spec_jobs=162 spec_held=161 spec_cancelled=1 spec_used=43 spec_unused=118 spec_cpu_s=2.489 spec_waste_s=1.7 lazy_calls=64 spec_end_s=1.859 spec_end_warm_s=1.859
+03-wrappers-applied-cold probe string-search-split-rope rc=0 wall 2.836 load 1.26 -> 1.24 result string-search-split-rope/2900/ok median 82 args [--warmup 1 --runs 5 string-search-split-rope=2900] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.80 s      -        1
+    eco-run: speculative units lowered                2.31 s      -      139
+    eco-run: units lowered after main                 1.62 s      -       87
+    eco-run: speculative units unused                 1.43 s      -      105
+    eco-run: process start to guest main              1.25 s      -        1
+    eco-run: lazy pauses                           995.47 ms      -       87
+    speculation hints                                4.20 ms    0.1%       1
+    eco-run: speculation exit wait                 140.37 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       34
+  ulog plan_units=6652 first_called=87 run_s=2.803 main_s=1.249 last_call_s=1.551 spec_jobs=140 spec_held=139 spec_cancelled=1 spec_used=34 spec_unused=105 spec_cpu_s=2.303 spec_waste_s=1.427 lazy_calls=53 spec_end_s=1.55 spec_end_warm_s=1.55
+03-wrappers-applied-cold probe hashed-spine rc=0 wall 2.483 load 1.24 -> 1.24 result hashed-spine/2600000/ok median 52 args [--warmup 1 --runs 5 hashed-spine=2600000] llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+    eco-run: process start to exit report             2.45 s      -        1
+    eco-run: speculative units lowered                2.39 s      -      131
+    eco-run: speculative units unused                 1.62 s      -      106
+    eco-run: units lowered after main                 1.30 s      -       75
+    eco-run: process start to guest main              1.23 s      -        1
+    eco-run: lazy pauses                           881.40 ms      -       75
+    speculation hints                                4.05 ms    0.1%       1
+    eco-run: speculation exit wait                 140.50 µs      -        1
+    eco-run: speculation                             0.00 µs      -        2
+    eco-run: speculative units used                  0.00 µs      -       25
+  ulog plan_units=6652 first_called=75 run_s=2.452 main_s=1.235 last_call_s=1.215 spec_jobs=132 spec_held=131 spec_cancelled=1 spec_used=25 spec_unused=106 spec_cpu_s=2.383 spec_waste_s=1.616 lazy_calls=50 spec_end_s=1.205 spec_end_warm_s=1.205
+== 03-wrappers-applied-cold dev stage done 2026-12-18 00:12:18
+== 03-wrappers-applied-cold eval stage start 2026-12-18 00:12:25 erun /home/dev/ecorun-keep/predloop-bin/03-wrappers-applied-cold/eco-run llvm_assertions=OFF erun_sha256=70cede8a72fdb1b8 cpus=12
+== 03-wrappers-applied-cold eval stage done 2026-12-18 00:24:40

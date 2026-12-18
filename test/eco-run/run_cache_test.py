@@ -81,7 +81,9 @@ class Case:
         e = {k: v for k, v in os.environ.items() if not k.startswith("ECO_RUN_")}
         e["ECO_RUN_CACHE_REPORT"] = report
         e.update(env or {})
-        cmd = [exe or A.eco_run]
+        # -O2 first: eco-run's default is -O0 (2026-12-18), these cases were written against -O2,
+        # and a level in `flags` comes later, so it wins.
+        cmd = [exe or A.eco_run, "-O2"]
         if spec == "off":
             cmd.append("--speculate=off")
         cmd += list(flags)
@@ -773,7 +775,7 @@ def racing_processes():
     cache = c.path("c")
     e = {k: v for k, v in os.environ.items() if not k.startswith("ECO_RUN_")}
     t0 = time.time()
-    procs = [subprocess.Popen([A.eco_run, "--cache-dir=" + cache, W("HelloRun.mlir")], env=e,
+    procs = [subprocess.Popen([A.eco_run, "-O2", "--cache-dir=" + cache, W("HelloRun.mlir")], env=e,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(6)]
     # communicate() drains both pipes while waiting: a child blocked on a full pipe never deadlocks.
     outs = []
@@ -867,7 +869,7 @@ def evict_while_running():
             reports.append(rep)
             env = dict(e, ECO_RUN_CACHE_REPORT=rep)
             name = EVICT_INPUTS[(w + i) % 3]
-            p = subprocess.run([A.eco_run, "--speculate=off", "--cache-dir=" + cache, W(name)] +
+            p = subprocess.run([A.eco_run, "-O2", "--speculate=off", "--cache-dir=" + cache, W(name)] +
                                (["--", "a", "b"] if name.startswith("CacheEdit") else []),
                                env=env, capture_output=True)
             out = filt_out(p.stdout.decode())

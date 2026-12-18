@@ -1,0 +1,329 @@
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.cpp 01-wrappers/runtime/src/codegen/EcoUnitPlan.cpp
+--- ref/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-17 02:21:38.918520805 +0000
++++ 01-wrappers/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-17 22:47:35.359239991 +0000
+@@ -2,6 +2,7 @@
+ 
+ #include "EcoUnitPlan.h"
+ #include "EcoSplit.h"
++#include "Passes.h"
+ 
+ #include "Passes/EcoParallel.h"
+ 
+@@ -463,4 +464,50 @@
+     }, cancel);
+ }
+ 
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
++                                                        const std::atomic<bool> *cancel) {
++    std::vector<std::vector<uint32_t>> refs = buildUnitRefs(facts, plan, cancel);
++    const auto &fns = plan.index.functions;
++    const uint32_t units = (uint32_t)plan.units.size();
++    // Transparent: every member is a closure wrapper (one that holds its
++    // target as well is ordinary).
++    std::vector<char> transparent(units, 0);
++    for (uint32_t u = 0; u < units; ++u) {
++        const auto &members = plan.units[u].members;
++        transparent[u] = !members.empty() &&
++                         std::all_of(members.begin(), members.end(), [&](uint32_t m) {
++                             return isClosureWrapperName(fns[m].mlirName);
++                         });
++    }
++    std::vector<std::vector<uint32_t>> out(refs.size());
++    std::vector<uint32_t> seen(units, UINT32_MAX);   // last unit whose list reached it
++    for (uint32_t u = 0; u < refs.size(); ++u) {
++        if (cancel && cancel->load(std::memory_order_relaxed))
++            break;
++        seen[u] = u;
++        std::vector<uint32_t> found, work;
++        auto reach = [&](uint32_t r) {
++            if (r < units && seen[r] != u) {
++                seen[r] = u;
++                work.push_back(r);
++            }
++        };
++        for (uint32_t r : refs[u])
++            reach(r);
++        while (!work.empty()) {
++            const uint32_t r = work.back();
++            work.pop_back();
++            if (!transparent[r]) {
++                found.push_back(r);
++                continue;
++            }
++            for (uint32_t t : refs[r])
++                reach(t);
++        }
++        std::sort(found.begin(), found.end());
++        out[u] = std::move(found);
++    }
++    return out;
++}
++
+ } // namespace eco
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.h 01-wrappers/runtime/src/codegen/EcoUnitPlan.h
+--- ref/runtime/src/codegen/EcoUnitPlan.h	2026-12-17 02:21:45.610958224 +0000
++++ 01-wrappers/runtime/src/codegen/EcoUnitPlan.h	2026-12-17 22:45:40.567695284 +0000
+@@ -106,6 +106,16 @@
+ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
+                                                  const std::atomic<bool> *cancel = nullptr);
+ 
++// Returns the reference graph the `refs` speculation policy follows: `buildUnitRefs` with
++// closure-wrapper units made transparent. A unit whose members are all closure wrappers
++// (`isClosureWrapperName`) is in no unit's list; a reference to one counts as references to the
++// units it refers to (its wrappers' targets), followed through further such units. So a
++// wrapper-only unit is lowered only on demand, and the code behind it can still be speculated.
++// A unit that holds a wrapper's target as well is an ordinary unit. The unit log's `refs` stays
++// `buildUnitRefs`. Thread-safe; `cancel` as for `buildUnitRefs`.
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
++                                                        const std::atomic<bool> *cancel = nullptr);
++
+ // Returns the certain-to-run callees of `func` (an `llvm.func` with a body),
+ // by symbol name, in block and op order, each once, whether or not they are
+ // defined. Exposed for tests.
+diff -ruN ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp 01-wrappers/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp
+--- ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-16 15:24:44.816202511 +0000
++++ 01-wrappers/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-17 22:47:21.302316109 +0000
+@@ -60,6 +60,7 @@
+ 
+ #include "../dialect/EcoDialect.h"
+ #include "../dialect/EcoOps.h"
++#include "../Passes.h"
+ #include "EcoToLLVMInternal.h"
+ 
+ #include "../../allocator/Heap.hpp"
+@@ -355,9 +356,9 @@
+         default: kindSuffix = ""; break;     // PK_Boxed
+     }
+     if (typedNewargs) {
+-        ("__closure_wrapper_typed_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + "typed_" + funcName + kindSuffix).toVector(wrapperName);
+     } else {
+-        ("__closure_wrapper_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + funcName + kindSuffix).toVector(wrapperName);
+     }
+ 
+     // In the pre-pass a wrapper may be logged but not built yet; its name is
+@@ -1500,7 +1501,7 @@
+         case 3: k = "_rc"; break;
+         default: k = ""; break;
+     }
+-    ("__closure_sat_" + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
++    (kClosureSatEntryPrefix + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
+ }
+ 
+ // Returns the LLVM type a converted function uses for a value of slot kind
+diff -ruN ref/runtime/src/codegen/Passes.h 01-wrappers/runtime/src/codegen/Passes.h
+--- ref/runtime/src/codegen/Passes.h	2026-12-05 22:28:24.238414067 +0000
++++ 01-wrappers/runtime/src/codegen/Passes.h	2026-12-17 22:47:14.997901749 +0000
+@@ -10,6 +10,8 @@
+ #ifndef ECO_PASSES_H
+ #define ECO_PASSES_H
+ 
++#include "llvm/ADT/StringRef.h"
++
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -23,6 +25,23 @@
+ namespace eco {
+ 
+ //===----------------------------------------------------------------------===//
++// Closure wrapper names
++//===----------------------------------------------------------------------===//
++
++// The name prefixes of the closure wrappers that the closure lowering (EcoToLLVMClosures.cpp)
++// makes: generic entries `__closure_wrapper_[typed_]<target>[_ri|_rf|_rc]` and saturated-call
++// entries `__closure_sat_<target>_n<N>[_ri|_rf|_rc]`. Each is an internal function that converts
++// its arguments and calls `<target>`; only evaluator descriptors (`__eco_evaldesc_*`) name them.
++// Names starting with `__` are the code generator's: no Elm function has one.
++inline constexpr llvm::StringLiteral kClosureWrapperPrefix = "__closure_wrapper_";
++inline constexpr llvm::StringLiteral kClosureSatEntryPrefix = "__closure_sat_";
++
++// Whether `name` is the name of a closure wrapper or saturated-call entry (see above).
++inline bool isClosureWrapperName(llvm::StringRef name) {
++    return name.starts_with(kClosureWrapperPrefix) || name.starts_with(kClosureSatEntryPrefix);
++}
++
++//===----------------------------------------------------------------------===//
+ // Pass Declarations
+ //===----------------------------------------------------------------------===//
+ 
+diff -ruN ref/runtime/src/jit/EcoLazyEngine.cpp 01-wrappers/runtime/src/jit/EcoLazyEngine.cpp
+--- ref/runtime/src/jit/EcoLazyEngine.cpp	2026-12-17 20:54:02.273917749 +0000
++++ 01-wrappers/runtime/src/jit/EcoLazyEngine.cpp	2026-12-17 22:45:44.299940586 +0000
+@@ -342,9 +342,10 @@
+     // again (Design 6).
+     spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
+     // Policy Refs: the reference graph, built on speculative thread 1 after
+-    // main (reads the split facts and the plan only).
++    // main (reads the split facts and the plan only). Closure-wrapper units
++    // are transparent in it; the unit log's `refs` keep the full graph.
+     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
+-        return buildUnitRefs(*self->facts_, self->plan_, &cancel);
++        return buildSpeculationRefs(*self->facts_, self->plan_, &cancel);
+     };
+     e->scheduler_ = std::make_unique<UnitScheduler>(
+         units + 1, threads, kCompileThreadStackBytes, e->options_.compileThreadHooks,
+diff -ruN ref/test/jit/JitSpeculationTest.cpp 01-wrappers/test/jit/JitSpeculationTest.cpp
+--- ref/test/jit/JitSpeculationTest.cpp	2026-12-17 02:21:07.472465465 +0000
++++ 01-wrappers/test/jit/JitSpeculationTest.cpp	2026-12-17 22:46:58.188796976 +0000
+@@ -29,6 +29,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <map>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <thread>
+@@ -851,6 +852,121 @@
+     });
+ }
+ 
++// main makes a closure of @Target (eco.papCreate, one Int captured) and applies it only if @flag
++// (0) is not zero. The lowering gives @Target's closure wrapper and its saturated-call entry
++// (`__closure_wrapper_typed_Target_ri`, `__closure_sat_Target_n1_ri`), named by the evaluator
++// descriptor main refers to. "Target" sorts before both, so the plan places it first and each
++// wrapper is a unit of its own: main reaches @Target only through wrapper-only units.
++const char *kClosureWrappers = R"mlir(
++module {
++  eco.global @keep
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @Target(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %k = eco.load_global @keep
++      %v = "eco.papExtend"(%k, %i5) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++      scf.yield %v : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
++// unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
++void testRefsWrappersGraph() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kClosureWrappers, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Target", "__closure_wrapper_typed_Target_ri",
++                              "__closure_sat_Target_n1_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const int m = unitOf("eco_main"), t = unitOf("Target");
++        const int w = unitOf("__closure_wrapper_typed_Target_ri"), s = unitOf("__closure_sat_Target_n1_ri");
++        CHILD_CHECK(plan->units[w].members.size() == 1 && plan->units[s].members.size() == 1);
++        CHILD_CHECK(t != m && t != w && t != s);
++        auto has = [](const std::vector<uint32_t> &r, int u) {
++            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
++        };
++        const auto full = eco::buildUnitRefs(**facts, *plan);
++        CHILD_CHECK(has(full[m], w) && has(full[m], s) && !has(full[m], t));
++        const auto spec = eco::buildSpeculationRefs(**facts, *plan);
++        CHILD_CHECK(spec.size() == plan->units.size());
++        for (const auto &r : spec) {
++            CHILD_CHECK(!has(r, w) && !has(r, s));
++            CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
++        }
++        CHILD_CHECK(has(spec[m], t));
++        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));   // a called wrapper offers its target
++        return 0;
++    });
++}
++
++std::mutex gSpecRootsMutex;
++std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
++void specRootsHook(const char *root) {
++    if (eco::jit::currentLoweringReason() == LowerReason::Speculative) {
++        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++        gSpecRoots.emplace_back(root);
++    }
++}
++
++// RefsWrappersRun: under policy refs a wrapper-only unit is never lowered speculatively, and the
++// target behind it is (main reaches @Target only through its wrappers). Without the rule the
++// wrappers are offered first and @Target only once a wrapper is held.
++void testRefsWrappersRun() {
++    inChild([&] {
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(kClosureWrappers, o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto lowered = [](const std::string &n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] { return lowered("Target"); }, 30000ms));
++        p.finishForExit();   // main is not run: speculation needs only main's start
++        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++        for (const std::string &root : gSpecRoots)
++            CHILD_CHECK(root.rfind("__closure_", 0) != 0);
++        return 0;
++    });
++}
++
+ }  // namespace
+ 
+ void registerJitSpeculationTests(Testing::TestSuite& suite) {
+@@ -871,4 +987,6 @@
+     suite.add(Testing::TestCase("JitSpec/Seeds", testSeeds));
+     suite.add(Testing::TestCase("JitSpec/RefsGraph", testRefsGraph));
+     suite.add(Testing::TestCase("JitSpec/RefsRun", testRefsRun));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersGraph", testRefsWrappersGraph));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersRun", testRefsWrappersRun));
+ }
+diff -ruN ref/design_docs/theory/backend/native-drivers.md 01-wrappers/design_docs/theory/backend/native-drivers.md
+--- ref/design_docs/theory/backend/native-drivers.md	2026-12-17 20:54:44.984743146 +0000
++++ 01-wrappers/design_docs/theory/backend/native-drivers.md	2026-12-17 22:48:34.987159008 +0000
+@@ -85,7 +85,7 @@
+ 
+ ## The JIT
+ 
+-The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
++The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (a unit of closure wrappers only is not speculated on its own: a reference to it counts as a reference to the functions it wraps, so the wrapper is lowered on demand; with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
+ 
+ The collector finds roots through stack maps and by unwinding the stack, so JIT code must be visible to both. Every object is linked into one reserved code slab, so references between objects always reach. The code of all units is packed together from the slab's bottom and their data from its top, so the code that runs together shares pages and cache lines as it does in an executable; a page that already holds running code is briefly writable while the next unit is linked, which is safe only because the one thread that runs JIT code is waiting for that unit or has not started. and before any slot points into a unit the JIT adds the unit's stack map section to the runtime's map and registers its unwind tables with LLVM's unwinder. On Linux the objects are linked with LLVM's JITLink (`ECO_JIT_LINKER=rtdyld` selects the older RuntimeDyld): a memory manager over the slab packs them as above, each link is one object with one lookup, and an allocation action registers the unit's whole unwind section with LLVM libunwind's dynamic-section entry point. The data unit is linked as a few slices of at most 2,000 globals, because JITLink's symbol checks in an LLVM built with assertions grow faster than linearly with a graph's symbols. Under JITLink on Linux x86-64 the units also reach the nursery bump state and the root-stack cursor as AOT code does, through initial-exec TLS instead of a runtime call: before linking, each object's initial-exec references to those two thread-local words become plain GOT loads, and the JIT defines the two names as constants holding their offsets from the thread pointer, which the host executable's own static linker fixed (`ECO_JIT_TLS=0` keeps the calls; RuntimeDyld, which binds initial-exec references wrongly, always does). Elsewhere RuntimeDyld links the objects and the unwind tables are registered one frame description at a time, because LLVM's unwinder takes single frame descriptions from `__register_frame`; on Apple's ARM machines the JIT also undoes an address shift that RuntimeDyld applies to those descriptions. Without these steps the collector misses roots in JIT frames, and deeply recursive programs corrupt their heap. A unit that fails to lower after the program started ends the process with status 125 and one line naming the function, since the program cannot go on without it.
+ 
+--- ref/design_docs/invariants.csv	2026-12-17 20:54:40.984478522 +0000
++++ 01-wrappers/design_docs/invariants.csv	2026-12-17 22:48:28.458729933 +0000
+@@ -962,7 +962,7 @@
+ CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-run-jit-11-jitlink.md). When EcoJIT links with JITLink (ECO_JIT_LINKER=rtdyld|jitlink, selectJITLinker: the default on Linux x86-64, RuntimeDyld elsewhere until a Mac run and always on Windows) it implements the lazy engine's linkObject unchanged but for the link itself. Each unit object (a start-up, pinned or lazy unit, never the stub block, which is bytes with absolute symbols) is linked by one EcoJIT linkObject call made while the caller holds the engine's link lock, under a ResourceTracker of its own, with one lookup of its anchors on the calling thread (InPlaceTaskDispatcher), never a batch of units in one lookup, so a link's stack use is bounded, no other thread's unit is linked inside it, and the link materialises exactly one graph (LinkRecord checkComplete). The one exception is the data unit, which under JITLink is lowered as slices of at most kJITLinkDataSliceGlobals global definitions (ObjectLoweringOptions dataSliceGlobals, step 0's configuration B, because JITLink's per-graph symbol checks grow faster than linearly when LLVM has assertions) that refer to each other's globals: EcoJIT linkDataObjects links the slices, which hold data and no code, together with one lookup, as one link of several graphs, before any unit. Every allocation comes from the engine's one code slab through the packed JITLink memory manager (makeSlabJITLinkMemoryManager, SlabLayout Packed: code segments packed from the slab's bottom with CodeSlab allocateCode, data from its top with allocateData, as the RuntimeDyld engine packs), so PC32 references from units to the data unit and slot loads reach, and each allocation is finalised alone and synchronously. Because packed code shares pages, two graphs with code are never in flight at once: one graph's finalisation seals pages another may still be fixing up. Finalisation seals the code read-execute and coherent (CodeSlab sealCode) and then runs the allocation actions, among them eco's eh-frame registration (Linux: eco_jit_register_eh_frame_section calling LLVM libunwind __unw_add_dynamic_eh_frame_section, or per FDE when a section is not one CIE group, through LLVM's EHFrameRegistrationPlugin with eco's actions, never LLVM's stock registrar), while LinkRecordPlugin keeps .llvm_stackmaps and .init_array alive through pruning and records each graph's sections and symbols after fixups. After the lookup returns linkObject adds the stack map section to Elm::StackMap (borrowed slab bytes) and then calls the JitObjectListener objectLinked listeners, all before the lazy engine writes any slot of the unit (M33f). An allocation abandoned after placement fills its code with traps and seals it, so code published before it stays executable. Any failure before the section is added removes the tracker, which runs the unwind deregistration, leaves no section and no event, and lets the same object be linked again. EcoJIT teardown removes every stack map section before it destroys the JIT, whose resources' deallocation deregisters the unwind data, and only then frees the slab. The engine uses the inactive platform (no stock eh-frame plugin, no initializers: the lazy engine runs .init_array itself). linkPlugins (15's tooling) are made once at engine creation, before any link, and are refused under RuntimeDyld;runtime/src/jit/EcoJITLink.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/JitLinkTest.cpp, test/jit/JitObjectEventsTest.cpp
+ CGEN_104;MLIR_Codegen;JitHostTls;enforced;JIT CODE READS THE HOST'S TLS WORDS ONLY THROUGH STATIC-TLS OFFSETS (added via plans/eco-run-jit-12-tls-fast-paths.md). An EcoJIT engine runs objects lowered with EcoBackendJob::inlineTls only when its linker is JITLink and eco::jit::decideHostTls gave offsets: Linux x86-64 ELF, not static musl unless built with ECO_JIT_TLS_MUSL, never RuntimeDyld, never with ECO_JIT_TLS=0. The offsets are the static linker's own GOTTPOFF values of eco_tl_bump_state and eco_tl_root_sp, checked on the deciding thread against thread pointer plus offset. On such an engine EcoJIT::linkObject and EcoJIT::linkDataObjects first rewrite (through EcoJITOptions::objectTransform, after any transform the caller gave) each R_X86_64_GOTTPOFF against those two names, only in the form movq disp(%rip) with addend -4, into R_X86_64_GOTPCREL, and refuse every other relocation against them, every other thread-local relocation, symbol or section, and any definition of them. An engine without hostTls (RuntimeDyld, ECO_JIT_TLS=0, macOS, Windows, any other EcoJIT::create caller) runs refuseInlineTlsRelocations instead, so an object with any thread-local reference is refused before the linker sees it, never linked silently wrong. The accepted instruction forms are movq and addq disp(%rip) in an executable section, and the program thread re-checks the offsets before it runs JIT code (exit 125 on a mismatch). Only glibc or a checked static musl build gets the form. registerSymbols defines both names as absolute symbols whose values are the offsets. The words stay written only by Allocator::setThreadHeap and the inline root-stack code, and only the mutator runs compiled code. The rewrite runs on every object the lazy engine links (each unit on the compile thread that links it at its first call and the data unit slices up front) and the data unit carries no TLS reference. The stub block is bytes written by the engine with no relocation and never passes through linkObject. One deterministic function decides once per run: eco::jit::objectLoweringOptionsFor sets ObjectLoweringOptions::jitInlineTls (which lowerUnitModule copies into EcoBackendJob::inlineTls and refuses with the Linker flavour) and eco::jit::loadProgram sets EcoJITOptions::hostTls from the same decision and refuses a run where the two disagree. The per-unit object cache key holds the value through UnitRequest;runtime/src/jit/EcoJitTls.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoProgramLoader.cpp, runtime/src/codegen/EcoUnitLowering.cpp, runtime/src/codegen/EcoTlsSymbols.h, HEAP_034, CGEN_103, CGEN_106
+ HEAP_102;Runtime_Heap;JitLazyResolve;enforced;A stub whose slot still points at its lazy entry jumps (never calls) to __eco_jit_resolver so the caller's return address is at the stack pointer on entry and the resolver first builds a standard frame record (x86-64 push rbp then mov rsp to rbp, arm64 stp x29 x30) with CFI describing it until it is popped before the final jump. The resolver saves every argument register (x86-64 rdi rsi rdx rcx r8 r9 rax r10 xmm0-7, arm64 x0-x8 q0-q7) and calls eco_jit_resolve(index) on the mutator. The mutator only waits: lowering and linking run on compile threads (never on the mutator stack). eco_jit_resolve never allocates on the Elm heap and never reaches a safepoint so no collection starts while the mutator is parked (collections run only on the mutator: Allocator.cpp minorGC and shouldCollectAtSafepoint use tl_heap_ and background markers never wait for the mutator). A compile thread never calls the allocator and holds no lock the mutator or a collector needs, compile threads may lower while the mutator runs (JitSpeculativeLowering) but every link and publication happens before main or while the mutator is parked, which linkAndPublish checks (a MutatorParked scope: resolve holds one, a link after start without one aborts). Links are serialised (one object per lookup with one ResourceTracker removed on failure). The code sections of all objects are packed in the code slab (CodeSlab::allocateCode, data from the slab's top), so a link makes pages that may hold published code writable until the object's finalizeMemory seals them read-execute, this is sound because JIT code runs only on the mutator (one mutator, HEAP_007) and a link runs only before main or while the mutator waits in the resolver for that unit: anything that would link while the mutator runs JIT code must first give such units pages of their own or a dual mapping (speculation, plan 06, never links ahead). Each link first makes the pages its object can take writable (CodeSlab::prepareLink, so an allocation inside RuntimeDyld cannot fail on a protection change) and every page holding code is executable again when the link ends whether it succeeded or failed (CodeSlab::endLink, a failed object's unsealed code is filled with traps and sealed by its memory manager). Links are preceded by a slab capacity check because RuntimeDyld aborts instead of reporting a full slab. A failure before a unit is reachable (the per-unit symbol check, which also refuses an undefined __eco_body name, the GC-leaf ledger check, the link, addSection) leaves no trace of the unit and leaves earlier code executable, so it can be linked again. A unit is published in this order: linked and relocated in the code slab, then its unwind data registered and the instruction cache made coherent and its stack map section added (Ownership::Borrow) by the engine itself (never from ORC listener timing) in any order among these three, then the object listeners called once on the compile thread then its initialisers run then each slot written with one release store then all of the unit's recording done then the mutator released and it executes a core-serialising instruction before jumping to the body (the units linked before main are covered by the same instruction in stackMapsComplete). Published units are never freed until the engine is destroyed. After finishForExit returns no compile thread lowers or links or records anything, speculative jobs have stopped at a cancellation point, and compile threads stay blocked until the engine is destroyed, exits through std::exit call finishForExit first (eco_run_before_exit_hook), a call of a function not in flight after finishForExit prints one line and exits 125. A failure after the guest started (including an LLVM or MLIR error diagnostic and a full slab) goes to the host's lateFailure or prints one line naming the requesting function then flushes stdio and exits 125, and an initialiser that calls through a stub ends the run the same way before or after main, a speculative job's failure is not reported (JitSpeculativeLowering). The engine itself installs no LLVM fatal-error handler: EcoRunner and ecoc install installDefaultFatalHandlers and eco-run its own and each absorbs a fatal error of a speculative job and ends any other by the same one line and exit 125. The engine's MLIR context has multithreading enabled and every dialect loaded before compile threads start (plans/eco-run-jit-05-lazy-engine.md);EcoJitResolver.cpp|EcoLazyEngine.cpp|EcoUnitScheduler.cpp|EcoJIT.cpp|CodeSlab.cpp|StackMap.cpp
+-HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
++HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main (buildSpeculationRefs: the unit log's buildUnitRefs with every unit whose members are all closure wrappers or saturated-call entries made transparent - no unit refers to one and a reference to one counts as references to the units it refers to - so such a unit is lowered only on demand)) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
+ JITC_001;Runtime;JitCache;enforced;ECO-RUN OBJECT CACHE KEY AND HIT (plans/eco-run-jit-13-warm-start-cache.md). An entry holds the object of one code unit or of the data unit of the lazy engine (under JITLink one entry per data slice eco-data.<k>) together with the unit's facts (body names and GC-leaf report and external names and the warnings its lowering printed) that linkAndPublish needs. The stub block is never cached. Its key is BLAKE3 of the engine key (the eco-run build ID and the build IDs of its loaded shared libraries and the LLVM version and the target triple CPU and features and every field of ObjectLoweringOptions and EcoObjectCodegenOptions guarded by field counts (the effective ECO_JIT_UNIT_MAX_OPS and dataSliceGlobals and functionSections and jitInlineTls among them) and the lazy call-form version and the JIT linker and inline-TLS flavour and TLS offsets the run actually uses and every ECO_* variable not classified run-only in EcoRunCacheEnv.def with names and values escaped) together with the entry kind and the content digest (BLAKE3 of the unit module printed in generic form with locations and nothing elided: the same module object that is then lowered, so the hidden visibility of its declarations is covered) and every field of UnitRequest guarded by a field count. Run-only settings (--eager --jit-threads --speculate ECO_RUN_SPECULATE ECO_JIT_EAGER ECO_RUN_UNIT_LOG) are not keyed. A hit is used only when the header key equals the computed key and the BLAKE3 of object and facts equals the stored digest on the heap buffers then handed to the engine, the facts decode and name the unit's bodies and the object defines them (for data every non-local global its module defines). Any failed check is a miss that lowers afresh. A verified entry whose pre-link check fails or whose link fails without trace (LinkLeftNoTrace) is deleted and its unit lowered afresh on the same thread (M33g). Cached objects are the bytes lowerUnitModule returned and are linked only through linkObject or linkDataObjects, so the TLS rewrite of CGEN_104 runs on hit and miss alike. A present variable of the bypass class turns the cache off for the run;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoUnitDigest.cpp, runtime/src/jit/EcoUnitLoweringKey.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/jit/EcoUnitDigestTest.cpp, test/eco-run/run_cache_test.py
+ JITC_002;Runtime;JitCache;enforced;ECO-RUN CACHE ENVIRONMENT CLASSES (plans/eco-run-jit-13-warm-start-cache.md). In the built lowering archives (EcoPasses EcoDialect EcoNativeDriverStatic) no ECO_* name is run-only unless listed as audited in EcoRunCacheEnv.def (ECO_RUN_* never is: M23) apart from names a host file compiled into the archive reads (ECO_RUN: eco's launcher), and every name with a diagnostic suffix (_DUMP _STATS _CENSUS _CENSUS_OPS _REPORT _DEBUG _TRACE _VALIDATE _TIMES) is of the bypass class. In the engine driver and cache archives every ECO_* name is ECO_RUN_* or ECO_JIT_* or classified (ECO_JIT_EAGER is run-only by the lazy contract). Every file read in the lowering sources is at a listed site, so a new file-valued input is classified. Checked by test/scripts/check-run-cache-env.py in check and full, whose fixture test shows each rule failing;runtime/src/jit/EcoRunCacheEnv.def, test/scripts/check-run-cache-env.py, test/scripts/check-run-cache-env-test.sh
+ JITC_003;Runtime;JitCache;enforced;ECO-RUN CACHE STORE (plans/eco-run-jit-13-warm-start-cache.md). An entry is one file under the cache directory, written by a single detached writer thread to a temporary file and published by rename only after the engine linked and published its unit and only while the process's keyed ECO_* environment still equals the one the engine key was computed from. Every file operation after the cache opened is relative to one descriptor of the cache directory and every name opened for reading is opened without blocking. A unit lowered or found by a speculative job (sub-plan 06) is queued for storing only when its first call linked it, so a unit that is never called is never stored. Compile threads only enqueue and never wait for the writer. The writer blocks every signal for itself (so SIGXFSZ makes its writes fail with EFBIG without killing the process, and report writes on other threads take back the SIGXFSZ they raise) and is never joined: on every exit path of eco-run a flag is set without taking any lock and pending writes are dropped, so the cache never delays the guest's start or the process exit. No lock is shared between processes. An entry is read into owned heap buffers and verified before use. A rejected entry is unlinked only while its name still refers to the inode that was checked. Eviction runs in the writer when idle and bounded and removes only names of the store's own patterns. A cache directory not owned by the effective user or writable by group or others or on a network file system turns the cache off. An entry that is not a regular file owned by that user without group or other write permission or is a symlink is rejected;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoLazyEngine.cpp, runtime/src/jit/EcoRunDriver.cpp, test/jit/EcoRunCacheTest.cpp, test/eco-run/run_cache_test.py

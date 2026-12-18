@@ -3,7 +3,8 @@
 // Speculative lowering (plans/eco-run-jit-06-speculative-lowering.md): after
 // the guest's `main` starts, compile threads that no first call needs lower
 // units nobody has called yet (policy `refs`: the units near those the program
-// called; `plan`: in unit plan order), and keep each object until the unit's
+// called, by any reference one step out and by direct calls further, closure
+// wrappers lowered only on demand; `plan`: in unit plan order), and keep each object until the unit's
 // first call links it on compile thread 0 while the mutator waits (HEAP_103
 // JitSpeculativeLowering). Speculation is bounded: it reaches only so far from
 // what the program called, and goes quiet when the program stops reaching new
@@ -51,7 +52,9 @@ constexpr uint64_t kSpeculativeJobBytes = 32ull << 20;
 // Policy refs lowers ahead only units within this many reference steps of a unit that a first
 // call published. Self-build wall / speculative CPU-s: unbounded 133.3 s / 333; 3 -> 142.0 / 212;
 // 2 -> 146.8 / 191; 1 -> 161.2 (old unbounded refs without the quiet stop: 139.3 / 364). 3 is
-// the smallest reach within 5 % of the old refs; jit-core is 1.070 x AOT at 3 and at 2.
+// the smallest reach within 5 % of the old refs; jit-core is 1.070 x AOT at 3 and at 2. (Measured
+// when every step followed every reference; 3 was kept when later steps became direct calls only
+// and closure-wrapper units transparent, `kSpeculationDeepEdgeKinds` in EcoUnitPlan.h.)
 constexpr uint32_t kSpeculationReach = 3;
 // No new speculative job starts once this long has passed since the latest first call after
 // main (a call of a unit not yet linked; until the first one speculation is armed)...

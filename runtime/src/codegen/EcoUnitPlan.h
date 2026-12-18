@@ -27,6 +27,8 @@
 #ifndef ECO_UNIT_PLAN_H
 #define ECO_UNIT_PLAN_H
 
+#include "Passes/EcoSymbolGraph.h"
+
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Error.h"
@@ -98,13 +100,50 @@ struct SplitFacts;
 // members call, take the address of, or name through the initialiser of a
 // global they reference, transitively through globals named by such
 // initialisers (`referencedUnits` over the split facts of the plan's frozen
-// module). The data unit is never a source. One builder for the unit log's
-// `refs` (plans/eco-run-jit-05-lazy-engine.md Design 18) and the `refs`
-// speculation policy (plans/eco-run-jit-06-speculative-lowering.md Design 5).
-// Reads the facts and the plan only; thread-safe. When `cancel` is set while
-// it runs, it stops early and returns an incomplete graph (the caller drops it).
+// module), following only symbol graph edges with a kind in `edgeKinds`. The
+// data unit is never a source. With every kind it is the unit log's `refs`
+// (plans/eco-run-jit-05-lazy-engine.md Design 18), and `buildSpeculationRefs`
+// starts from it. Reads the facts and the plan only; thread-safe. When
+// `cancel` is set while it runs, it stops early and returns an incomplete
+// graph (the caller drops it).
 std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
-                                                 const std::atomic<bool> *cancel = nullptr);
+                                                 const std::atomic<bool> *cancel = nullptr,
+                                                 uint8_t edgeKinds = symgraph::AllEdgeKinds);
+
+// The symbol graph edges the `refs` speculation policy follows beyond the
+// first step from a unit the program has called: direct calls, whether or not
+// the call's function type matches the callee's (a mismatched one is the call
+// of a closure whose function is known at the call site). A closure creation
+// (the address of an evaluator descriptor global), any other address taken,
+// and the functions a global's initialiser names are followed only in that
+// first step.
+//
+// Why (measured 2026-12-18, llvm_assertions=OFF, 12 CPUs; data in
+// benchmarks/spec-predict-loop/04-wrappers-depth/): against every kind at
+// every step without wrapper transparency, the optimized compiler self-build
+// took 138.0 s instead of 143.2 s and wasted 71 speculative CPU-s instead of
+// 117, and the ten Bench workloads speculated 1,421 units instead of 3,742.
+// The cost: Hello at -O2 exits 12 ms later (0.195 s against 0.183 s).
+// Cutting further (direct calls from the first step on, or closure creations
+// only where the closure is applied) made the self-build slower again.
+inline constexpr uint8_t kSpeculationDeepEdgeKinds = symgraph::Call | symgraph::CallMismatch;
+
+// Returns a reference graph the `refs` speculation policy follows
+// (plans/eco-run-jit-06-speculative-lowering.md Design 5): `buildUnitRefs`
+// over `edgeKinds` with closure-wrapper units made transparent. A unit whose
+// members are all closure wrappers (`isClosureWrapperName`) is in no unit's
+// list; a reference to one counts as references to the units it refers to
+// (its wrappers' targets), followed through further such units over the same
+// edge kinds, so a wrapper-only unit is lowered only on demand and the code
+// behind it can still be speculated. Passing through such units adds no step.
+// A unit that holds a wrapper's target as well is an ordinary unit. The
+// policy's first step from a called unit follows this graph over every kind,
+// each later step over `kSpeculationDeepEdgeKinds`; the unit log's `refs`
+// stays `buildUnitRefs` over every kind. Thread-safe; `cancel` as for
+// `buildUnitRefs`.
+std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
+                                                        const std::atomic<bool> *cancel = nullptr,
+                                                        uint8_t edgeKinds = symgraph::AllEdgeKinds);
 
 // Returns the certain-to-run callees of `func` (an `llvm.func` with a body),
 // by symbol name, in block and op order, each once, whether or not they are

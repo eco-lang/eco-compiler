@@ -73,6 +73,7 @@
 #define ECO_SPLIT_H
 
 #include "EcoBackend.h"
+#include "Passes/EcoSymbolGraph.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -192,10 +193,14 @@ std::vector<uint32_t> splitFactsNodes(const SplitFacts &facts,
 // initialisers (the unit log's `refs`, plans/eco-run-jit-05-lazy-engine.md
 // Design 18). `unitOf` gives a function's unit, or UINT32_MAX. Once `cancel`
 // is set it stops before the next unit (the units not reached stay empty).
+// Only edges with at least one kind in `edgeKinds` (`symgraph::EdgeKind`
+// bits) are followed, from the members and from the globals reached; a
+// reference to a global is always an `Address` edge, so without `Address` no
+// global is entered.
 std::vector<std::vector<uint32_t>> referencedUnits(
     const SplitFacts &facts, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
     llvm::function_ref<uint32_t(llvm::StringRef)> unitOf,
-    const std::atomic<bool> *cancel = nullptr);
+    const std::atomic<bool> *cancel = nullptr, uint8_t edgeKinds = symgraph::AllEdgeKinds);
 
 /**
  * What `cloneUnitModule` builds.

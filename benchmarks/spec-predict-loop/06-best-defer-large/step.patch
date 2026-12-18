@@ -1,0 +1,1709 @@
+diff -ruN ref/runtime/src/codegen/EcoSplit.cpp 06-best-defer-large/runtime/src/codegen/EcoSplit.cpp
+--- ref/runtime/src/codegen/EcoSplit.cpp	2026-12-17 02:21:38.918520805 +0000
++++ 06-best-defer-large/runtime/src/codegen/EcoSplit.cpp	2026-12-18 02:27:47.559120254 +0000
+@@ -983,7 +983,8 @@
+ 
+ std::vector<std::vector<uint32_t>> referencedUnits(
+     const SplitFacts &F, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
+-    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel) {
++    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, const std::atomic<bool> *cancel,
++    uint8_t edgeKinds) {
+     const symgraph::Graph &g = F.g;
+     std::vector<uint32_t> nodeUnit(F.n, UINT32_MAX);
+     for (uint32_t i = 0; i < F.n; ++i)
+@@ -997,7 +998,10 @@
+         std::vector<char> refs;
+         std::vector<uint32_t> found;
+         std::vector<uint32_t> work;
+-        auto take = [&](uint32_t t) {
++        auto take = [&](uint32_t e) {
++            if (!(g.outKind[e] & edgeKinds))
++                return;
++            const uint32_t t = g.outTarget[e];
+             if (nodeUnit[t] != UINT32_MAX) {
+                 if (nodeUnit[t] != u)
+                     found.push_back(nodeUnit[t]);
+@@ -1011,13 +1015,55 @@
+             if (i < 0)
+                 continue;
+             for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
+-                take(g.outTarget[e]);
++                take(e);
+         }
+         while (!work.empty()) {
+             uint32_t gidx = work.back();
+             work.pop_back();
+             for (uint32_t e = g.outBegin[gidx]; e < g.outBegin[gidx + 1]; ++e)
+-                take(g.outTarget[e]);
++                take(e);
++        }
++        std::sort(found.begin(), found.end());
++        found.erase(std::unique(found.begin(), found.end()), found.end());
++        out[u] = std::move(found);
++    }
++    return out;
++}
++
++std::vector<std::vector<uint32_t>> certainlyCalledUnits(
++    const SplitFacts &F, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
++    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, llvm::ArrayRef<uint8_t> targets,
++    llvm::function_ref<std::vector<std::string>(Operation *)> certainCallees,
++    const std::atomic<bool> *cancel) {
++    std::vector<std::vector<uint32_t>> out(members.size());
++    if (std::none_of(targets.begin(), targets.end(), [](uint8_t t) { return t != 0; }))
++        return out;
++    const symgraph::Graph &g = F.g;
++    auto flagged = [&](uint32_t unit) { return unit < targets.size() && targets[unit]; };
++    std::vector<uint32_t> nodeUnit(F.n, UINT32_MAX);
++    for (uint32_t i = 0; i < F.n; ++i)
++        if (g.nodes[i].isFunc && g.nodes[i].isDef)
++            nodeUnit[i] = unitOf(g.nodes[i].name.getValue());
++    for (uint32_t u = 0; u < members.size(); ++u) {
++        if (cancel && cancel->load(std::memory_order_relaxed))
++            break;
++        std::vector<uint32_t> found;
++        for (llvm::StringRef name : members[u]) {
++            int i = g.lookup(StringAttr::get(F.ctx, name));
++            if (i < 0)
++                continue;
++            bool callsTarget = false;
++            for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1] && !callsTarget; ++e) {
++                const uint32_t t = g.outTarget[e];
++                callsTarget = (g.outKind[e] & symgraph::Call) && nodeUnit[t] != u && flagged(nodeUnit[t]);
++            }
++            if (!callsTarget)
++                continue;
++            for (const std::string &callee : certainCallees(g.nodes[i].op)) {
++                const uint32_t t = unitOf(callee);
++                if (t != u && flagged(t))
++                    found.push_back(t);
++            }
+         }
+         std::sort(found.begin(), found.end());
+         found.erase(std::unique(found.begin(), found.end()), found.end());
+diff -ruN ref/runtime/src/codegen/EcoSplit.h 06-best-defer-large/runtime/src/codegen/EcoSplit.h
+--- ref/runtime/src/codegen/EcoSplit.h	2026-12-17 02:21:45.610958224 +0000
++++ 06-best-defer-large/runtime/src/codegen/EcoSplit.h	2026-12-18 02:27:40.706671813 +0000
+@@ -73,6 +73,7 @@
+ #define ECO_SPLIT_H
+ 
+ #include "EcoBackend.h"
++#include "Passes/EcoSymbolGraph.h"
+ 
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/OwningOpRef.h"
+@@ -192,9 +193,27 @@
+ // initialisers (the unit log's `refs`, plans/eco-run-jit-05-lazy-engine.md
+ // Design 18). `unitOf` gives a function's unit, or UINT32_MAX. Once `cancel`
+ // is set it stops before the next unit (the units not reached stay empty).
++// Only edges with at least one kind in `edgeKinds` (`symgraph::EdgeKind`
++// bits) are followed, from the members and from the globals reached; a
++// reference to a global is always an `Address` edge, so without `Address` no
++// global is entered.
+ std::vector<std::vector<uint32_t>> referencedUnits(
+     const SplitFacts &facts, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
+     llvm::function_ref<uint32_t(llvm::StringRef)> unitOf,
++    const std::atomic<bool> *cancel = nullptr, uint8_t edgeKinds = symgraph::AllEdgeKinds);
++
++// For each unit, given its members' MLIR names, returns the ascending ids of
++// the other units flagged in `targets` (indexed by unit id) that some member
++// calls on every path through it: `certainCallees` of that member's operation
++// in the facts' module, mapped by `unitOf`. Only a member with a `Call` edge
++// to a flagged unit is walked, so with few flagged units the cost is one pass
++// over the members' edges. Reads the facts' module without changing it. Once
++// `cancel` is set it stops before the next unit (the units not reached stay
++// empty).
++std::vector<std::vector<uint32_t>> certainlyCalledUnits(
++    const SplitFacts &facts, llvm::ArrayRef<std::vector<llvm::StringRef>> members,
++    llvm::function_ref<uint32_t(llvm::StringRef)> unitOf, llvm::ArrayRef<uint8_t> targets,
++    llvm::function_ref<std::vector<std::string>(mlir::Operation *)> certainCallees,
+     const std::atomic<bool> *cancel = nullptr);
+ 
+ /**
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.cpp 06-best-defer-large/runtime/src/codegen/EcoUnitPlan.cpp
+--- ref/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-17 02:21:38.918520805 +0000
++++ 06-best-defer-large/runtime/src/codegen/EcoUnitPlan.cpp	2026-12-18 02:27:52.567448010 +0000
+@@ -2,6 +2,7 @@
+ 
+ #include "EcoUnitPlan.h"
+ #include "EcoSplit.h"
++#include "Passes.h"
+ 
+ #include "Passes/EcoParallel.h"
+ 
+@@ -451,7 +452,7 @@
+ }
+ 
+ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
+-                                                 const std::atomic<bool> *cancel) {
++                                                 const std::atomic<bool> *cancel, uint8_t edgeKinds) {
+     const auto &fns = plan.index.functions;
+     std::vector<std::vector<llvm::StringRef>> members(plan.units.size());
+     for (uint32_t u = 0; u < plan.units.size(); ++u)
+@@ -460,7 +461,100 @@
+     return referencedUnits(facts, members, [&](llvm::StringRef mlirName) -> uint32_t {
+         auto it = plan.index.byName.find(mlirName == "main" ? "eco_main" : mlirName);
+         return it == plan.index.byName.end() ? UINT32_MAX : fns[it->second].unit;
+-    }, cancel);
++    }, cancel, edgeKinds);
++}
++
++LargeUnitCalls largeUnitCalls(const SplitFacts &facts, const UnitPlan &plan, uint64_t largeOps,
++                              const std::atomic<bool> *cancel) {
++    const auto &fns = plan.index.functions;
++    LargeUnitCalls out;
++    out.large.assign(plan.units.size(), 0);
++    for (uint32_t u = 0; u < plan.units.size(); ++u)
++        out.large[u] = plan.units[u].ops > largeOps;
++    std::vector<std::vector<llvm::StringRef>> members(plan.units.size());
++    for (uint32_t u = 0; u < plan.units.size(); ++u)
++        for (uint32_t m : plan.units[u].members)
++            members[u].push_back(fns[m].mlirName);
++    out.certain = certainlyCalledUnits(
++        facts, members,
++        [&](llvm::StringRef mlirName) -> uint32_t {
++            auto it = plan.index.byName.find(mlirName == "main" ? "eco_main" : mlirName);
++            return it == plan.index.byName.end() ? UINT32_MAX : fns[it->second].unit;
++        },
++        out.large, [](Operation *func) { return certainCallees(func); }, cancel);
++    return out;
++}
++
++std::vector<uint8_t> wrapperOnlyUnits(const UnitPlan &plan) {
++    const auto &fns = plan.index.functions;
++    std::vector<uint8_t> out(plan.units.size(), 0);
++    for (uint32_t u = 0; u < plan.units.size(); ++u) {
++        const auto &members = plan.units[u].members;
++        out[u] = !members.empty() && std::all_of(members.begin(), members.end(), [&](uint32_t m) {
++            return isClosureWrapperName(fns[m].mlirName);
++        });
++    }
++    return out;
++}
++
++std::vector<uint8_t> speculationOfferRanks(const UnitPlan &plan) {
++    const auto &fns = plan.index.functions;
++    const std::vector<uint8_t> wrapperOnly = wrapperOnlyUnits(plan);
++    std::vector<uint8_t> out(plan.units.size(), 1);
++    for (uint32_t u = 0; u < plan.units.size(); ++u) {
++        if (!wrapperOnly[u])
++            continue;
++        const auto &members = plan.units[u].members;
++        out[u] = std::any_of(members.begin(), members.end(), [&](uint32_t m) {
++            return llvm::StringRef(fns[m].mlirName).starts_with(kClosureWrapperPrefix);
++        }) ? 2 : 0;
++    }
++    return out;
++}
++
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(const SplitFacts &facts, const UnitPlan &plan,
++                                                        const std::atomic<bool> *cancel, uint8_t edgeKinds,
++                                                        SpeculationWrappers wrappers, uint32_t nearLimit) {
++    std::vector<std::vector<uint32_t>> refs = buildUnitRefs(facts, plan, cancel, edgeKinds);
++    const uint32_t units = (uint32_t)plan.units.size();
++    const std::vector<uint8_t> transparent = wrapperOnlyUnits(plan);
++    std::vector<std::vector<uint32_t>> out(refs.size());
++    std::vector<uint32_t> seen(units, UINT32_MAX);   // last unit whose list reached it
++    for (uint32_t u = 0; u < refs.size(); ++u) {
++        if (cancel && cancel->load(std::memory_order_relaxed))
++            break;
++        seen[u] = u;
++        std::vector<uint32_t> found, work;
++        auto reach = [&](uint32_t r) {
++            if (r < units && seen[r] != u) {
++                seen[r] = u;
++                work.push_back(r);
++            }
++        };
++        // KeepNear: the wrapper-only units u refers to itself are named too, unless there are
++        // more than nearLimit of them.
++        auto near = [&](uint32_t r) { return r < units && transparent[r] && r != u; };
++        const bool keepNear = wrappers == SpeculationWrappers::KeepNear &&
++                              (size_t)std::count_if(refs[u].begin(), refs[u].end(), near) <= nearLimit;
++        for (uint32_t r : refs[u]) {
++            if (keepNear && near(r))
++                found.push_back(r);
++            reach(r);
++        }
++        while (!work.empty()) {
++            const uint32_t r = work.back();
++            work.pop_back();
++            if (!transparent[r]) {
++                found.push_back(r);
++                continue;
++            }
++            for (uint32_t t : refs[r])
++                reach(t);
++        }
++        std::sort(found.begin(), found.end());
++        out[u] = std::move(found);
++    }
++    return out;
+ }
+ 
+ } // namespace eco
+diff -ruN ref/runtime/src/codegen/EcoUnitPlan.h 06-best-defer-large/runtime/src/codegen/EcoUnitPlan.h
+--- ref/runtime/src/codegen/EcoUnitPlan.h	2026-12-17 02:21:45.610958224 +0000
++++ 06-best-defer-large/runtime/src/codegen/EcoUnitPlan.h	2026-12-18 02:26:37.306522755 +0000
+@@ -27,6 +27,8 @@
+ #ifndef ECO_UNIT_PLAN_H
+ #define ECO_UNIT_PLAN_H
+ 
++#include "Passes/EcoSymbolGraph.h"
++
+ #include "mlir/IR/BuiltinOps.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/Support/Error.h"
+@@ -98,13 +100,105 @@
+ // members call, take the address of, or name through the initialiser of a
+ // global they reference, transitively through globals named by such
+ // initialisers (`referencedUnits` over the split facts of the plan's frozen
+-// module). The data unit is never a source. One builder for the unit log's
+-// `refs` (plans/eco-run-jit-05-lazy-engine.md Design 18) and the `refs`
+-// speculation policy (plans/eco-run-jit-06-speculative-lowering.md Design 5).
+-// Reads the facts and the plan only; thread-safe. When `cancel` is set while
+-// it runs, it stops early and returns an incomplete graph (the caller drops it).
++// module), following only symbol graph edges with a kind in `edgeKinds`. The
++// data unit is never a source. With every kind it is the unit log's `refs`
++// (plans/eco-run-jit-05-lazy-engine.md Design 18), and `buildSpeculationRefs`
++// starts from it. Reads the facts and the plan only; thread-safe. When
++// `cancel` is set while it runs, it stops early and returns an incomplete
++// graph (the caller drops it).
+ std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,
+-                                                 const std::atomic<bool> *cancel = nullptr);
++                                                 const std::atomic<bool> *cancel = nullptr,
++                                                 uint8_t edgeKinds = symgraph::AllEdgeKinds);
++
++// The symbol graph edges the `refs` speculation policy follows beyond the
++// first step from a unit the program has called: direct calls, whether or not
++// the call's function type matches the callee's (a mismatched one is the call
++// of a closure whose function is known at the call site). A closure creation
++// (the address of an evaluator descriptor global), any other address taken,
++// and the functions a global's initialiser names are followed only in that
++// first step.
++inline constexpr uint8_t kSpeculationDeepEdgeKinds = symgraph::Call | symgraph::CallMismatch;
++
++// Returns, per unit of `plan`, 1 when every member is a closure wrapper or
++// saturated-call entry (`isClosureWrapperName`), a wrapper-only unit, else 0.
++// A unit that holds a wrapper's target as well is not wrapper-only.
++std::vector<uint8_t> wrapperOnlyUnits(const UnitPlan &plan);
++
++// Returns, per unit of `plan`, its rank in the `refs` speculation policy's
++// queue among the units offered with the same anchor and depth
++// (`SpeculationOptions::buildOfferRank`: higher first): 2 for a wrapper-only
++// unit that holds a closure's generic entry (`kClosureWrapperPrefix`), 1 for
++// any unit that is not wrapper-only, 0 for one of saturated-call entries only.
++// A closure that called code creates and applies needs its wrapper as well as
++// its target, a wrapper is a few instructions to lower, and the generic entry
++// is the one a closure's application usually enters, often within a
++// millisecond of its creation; saturated-call entries are rarely called, so
++// they take only capacity the other offers leave.
++std::vector<uint8_t> speculationOfferRanks(const UnitPlan &plan);
++
++// What `buildSpeculationRefs` does with a unit whose members are all closure
++// wrappers (`isClosureWrapperName`), a wrapper-only unit.
++enum class SpeculationWrappers : uint8_t {
++    // In no unit's list: a reference to one counts as references to the units
++    // it refers to (its wrappers' targets).
++    Transparent,
++    // As Transparent, and each unit's list also names the wrapper-only units
++    // the unit itself refers to (in `buildUnitRefs` over `edgeKinds`: one
++    // reference, through the closure's evaluator descriptor global for a
++    // closure the unit creates), but none that only such a unit refers to,
++    // and none at all when it refers to more than `buildSpeculationRefs`'
++    // `nearLimit` of them (a table of closures).
++    KeepNear,
++};
++
++// Returns a reference graph the `refs` speculation policy follows
++// (plans/eco-run-jit-06-speculative-lowering.md Design 5): `buildUnitRefs`
++// over `edgeKinds` with closure-wrapper units made transparent. A
++// wrapper-only unit is in no unit's list (but see `wrappers`); a reference to
++// one counts as references to the units it refers to (its wrappers'
++// targets), followed through further such units over the same edge kinds, so
++// the code behind it can be speculated. Passing through such units adds no
++// step. A unit that holds a wrapper's target as well is an ordinary unit.
++// With `SpeculationWrappers::KeepNear` a unit's list also names the
++// wrapper-only units it refers to itself, when there are at most `nearLimit`
++// of them. The policy's first step from a called unit (or a seed) follows
++// this graph over every kind with the near wrappers kept and
++// `jit::kSpeculationNearWrapperLimit`, so the wrappers of the closures called
++// code creates are speculated with their targets unless that code is a table
++// of closures; each later step follows it over
++// `kSpeculationDeepEdgeKinds` with every wrapper-only unit transparent, so a
++// wrapper only speculated code refers to is lowered only on demand. The unit
++// log's `refs` stays `buildUnitRefs` over every kind. Thread-safe; `cancel` as
++// for `buildUnitRefs`.
++std::vector<std::vector<uint32_t>> buildSpeculationRefs(
++    const SplitFacts &facts, const UnitPlan &plan, const std::atomic<bool> *cancel = nullptr,
++    uint8_t edgeKinds = symgraph::AllEdgeKinds,
++    SpeculationWrappers wrappers = SpeculationWrappers::Transparent, uint32_t nearLimit = UINT32_MAX);
++
++/**
++ * The large units of a plan and, per unit, the large units it calls on every
++ * path (see `largeUnitCalls`).
++ */
++struct LargeUnitCalls {
++    std::vector<uint8_t> large;                   // per unit: 1 when its ops exceed the threshold
++    std::vector<std::vector<uint32_t>> certain;   // per unit: ascending ids of large units it calls on every path
++};
++
++// Returns, per unit of `plan`, whether its ops (`Unit::ops`) exceed
++// `largeOps`, and the ascending ids of the other large units that some member
++// of the unit calls on every path through that member (`certainCallees`, a
++// direct `llvm.call` in a block that runs whenever the member runs; every
++// member runs whenever the unit's head does). Any other reference to a large
++// unit (a call in a branch, a closure creation, an address taken, a global's
++// initialiser, a path through closure wrappers) is conditional. Reads the
++// split facts' symbol graph (only `Call` edges into large units lead to a
++// `certainCallees` walk of the calling member, on the facts' frozen module)
++// and the plan; thread-safe; `cancel` as for `buildUnitRefs` (the lists of the
++// units not reached stay empty). The `refs` speculation policy defers its
++// offers of a large unit that the offering unit does not call on every path
++// (`jit::kSpeculationDeferOps`).
++LargeUnitCalls largeUnitCalls(const SplitFacts &facts, const UnitPlan &plan, uint64_t largeOps,
++                              const std::atomic<bool> *cancel = nullptr);
+ 
+ // Returns the certain-to-run callees of `func` (an `llvm.func` with a body),
+ // by symbol name, in block and op order, each once, whether or not they are
+diff -ruN ref/runtime/src/codegen/Passes/EcoSymbolGraph.h 06-best-defer-large/runtime/src/codegen/Passes/EcoSymbolGraph.h
+--- ref/runtime/src/codegen/Passes/EcoSymbolGraph.h	2026-10-30 08:57:43.195095310 +0000
++++ 06-best-defer-large/runtime/src/codegen/Passes/EcoSymbolGraph.h	2026-12-18 02:20:30.394511150 +0000
+@@ -61,6 +61,9 @@
+  */
+ enum EdgeKind : uint8_t { Call = 1, CallMismatch = 2, Address = 4 };
+ 
++// Every edge kind, as one set.
++inline constexpr uint8_t AllEdgeKinds = Call | CallMismatch | Address;
++
+ // Returns whether an edge whose kinds are `kind` takes its target's address,
+ // that is, whether it includes `CallMismatch` or `Address`.
+ inline bool takesAddress(uint8_t kind) {
+diff -ruN ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp 06-best-defer-large/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp
+--- ref/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-16 15:24:44.816202511 +0000
++++ 06-best-defer-large/runtime/src/codegen/Passes/EcoToLLVMClosures.cpp	2026-12-18 02:20:30.358508794 +0000
+@@ -60,6 +60,7 @@
+ 
+ #include "../dialect/EcoDialect.h"
+ #include "../dialect/EcoOps.h"
++#include "../Passes.h"
+ #include "EcoToLLVMInternal.h"
+ 
+ #include "../../allocator/Heap.hpp"
+@@ -355,9 +356,9 @@
+         default: kindSuffix = ""; break;     // PK_Boxed
+     }
+     if (typedNewargs) {
+-        ("__closure_wrapper_typed_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + "typed_" + funcName + kindSuffix).toVector(wrapperName);
+     } else {
+-        ("__closure_wrapper_" + funcName + kindSuffix).toVector(wrapperName);
++        (kClosureWrapperPrefix + funcName + kindSuffix).toVector(wrapperName);
+     }
+ 
+     // In the pre-pass a wrapper may be logged but not built yet; its name is
+@@ -1500,7 +1501,7 @@
+         case 3: k = "_rc"; break;
+         default: k = ""; break;
+     }
+-    ("__closure_sat_" + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
++    (kClosureSatEntryPrefix + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
+ }
+ 
+ // Returns the LLVM type a converted function uses for a value of slot kind
+diff -ruN ref/runtime/src/codegen/Passes.h 06-best-defer-large/runtime/src/codegen/Passes.h
+--- ref/runtime/src/codegen/Passes.h	2026-12-05 22:28:24.238414067 +0000
++++ 06-best-defer-large/runtime/src/codegen/Passes.h	2026-12-18 02:20:30.342507747 +0000
+@@ -10,6 +10,8 @@
+ #ifndef ECO_PASSES_H
+ #define ECO_PASSES_H
+ 
++#include "llvm/ADT/StringRef.h"
++
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -23,6 +25,23 @@
+ namespace eco {
+ 
+ //===----------------------------------------------------------------------===//
++// Closure wrapper names
++//===----------------------------------------------------------------------===//
++
++// The name prefixes of the closure wrappers that the closure lowering (EcoToLLVMClosures.cpp)
++// makes: generic entries `__closure_wrapper_[typed_]<target>[_ri|_rf|_rc]` and saturated-call
++// entries `__closure_sat_<target>_n<N>[_ri|_rf|_rc]`. Each is an internal function that converts
++// its arguments and calls `<target>`; only evaluator descriptors (`__eco_evaldesc_*`) name them.
++// Names starting with `__` are the code generator's: no Elm function has one.
++inline constexpr llvm::StringLiteral kClosureWrapperPrefix = "__closure_wrapper_";
++inline constexpr llvm::StringLiteral kClosureSatEntryPrefix = "__closure_sat_";
++
++// Whether `name` is the name of a closure wrapper or saturated-call entry (see above).
++inline bool isClosureWrapperName(llvm::StringRef name) {
++    return name.starts_with(kClosureWrapperPrefix) || name.starts_with(kClosureSatEntryPrefix);
++}
++
++//===----------------------------------------------------------------------===//
+ // Pass Declarations
+ //===----------------------------------------------------------------------===//
+ 
+diff -ruN ref/runtime/src/jit/EcoLazyEngine.cpp 06-best-defer-large/runtime/src/jit/EcoLazyEngine.cpp
+--- ref/runtime/src/jit/EcoLazyEngine.cpp	2026-12-17 20:54:02.273917749 +0000
++++ 06-best-defer-large/runtime/src/jit/EcoLazyEngine.cpp	2026-12-18 02:30:03.472004285 +0000
+@@ -341,10 +341,32 @@
+     // work (the reference graph build included): it never takes other work
+     // again (Design 6).
+     spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
+-    // Policy Refs: the reference graph, built on speculative thread 1 after
+-    // main (reads the split facts and the plan only).
++    // Policy Refs: the reference graphs, built on speculative thread 1 after
++    // main (read the split facts and the plan only), with closure-wrapper
++    // units transparent: the first step from a called unit follows every
++    // reference and also offers the wrapper-only units that unit refers to
++    // itself (the wrappers of the closures it creates) unless there are more
++    // than kSpeculationNearWrapperLimit (a table of closures), later steps follow
++    // direct calls only and offer no wrapper-only unit. The unit log's `refs`
++    // keep the full graph.
+     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
+-        return buildUnitRefs(*self->facts_, self->plan_, &cancel);
++        return buildSpeculationRefs(*self->facts_, self->plan_, &cancel, symgraph::AllEdgeKinds,
++                                    SpeculationWrappers::KeepNear, kSpeculationNearWrapperLimit);
++    };
++    spec.buildDeepRefs = [self](const std::atomic<bool> &cancel) {
++        return buildSpeculationRefs(*self->facts_, self->plan_, &cancel, kSpeculationDeepEdgeKinds);
++    };
++    // Among the units offered together (with the same anchor and depth)
++    // wrapper-only units with a generic entry go first, saturated-call
++    // entries last: a wrapper is tiny and a closure's first application needs
++    // both it and its target, while saturated-call entries are rarely called.
++    spec.buildOfferRank = [self](const std::atomic<bool> &) { return speculationOfferRanks(self->plan_); };
++    // A unit above kSpeculationDeferOps that the offering unit does not call
++    // on every path is taken only after the other offers of the same first
++    // call: it costs many small units' lowering and is called less surely.
++    spec.buildLargeUnits = [self](const std::atomic<bool> &cancel) {
++        LargeUnitCalls calls = largeUnitCalls(*self->facts_, self->plan_, kSpeculationDeferOps, &cancel);
++        return LargeUnits{std::move(calls.large), std::move(calls.certain)};
+     };
+     e->scheduler_ = std::make_unique<UnitScheduler>(
+         units + 1, threads, kCompileThreadStackBytes, e->options_.compileThreadHooks,
+diff -ruN ref/runtime/src/jit/EcoSpeculation.h 06-best-defer-large/runtime/src/jit/EcoSpeculation.h
+--- ref/runtime/src/jit/EcoSpeculation.h	2026-12-17 20:54:02.273917749 +0000
++++ 06-best-defer-large/runtime/src/jit/EcoSpeculation.h	2026-12-18 02:30:06.276187251 +0000
+@@ -63,6 +63,38 @@
+ // self-build's first-call timeline it leaves speculation off for 5.8 s of 122 s instead of 57.6 s
+ // with 100 ms alone (measured at reach 2: 146.8 s against 149.3 s).
+ constexpr unsigned kSpeculationQuietPercent = 10;
++// Policy refs offers, with the references of a unit a first call published (or a start-up unit or
++// a seed), the wrapper-only units that unit refers to itself (the wrappers of the closures it
++// creates; buildSpeculationRefs, SpeculationWrappers::KeepNear) only when there are at most this
++// many of them: a unit that creates more closures is a table of them (a list of workloads, a
++// dispatch table), whose entries are rarely called and not predictably which; its wrappers stay
++// transparent and are lowered on demand. Chosen on the development set only (baseline unit logs
++// of Bench's 11 D2 runs and the three D3 programs): no published unit refers to between 31 and 115
++// wrapper-only units; those referring to at most 30 had 17 % of their near wrappers called (342
++// of 2,066; the generic entries 25 %), the two workload tables (116 and 350) 0.4 % (12 of 3,029).
++// 32 is the power of two above the largest small one; Hello's largest is 16. Any value from 30 to
++// 115 gives the same development-set result (rows 05b-depth-near-wrappers-narrow-tune1..3).
++constexpr uint32_t kSpeculationNearWrapperLimit = 32;
++// Policy refs defers a unit of more than this many ops (`Unit::ops`) that the offering unit does
++// not call on every path (largeUnitCalls): such an offer is taken only after every other offer
++// of its anchor (the same first call), deeper ones included, so it uses capacity the smaller
++// candidates leave and is still lowered before speculation goes quiet if there is time. Equal to
++// the default unit cap (kDefaultUnitMaxOps), so under the default cap a large unit is exactly a
++// single function the planner could not keep within the cap. Chosen on the development set
++// only, from the plan's size distribution and the baseline and 05b unit logs (Bench's 11 D2 runs,
++// the three D3 programs); the set has few large units, so this is justified, not tuned. Bench:
++// 28 of 6,652 units exceed 1,024 ops (13 % of all ops), 8 exceed 2,048, 5 exceed 4,096; Hello:
++// none (largest 911). A speculative or demand job above 1,024 ops took 48 ms (median, 1,025 to
++// 2,048 ops) to 152 ms (above 4,096), against 1.9 ms for the median job of at most 64 ops and
++// 36 ms for 513 to 1,024. The only large units the dev runs lowered speculatively and never
++// called (HashCons_benchStructKeys{Hashed,Plain}, SeqLargeKeys_benchPrefixKey: 1,294 to 1,346
++// ops, about 50 ms each, reached through a workload table's closures) are above 1,024 and below
++// 2,048, so a higher threshold would defer nothing on the development set. Of the large units
++// the dev runs call, Bench_parseArgs (2,087) is called on every path through its caller and is
++// not deferred; Bench_portableWorkloads (12,732) and Bench_ecoOnlyWorkloads (4,238) are reached
++// through a branch of Bench_workloads and are deferred, but the first is called 3 ms after its
++// caller (before any speculation of it could end) and the second about 230 ms after.
++constexpr uint64_t kSpeculationDeferOps = 1024;
+ 
+ // Resolves the policy of a run: `requested` unless it is Default, else
+ // ECO_RUN_SPECULATE when set, else kDefaultSpeculatePolicy; then Off unless
+diff -ruN ref/runtime/src/jit/EcoUnitScheduler.cpp 06-best-defer-large/runtime/src/jit/EcoUnitScheduler.cpp
+--- ref/runtime/src/jit/EcoUnitScheduler.cpp	2026-12-17 19:48:41.419705477 +0000
++++ 06-best-defer-large/runtime/src/jit/EcoUnitScheduler.cpp	2026-12-18 02:28:13.800837575 +0000
+@@ -247,9 +247,18 @@
+     // Bounded speculation: nothing beyond the reach of the units first calls published.
+     if (speculation_.policy != SpeculatePolicy::Refs || !withinSpeculationReach(depth, speculation_.reach))
+         return;
++    // A large unit `unit` does not call on every path waits for the other offers of `anchor`.
++    auto deferred = [&](uint32_t r) -> uint8_t {
++        if (r >= large_.large.size() || !large_.large[r])
++            return 0;
++        if (unit >= large_.certain.size())
++            return 1;
++        const auto &certain = large_.certain[unit];
++        return std::binary_search(certain.begin(), certain.end(), r) ? 0 : 1;
++    };
+     for (uint32_t r : refs)
+         if (r < states_.size() && r != unit && states_[r] == UnitState::NotStarted && !specFailed_[r]) {
+-            heap_.push_back({anchor, depth, r});
++            heap_.push_back({anchor, depth, deferred(r), r < offerRank_.size() ? offerRank_[r] : (uint8_t)0, r});
+             std::push_heap(heap_.begin(), heap_.end());
+         }
+ }
+@@ -262,8 +271,11 @@
+             publishedBeforeRefs_.push_back({unit, anchor});
+         return;
+     }
+-    if (unit < refs_.size())
+-        noteReferencesLocked(anchor, depth, unit, refs_[unit]);
++    // Depth 1 (a published unit or a seed): the first graph; deeper (a held
++    // unit's references): the deep graph, when there is one.
++    const auto &graph = depth > 1 && deepRefsBuilt_ ? deepRefs_ : refs_;
++    if (unit < graph.size())
++        noteReferencesLocked(anchor, depth, unit, graph[unit]);
+ }
+ 
+ void UnitScheduler::threadMain(int number) {
+@@ -302,16 +314,32 @@
+                 refsBuilding_ = true;
+                 ++inFlight_;
+                 lock.unlock();
+-                std::vector<std::vector<uint32_t>> graph;
++                std::vector<std::vector<uint32_t>> graph, deep;
++                std::vector<uint8_t> rank;
++                LargeUnits large;
+                 try {
+                     if (speculation_.buildRefs)
+                         graph = speculation_.buildRefs(refsCancel_);
++                    if (speculation_.buildDeepRefs)
++                        deep = speculation_.buildDeepRefs(refsCancel_);
++                    if (speculation_.buildOfferRank)
++                        rank = speculation_.buildOfferRank(refsCancel_);
++                    if (speculation_.buildLargeUnits)
++                        large = speculation_.buildLargeUnits(refsCancel_);
+                 } catch (const std::bad_alloc &) {
+                     graph.clear();   // no graph: Refs speculates nothing (HEAP_103)
++                    deep.clear();
++                    rank.clear();
++                    large = LargeUnits{};
+                 }
+                 lock.lock();
+-                if (!closing_)
++                if (!closing_) {
+                     refs_ = std::move(graph);
++                    deepRefs_ = std::move(deep);
++                    deepRefsBuilt_ = (bool)speculation_.buildDeepRefs;
++                    offerRank_ = std::move(rank);
++                    large_ = std::move(large);
++                }
+                 refsReady_ = true;
+                 for (auto [u, anchor] : publishedBeforeRefs_)
+                     offerRefsLocked(u, anchor, 1);
+@@ -422,7 +450,8 @@
+         heldBytes_ += outcome.heldBytes;
+         heldNs_ += ns;
+         totals_.heldPeakBytes = std::max(totals_.heldPeakBytes, heldBytes_);
+-        // Policy Refs: a held unit's references come next, one level deeper.
++        // Policy Refs: a held unit's references come next, one level deeper
++        // (from the deep graph, when there is one).
+         offerRefsLocked(u, anchorOf_[u], depthOf_[u] + 1);
+         if (demanded_[u]) {
+             // Joined: thread 0 publishes it; the job stays in flight.
+diff -ruN ref/runtime/src/jit/EcoUnitScheduler.h 06-best-defer-large/runtime/src/jit/EcoUnitScheduler.h
+--- ref/runtime/src/jit/EcoUnitScheduler.h	2026-12-17 19:48:47.180082005 +0000
++++ 06-best-defer-large/runtime/src/jit/EcoUnitScheduler.h	2026-12-18 02:28:03.808183631 +0000
+@@ -81,6 +81,15 @@
+ };
+ 
+ /**
++ * Policy Refs: the large units of a program and the large units each unit
++ * calls on every path (`SpeculationOptions::buildLargeUnits`).
++ */
++struct LargeUnits {
++    std::vector<uint8_t> large;                   // per unit: 1 when large
++    std::vector<std::vector<uint32_t>> certain;   // per unit: ascending ids of the large units it calls on every path
++};
++
++/**
+  * How a scheduler speculates (plans/eco-run-jit-06-speculative-lowering.md,
+  * Design 3, 6 and 7). The default speculates nothing.
+  */
+@@ -102,6 +111,24 @@
+     // flight: `finishForExit` sets `cancel` and waits for it to return (its
+     // result is then dropped), so it should check `cancel` now and then.
+     std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildRefs;
++    // Policy Refs, optional: the graph followed beyond the first step. Offers at
++    // depth 1 (the references of a published unit or a seed) come from
++    // `buildRefs`' graph; offers at depth 2 and beyond (the references of a unit
++    // held at depth 1 or more) come from this one. Built right after `buildRefs`,
++    // on the same thread and under the same rules (`cancel`, in flight). Null:
++    // `buildRefs`' graph at every depth.
++    std::function<std::vector<std::vector<uint32_t>>(const std::atomic<bool> &cancel)> buildDeepRefs;
++    // Policy Refs, optional: per unit, its rank among the units offered with
++    // the same anchor and depth: a higher rank is taken first, equal ranks in
++    // id order. Built right after the graphs, on the same thread and under the
++    // same rules. Null, or a unit past its end: rank 0.
++    std::function<std::vector<uint8_t>(const std::atomic<bool> &cancel)> buildOfferRank;
++    // Policy Refs, optional: the large units. A unit's offer of a large unit
++    // it does not call on every path (not in its `certain` list) is deferred:
++    // taken only after every offer of the same anchor that is not, whatever
++    // its depth. Built right after the ranks, on the same thread and under the
++    // same rules. Null, or a unit past the end of `large`: nothing is deferred.
++    std::function<LargeUnits(const std::atomic<bool> &cancel)> buildLargeUnits;
+     // Bounded speculation (plans/eco-run-jit-06-speculative-lowering.md, "Bounded
+     // speculation (2026-12-17)"). Policy Refs offers a unit only within `reach` reference
+     // steps of a unit a first call published (or a start-up unit or a seed); the first call
+@@ -273,10 +300,14 @@
+ 
+     // Policy Refs (Design 5): offers the units `refs` that `unit` refers to,
+     // at `depth`, for the demand ordinal `anchor`. Speculative threads take
+-    // the highest anchor first, then the smallest depth, then the smallest
+-    // unit id. The scheduler calls it itself when a unit is published (depth
++    // the highest anchor first, then an offer that is not deferred (a large
++    // unit `unit` does not call on every path, `buildLargeUnits`), then the
++    // smallest depth, then the highest `buildOfferRank` rank, then the
++    // smallest unit id. The scheduler calls it itself when a unit is published (depth
+     // 1, the anchor of the first call that published it; start-up units 0)
+-    // and when a speculative job ends Held (the job's anchor, depth + 1).
++    // and when a speculative job ends Held (the job's anchor, depth + 1); those
++    // take `refs` from the `buildRefs` graph at depth 1 and from the
++    // `buildDeepRefs` graph, when given, deeper.
+     // Nothing is offered at a depth beyond `SpeculationOptions::reach`.
+     // Takes the mutex; a no-op for other policies.
+     void noteReferences(uint32_t anchor, uint32_t depth, uint32_t unit,
+@@ -381,19 +412,29 @@
+     uint32_t next_ = 0;                 // the `plan` cursor
+     std::deque<uint32_t> seeds_;
+     uint64_t heldBytes_ = 0, heldNs_ = 0;
+-    // Policy Refs: the graph (once built), the heap of offered units, the
+-    // anchor and depth each unit was offered or published with, the demand
+-    // ordinals, and the units published before the graph existed.
++    // Policy Refs: the graphs (once built: depth 1 and, when given, deeper),
++    // the offer ranks, the large units, the heap of offered units, the anchor
++    // and depth each unit was offered or published with, the demand ordinals,
++    // and the units published before the graphs existed.
+     struct Offer {
+-        uint32_t anchor, depth, unit;
+-        // The heap's top is the highest anchor, then the smallest depth and id.
++        uint32_t anchor, depth;
++        uint8_t deferred;   // a large unit the offering unit does not call on every path
++        uint8_t rank;       // buildOfferRank's rank of the unit
++        uint32_t unit;
++        // The heap's top is the highest anchor, then an offer not deferred,
++        // then the smallest depth, then the highest rank, then the smallest id.
+         bool operator<(const Offer &o) const {
+             if (anchor != o.anchor) return anchor < o.anchor;
++            if (deferred != o.deferred) return deferred > o.deferred;
+             if (depth != o.depth) return depth > o.depth;
++            if (rank != o.rank) return rank < o.rank;
+             return unit > o.unit;
+         }
+     };
+-    std::vector<std::vector<uint32_t>> refs_;
++    std::vector<std::vector<uint32_t>> refs_, deepRefs_;
++    std::vector<uint8_t> offerRank_;   // buildOfferRank's ranks (empty: all 0)
++    LargeUnits large_;                 // buildLargeUnits' result (empty: nothing deferred)
++    bool deepRefsBuilt_ = false;   // buildDeepRefs was given and its graph is deepRefs_
+     bool refsReady_ = false, refsBuilding_ = false;
+     std::atomic<bool> refsCancel_{false};   // set by finishForExit while the graph is built
+     std::vector<Offer> heap_;
+diff -ruN ref/test/jit/JitSpeculationTest.cpp 06-best-defer-large/test/jit/JitSpeculationTest.cpp
+--- ref/test/jit/JitSpeculationTest.cpp	2026-12-17 02:21:07.472465465 +0000
++++ 06-best-defer-large/test/jit/JitSpeculationTest.cpp	2026-12-18 02:26:29.570016459 +0000
+@@ -12,6 +12,7 @@
+ #include "../../runtime/src/codegen/EcoSplit.h"
+ #include "../../runtime/src/codegen/EcoUnitLowering.h"
+ #include "../../runtime/src/codegen/EcoUnitPlan.h"
++#include "../../runtime/src/codegen/Passes.h"
+ #include "../../runtime/src/jit/EcoProgramLoader.h"
+ #include "../../runtime/src/jit/EcoSpeculation.h"
+ 
+@@ -29,6 +30,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <map>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <thread>
+@@ -851,6 +853,766 @@
+     });
+ }
+ 
++// main makes a closure of @Target (eco.papCreate, one Int captured) and applies it only if @flag
++// (0) is not zero. The lowering gives @Target's closure wrapper and its saturated-call entry
++// (`__closure_wrapper_typed_Target_ri`, `__closure_sat_Target_n1_ri`), named by the evaluator
++// descriptor main refers to. "Target" sorts before both, so the plan places it first and each
++// wrapper is a unit of its own: main reaches @Target only through wrapper-only units.
++const char *kClosureWrappers = R"mlir(
++module {
++  eco.global @keep
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @Target(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %k = eco.load_global @keep
++      %v = "eco.papExtend"(%k, %i5) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++      scf.yield %v : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
++// unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
++void testRefsWrappersGraph() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kClosureWrappers, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Target", "__closure_wrapper_typed_Target_ri",
++                              "__closure_sat_Target_n1_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const int m = unitOf("eco_main"), t = unitOf("Target");
++        const int w = unitOf("__closure_wrapper_typed_Target_ri"), s = unitOf("__closure_sat_Target_n1_ri");
++        CHILD_CHECK(plan->units[w].members.size() == 1 && plan->units[s].members.size() == 1);
++        CHILD_CHECK(t != m && t != w && t != s);
++        auto has = [](const std::vector<uint32_t> &r, int u) {
++            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
++        };
++        const auto full = eco::buildUnitRefs(**facts, *plan);
++        CHILD_CHECK(has(full[m], w) && has(full[m], s) && !has(full[m], t));
++        const auto spec = eco::buildSpeculationRefs(**facts, *plan);
++        CHILD_CHECK(spec.size() == plan->units.size());
++        for (const auto &r : spec) {
++            CHILD_CHECK(!has(r, w) && !has(r, s));
++            CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
++        }
++        CHILD_CHECK(has(spec[m], t));
++        CHILD_CHECK(has(spec[w], t) && has(spec[s], t));   // a called wrapper offers its target
++        return 0;
++    });
++}
++
++std::mutex gSpecRootsMutex;
++std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
++void specRootsHook(const char *root) {
++    if (eco::jit::currentLoweringReason() == LowerReason::Speculative) {
++        std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++        gSpecRoots.emplace_back(root);
++    }
++}
++
++// RefsWrappersRun: under policy refs the wrapper-only units a published unit refers to (main, a
++// start-up unit, refers to @Target's two wrappers through the closure it creates) are lowered
++// speculatively, and so is the target behind them, which main reaches only through them.
++// Wrapper-only units that only speculated code refers to are not (RefsDeepRun).
++void testRefsWrappersRun() {
++    inChild([&] {
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(kClosureWrappers, o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto lowered = [](const std::string &n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] {
++            return lowered("Target") && lowered("__closure_wrapper_typed_Target_ri") &&
++                   lowered("__closure_sat_Target_n1_ri");
++        }, 30000ms));
++        p.finishForExit();   // main is not run: speculation needs only main's start
++        return 0;
++    });
++}
++
++// main makes a closure of @Target and, only when @flag (0) is not zero, calls @Called and
++// applies the closure; @Called makes a closure of @DeepTarget and, only when @flag is not zero,
++// calls @Deeper. No call is certain, so each function is a unit of its own, and each closure's
++// wrappers (named after their targets, which sort first) are units of their own.
++const char *kDeepRefs = R"mlir(
++module {
++  eco.global @keep
++  eco.global @keep2
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @Target(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @DeepTarget(%a: i64, %b: i64) -> i64 {
++    %s = arith.subi %a, %b : i64
++    return %s : i64
++  }
++  func.func @Deeper(%a: i64) -> i64 {
++    %s = arith.muli %a, %a : i64
++    return %s : i64
++  }
++  func.func @Called(%a: i64) -> i64 {
++    %pap = "eco.papCreate"(%a) {slot_kinds = array<i8: 1>, function = @DeepTarget,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep2
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %d = func.call @Deeper(%a) : (i64) -> i64
++      scf.yield %d : i64
++    } else {
++      scf.yield %a : i64
++    }
++    return %r : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Target,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %c = func.call @Called(%f) : (i64) -> i64
++      %k = eco.load_global @keep
++      %v = "eco.papExtend"(%k, %c) {slot_kinds = array<i8: 1>, remaining_arity = 1 : i64} : (!eco.value, i64) -> i64
++      scf.yield %v : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsDeepGraph: the graph over every edge kind (the policy's first step) and the one over
++// kSpeculationDeepEdgeKinds (later steps), both with wrapper-only units transparent. main's
++// first-step list holds @Called (a call) and @Target (a closure creation, through its wrappers);
++// its deep list only @Called. @Called's first-step list holds @Deeper and @DeepTarget, its deep
++// list only @Deeper. A wrapper of @DeepTarget, published by a call, calls its target, so its deep
++// list holds @DeepTarget. No list of either graph names a wrapper-only unit.
++void testRefsDeepGraph() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kDeepRefs, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Called", "Target", "DeepTarget", "Deeper",
++                              "__closure_wrapper_typed_DeepTarget_ri", "__closure_sat_DeepTarget_n1_ri",
++                              "__closure_wrapper_typed_Target_ri", "__closure_sat_Target_n1_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (int)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const int m = unitOf("eco_main"), c = unitOf("Called"), t = unitOf("Target"),
++                  dt = unitOf("DeepTarget"), d = unitOf("Deeper");
++        const int wrappers[] = {unitOf("__closure_wrapper_typed_DeepTarget_ri"),
++                                unitOf("__closure_sat_DeepTarget_n1_ri"),
++                                unitOf("__closure_wrapper_typed_Target_ri"),
++                                unitOf("__closure_sat_Target_n1_ri")};
++        for (int w : wrappers)
++            CHILD_CHECK(plan->units[w].members.size() == 1);
++        CHILD_CHECK(m != c && m != t && m != dt && m != d && c != dt && c != d && dt != d);
++        auto has = [](const std::vector<uint32_t> &r, int u) {
++            return std::find(r.begin(), r.end(), (uint32_t)u) != r.end();
++        };
++        const auto first = eco::buildSpeculationRefs(**facts, *plan);
++        const auto deep = eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::kSpeculationDeepEdgeKinds);
++        CHILD_CHECK(first.size() == plan->units.size() && deep.size() == plan->units.size());
++        for (const auto *graph : {&first, &deep})
++            for (const auto &r : *graph) {
++                for (int w : wrappers)
++                    CHILD_CHECK(!has(r, w));
++                CHILD_CHECK(std::is_sorted(r.begin(), r.end()));
++            }
++        CHILD_CHECK(has(first[m], c) && has(first[m], t));
++        CHILD_CHECK(has(deep[m], c) && !has(deep[m], t));
++        CHILD_CHECK(has(first[c], d) && has(first[c], dt));
++        CHILD_CHECK((deep[c] == std::vector<uint32_t>{(uint32_t)d}));
++        CHILD_CHECK(has(deep[wrappers[0]], dt) && has(deep[wrappers[1]], dt));
++        return 0;
++    });
++}
++
++// RefsNearWrappersGraph: the first-step graph with the wrapper-only units each unit refers to
++// directly kept (the graph a published unit offers from). main's list holds @Target's two
++// wrappers (its closure's evaluator descriptor names them) as well as @Target and @Called, and
++// no wrapper of @DeepTarget, which only @Called's closure reaches; @Called's list holds
++// @DeepTarget's wrappers. Each list is the contracted graph's list plus exactly the wrapper-only
++// units the unit log's graph (buildUnitRefs) names for it. The wrapper units' offer ranks.
++void testRefsNearWrappersGraph() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kDeepRefs, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Called", "Target", "DeepTarget", "Deeper",
++                              "__closure_wrapper_typed_DeepTarget_ri", "__closure_sat_DeepTarget_n1_ri",
++                              "__closure_wrapper_typed_Target_ri", "__closure_sat_Target_n1_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (uint32_t)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const uint32_t m = unitOf("eco_main"), c = unitOf("Called"), t = unitOf("Target"),
++                       dt = unitOf("DeepTarget"), d = unitOf("Deeper");
++        const uint32_t wt = unitOf("__closure_wrapper_typed_Target_ri"),
++                       st = unitOf("__closure_sat_Target_n1_ri"),
++                       wdt = unitOf("__closure_wrapper_typed_DeepTarget_ri"),
++                       sdt = unitOf("__closure_sat_DeepTarget_n1_ri");
++        const std::vector<uint32_t> wrapperUnits = {wt, st, wdt, sdt};
++        auto has = [](const std::vector<uint32_t> &r, uint32_t u) {
++            return std::find(r.begin(), r.end(), u) != r.end();
++        };
++        const auto full = eco::buildUnitRefs(**facts, *plan);
++        const auto first = eco::buildSpeculationRefs(**facts, *plan);
++        const auto near = eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::symgraph::AllEdgeKinds,
++                                                    eco::SpeculationWrappers::KeepNear);
++        CHILD_CHECK(near.size() == plan->units.size());
++        for (uint32_t u = 0; u < near.size(); ++u) {
++            CHILD_CHECK(std::is_sorted(near[u].begin(), near[u].end()));
++            std::vector<uint32_t> expect = first[u];
++            for (uint32_t w : wrapperUnits)
++                if (has(full[u], w))
++                    expect.push_back(w);
++            std::sort(expect.begin(), expect.end());
++            CHILD_CHECK(near[u] == expect);
++        }
++        CHILD_CHECK(has(near[m], wt) && has(near[m], st) && has(near[m], t) && has(near[m], c));
++        CHILD_CHECK(!has(near[m], wdt) && !has(near[m], sdt) && !has(near[m], dt) && !has(near[m], d));
++        CHILD_CHECK(has(near[c], wdt) && has(near[c], sdt) && has(near[c], dt) && has(near[c], d));
++        CHILD_CHECK(!has(near[c], wt) && !has(near[c], st));
++        // Offer ranks: generic entries first, then every unit that is not wrapper-only, then
++        // saturated-call entries.
++        const auto rank = eco::speculationOfferRanks(*plan);
++        CHILD_CHECK(rank.size() == plan->units.size());
++        CHILD_CHECK(rank[wt] == 2 && rank[wdt] == 2 && rank[st] == 0 && rank[sdt] == 0);
++        for (uint32_t u : {m, c, t, dt, d})
++            CHILD_CHECK(rank[u] == 1);
++        return 0;
++    });
++}
++
++// main makes closures of @A and @B and, only when @flag (0) is not zero, calls @Called, which
++// makes a closure of @C. No closure is applied, so each has only its generic entry, a unit of its
++// own (named after its target, which sorts first): main refers to two wrapper-only units, @Called
++// to one.
++const char *kNearLimit = R"mlir(
++module {
++  eco.global @keepA
++  eco.global @keepB
++  eco.global @keepC
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  func.func @A(%a: i64, %b: i64) -> i64 {
++    %s = arith.addi %a, %b : i64
++    return %s : i64
++  }
++  func.func @B(%a: i64, %b: i64) -> i64 {
++    %s = arith.subi %a, %b : i64
++    return %s : i64
++  }
++  func.func @C(%a: i64, %b: i64) -> i64 {
++    %s = arith.muli %a, %b : i64
++    return %s : i64
++  }
++  func.func @Called(%a: i64) -> i64 {
++    %pap = "eco.papCreate"(%a) {slot_kinds = array<i8: 1>, function = @C,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keepC
++    return %a : i64
++  }
++  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %pa = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @A,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pa, @keepA
++    %pb = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @B,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pb, @keepB
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %c = func.call @Called(%f) : (i64) -> i64
++      scf.yield %c : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++
++// RefsNearWrappersLimit: with KeepNear and a near-wrapper limit, a unit's list names the
++// wrapper-only units it refers to only when there are at most `limit` of them; otherwise its list
++// is the contracted graph's (its wrappers stay transparent, their targets are still named).
++// Limit 1: main (two) keeps none, @Called (one) keeps its one; limit 2: both keep all; no limit
++// (the default) is the same as 2 here.
++void testRefsNearWrappersLimit() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kNearLimit, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Called", "A", "B", "C", "__closure_wrapper_typed_A_ri",
++                              "__closure_wrapper_typed_B_ri", "__closure_wrapper_typed_C_ri"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (uint32_t)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const uint32_t m = unitOf("eco_main"), c = unitOf("Called");
++        auto sorted = [](std::vector<uint32_t> v) {
++            std::sort(v.begin(), v.end());
++            return v;
++        };
++        const std::vector<uint32_t> mainWrappers =
++            sorted({unitOf("__closure_wrapper_typed_A_ri"), unitOf("__closure_wrapper_typed_B_ri")});
++        const std::vector<uint32_t> calledWrappers = {unitOf("__closure_wrapper_typed_C_ri")};
++        auto plus = [&](std::vector<uint32_t> a, const std::vector<uint32_t> &b) {
++            a.insert(a.end(), b.begin(), b.end());
++            return sorted(a);
++        };
++        const auto first = eco::buildSpeculationRefs(**facts, *plan);
++        CHILD_CHECK(first[m] == sorted({c, unitOf("A"), unitOf("B")}));
++        CHILD_CHECK(first[c] == std::vector<uint32_t>{unitOf("C")});
++        auto near = [&](uint32_t limit) {
++            return eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::symgraph::AllEdgeKinds,
++                                             eco::SpeculationWrappers::KeepNear, limit);
++        };
++        const auto near1 = near(1), near2 = near(2);
++        const auto unlimited = eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::symgraph::AllEdgeKinds,
++                                                         eco::SpeculationWrappers::KeepNear);
++        CHILD_CHECK(near1[m] == first[m]);
++        CHILD_CHECK(near1[c] == plus(first[c], calledWrappers));
++        CHILD_CHECK(near2[m] == plus(first[m], mainWrappers));
++        CHILD_CHECK(near2[c] == plus(first[c], calledWrappers));
++        CHILD_CHECK(unlimited == near2);
++        return 0;
++    });
++}
++
++// main makes closures of kSpeculationNearWrapperLimit + 1 functions @T<i>, so it refers to more
++// wrapper-only units than the limit (at least each closure's generic entry), a table of closures.
++std::string nearWrapperTable() {
++    const uint32_t n = eco::jit::kSpeculationNearWrapperLimit + 1;
++    std::string s = "module {\n  llvm.mlir.global internal @flag(0 : i64) : i64\n";
++    for (uint32_t i = 0; i < n; ++i)
++        s += "  eco.global @keep" + std::to_string(i) + "\n  func.func @T" + std::to_string(i) +
++             "(%a: i64, %b: i64) -> i64 {\n    %s = arith.addi %a, %b : i64\n    return %s : i64\n  }\n";
++    s += "  func.func @main() -> i64 {\n    %i5 = arith.constant 5 : i64\n";
++    for (uint32_t i = 0; i < n; ++i) {
++        const std::string k = std::to_string(i);
++        s += "    %p" + k + " = \"eco.papCreate\"(%i5) {slot_kinds = array<i8: 1>, function = @T" + k +
++             ",\n      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value\n"
++             "    eco.store_global %p" + k + ", @keep" + k + "\n";
++    }
++    s += "    %z = arith.constant 0 : i64\n    return %z : i64\n  }\n}\n";
++    return s;
++}
++
++// RefsNearWrappersTableRun: under policy refs a start-up unit that refers to more than
++// kSpeculationNearWrapperLimit wrapper-only units (main, a table of closures) offers the closures'
++// targets (every @T<i> is lowered speculatively) and none of the wrappers.
++void testRefsNearWrappersTableRun() {
++    inChild([&] {
++        {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            gSpecRoots.clear();
++        }
++        const uint32_t n = eco::jit::kSpeculationNearWrapperLimit + 1;
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(nearWrapperTable(), o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto count = [](const std::function<bool(const std::string &)> &match) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return (uint32_t)std::count_if(gSpecRoots.begin(), gSpecRoots.end(), match);
++        };
++        auto target = [](const std::string &r) { return r.size() > 1 && r[0] == 'T'; };
++        auto wrapper = [](const std::string &r) { return r.rfind("__closure_", 0) == 0; };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] { return count(target) == n; }, 30000ms));
++        // main is not run, so no first call arms the quiet stop: a wrapper offered with the
++        // targets would be lowered within milliseconds of them.
++        CHILD_CHECK(!waitFor([&] { return count(wrapper) > 0; }, 1000ms));
++        p.finishForExit();
++        CHILD_CHECK(count(wrapper) == 0);
++        return 0;
++    });
++}
++
++// main reaches @called by a direct call, @mismatched by an indirect call through its address
++// whose function type differs from @mismatched's (the shape of a known closure's fast call),
++// @taken only by storing its address, and @viaGlobal only through the global @desc's initialiser.
++// The calls are in a branch taken only when @flag is not zero, so none is certain.
++const char *kEdgeKinds = R"mlir(
++module {
++  llvm.mlir.global internal @flag(0 : i64) : i64
++  llvm.mlir.global internal @slot() : !llvm.ptr {
++    %z = llvm.mlir.zero : !llvm.ptr
++    llvm.return %z : !llvm.ptr
++  }
++  llvm.mlir.global internal @desc() : !llvm.ptr {
++    %f = llvm.mlir.addressof @viaGlobal : !llvm.ptr
++    llvm.return %f : !llvm.ptr
++  }
++  llvm.func @called(%x: i64) -> i64 {
++    llvm.return %x : i64
++  }
++  llvm.func @mismatched(%x: i64) -> i64 {
++    llvm.return %x : i64
++  }
++  llvm.func @taken(%x: i64) -> i64 {
++    llvm.return %x : i64
++  }
++  llvm.func @viaGlobal(%x: i64) -> i64 {
++    llvm.return %x : i64
++  }
++  llvm.func @main() -> i64 {
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %zero = llvm.mlir.constant(0 : i64) : i64
++    %t = llvm.mlir.addressof @taken : !llvm.ptr
++    %s = llvm.mlir.addressof @slot : !llvm.ptr
++    llvm.store volatile %t, %s : !llvm.ptr, !llvm.ptr
++    %on = llvm.icmp "ne" %f, %zero : i64
++    llvm.cond_br %on, ^call, ^skip
++  ^call:
++    %a = llvm.call @called(%f) : (i64) -> i64
++    %m = llvm.mlir.addressof @mismatched : !llvm.ptr
++    %b = llvm.call %m(%f) : !llvm.ptr, (i64) -> i32
++    %bx = llvm.zext %b : i32 to i64
++    %d = llvm.mlir.addressof @desc : !llvm.ptr
++    %fp = llvm.load %d : !llvm.ptr -> !llvm.ptr
++    %c = llvm.call %fp(%f) : !llvm.ptr, (i64) -> i64
++    %ab = llvm.add %a, %bx : i64
++    %r = llvm.add %ab, %c : i64
++    llvm.return %r : i64
++  ^skip:
++    llvm.return %zero : i64
++  }
++}
++)mlir";
++
++// RefsDeepEdgeKinds: the deep graph follows direct calls, matched or not, and nothing else: main's
++// deep list is exactly @called's and @mismatched's units, not @taken's (address only) or
++// @viaGlobal's (a global's initialiser); its first-step list and buildUnitRefs name all four.
++void testRefsDeepEdgeKinds() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(kEdgeKinds, &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "called", "mismatched", "taken", "viaGlobal"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (uint32_t)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const uint32_t m = unitOf("eco_main");
++        std::vector<uint32_t> all = {unitOf("called"), unitOf("mismatched"), unitOf("taken"),
++                                     unitOf("viaGlobal")};
++        std::vector<uint32_t> calls = {unitOf("called"), unitOf("mismatched")};
++        std::sort(all.begin(), all.end());
++        std::sort(calls.begin(), calls.end());
++        CHILD_CHECK(eco::buildUnitRefs(**facts, *plan)[m] == all);
++        CHILD_CHECK(eco::buildSpeculationRefs(**facts, *plan)[m] == all);
++        CHILD_CHECK(eco::buildSpeculationRefs(**facts, *plan, nullptr, eco::kSpeculationDeepEdgeKinds)[m] ==
++                    calls);
++        return 0;
++    });
++}
++
++// RefsDeepRun: under policy refs (reach 3), main's references are followed whatever their kind
++// (@Called, a call; @Target, a closure creation, together with @Target's wrappers, which main
++// refers to directly), and the references of held @Called only where they are calls: @Deeper is
++// lowered speculatively; @DeepTarget, which @Called only makes a closure of, and its wrappers
++// never are (a closure created by code that is only speculated). With every kind followed at
++// every step @DeepTarget is offered at depth 2 with @Deeper; with wrapper-only units kept at every
++// step, its wrappers are too.
++void testRefsDeepRun() {
++    inChild([&] {
++        {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            gSpecRoots.clear();
++        }
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(kDeepRefs, o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto lowered = [](const std::function<bool(const std::string &)> &match) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::any_of(gSpecRoots.begin(), gSpecRoots.end(), match);
++        };
++        auto named = [&](const char *n) {
++            return lowered([n](const std::string &r) { return r == n; });
++        };
++        auto unwanted = [](const std::string &root) {
++            return root == "DeepTarget" ||
++                   (root.rfind("__closure_", 0) == 0 && root.find("DeepTarget") != std::string::npos);
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] {
++            return named("Called") && named("Target") && named("Deeper") &&
++                   named("__closure_wrapper_typed_Target_ri") && named("__closure_sat_Target_n1_ri");
++        }, 30000ms));
++        // main is not run, so no first call arms the quiet stop: anything else offered would be
++        // lowered within milliseconds of @Deeper.
++        CHILD_CHECK(!waitFor([&] { return lowered(unwanted); }, 1000ms));
++        p.finishForExit();
++        CHILD_CHECK(!lowered(unwanted));
++        return 0;
++    });
++}
++
++// The body of a function @<name>(%a: i64, %b: i64) -> i64 that adds %b to %a `adds` times, one op
++// each after the lowering.
++std::string addChain(const std::string &name, uint32_t adds) {
++    std::string s = "  func.func @" + name + "(%a: i64, %b: i64) -> i64 {\n";
++    std::string prev = "%a";
++    for (uint32_t i = 0; i < adds; ++i) {
++        const std::string x = "%x" + std::to_string(i);
++        s += "    " + x + " = arith.addi " + prev + ", %b : i64\n";
++        prev = x;
++    }
++    return s + "    return " + prev + " : i64\n  }\n";
++}
++
++// main calls @Certain on every path, @Cond only when @flag is not zero, and makes a closure of
++// @Clo; each of the three adds 16 times.
++std::string largeCalls() {
++    std::string s = "module {\n  eco.global @keep\n  llvm.mlir.global internal @flag(0 : i64) : i64\n";
++    s += addChain("Certain", 16) + addChain("Cond", 16) + addChain("Clo", 16);
++    s += R"mlir(  func.func @main() -> i64 {
++    %i5 = arith.constant 5 : i64
++    %c = func.call @Certain(%i5, %i5) : (i64, i64) -> i64
++    %pap = "eco.papCreate"(%i5) {slot_kinds = array<i8: 1>, function = @Clo,
++      arity = 2 : i64, num_captured = 1 : i64, _result_kind = 1 : i8} : (i64) -> !eco.value
++    eco.store_global %pap, @keep
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %d = func.call @Cond(%c, %f) : (i64, i64) -> i64
++      scf.yield %d : i64
++    } else {
++      scf.yield %c : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++    return s;
++}
++
++// LargeUnitCalls: with one function per unit and a size threshold below the three callees' size,
++// largeUnitCalls flags exactly the units above the threshold, and main's list of the large units
++// it calls on every path holds @Certain only: not @Cond (called in a branch) nor @Clo (main only
++// makes a closure of it).
++void testLargeUnitCalls() {
++    inChild([] {
++        llvm::InitializeNativeTarget();
++        llvm::InitializeNativeTargetAsmPrinter();
++        mlir::DialectRegistry registry;
++        eco::registerRequiredDialects(registry);
++        mlir::MLIRContext ctx(registry);
++        eco::loadRequiredDialects(ctx);
++        auto module = mlir::parseSourceString<mlir::ModuleOp>(largeCalls(), &ctx);
++        CHILD_CHECK(module);
++        CHILD_CHECK(mlir::succeeded(
++            eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(), nullptr)));
++        eco::prepareSplitSource(*module);
++        auto plan = eco::buildUnitPlan(*module, 0);
++        CHILD_CHECK(plan);
++        auto facts = eco::buildSplitFacts(*module, false, 0, 0);
++        CHILD_CHECK(facts);
++        for (const char *n : {"eco_main", "Certain", "Cond", "Clo"})
++            CHILD_CHECK(plan->index.byName.count(n));
++        auto unitOf = [&](const char *n) {
++            return (uint32_t)plan->index.functions[plan->index.byName.lookup(n)].unit;
++        };
++        const uint32_t m = unitOf("eco_main"), certain = unitOf("Certain");
++        uint64_t threshold = UINT64_MAX;
++        for (const char *n : {"Certain", "Cond", "Clo"})
++            threshold = std::min(threshold, plan->units[unitOf(n)].ops - 1);
++        CHILD_CHECK(threshold >= 16);
++        // main reaches all three (the unit log's graph, and the closure through its wrappers).
++        const auto spec = eco::buildSpeculationRefs(**facts, *plan);
++        for (const char *n : {"Certain", "Cond", "Clo"})
++            CHILD_CHECK(std::count(spec[m].begin(), spec[m].end(), unitOf(n)) == 1);
++        const eco::LargeUnitCalls large = eco::largeUnitCalls(**facts, *plan, threshold);
++        CHILD_CHECK(large.large.size() == plan->units.size() && large.certain.size() == plan->units.size());
++        for (uint32_t u = 0; u < plan->units.size(); ++u)
++            CHILD_CHECK(large.large[u] == (plan->units[u].ops > threshold ? 1 : 0));
++        CHILD_CHECK(large.certain[m] == std::vector<uint32_t>{certain});
++        // @Clo's wrappers call it on every path; no other unit calls a large unit.
++        const auto &fns = plan->index.functions;
++        for (uint32_t u = 0; u < plan->units.size(); ++u) {
++            if (u == m)
++                continue;
++            const std::string &head = fns[plan->units[u].members[0]].mlirName;
++            const bool cloWrapper = eco::isClosureWrapperName(head) && head.find("Clo") != std::string::npos;
++            CHILD_CHECK(cloWrapper ? large.certain[u] == std::vector<uint32_t>{unitOf("Clo")}
++                                   : large.certain[u].empty());
++        }
++        // No unit is large above every unit's size: no list.
++        const eco::LargeUnitCalls none = eco::largeUnitCalls(**facts, *plan, UINT64_MAX);
++        for (uint32_t u = 0; u < plan->units.size(); ++u)
++            CHILD_CHECK(none.large[u] == 0 && none.certain[u].empty());
++        return 0;
++    });
++}
++
++// main calls @Big (more than kSpeculationDeferOps ops), then @S1 and @S2 (small), all only when
++// @flag is not zero, so the plan gives @Big the lowest unit id of the three.
++std::string deferLarge() {
++    std::string s = "module {\n  llvm.mlir.global internal @flag(0 : i64) : i64\n";
++    s += addChain("Big", (uint32_t)eco::jit::kSpeculationDeferOps + 8) + addChain("S1", 4) + addChain("S2", 4);
++    s += R"mlir(  func.func @main() -> i64 {
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load volatile %p : !llvm.ptr -> i64
++    %z = arith.constant 0 : i64
++    %on = arith.cmpi ne, %f, %z : i64
++    %r = scf.if %on -> i64 {
++      %a = func.call @Big(%f, %f) : (i64, i64) -> i64
++      %b = func.call @S1(%a, %f) : (i64, i64) -> i64
++      %c = func.call @S2(%b, %f) : (i64, i64) -> i64
++      scf.yield %c : i64
++    } else {
++      scf.yield %z : i64
++    }
++    return %r : i64
++  }
++}
++)mlir";
++    return s;
++}
++
++// RefsDeferLargeRun: under policy refs with one speculative thread, main (a start-up unit) offers
++// @Big, @S1 and @S2 together; @Big, large and called only conditionally, is lowered after both
++// small ones (by unit id alone it would be first), and it is lowered.
++void testRefsDeferLargeRun() {
++    inChild([&] {
++        {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            gSpecRoots.clear();
++        }
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.jitThreads = 2;
++        o.speculate = SpeculatePolicy::Refs;
++        o.compileThreadHooks.unitBegins = &specRootsHook;
++        auto p = load(deferLarge(), o);
++        CHILD_CHECK(p.speculate == SpeculatePolicy::Refs && p.speculativeThreads == 1);
++        auto position = [](const char *n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) - gSpecRoots.begin();
++        };
++        auto lowered = [&](const char *n) {
++            std::lock_guard<std::mutex> lock(gSpecRootsMutex);
++            return std::find(gSpecRoots.begin(), gSpecRoots.end(), n) != gSpecRoots.end();
++        };
++        p.engine->markMainStarted();
++        CHILD_CHECK(waitFor([&] { return lowered("Big") && lowered("S1") && lowered("S2"); }, 30000ms));
++        p.finishForExit();
++        CHILD_CHECK(position("S1") < position("Big") && position("S2") < position("Big"));
++        return 0;
++    });
++}
++
+ }  // namespace
+ 
+ void registerJitSpeculationTests(Testing::TestSuite& suite) {
+@@ -871,4 +1633,14 @@
+     suite.add(Testing::TestCase("JitSpec/Seeds", testSeeds));
+     suite.add(Testing::TestCase("JitSpec/RefsGraph", testRefsGraph));
+     suite.add(Testing::TestCase("JitSpec/RefsRun", testRefsRun));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersGraph", testRefsWrappersGraph));
++    suite.add(Testing::TestCase("JitSpec/RefsWrappersRun", testRefsWrappersRun));
++    suite.add(Testing::TestCase("JitSpec/RefsDeepGraph", testRefsDeepGraph));
++    suite.add(Testing::TestCase("JitSpec/RefsDeepEdgeKinds", testRefsDeepEdgeKinds));
++    suite.add(Testing::TestCase("JitSpec/RefsDeepRun", testRefsDeepRun));
++    suite.add(Testing::TestCase("JitSpec/RefsNearWrappersGraph", testRefsNearWrappersGraph));
++    suite.add(Testing::TestCase("JitSpec/RefsNearWrappersLimit", testRefsNearWrappersLimit));
++    suite.add(Testing::TestCase("JitSpec/RefsNearWrappersTableRun", testRefsNearWrappersTableRun));
++    suite.add(Testing::TestCase("JitSpec/LargeUnitCalls", testLargeUnitCalls));
++    suite.add(Testing::TestCase("JitSpec/RefsDeferLargeRun", testRefsDeferLargeRun));
+ }
+diff -ruN ref/test/jit/UnitSchedulerTest.cpp 06-best-defer-large/test/jit/UnitSchedulerTest.cpp
+--- ref/test/jit/UnitSchedulerTest.cpp	2026-12-17 19:48:57.740772304 +0000
++++ 06-best-defer-large/test/jit/UnitSchedulerTest.cpp	2026-12-18 02:25:23.385685197 +0000
+@@ -565,17 +565,29 @@
+ }
+ 
+ // A scheduler with the bounds of bounded speculation: `policy`, `threads - 1` speculative
+-// threads, `reach` and `quiet`, and for Refs the reference graph `graph`.
++// threads, `reach` and `quiet`, and for Refs the reference graph `graph` and, when `deep` is
++// not empty, the graph followed beyond the first step, and when `rank` is not empty, the
++// units' ranks among those offered with the same anchor and depth, and when `large.large` is not
++// empty, the large units and the ones each unit calls on every path.
+ std::unique_ptr<UnitScheduler> boundedScheduler(FakeEngine &f, uint32_t units, unsigned threads,
+                                                 eco::jit::SpeculatePolicy policy, uint32_t reach,
+                                                 std::chrono::steady_clock::duration quiet,
+-                                                std::vector<std::vector<uint32_t>> graph = {}) {
++                                                std::vector<std::vector<uint32_t>> graph = {},
++                                                std::vector<std::vector<uint32_t>> deep = {},
++                                                std::vector<uint8_t> rank = {},
++                                                eco::jit::LargeUnits large = {}) {
+     eco::jit::SpeculationOptions spec;
+     spec.policy = policy;
+     spec.speculativeThreads = threads - 1;
+     spec.reach = reach;
+     spec.quiet = quiet;
+     spec.buildRefs = [graph](const std::atomic<bool> &) { return graph; };
++    if (!deep.empty())
++        spec.buildDeepRefs = [deep](const std::atomic<bool> &) { return deep; };
++    if (!rank.empty())
++        spec.buildOfferRank = [rank](const std::atomic<bool> &) { return rank; };
++    if (!large.large.empty())
++        spec.buildLargeUnits = [large](const std::atomic<bool> &) { return large; };
+     return std::make_unique<UnitScheduler>(
+         units, threads, eco::jit::kCompileThreadStackBytes, eco::jit::CompileThreadHooks{},
+         [&f](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *cancel) {
+@@ -644,6 +656,124 @@
+     TEST_ASSERT((f.specOrder == std::vector<uint32_t>{1, 2, 3, 4}));
+ }
+ 
++// Policy Refs with a deep graph, reach 3: the references of a published unit come from the
++// first graph (depth 1), those of a held unit from the deep one (depths 2 and 3). Unit 0's first
++// call offers 1 and 2; held 1 offers only 3 (its deep list), not 4; held 3 offers only 5, not 6;
++// held 5 (depth 3) offers nothing (7 would be depth 4). The first call of held unit 3 offers its
++// first-graph list afresh at depth 1: 6 (5 is held already).
++void testDeepRefs() {
++    constexpr uint32_t n = 10;
++    std::vector<std::vector<uint32_t>> near(n), deep(n);
++    near[0] = {1, 2};
++    near[1] = {3, 4};
++    near[3] = {5, 6};
++    near[5] = {7};
++    deep[0] = {9};
++    deep[1] = {3};
++    deep[3] = {5};
++    deep[5] = {7};
++    FakeEngine f(n);
++    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 3,
++                              eco::jit::SpeculationOptions{}.quiet, near, deep);
++    s->markMainStarted();
++    s->demand(0, 0);
++    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
++    std::this_thread::sleep_for(150ms);
++    TEST_ASSERT(s->totals().specLowered == 4);
++    for (uint32_t u : {1u, 2u, 3u, 5u})
++        TEST_ASSERT(s->state(u) == UnitState::Held);
++    for (uint32_t u : {4u, 6u, 7u, 8u, 9u})
++        TEST_ASSERT(s->state(u) == UnitState::NotStarted);
++    s->demand(3, 3);   // a held unit's first call
++    TEST_ASSERT(s->state(3) == UnitState::Published && f.lowered[3] == 1);
++    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 5; }));
++    std::this_thread::sleep_for(150ms);
++    TEST_ASSERT(s->totals().specLowered == 5);
++    TEST_ASSERT(s->state(6) == UnitState::Held);
++    TEST_ASSERT(s->state(4) == UnitState::NotStarted && s->state(7) == UnitState::NotStarted);
++}
++
++// Policy Refs with offer ranks, one speculative thread: unit 0's first call offers 1, 2, 6 and
++// 7 at depth 1; 7 (rank 2) is lowered first, then 6 (rank 1), then 1 and 2 (rank 0, id order);
++// the depth-2 offers of held units (3 from 6, 4 from 1) come after every depth-1 offer of the
++// same anchor (a rank orders only within an anchor and depth), and there 4 (rank 1) comes
++// before 3.
++void testOfferRank() {
++    constexpr uint32_t n = 8;
++    std::vector<std::vector<uint32_t>> near(n), deep(n);
++    near[0] = {1, 2, 6, 7};
++    deep[6] = {3};
++    deep[1] = {4};
++    std::vector<uint8_t> rank(n, 0);
++    rank[7] = 2;
++    rank[6] = rank[4] = 1;
++    FakeEngine f(n);
++    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 3,
++                              eco::jit::SpeculationOptions{}.quiet, near, deep, rank);
++    s->markMainStarted();
++    s->demand(0, 0);
++    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 6; }));
++    std::this_thread::sleep_for(150ms);
++    TEST_ASSERT(s->totals().specLowered == 6);
++    std::lock_guard<std::mutex> lock(f.orderMutex);
++    TEST_ASSERT((f.specOrder == std::vector<uint32_t>{7, 6, 1, 2, 4, 3}));
++}
++
++// Policy Refs with large units, one speculative thread: unit 0's first call offers 1, 2 and 3 at
++// depth 1. 1 and 3 are large; 0 calls 3 on every path, so only 1 is deferred. 2 and 3 come first
++// (id order), then 4, which held 2 offers at depth 2: a deferred unit waits for every smaller offer
++// of its anchor, deeper ones included. 1 is lowered once none is left (without deferral: 1, 2, 3, 4).
++void testDeferLarge() {
++    constexpr uint32_t n = 6;
++    std::vector<std::vector<uint32_t>> near(n), deep(n);
++    near[0] = {1, 2, 3};
++    deep[2] = {4};
++    eco::jit::LargeUnits large;
++    large.large.assign(n, 0);
++    large.large[1] = large.large[3] = 1;
++    large.certain.resize(n);
++    large.certain[0] = {3};
++    FakeEngine f(n);
++    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 3,
++                              eco::jit::SpeculationOptions{}.quiet, near, deep, {}, large);
++    s->markMainStarted();
++    s->demand(0, 0);
++    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 4; }));
++    std::this_thread::sleep_for(150ms);
++    TEST_ASSERT(s->totals().specLowered == 4);
++    std::lock_guard<std::mutex> lock(f.orderMutex);
++    TEST_ASSERT((f.specOrder == std::vector<uint32_t>{2, 3, 4, 1}));
++}
++
++// Policy Refs with large units: deferral is within an anchor. Unit 0's first call offers 1 (large,
++// deferred), 2 and 3; 2 is lowered first and slowly. Meanwhile unit 5's first call (a newer anchor)
++// offers 6 (large, deferred) and 7. Then: 7, 6 (the newer anchor's offers, the deferred one last),
++// 3, 1 (the older anchor's, the deferred one last).
++void testDeferLargeAnchor() {
++    constexpr uint32_t n = 8;
++    std::vector<std::vector<uint32_t>> near(n);
++    near[0] = {1, 2, 3};
++    near[5] = {6, 7};
++    eco::jit::LargeUnits large;
++    large.large.assign(n, 0);
++    large.large[1] = large.large[6] = 1;
++    large.certain.resize(n);
++    FakeEngine f(n);
++    f.slowUnit = 2;
++    auto s = boundedScheduler(f, n, 2, eco::jit::SpeculatePolicy::Refs, 3,
++                              eco::jit::SpeculationOptions{}.quiet, near, {}, {}, large);
++    s->markMainStarted();
++    s->demand(0, 0);
++    TEST_ASSERT(waitFor([&] { return f.slowBegun.load(); }));
++    s->demand(5, 5);
++    f.release = true;
++    TEST_ASSERT(waitFor([&] { return s->totals().specLowered == 5; }));
++    std::this_thread::sleep_for(150ms);
++    TEST_ASSERT(s->totals().specLowered == 5);
++    std::lock_guard<std::mutex> lock(f.orderMutex);
++    TEST_ASSERT((f.specOrder == std::vector<uint32_t>{2, 7, 6, 3, 1}));
++}
++
+ // Every policy goes quiet: once `quiet` has passed since the latest first call, no new
+ // speculative job starts; the job in flight then still ends (Held, not cancelled); a first
+ // call re-arms speculation; finishForExit drains a quiet scheduler at once.
+@@ -753,6 +883,14 @@
+                                 testBoundDecisions));
+     suite.add(Testing::TestCase("UnitScheduler: refs speculates only within reach of first calls",
+                                 testReachBound));
++    suite.add(Testing::TestCase("UnitScheduler: refs follows the deep graph beyond the first step",
++                                testDeepRefs));
++    suite.add(Testing::TestCase("UnitScheduler: refs takes higher offer ranks first within an anchor and depth",
++                                testOfferRank));
++    suite.add(Testing::TestCase("UnitScheduler: refs takes a large unit only after the smaller offers of its anchor",
++                                testDeferLarge));
++    suite.add(Testing::TestCase("UnitScheduler: refs defers large units within an anchor, not across anchors",
++                                testDeferLargeAnchor));
+     suite.add(Testing::TestCase("UnitScheduler: speculation goes quiet without first calls and re-arms",
+                                 testQuietStop));
+     suite.add(Testing::TestCase("UnitScheduler: speculation is armed until the first call after main",
+diff -ruN ref/design_docs/theory/backend/native-drivers.md 06-best-defer-large/design_docs/theory/backend/native-drivers.md
+--- ref/design_docs/theory/backend/native-drivers.md	2026-12-17 20:54:44.984743146 +0000
++++ 06-best-defer-large/design_docs/theory/backend/native-drivers.md	2026-12-18 02:30:40.046390630 +0000
+@@ -85,7 +85,7 @@
+ 
+ ## The JIT
+ 
+-The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
++The JIT loads a whole program into the running process lazily: before `main` it runs only the MLIR pipeline, closed world as for an executable, and links the program's data and the code that starts it; every other function is lowered and linked the first time it is called. Lowering is the AOT driver's own partition worker, so JIT code is AOT code: a unit of the program, a function plus the callees certain to run with it, is cloned out of the finished MLIR module, which never changes again, and lowered by the shared routine into one object in memory. JIT objects differ from AOT ones only where the in-memory linker forces it: thread-local state is reached by calls, because the linker mis-links the inline form. Every function's public address is a stub, one indirect jump through a slot, written as bytes before `main`. The slot first leads to a resolver, assembly that saves the caller's arguments and waits while a compile thread lowers and links the unit; then the slot holds the body. A unit calls a function of another unit by loading that function's slot and calling through it, and calls the runtime through the in-memory linker's address table, so a call between units costs one indirect call, as it would through a shared library's table, and no stub of either kind. The waiting thread is the program's only mutator, so no collection can start while it waits, and the compile threads never touch the heap (HEAP_102). The unit plan is a pure function of the module, so the same objects come out lazily or eagerly, at any thread count (CGEN_106). After `main` starts, compile threads that no first call needs lower units nobody has called yet, by default first the units that the units called so far refer to (a unit of closure wrappers only is not speculated on its own: a reference to it counts as a reference to the functions it wraps, so the wrapper is lowered on demand unless code the program has called refers to it itself, the wrapper of a closure that code creates, which is speculated first among its neighbours (a saturated-call entry last), except where that code refers to more than 32 wrappers, a table of closures; one step from called code every reference counts, a closure made as much as a call, and further out only direct calls; a function of more than 1,024 operations waits until the other units the same first call led to are lowered, unless the code that refers to it calls it on every path; with `--speculate=plan`, in unit plan order), at a lower priority and within a memory budget, and keep each object without linking it. Speculation is bounded: `refs` reaches only a few references beyond the functions the program has actually called, and no new job starts once the program has made no first call for a while (100 ms, or a tenth of its run so far if longer), so a program that has settled runs without background compilation; the unit's first call then only links and publishes it, on the one compile thread that serves first calls, while the program waits as before. A speculative failure is never reported (the unit is lowered again on its first call), and every exit through `std::exit` stops the speculative threads first (HEAP_103).
+ 
+ The collector finds roots through stack maps and by unwinding the stack, so JIT code must be visible to both. Every object is linked into one reserved code slab, so references between objects always reach. The code of all units is packed together from the slab's bottom and their data from its top, so the code that runs together shares pages and cache lines as it does in an executable; a page that already holds running code is briefly writable while the next unit is linked, which is safe only because the one thread that runs JIT code is waiting for that unit or has not started. and before any slot points into a unit the JIT adds the unit's stack map section to the runtime's map and registers its unwind tables with LLVM's unwinder. On Linux the objects are linked with LLVM's JITLink (`ECO_JIT_LINKER=rtdyld` selects the older RuntimeDyld): a memory manager over the slab packs them as above, each link is one object with one lookup, and an allocation action registers the unit's whole unwind section with LLVM libunwind's dynamic-section entry point. The data unit is linked as a few slices of at most 2,000 globals, because JITLink's symbol checks in an LLVM built with assertions grow faster than linearly with a graph's symbols. Under JITLink on Linux x86-64 the units also reach the nursery bump state and the root-stack cursor as AOT code does, through initial-exec TLS instead of a runtime call: before linking, each object's initial-exec references to those two thread-local words become plain GOT loads, and the JIT defines the two names as constants holding their offsets from the thread pointer, which the host executable's own static linker fixed (`ECO_JIT_TLS=0` keeps the calls; RuntimeDyld, which binds initial-exec references wrongly, always does). Elsewhere RuntimeDyld links the objects and the unwind tables are registered one frame description at a time, because LLVM's unwinder takes single frame descriptions from `__register_frame`; on Apple's ARM machines the JIT also undoes an address shift that RuntimeDyld applies to those descriptions. Without these steps the collector misses roots in JIT frames, and deeply recursive programs corrupt their heap. A unit that fails to lower after the program started ends the process with status 125 and one line naming the function, since the program cannot go on without it.
+ 
+--- ref/design_docs/invariants.csv	2026-12-17 20:54:40.984478522 +0000
++++ 06-best-defer-large/design_docs/invariants.csv	2026-12-18 02:30:40.046390630 +0000
+@@ -962,7 +962,7 @@
+ CGEN_105;MLIR_Codegen;JitLinkLayer;enforced;JITLINK LAYER (added via plans/eco-run-jit-11-jitlink.md). When EcoJIT links with JITLink (ECO_JIT_LINKER=rtdyld|jitlink, selectJITLinker: the default on Linux x86-64, RuntimeDyld elsewhere until a Mac run and always on Windows) it implements the lazy engine's linkObject unchanged but for the link itself. Each unit object (a start-up, pinned or lazy unit, never the stub block, which is bytes with absolute symbols) is linked by one EcoJIT linkObject call made while the caller holds the engine's link lock, under a ResourceTracker of its own, with one lookup of its anchors on the calling thread (InPlaceTaskDispatcher), never a batch of units in one lookup, so a link's stack use is bounded, no other thread's unit is linked inside it, and the link materialises exactly one graph (LinkRecord checkComplete). The one exception is the data unit, which under JITLink is lowered as slices of at most kJITLinkDataSliceGlobals global definitions (ObjectLoweringOptions dataSliceGlobals, step 0's configuration B, because JITLink's per-graph symbol checks grow faster than linearly when LLVM has assertions) that refer to each other's globals: EcoJIT linkDataObjects links the slices, which hold data and no code, together with one lookup, as one link of several graphs, before any unit. Every allocation comes from the engine's one code slab through the packed JITLink memory manager (makeSlabJITLinkMemoryManager, SlabLayout Packed: code segments packed from the slab's bottom with CodeSlab allocateCode, data from its top with allocateData, as the RuntimeDyld engine packs), so PC32 references from units to the data unit and slot loads reach, and each allocation is finalised alone and synchronously. Because packed code shares pages, two graphs with code are never in flight at once: one graph's finalisation seals pages another may still be fixing up. Finalisation seals the code read-execute and coherent (CodeSlab sealCode) and then runs the allocation actions, among them eco's eh-frame registration (Linux: eco_jit_register_eh_frame_section calling LLVM libunwind __unw_add_dynamic_eh_frame_section, or per FDE when a section is not one CIE group, through LLVM's EHFrameRegistrationPlugin with eco's actions, never LLVM's stock registrar), while LinkRecordPlugin keeps .llvm_stackmaps and .init_array alive through pruning and records each graph's sections and symbols after fixups. After the lookup returns linkObject adds the stack map section to Elm::StackMap (borrowed slab bytes) and then calls the JitObjectListener objectLinked listeners, all before the lazy engine writes any slot of the unit (M33f). An allocation abandoned after placement fills its code with traps and seals it, so code published before it stays executable. Any failure before the section is added removes the tracker, which runs the unwind deregistration, leaves no section and no event, and lets the same object be linked again. EcoJIT teardown removes every stack map section before it destroys the JIT, whose resources' deallocation deregisters the unwind data, and only then frees the slab. The engine uses the inactive platform (no stock eh-frame plugin, no initializers: the lazy engine runs .init_array itself). linkPlugins (15's tooling) are made once at engine creation, before any link, and are refused under RuntimeDyld;runtime/src/jit/EcoJITLink.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/JitLinkTest.cpp, test/jit/JitObjectEventsTest.cpp
+ CGEN_104;MLIR_Codegen;JitHostTls;enforced;JIT CODE READS THE HOST'S TLS WORDS ONLY THROUGH STATIC-TLS OFFSETS (added via plans/eco-run-jit-12-tls-fast-paths.md). An EcoJIT engine runs objects lowered with EcoBackendJob::inlineTls only when its linker is JITLink and eco::jit::decideHostTls gave offsets: Linux x86-64 ELF, not static musl unless built with ECO_JIT_TLS_MUSL, never RuntimeDyld, never with ECO_JIT_TLS=0. The offsets are the static linker's own GOTTPOFF values of eco_tl_bump_state and eco_tl_root_sp, checked on the deciding thread against thread pointer plus offset. On such an engine EcoJIT::linkObject and EcoJIT::linkDataObjects first rewrite (through EcoJITOptions::objectTransform, after any transform the caller gave) each R_X86_64_GOTTPOFF against those two names, only in the form movq disp(%rip) with addend -4, into R_X86_64_GOTPCREL, and refuse every other relocation against them, every other thread-local relocation, symbol or section, and any definition of them. An engine without hostTls (RuntimeDyld, ECO_JIT_TLS=0, macOS, Windows, any other EcoJIT::create caller) runs refuseInlineTlsRelocations instead, so an object with any thread-local reference is refused before the linker sees it, never linked silently wrong. The accepted instruction forms are movq and addq disp(%rip) in an executable section, and the program thread re-checks the offsets before it runs JIT code (exit 125 on a mismatch). Only glibc or a checked static musl build gets the form. registerSymbols defines both names as absolute symbols whose values are the offsets. The words stay written only by Allocator::setThreadHeap and the inline root-stack code, and only the mutator runs compiled code. The rewrite runs on every object the lazy engine links (each unit on the compile thread that links it at its first call and the data unit slices up front) and the data unit carries no TLS reference. The stub block is bytes written by the engine with no relocation and never passes through linkObject. One deterministic function decides once per run: eco::jit::objectLoweringOptionsFor sets ObjectLoweringOptions::jitInlineTls (which lowerUnitModule copies into EcoBackendJob::inlineTls and refuses with the Linker flavour) and eco::jit::loadProgram sets EcoJITOptions::hostTls from the same decision and refuses a run where the two disagree. The per-unit object cache key holds the value through UnitRequest;runtime/src/jit/EcoJitTls.cpp, runtime/src/jit/EcoJIT.cpp, runtime/src/jit/EcoProgramLoader.cpp, runtime/src/codegen/EcoUnitLowering.cpp, runtime/src/codegen/EcoTlsSymbols.h, HEAP_034, CGEN_103, CGEN_106
+ HEAP_102;Runtime_Heap;JitLazyResolve;enforced;A stub whose slot still points at its lazy entry jumps (never calls) to __eco_jit_resolver so the caller's return address is at the stack pointer on entry and the resolver first builds a standard frame record (x86-64 push rbp then mov rsp to rbp, arm64 stp x29 x30) with CFI describing it until it is popped before the final jump. The resolver saves every argument register (x86-64 rdi rsi rdx rcx r8 r9 rax r10 xmm0-7, arm64 x0-x8 q0-q7) and calls eco_jit_resolve(index) on the mutator. The mutator only waits: lowering and linking run on compile threads (never on the mutator stack). eco_jit_resolve never allocates on the Elm heap and never reaches a safepoint so no collection starts while the mutator is parked (collections run only on the mutator: Allocator.cpp minorGC and shouldCollectAtSafepoint use tl_heap_ and background markers never wait for the mutator). A compile thread never calls the allocator and holds no lock the mutator or a collector needs, compile threads may lower while the mutator runs (JitSpeculativeLowering) but every link and publication happens before main or while the mutator is parked, which linkAndPublish checks (a MutatorParked scope: resolve holds one, a link after start without one aborts). Links are serialised (one object per lookup with one ResourceTracker removed on failure). The code sections of all objects are packed in the code slab (CodeSlab::allocateCode, data from the slab's top), so a link makes pages that may hold published code writable until the object's finalizeMemory seals them read-execute, this is sound because JIT code runs only on the mutator (one mutator, HEAP_007) and a link runs only before main or while the mutator waits in the resolver for that unit: anything that would link while the mutator runs JIT code must first give such units pages of their own or a dual mapping (speculation, plan 06, never links ahead). Each link first makes the pages its object can take writable (CodeSlab::prepareLink, so an allocation inside RuntimeDyld cannot fail on a protection change) and every page holding code is executable again when the link ends whether it succeeded or failed (CodeSlab::endLink, a failed object's unsealed code is filled with traps and sealed by its memory manager). Links are preceded by a slab capacity check because RuntimeDyld aborts instead of reporting a full slab. A failure before a unit is reachable (the per-unit symbol check, which also refuses an undefined __eco_body name, the GC-leaf ledger check, the link, addSection) leaves no trace of the unit and leaves earlier code executable, so it can be linked again. A unit is published in this order: linked and relocated in the code slab, then its unwind data registered and the instruction cache made coherent and its stack map section added (Ownership::Borrow) by the engine itself (never from ORC listener timing) in any order among these three, then the object listeners called once on the compile thread then its initialisers run then each slot written with one release store then all of the unit's recording done then the mutator released and it executes a core-serialising instruction before jumping to the body (the units linked before main are covered by the same instruction in stackMapsComplete). Published units are never freed until the engine is destroyed. After finishForExit returns no compile thread lowers or links or records anything, speculative jobs have stopped at a cancellation point, and compile threads stay blocked until the engine is destroyed, exits through std::exit call finishForExit first (eco_run_before_exit_hook), a call of a function not in flight after finishForExit prints one line and exits 125. A failure after the guest started (including an LLVM or MLIR error diagnostic and a full slab) goes to the host's lateFailure or prints one line naming the requesting function then flushes stdio and exits 125, and an initialiser that calls through a stub ends the run the same way before or after main, a speculative job's failure is not reported (JitSpeculativeLowering). The engine itself installs no LLVM fatal-error handler: EcoRunner and ecoc install installDefaultFatalHandlers and eco-run its own and each absorbs a fatal error of a speculative job and ends any other by the same one line and exit 125. The engine's MLIR context has multithreading enabled and every dialect loaded before compile threads start (plans/eco-run-jit-05-lazy-engine.md);EcoJitResolver.cpp|EcoLazyEngine.cpp|EcoUnitScheduler.cpp|EcoJIT.cpp|CodeSlab.cpp|StackMap.cpp
+-HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
++HEAP_103;Runtime_Heap;JitSpeculativeLowering;enforced;SPECULATIVE LOWERING LOWERS AND NEVER LINKS (plans/eco-run-jit-06-speculative-lowering.md). In lazy mode after main starts compile threads 1..S may lower units nobody has called yet (policy off or plan or refs from --speculate or ECO_RUN_SPECULATE or ECO_RUNNER_FLAGS with refs the default (U10, 2026-12-17), S = max(1 and (T-1)/2) at most availableCpus-1, refs taking first the units the latest published units refer to through a reference graph built on a speculative thread after main (buildSpeculationRefs: the unit log's buildUnitRefs with every unit whose members are all closure wrappers or saturated-call entries made transparent - no unit refers to one and a reference to one counts as references to the units it refers to - so such a unit is lowered only on demand. A published unit or a seed offers what it refers to by any reference at depth 1 together with the wrapper-only units it refers to itself (SpeculationWrappers KeepNear: the wrappers of the closures it creates) unless it refers to more than kSpeculationNearWrapperLimit (32) of them (a table of closures) and a held unit offers only the units it calls directly (kSpeculationDeepEdgeKinds: Call and CallMismatch edges) one depth further and never a wrapper-only unit. Among offers of the same anchor and depth speculationOfferRanks puts wrapper-only units with a generic entry first then every unit that is not wrapper-only then those of saturated-call entries only. An offer of a unit of more than kSpeculationDeferOps (1024) ops that the offering unit does not call on every path (largeUnitCalls: certainCallees of its members) is deferred: taken only after every other offer of the same anchor at any depth)) at the process's nice plus 10 (at most 19) on Linux, set once per speculative thread before any speculative work including the graph build. Speculation is bounded (2026-12-17): refs offers only units within kSpeculationReach (3) reference steps of a unit a first call published (or a start-up unit or a seed), and under every policy no new speculative job starts once the quiet window (kSpeculationQuiet 100 ms or kSpeculationQuietPercent 10 percent of the time from main to the latest first call whichever is longer) has passed since the latest first call after main (armed until the first), a later first call re-arming it and jobs in flight finishing. Speculative threads keep each result in memory within a byte budget and only while available memory (MemAvailable and the limits of the process's own cgroup v2 and those above it, read outside the scheduler's lock) exceeds a floor plus a per-job allowance. Compile thread 0 alone takes first calls and publications after main so every link and publication happens before main or while the mutator is parked in the order of JitLazyResolve, a first call of a unit being lowered speculatively waits for that job and every unit is lowered at most once except a unit whose speculative lowering failed which is lowered again on its first call. Speculation changes no object (cancellation is checked between stages and after emission and a cancelled result is discarded) and no link and no publication order and no output and no stderr (non-error diagnostics are printed only when their unit is published) and it is not part of the JIT cache key. A speculative failure is never reported: an Error or error diagnostic or a std::bad_alloc marks the unit, and an LLVM fatal error or bad-alloc report raised inside the eco backend (after translation, where the job touches only its own LLVMContext) is absorbed by absorbSpeculativeFatal which marks the unit and parks the thread for ever. A fatal error of a speculative job before the backend (cloning from or translating out of the shared MLIR context, where a shared lock may be held) is not absorbed and ends the run as on demand (one line and 125). No compile thread ever calls exit. Speculative threads never allocate on the Elm heap or reach a safepoint or take a link or slab or stack map lock. Before the process ends through std::exit (System.exit or eco_terminate_process via eco_run_before_exit_hook or a host's return) finishForExit drops queued work, cancels the reference graph build, and waits until every running job and that build stopped (on a compile thread it waits for every job but its own), a first call after it of a unit no call is waiting for prints one line and exits 125, and compile threads stay blocked (never exit) until the engine is destroyed;RuntimeExports.cpp|System.cpp|EcoUnitScheduler.cpp|EcoLazyEngine.cpp|EcoSpeculation.cpp|EcoBackend.cpp|EcoUnitLowering.cpp
+ JITC_001;Runtime;JitCache;enforced;ECO-RUN OBJECT CACHE KEY AND HIT (plans/eco-run-jit-13-warm-start-cache.md). An entry holds the object of one code unit or of the data unit of the lazy engine (under JITLink one entry per data slice eco-data.<k>) together with the unit's facts (body names and GC-leaf report and external names and the warnings its lowering printed) that linkAndPublish needs. The stub block is never cached. Its key is BLAKE3 of the engine key (the eco-run build ID and the build IDs of its loaded shared libraries and the LLVM version and the target triple CPU and features and every field of ObjectLoweringOptions and EcoObjectCodegenOptions guarded by field counts (the effective ECO_JIT_UNIT_MAX_OPS and dataSliceGlobals and functionSections and jitInlineTls among them) and the lazy call-form version and the JIT linker and inline-TLS flavour and TLS offsets the run actually uses and every ECO_* variable not classified run-only in EcoRunCacheEnv.def with names and values escaped) together with the entry kind and the content digest (BLAKE3 of the unit module printed in generic form with locations and nothing elided: the same module object that is then lowered, so the hidden visibility of its declarations is covered) and every field of UnitRequest guarded by a field count. Run-only settings (--eager --jit-threads --speculate ECO_RUN_SPECULATE ECO_JIT_EAGER ECO_RUN_UNIT_LOG) are not keyed. A hit is used only when the header key equals the computed key and the BLAKE3 of object and facts equals the stored digest on the heap buffers then handed to the engine, the facts decode and name the unit's bodies and the object defines them (for data every non-local global its module defines). Any failed check is a miss that lowers afresh. A verified entry whose pre-link check fails or whose link fails without trace (LinkLeftNoTrace) is deleted and its unit lowered afresh on the same thread (M33g). Cached objects are the bytes lowerUnitModule returned and are linked only through linkObject or linkDataObjects, so the TLS rewrite of CGEN_104 runs on hit and miss alike. A present variable of the bypass class turns the cache off for the run;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoUnitDigest.cpp, runtime/src/jit/EcoUnitLoweringKey.cpp, runtime/src/jit/EcoLazyEngine.cpp, test/jit/EcoRunCacheTest.cpp, test/jit/EcoUnitDigestTest.cpp, test/eco-run/run_cache_test.py
+ JITC_002;Runtime;JitCache;enforced;ECO-RUN CACHE ENVIRONMENT CLASSES (plans/eco-run-jit-13-warm-start-cache.md). In the built lowering archives (EcoPasses EcoDialect EcoNativeDriverStatic) no ECO_* name is run-only unless listed as audited in EcoRunCacheEnv.def (ECO_RUN_* never is: M23) apart from names a host file compiled into the archive reads (ECO_RUN: eco's launcher), and every name with a diagnostic suffix (_DUMP _STATS _CENSUS _CENSUS_OPS _REPORT _DEBUG _TRACE _VALIDATE _TIMES) is of the bypass class. In the engine driver and cache archives every ECO_* name is ECO_RUN_* or ECO_JIT_* or classified (ECO_JIT_EAGER is run-only by the lazy contract). Every file read in the lowering sources is at a listed site, so a new file-valued input is classified. Checked by test/scripts/check-run-cache-env.py in check and full, whose fixture test shows each rule failing;runtime/src/jit/EcoRunCacheEnv.def, test/scripts/check-run-cache-env.py, test/scripts/check-run-cache-env-test.sh
+ JITC_003;Runtime;JitCache;enforced;ECO-RUN CACHE STORE (plans/eco-run-jit-13-warm-start-cache.md). An entry is one file under the cache directory, written by a single detached writer thread to a temporary file and published by rename only after the engine linked and published its unit and only while the process's keyed ECO_* environment still equals the one the engine key was computed from. Every file operation after the cache opened is relative to one descriptor of the cache directory and every name opened for reading is opened without blocking. A unit lowered or found by a speculative job (sub-plan 06) is queued for storing only when its first call linked it, so a unit that is never called is never stored. Compile threads only enqueue and never wait for the writer. The writer blocks every signal for itself (so SIGXFSZ makes its writes fail with EFBIG without killing the process, and report writes on other threads take back the SIGXFSZ they raise) and is never joined: on every exit path of eco-run a flag is set without taking any lock and pending writes are dropped, so the cache never delays the guest's start or the process exit. No lock is shared between processes. An entry is read into owned heap buffers and verified before use. A rejected entry is unlinked only while its name still refers to the inode that was checked. Eviction runs in the writer when idle and bounded and removes only names of the store's own patterns. A cache directory not owned by the effective user or writable by group or others or on a network file system turns the cache off. An entry that is not a regular file owned by that user without group or other write permission or is a symlink is rejected;runtime/src/jit/EcoRunCache.cpp, runtime/src/jit/EcoLazyEngine.cpp, runtime/src/jit/EcoRunDriver.cpp, test/jit/EcoRunCacheTest.cpp, test/eco-run/run_cache_test.py
