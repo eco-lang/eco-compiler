@@ -150,10 +150,12 @@ COPY . .
 # test/, rapidcheck AND the whole MLIR half of runtime/src/codegen (this
 # image has no node/pnpm/rapidcheck/MLIR and must not need them);
 # ECO_STATIC=ON is required because the vendored libcurl_static/zip targets
-# only exist under it. LLVM_INSTALL_PREFIX points the libunwind + runtime-
-# statics discovery at the apt layout. The eco-glibc-runtime-tree target
-# compiles the link-relevant project archives (runtime, embed entry, node
-# glue, 22 ElmKernel_* + 9 EcoKernel_*) plus the vendored curl/zip/zlib
+# only exist under it. ECO_JVM_BACKEND=OFF because this stage installs no
+# JDK and must not configure runtime/jvm (which the build preset otherwise
+# enables by default on Linux). LLVM_INSTALL_PREFIX points the libunwind +
+# runtime-statics discovery at the apt layout. The eco-glibc-runtime-tree
+# target compiles the link-relevant project archives (runtime, embed entry,
+# node glue, 22 ElmKernel_* + 9 EcoKernel_*) plus the vendored curl/zip/zlib
 # statics, harvests the configure-discovered glibc/gcc CRT objects and apt
 # LLVM runtime statics, PIC-audits every staged archive, computes the glibc
 # floor, and stages the result at ECO_GLIBC_RUNTIME_TREE_OUT (consumed by
@@ -161,6 +163,7 @@ COPY . .
 RUN cmake --preset build -B build-glibc-runtime \
       -DECO_STATIC=ON \
       -DECO_GLIBC_OUTPUT_RUNTIME=ON \
+      -DECO_JVM_BACKEND=OFF \
       -DLLVM_INSTALL_PREFIX=/usr/lib/llvm-${LLVM_APT_MAJOR} \
       -DECO_GLIBC_RUNTIME_TREE_OUT=/out/glibc-runtime-tree
 RUN cmake --build build-glibc-runtime --target eco-glibc-runtime-tree \
