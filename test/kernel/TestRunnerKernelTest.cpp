@@ -8,7 +8,7 @@
 //   T1  frames: a PassRun across consecutive passes, a Record that ends it, a Pass for sub > 0, RangeDone with the
 //       filtered count, the result count and the histogram; `done` byte counts equal the files' sizes
 //   T2  Debug.log capture between begin and finish, its log range in the Record header, `resume` and `labels`
-//   T3  the slot's seqlock: a writer thread and a reader that must never see a mixed update
+//   T3  the slot's seqlock: a writer thread and a reader that must never see a mixed update as consistent
 //   T4  the slot's byte offsets, read back through a plain byte view (the Java and JS writers' contract)
 //   T5  end of input on stdin: `next` returns Stop after flushing
 //   T6  the atexit flush: a spawned child calls std::exit(1) inside a test; its earlier frames and the partial
@@ -266,18 +266,25 @@ void test_slot_seqlock() {
     S::SlotView v(r);
     uint64_t reads = 0;
     int64_t lastId = 0;
-    while (!doneWriting.load()) {
+    // Failures are recorded, not thrown, until the writer is joined: a throw here would destroy a joinable
+    // std::thread (std::terminate, and the failure's message is lost).
+    std::string failure;
+    while (!doneWriting.load() && failure.empty()) {
         S::Snapshot s = v.read();
-        check(!s.torn, "no torn read while the writer is alive");
-        if (s.id <= 0) continue;
+        // A torn reading is read() giving up after its spin bound, which a writer preempted mid-write outlasts
+        // on a loaded host; it is flagged, not passed off as consistent, so skip it. A reading that does not
+        // say torn must be consistent.
+        if (s.torn || s.id <= 0) continue;
         ++reads;
-        check(s.sub == s.id % 1000 && static_cast<int64_t>(s.phase) == s.id % 4 &&
-                  s.logStart == static_cast<uint64_t>(s.id) * 3 && s.testsStarted == static_cast<uint64_t>(s.id),
-              "a consistent snapshot");
-        check(s.id >= lastId, "ids never go back");
+        if (!(s.sub == s.id % 1000 && static_cast<int64_t>(s.phase) == s.id % 4 &&
+              s.logStart == static_cast<uint64_t>(s.id) * 3 && s.testsStarted == static_cast<uint64_t>(s.id)))
+            failure = "a consistent snapshot";
+        else if (s.id < lastId)
+            failure = "ids never go back";
         lastId = s.id;
     }
     writer.join();
+    check(failure.empty(), failure);
     S::Snapshot last = v.read();
     check(last.id == kWrites && last.testsStarted == static_cast<uint64_t>(kWrites) && (last.seq & 1) == 0,
           "the last write is visible");

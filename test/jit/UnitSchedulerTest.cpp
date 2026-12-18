@@ -362,18 +362,22 @@ void testExitCancelsSpeculation() {
 }
 
 // Runs `scenario` in a forked child with a 20 s alarm and returns the result.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 ForkedChild::ChildResult inChild(const std::function<int()> &scenario) {
     return ForkedChild::runInChild([&] {
         alarm(20);   // a hang fails the case instead of the suite
         return scenario();
     });
 }
+#endif
 
 // Fails unless the child exited 0.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void expectChildOk(const ForkedChild::ChildResult &r) {
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
+#endif
 
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
@@ -432,6 +436,7 @@ void testJoinedJobThatFails() {
 
 // A joined speculative job whose thread absorbs a fatal error (and parks) is lowered again for
 // the waiting call, once (S12.2).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testJoinedJobAbsorbed() {
     expectChildOk(inChild([] {
         FakeEngine f(4);
@@ -453,6 +458,7 @@ void testJoinedJobAbsorbed() {
         std::_Exit(0);   // a parked thread stays; do not destroy the scheduler under it
     }));
 }
+#endif
 
 // Policy Refs: finishForExit waits for (and cancels) the reference graph's build, so no compile
 // thread works after it returns (06 review S3).
@@ -488,6 +494,7 @@ void testExitWaitsForRefsBuild() {
 
 // finishForExit called on a compile thread inside its own item (a unit's code exiting through
 // the before-exit hook) returns instead of waiting for itself (06 review S4).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFinishForExitOnCompileThread() {
     expectChildOk(inChild([] {
         std::unique_ptr<UnitScheduler> s;
@@ -508,9 +515,11 @@ void testFinishForExitOnCompileThread() {
         return 0;
     }));
 }
+#endif
 
 // A std::bad_alloc thrown by a speculative job is a failed speculative lowering: the unit is
 // lowered again on its first call; nothing terminates (06 review S8, HEAP_103).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testSpeculativeBadAllocIsAbsorbed() {
     expectChildOk(inChild([] {
         FakeEngine f(4);
@@ -524,9 +533,11 @@ void testSpeculativeBadAllocIsAbsorbed() {
         return 0;
     }));
 }
+#endif
 
 // A demand of a unit not in flight after finishForExit ends the process with 125 and a line
 // (review finding F7), instead of hanging.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testDemandAfterExitEnds() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         auto sp = makeScheduler(3, 1, {}, [](uint32_t, uint32_t) { return true; });
@@ -539,6 +550,7 @@ void testDemandAfterExitEnds() {
     if (r.stderrText.find("a function was called after the JIT stopped for exit") == std::string::npos)
         TEST_FAIL("no message: " + r.stderrText);
 }
+#endif
 
 // A scheduler with the bounds of bounded speculation: `policy`, `threads - 1` speculative
 // threads, `reach` and `quiet`, and for Refs the reference graph `graph` and, when `deep` is
@@ -781,18 +793,24 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("UnitScheduler: seeds come first", testSeedsFirst));
     suite.add(Testing::TestCase("UnitScheduler: finishForExit cancels; threads stay until destroyed",
                                 testExitCancelsSpeculation));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("UnitScheduler: a demand after finishForExit ends with 125",
                                 testDemandAfterExitEnds));
+#endif
     suite.add(Testing::TestCase("UnitScheduler: a joined job at exit is finished and published",
                                 testJoinedJobAtExitIsPublished));
     suite.add(Testing::TestCase("UnitScheduler: a joined job that fails is lowered on demand",
                                 testJoinedJobThatFails));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("UnitScheduler: a joined job whose thread absorbs a fatal is lowered on demand",
                                 testJoinedJobAbsorbed));
+#endif
     suite.add(Testing::TestCase("UnitScheduler: finishForExit waits for the refs graph build",
                                 testExitWaitsForRefsBuild));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("UnitScheduler: finishForExit on a compile thread returns",
                                 testFinishForExitOnCompileThread));
     suite.add(Testing::TestCase("UnitScheduler: bad_alloc in a speculative job is absorbed",
                                 testSpeculativeBadAllocIsAbsorbed));
+#endif
 }

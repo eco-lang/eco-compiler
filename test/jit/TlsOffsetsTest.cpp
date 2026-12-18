@@ -8,7 +8,9 @@
 #include "../../runtime/src/jit/EcoJIT.h"
 #include "../../runtime/src/jit/EcoJitTls.h"
 
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 
 #include <cstdint>
 #include <string>
@@ -69,6 +71,7 @@ void testPlainThread() {
     if (!failure.empty()) TEST_FAIL("std::thread: " + failure);
 }
 
+#if !defined(_WIN32)
 struct BigStackArgs {
     eco::jit::HostTlsOffsets offsets;
     std::string failure = "not run";
@@ -96,6 +99,9 @@ void testBigStackThread() {
     pthread_join(th, nullptr);
     if (!args.failure.empty()) TEST_FAIL("64 MiB stack thread: " + args.failure);
 }
+#else
+void testBigStackThread() {}   // kInlineHost is false on Windows, and there is no pthread_attr_setstacksize
+#endif
 
 void testDecision() {
     std::string r;

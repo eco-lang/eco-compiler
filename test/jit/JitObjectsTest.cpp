@@ -189,6 +189,7 @@ define i64 @fd(i64 %x) {
 // name) fails after allocation, C links, and A and C still run. B's allocation made the tail
 // page of A's code writable; the failed link must seal it again. In a forked child: a page left
 // without execute permission ends the child by SIGSEGV.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFailedLinkKeepsEarlierCodeExecutable() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         Elm::StackMap map;
@@ -227,6 +228,7 @@ define i64 @fc1(i64 %x) {
         TEST_FAIL("after a failed link, earlier code no longer runs (wait status " +
                   std::to_string(r.status) + "): " + r.stderrText);
 }
+#endif
 
 }  // namespace
 
@@ -237,6 +239,8 @@ void registerJitObjectsTests(Testing::TestSuite& suite) {
                                 testSlabFull));
     suite.add(Testing::TestCase("JitObjects: an object relinks after a failed link",
                                 testRelinkAfterFailure));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitObjects: a failed link keeps earlier code executable",
                                 testFailedLinkKeepsEarlierCodeExecutable));
+#endif
 }

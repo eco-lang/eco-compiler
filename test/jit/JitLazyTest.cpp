@@ -155,11 +155,13 @@ eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
 }
 
 // Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
+#endif
 
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
@@ -171,6 +173,7 @@ void inChild(const std::function<int()> &scenario) {
 
 // Basic: the 18-argument call reaches a unit lowered on that first call; eager gives the same
 // result with the resolver never entered.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testBasic() {
     inChild([] {
         eco::jit::LoadOptions o;
@@ -203,8 +206,10 @@ void testBasic() {
         return 0;
     });
 }
+#endif
 
 // Pinned: the vector-parameter function's unit is published before main and runs lazily.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testPinned() {
     inChild([] {
         auto p = load(kPinned, {});
@@ -220,6 +225,7 @@ void testPinned() {
         return 0;
     });
 }
+#endif
 
 // Ledger: a gc-leaf declaration of a function some unit defines unstamped fails with CGEN_072's
 // text, in either order; a stamped one passes.
@@ -268,6 +274,7 @@ void initHook(const char *) {}
 
 // Initialisers: with ECO_CALL_CENSUS=1 every unit with calls registers its census table once,
 // from its initialiser, while its slots still point at their lazy entries.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testInitialisers() {
     inChild([] {
         setenv("ECO_CALL_CENSUS", "1", 1);
@@ -286,9 +293,11 @@ void testInitialisers() {
         return 0;
     });
 }
+#endif
 
 // Diagnostics: lowering a unit with invalid inline assembly returns an error holding the
 // assembler's message; LLVM does not abort.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testDiagnostics() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -322,6 +331,7 @@ void testDiagnostics() {
         return 0;
     });
 }
+#endif
 
 // Reads a CSV file (after its `#` first line, if any) as rows of fields, header included.
 std::vector<std::vector<std::string>> readCsv(const std::string &path, std::string *first = nullptr) {
@@ -361,6 +371,7 @@ std::string scratchDir() {
 
 // Totals and UnitLog: the five files parse; the totals match the events; plan_hash is the same
 // at -O0, -O2, --eager and one compile thread; without ECO_RUN_UNIT_LOG no file is written.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testUnitLogAndTotals() {
     const std::string dir = scratchDir();
     struct Leg {
@@ -437,6 +448,7 @@ void testUnitLogAndTotals() {
         if (e.path().string().rfind(none, 0) == 0) TEST_FAIL("a unit log was written without ECO_RUN_UNIT_LOG");
     std::filesystem::remove_all(dir);
 }
+#endif
 
 std::atomic<bool> gWideBegun{false};
 void wideBegins(const char *head) {
@@ -445,6 +457,7 @@ void wideBegins(const char *head) {
 
 // Exit: finishForExit during a lowering returns after it, and afterwards nothing more is
 // recorded.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testExit() {
     inChild([] {
         eco::jit::LoadOptions o;
@@ -470,10 +483,12 @@ void testExit() {
         return 0;
     });
 }
+#endif
 
 // SlabFull: with the slab nearly full after start-up, linkAndPublish of a unit returns an error
 // naming ECO_RUN_CODE_SLAB_MB, the process lives, and the unit's slots still point at their lazy
 // entries.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testSlabFull() {
     inChild([] {
         eco::jit::LoadOptions o;
@@ -506,10 +521,12 @@ void testSlabFull() {
         return 0;
     });
 }
+#endif
 
 // LinkNeedsParkedMutator: after the load, a link outside the resolver with no MutatorParked
 // scope is refused with a fatal message (review finding F2): a link may make pages of published
 // code writable, which is sound only while no JIT code runs.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testLinkNeedsParkedMutator() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         eco::jit::LoadOptions o;
@@ -532,6 +549,7 @@ void testLinkNeedsParkedMutator() {
     if (r.stderrText.find("would be linked while JIT code may run") == std::string::npos)
         TEST_FAIL("no message: " + r.stderrText);
 }
+#endif
 
 // NoGcInResolve: the resolver, the scheduler and the engine reference no allocator entry point
 // and no safepoint (M33e, HEAP_102).
@@ -560,14 +578,20 @@ void testNoGcInResolve() {
 }  // namespace
 
 void registerJitLazyTests(Testing::TestSuite& suite) {
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitLazy/Basic", testBasic));
     suite.add(Testing::TestCase("JitLazy/Pinned", testPinned));
+#endif
     suite.add(Testing::TestCase("JitLazy/Ledger", testLedger));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitLazy/Initialisers", testInitialisers));
     suite.add(Testing::TestCase("JitLazy/Diagnostics", testDiagnostics));
     suite.add(Testing::TestCase("JitLazy/UnitLog and Totals", testUnitLogAndTotals));
     suite.add(Testing::TestCase("JitLazy/Exit", testExit));
     suite.add(Testing::TestCase("JitLazy/SlabFull", testSlabFull));
+#endif
     suite.add(Testing::TestCase("JitLazy/NoGcInResolve", testNoGcInResolve));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitLazy/LinkNeedsParkedMutator", testLinkNeedsParkedMutator));
+#endif
 }

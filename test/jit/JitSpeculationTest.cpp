@@ -138,6 +138,7 @@ eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
 
 // Runs `scenario` in a forked child and fails with its stderr when it does not exit 0. Returns
 // the child's stderr.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 std::string inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild([&] {
         alarm(120);   // a hang fails the case instead of the suite
@@ -147,6 +148,7 @@ std::string inChild(const std::function<int()> &scenario) {
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
     return r.stderrText;
 }
+#endif
 
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
@@ -211,6 +213,7 @@ int currentNice() {
 // CancelStopsLowering: a set flag makes lowerUnitModule return LoweringCancelled; a flag set
 // from another thread while it runs gives LoweringCancelled or an object byte-identical to an
 // uncancelled lowering, never a partly optimised one.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testCancelStopsLowering() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -275,9 +278,11 @@ void testCancelStopsLowering() {
         return 0;
     });
 }
+#endif
 
 // HeldHit: with policy plan and one speculative thread, every unit not published is lowered
 // ahead; the run then only links, and every call row says `held`.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testHeldHit() {
     const std::string prefix = scratch("held");
     inChild([&] {
@@ -307,6 +312,7 @@ void testHeldHit() {
         return 0;
     });
 }
+#endif
 
 std::atomic<bool> gJoinBegun{false}, gJoinRelease{false};
 std::atomic<int> gJoinSpecBegins{0};
@@ -320,6 +326,7 @@ void joinedHook(const char *root) {
 
 // Joined: a first call of a unit whose speculative job runs waits for it; the unit is lowered
 // once (one spec row `held`, no demand lowering) and its call row says `joined`.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testJoined() {
     const std::string prefix = scratch("joined");
     inChild([&] {
@@ -354,9 +361,11 @@ void testJoined() {
         return 0;
     });
 }
+#endif
 
 // Budget: with a held budget of one byte and one speculative thread, at most one unit is held at
 // a time: the peak is one HeldUnit's bytes.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testBudget() {
     const std::string prefix = scratch("budget");
     inChild([&] {
@@ -384,6 +393,7 @@ void testBudget() {
         return 0;
     });
 }
+#endif
 
 std::atomic<int> gSpecNice{-100}, gOtherNice{-100};
 void priorityHook(const char *) {
@@ -396,6 +406,7 @@ void priorityHook(const char *) {
 // Priority: a speculative job runs kSpeculativeNice below the process's priority (nice
 // min(19, nice + kSpeculativeNice)); start-up and demand work at the process's priority. Once at
 // the inherited nice, once from nice 12, where 12 + 10 is capped at 19 (06 review S5).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void priorityLeg(int startNice) {
     gSpecNice = -100;
     gOtherNice = -100;
@@ -425,9 +436,11 @@ void testPriority() {
     priorityLeg(-1);   // the inherited nice
     priorityLeg(12);
 }
+#endif
 
 // Off: --speculate=off, one compile thread and --eager each leave speculation off: no
 // speculative thread and no spec row.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testOff() {
     struct Leg {
         const char *name;
@@ -458,6 +471,7 @@ void testOff() {
         });
     }
 }
+#endif
 
 std::atomic<int> gExitSpecBegins{0}, gExitThreadEnding{0};
 std::atomic<bool> gExitHolding{false}, gExitHoldTaken{false}, gExitRelease{false};
@@ -475,6 +489,7 @@ void exitThreadEnding() { ++gExitThreadEnding; }
 // ExitCancels: finishForExit while eight threads speculate: every speculative job is accounted
 // for (lowered, failed or cancelled), the exit row says it waited, the compile threads are still
 // alive, and nothing changes afterwards.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testExitCancels() {
     const std::string prefix = scratch("exit");
     inChild([&] {
@@ -513,9 +528,11 @@ void testExitCancels() {
         return 0;
     });
 }
+#endif
 
 // SameBytes: produceHeld (with a clear cancellation flag) and the demand stages give
 // byte-identical objects for every unit, at -O0 and -O2.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testSameBytes() {
     for (unsigned level : {0u, 2u}) {
         inChild([&] {
@@ -539,9 +556,11 @@ void testSameBytes() {
         });
     }
 }
+#endif
 
 // FailureUncalled: a unit whose speculative lowering fails, and which the run never calls,
 // changes nothing: the result is the `off` result and nothing is printed.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFailureUncalled() {
     const std::string err = inChild([] {
         eco::jit::LoadOptions o;
@@ -557,6 +576,7 @@ void testFailureUncalled() {
     });
     if (!err.empty()) TEST_FAIL("a failed speculative unit printed: " + err);
 }
+#endif
 
 // @g uses an AVX-512 intrinsic the pinned x86-64-v3 target cannot select: at -O0 instruction
 // selection reports an LLVM fatal error ("Do not know how to split the result of this
@@ -599,6 +619,7 @@ std::string backendFatal(bool called) {
 // FatalParks: an LLVM fatal error raised by the backend in a speculative job is absorbed: the
 // thread parks, specFatal is 1, and the run gives the exact result. Nothing of the host's is
 // printed (an assertion-enabled LLVM prints its own debug line before the fatal error).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFatalParks() {
     const std::string err = inChild([] {
         eco::jit::installDefaultFatalHandlers("JitSpec: ");
@@ -616,9 +637,11 @@ void testFatalParks() {
     if (err.find("JitSpec:") != std::string::npos || err.find("LLVM ERROR") != std::string::npos)
         TEST_FAIL("an absorbed fatal error printed: " + err);
 }
+#endif
 
 // The same fatal error after a first call joined or demanded the unit ends the run by the 125
 // path with one line naming the function (S1: lowered again on demand, where it is reported).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFatalBackendOnDemandEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -638,6 +661,7 @@ void testFatalBackendOnDemandEnds125() {
     if (r.stderrText.find("JitSpec: cannot lower or link g: LLVM error: ") == std::string::npos)
         TEST_FAIL("wrong fatal line: " + r.stderrText);
 }
+#endif
 
 std::atomic<int> gFatalHookCalls{0};
 void fatalHook(const char *root) {
@@ -650,6 +674,7 @@ void fatalHook(const char *root) {
 // A fatal error in a speculative job outside the backend (here before the unit is cloned out of
 // the shared MLIR context) is not absorbed: shared state could be left locked, so the run ends
 // by the 125 path with one line, even though the unit is never called (06 review S1).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFatalBeforeBackendEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -670,6 +695,7 @@ void testFatalBeforeBackendEnds125() {
                           "speculative job") == std::string::npos)
         TEST_FAIL("wrong fatal line: " + r.stderrText);
 }
+#endif
 
 // CgroupMemory: the memory headroom follows the process's own cgroup v2 path from
 // /proc/self/cgroup and takes the smallest memory.max - memory.current up to the root
@@ -699,6 +725,7 @@ void testCgroupMemory() {
 }
 
 // A fatal error on a demand job still ends the run by the 125 path, with one line (3.1.7).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testFatalOnDemandEnds125() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -721,8 +748,10 @@ void testFatalOnDemandEnds125() {
         std::string::npos)
         TEST_FAIL("wrong fatal line: " + r.stderrText);
 }
+#endif
 
 // Seeds: seeded units are speculated first, in the order given.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testSeeds() {
     const std::string prefix = scratch("seeds");
     inChild([&] {
@@ -748,6 +777,7 @@ void testSeeds() {
         return 0;
     });
 }
+#endif
 
 // main reaches @g only through the descriptor global @desc (an eval-descriptor shape): a
 // call through a pointer loaded from a global, not a direct call.
@@ -786,6 +816,7 @@ module {
 // RefsGraph: buildUnitRefs follows a global's initialiser: main's unit refers to @g's unit
 // (through @desc), and not to @h's (named only by @hdesc, which main does not reference) when
 // @h survives reachability.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -822,9 +853,11 @@ void testRefsGraph() {
         return 0;
     });
 }
+#endif
 
 // RefsRun: policy refs lowers what the called units refer to (here every table function, through
 // main's @table), holds it, and the run's result and first calls are as without speculation.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsRun() {
     const std::string prefix = scratch("refs");
     inChild([&] {
@@ -851,6 +884,7 @@ void testRefsRun() {
         return 0;
     });
 }
+#endif
 
 // main makes a closure of @Target (eco.papCreate, one Int captured) and applies it only if @flag
 // (0) is not zero. The lowering gives @Target's closure wrapper and its saturated-call entry
@@ -888,6 +922,7 @@ module {
 
 // RefsWrappersGraph: in buildSpeculationRefs no unit refers to a wrapper-only unit, and main's
 // unit refers to @Target's instead; buildUnitRefs (the unit log's refs) still names the wrappers.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsWrappersGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -931,6 +966,7 @@ void testRefsWrappersGraph() {
         return 0;
     });
 }
+#endif
 
 std::mutex gSpecRootsMutex;
 std::vector<std::string> gSpecRoots;   // roots of the units lowered speculatively, in order
@@ -944,6 +980,7 @@ void specRootsHook(const char *root) {
 // RefsWrappersRun: under policy refs a wrapper-only unit is never lowered speculatively, and the
 // target behind it is (main reaches @Target only through its wrappers). Without the rule the
 // wrappers are offered first and @Target only once a wrapper is held.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsWrappersRun() {
     inChild([&] {
         eco::jit::LoadOptions o;
@@ -966,6 +1003,7 @@ void testRefsWrappersRun() {
         return 0;
     });
 }
+#endif
 
 // main makes a closure of @Target and, only when @flag (0) is not zero, calls @Called and
 // applies the closure; @Called makes a closure of @DeepTarget and, only when @flag is not zero,
@@ -1032,6 +1070,7 @@ module {
 // its deep list only @Called. @Called's first-step list holds @Deeper and @DeepTarget, its deep
 // list only @Deeper. A wrapper of @DeepTarget, published by a call, calls its target, so its deep
 // list holds @DeepTarget. No list of either graph names a wrapper-only unit.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsDeepGraph() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -1085,6 +1124,7 @@ void testRefsDeepGraph() {
         return 0;
     });
 }
+#endif
 
 // main reaches @called by a direct call, @mismatched by an indirect call through its address
 // whose function type differs from @mismatched's (the shape of a known closure's fast call),
@@ -1142,6 +1182,7 @@ module {
 // RefsDeepEdgeKinds: the deep graph follows direct calls, matched or not, and nothing else: main's
 // deep list is exactly @called's and @mismatched's units, not @taken's (address only) or
 // @viaGlobal's (a global's initialiser); its first-step list and buildUnitRefs name all four.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsDeepEdgeKinds() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -1177,12 +1218,14 @@ void testRefsDeepEdgeKinds() {
         return 0;
     });
 }
+#endif
 
 // RefsDeepRun: under policy refs (reach 3), main's references are followed whatever their kind
 // (@Called, a call; @Target, a closure creation), and the references of held @Called only where
 // they are calls: @Deeper is lowered speculatively, @DeepTarget, which @Called only makes a
 // closure of, and every wrapper never are. With every kind followed at every step @DeepTarget is
 // offered at depth 2 with @Deeper.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRefsDeepRun() {
     inChild([&] {
         {
@@ -1217,10 +1260,12 @@ void testRefsDeepRun() {
         return 0;
     });
 }
+#endif
 
 }  // namespace
 
 void registerJitSpeculationTests(Testing::TestSuite& suite) {
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitSpec/CancelStopsLowering", testCancelStopsLowering));
     suite.add(Testing::TestCase("JitSpec/HeldHit", testHeldHit));
     suite.add(Testing::TestCase("JitSpec/Joined", testJoined));
@@ -1234,7 +1279,9 @@ void registerJitSpeculationTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitSpec/FatalOnDemandEnds125", testFatalOnDemandEnds125));
     suite.add(Testing::TestCase("JitSpec/FatalBackendOnDemandEnds125", testFatalBackendOnDemandEnds125));
     suite.add(Testing::TestCase("JitSpec/FatalBeforeBackendEnds125", testFatalBeforeBackendEnds125));
+#endif
     suite.add(Testing::TestCase("JitSpec/CgroupMemory", testCgroupMemory));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitSpec/Seeds", testSeeds));
     suite.add(Testing::TestCase("JitSpec/RefsGraph", testRefsGraph));
     suite.add(Testing::TestCase("JitSpec/RefsRun", testRefsRun));
@@ -1243,4 +1290,5 @@ void registerJitSpeculationTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitSpec/RefsDeepGraph", testRefsDeepGraph));
     suite.add(Testing::TestCase("JitSpec/RefsDeepEdgeKinds", testRefsDeepEdgeKinds));
     suite.add(Testing::TestCase("JitSpec/RefsDeepRun", testRefsDeepRun));
+#endif
 }

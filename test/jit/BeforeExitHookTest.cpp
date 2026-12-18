@@ -22,11 +22,13 @@ std::atomic<int> gHookCalls{0};
 void countingHook() { ++gHookCalls; }
 
 // Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
+#endif
 
 #define HOOK_CHECK(cond)                                                                       \
     do {                                                                                       \
@@ -38,6 +40,7 @@ void inChild(const std::function<int()> &scenario) {
 
 // With no hook set, running the hook does nothing (and a hook set afterwards never runs: the one
 // run is spent).
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testNoHook() {
     inChild([] {
         eco_run_before_exit_hook();
@@ -47,8 +50,10 @@ void testNoHook() {
         return 0;
     });
 }
+#endif
 
 // A counting hook runs once on the first call; later calls do nothing.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testRunsOnce() {
     inChild([] {
         eco_set_before_exit_hook(&countingHook);
@@ -61,8 +66,10 @@ void testRunsOnce() {
         return 0;
     });
 }
+#endif
 
 // A cleared hook is not called.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testCleared() {
     inChild([] {
         eco_set_before_exit_hook(&countingHook);
@@ -72,6 +79,7 @@ void testCleared() {
         return 0;
     });
 }
+#endif
 
 std::atomic<bool> gSlowBegun{false}, gSlowDone{false};
 std::atomic<int> gNestedReturned{0};
@@ -85,6 +93,7 @@ void slowHook() {
 
 // A second thread that exits while the hook runs on the first waits for it to finish before it
 // goes on (06 review S9); the hook still runs once, and a nested call from the hook returns.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testConcurrentCallerWaits() {
     inChild([] {
         eco_set_before_exit_hook(&slowHook);
@@ -97,13 +106,16 @@ void testConcurrentCallerWaits() {
         return 0;
     });
 }
+#endif
 
 }  // namespace
 
 void registerBeforeExitHookTests(Testing::TestSuite& suite) {
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("BeforeExitHook: no hook, nothing runs", testNoHook));
     suite.add(Testing::TestCase("BeforeExitHook: the hook runs once", testRunsOnce));
     suite.add(Testing::TestCase("BeforeExitHook: a cleared hook does not run", testCleared));
     suite.add(Testing::TestCase("BeforeExitHook: a concurrent caller waits for the hook",
                                 testConcurrentCallerWaits));
+#endif
 }

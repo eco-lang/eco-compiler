@@ -128,11 +128,13 @@ module {
     } while (0)
 
 // Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
+#endif
 
 // The linker the current case runs on: each case runs once per linker
 // (plans/eco-run-jit-11-jitlink.md, step 1 item 9).
@@ -201,6 +203,7 @@ bool inside(std::pair<uint64_t, uint64_t> slab, uint64_t lo, uint64_t hi) {
 // eventsPerObject: one event for the stub block (first), one for the data unit, one per linked
 // unit, each object name once; main's body address in the events is lookupAll's; every range and
 // symbol lies in the slab; with the call census on, a unit with an initialiser has an initArray.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testEventsPerObject() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -259,6 +262,7 @@ void testEventsPerObject() {
         return 0;
     });
 }
+#endif
 
 /**
  * At each unit's event: whether any member's slot already holds the member's body (it must not:
@@ -308,6 +312,7 @@ struct OrderListener : eco::jit::JitObjectListener {
 
 // beforeLinkReturns: two compile threads, lazy: in every unit's event no slot of it holds its
 // body yet, and its stack map record is already found.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testBeforeLinkReturns() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -336,10 +341,12 @@ void testBeforeLinkReturns() {
         return 0;
     });
 }
+#endif
 
 // linkOnOtherThread: g's unit is lowered on one thread and linked by linkAndPublish on another,
 // as a speculatively lowered unit is (06); the event arrives on the linking thread, the unit's
 // stack map record is found, and g, called through its stub, returns the right value.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testLinkOnOtherThread() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -420,9 +427,11 @@ void testLinkOnOtherThread() {
         return 0;
     });
 }
+#endif
 
 // objectTransform: a counting pass-through transform sees every linked object once (never the
 // stub block, which is not linked); a transform that fails makes the load fail with its text.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testObjectTransform() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -472,6 +481,7 @@ void testObjectTransform() {
         return 0;
     });
 }
+#endif
 
 /**
  * A unit cache for the cached variant: one file pair per key under `dir` (the object and its
@@ -584,6 +594,7 @@ int cachedRun(const std::string &dir, const std::string &summary, int &hits, int
 // eventsPerObjectCached: the same program run twice on one cache directory. The second run loads
 // every unit from the cache, and its listener sees the same objects (one event each) with the
 // same symbols as the first run's, which lowered every unit.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testEventsPerObjectCached() {
     const std::string base = std::string(BUILD_DIR) + "/test/jit-object-events-cache/" +
                              (gLinker == eco::jit::JITLinkerKind::JITLink ? "jitlink" : "rtdyld");
@@ -618,10 +629,12 @@ void testEventsPerObjectCached() {
         TEST_FAIL("the cached run's events differ from the fresh run's");
     std::filesystem::remove_all(base);
 }
+#endif
 
 // eventsPerObjectSpeculative: with speculation Plan, units lowered ahead of their first call are
 // held until it; each unit whose functions were published (its slot holds the body) has exactly
 // one event, and no event belongs to a unit that was lowered ahead and never published.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testEventsPerObjectSpeculative() {
     inChild([] {
         static RecordingListener listener;
@@ -673,8 +686,10 @@ void testEventsPerObjectSpeculative() {
         return 0;
     });
 }
+#endif
 
 // noListeners: an engine without listeners and without a transform links and runs the program.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 void testNoListeners() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -690,10 +705,12 @@ void testNoListeners() {
         return 0;
     });
 }
+#endif
 
 }  // namespace
 
 void registerJitObjectEventsTests(Testing::TestSuite& suite) {
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitObjectEvents/eventsPerObject",
                                 [] { onEachLinker(testEventsPerObject); }));
     suite.add(Testing::TestCase("JitObjectEvents/eventsPerObjectCached",
@@ -710,4 +727,5 @@ void registerJitObjectEventsTests(Testing::TestSuite& suite) {
         gLinker = eco::jit::JITLinkerKind::RuntimeDyld;   // 05's path, unchanged
         testNoListeners();
     }));
+#endif
 }
