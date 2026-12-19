@@ -247,6 +247,12 @@ tier-0 module, so its digest equals tier 0's; the kind and the request lines (le
 name) still keep the keys apart. Nothing in this step changes; JITC_001's text says "the split
 facts the tier-up used" rather than naming a level.
 
+**Phase 6.5 (counting detector; `plans/eco-run-tiering-06x5-counting-detector.md`) lands before
+this step.** If its code is in the tree, re-read `EcoUnitLoweringKey.cpp` and `LazyEngine::request`
+as it left them: a tier-0 request may carry the keyed `counting` line, a `HotUnit` request never
+does, and the engine key is unchanged, so tier-1 entries are shared between detector settings
+(one engine test warms under one detector and runs under the other; JITC_001 names the line).
+
 ### 4. The hit path and `abiStable`
 
 A hit's `LoweredUnit` comes from `decodeUnitFacts`, which does not carry `abiStable` /

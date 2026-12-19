@@ -13,6 +13,7 @@
 #include "eco-system/Core/SignalService.hpp"
 #include "eco-system/Core/AsyncSources.hpp"
 #include "eco-system/Core/FdChannel.hpp"   // makeCloexecPipe
+#include "platform/SignalReserve.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -199,6 +200,7 @@ bool SignalService::ensureStarted() {
 
 bool SignalService::subscribe(int signo) {
     if (sched_->embedMode()) return false;   // the host owns signals
+    if (eco_signal_reserved(signo)) return false;   // the runtime owns it (SYS_013)
     if (signo <= 0 || signo >= kMaxSig || signo >= NSIG) return false;
     if (signo == SIGKILL || signo == SIGSTOP) return false;
     if (counts_[signo] > 0) {

@@ -719,8 +719,20 @@ Error EcoJIT::defineAbsolute(ArrayRef<std::pair<std::string, uint64_t>> symbols,
     return mainJD.define(absoluteSymbols(std::move(map)));
 }
 
+Expected<uint64_t> EcoJIT::slabNeed(const MemoryBuffer &object,
+                                    jit::LinkPlacement placement) const {
+    auto parsed = object::ObjectFile::createObjectFile(object.getMemBufferRef());
+    if (!parsed)
+        return makeStringError(object.getBufferIdentifier().str() + ": not an object file: " +
+                               toString(parsed.takeError()));
+    return slabBound(**parsed) + (placement == jit::LinkPlacement::FreshPages
+                                      ? (uint64_t)sys::Process::getPageSizeEstimate()
+                                      : 0);
+}
+
 Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object,
-                                            ArrayRef<std::string> anchors) {
+                                            ArrayRef<std::string> anchors,
+                                            jit::LinkPlacement placement) {
     if (!slab_)
         return makeStringError("linkObject needs an object-mode engine");
     // The object transform, before anything else sees the object.
@@ -738,14 +750,32 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
     // would leave published code on the shared page non-executable).
     if (std::string refused = refusedInitSection(**parsed); !refused.empty())
         return makeStringError(objectName + ": the JIT does not run initialisers in " + refused);
+    const bool fresh = placement == jit::LinkPlacement::FreshPages;
+    // A link made while JIT code runs carries no initialiser at all: nothing
+    // could run it in order (HEAP_105; CGEN_107 keeps them out of tier-1
+    // objects, and this is the second line).
+    if (fresh)
+        for (const object::SectionRef &sec : (*parsed)->sections()) {
+            Expected<StringRef> name = sec.getName();
+            if (!name) {
+                consumeError(name.takeError());
+                continue;
+            }
+            if (*name == ".init_array" || *name == "__mod_init_func")
+                return makeStringError(objectName +
+                                       ": a link on fresh pages runs no initialisers, and the "
+                                       "object has a " + name->str() + " section (HEAP_105)");
+        }
     // 1. The slab: RuntimeDyld aborts on a full one, so it never sees one.
+    // Under FreshPages the code end may first skip the rest of its page.
     const uint64_t need = slabBound(**parsed);
-    if (need > slab_->freeBytes())
-        return makeStringError(slab_->exhaustedMessage(need));
+    const uint64_t skip = fresh ? (uint64_t)sys::Process::getPageSizeEstimate() : 0;
+    if (need + skip > slab_->freeBytes())
+        return makeStringError(slab_->exhaustedMessage(need + skip));
     // Commit the pages the object can take now (review finding F3): making
     // pages writable can fail (strict overcommit, the map count), and
     // RuntimeDyld would turn a failed allocation into a fatal error.
-    if (std::string error = slab_->prepareLink(need); !error.empty()) {
+    if (std::string error = slab_->prepareLink(need, placement); !error.empty()) {
         (void)slab_->endLink();
         return makeStringError(objectName + ": " + error);
     }

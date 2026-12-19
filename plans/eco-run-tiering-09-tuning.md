@@ -64,6 +64,7 @@ today's tree carry file:line. Anything not checked is **UNVERIFIED**.
 | 06 | tiering end to end; `TierState`; unit-log `tier` rows (`unit,tier,,<hot_s>,<start_s>,<lowered_s>,<published_s>,,<thread>,<object_bytes>,<cache>,<outcome>`), `events.csv` header keys `tier= tier_level= tier_threads= tier_hot_ms=`; report rows `tiering`, `tier-up units`, `tier-up units abandoned`, `tier exit wait`; `--verbose` `eco-run: tier: on (to -O<l>, <k> threads, hot <theta> ms)` **(index)** |
 | 07 | tier-1 cache entries (not measured; every row is `--no-cache`) |
 | 08 | `__eco_hot.<n>` in perf maps (only if a row needs a profile; none is planned) |
+| phase 6.5 | the counting detector, if its code is still in the tree (`ECO_RUN_TIER_TEST_DETECT=count` on `eco-run-tiertest`, `kTierHotCalls` frozen there and not tuned here): after the freeze, **detector rows** (EV1-EV3, TD1-H and json-long under `count`, interleaved with the tiered rows, test host built from the frozen tree) go into this plan's decision record; no tuning rule reads them or 6.5's rows (`plans/eco-run-tiering-06x5-counting-detector.md`, "Contract changes") |
 
 ### Provides
 

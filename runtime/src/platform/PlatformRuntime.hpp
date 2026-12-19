@@ -43,6 +43,7 @@
 #include "allocator/HeapHelpers.hpp"
 #include "ClosureCall.hpp"
 #include "Scheduler.hpp"
+#include "SignalReserve.hpp"
 #include "TestHooks.hpp"
 #include <atomic>
 #include <string>

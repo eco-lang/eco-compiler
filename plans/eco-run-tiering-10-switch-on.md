@@ -709,3 +709,8 @@ Ruled in the index, 2026-12-18 (Part 9):
 ## As built
 
 (Filled in when the step lands: 09's verdicts and figures (step 0), legs and their results, what is owed, and the final decision record (step 13).)
+
+The final decision record has a section "Detector" (user ruling U4): phase 6.5's decision record
+(`plans/eco-run-tiering-06x5-counting-detector.md`), 09's detector rows, and whether the counting
+code is kept or removed. This step ships sampling unless the user has ruled otherwise on that
+record; a ruling for counting is a new plan before this step.

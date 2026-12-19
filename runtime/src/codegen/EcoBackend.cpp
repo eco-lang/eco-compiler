@@ -38,6 +38,7 @@
 #include "llvm/Transforms/IPO/AlwaysInliner.h"  // AlwaysInlinerPass
 #include "llvm/Analysis/CGSCCPassManager.h"     // createModuleToPostOrderCGSCCPassAdaptor
 #include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/Analysis/LoopInfo.h"            // LoopInfo (unit counters, CGEN_108)
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
 #include "llvm/Transforms/Utils/Local.h"        // callsGCLeafFunction (GCFREE)
@@ -197,8 +198,10 @@ const char *callCensusKindName(uint8_t k) {
     return "?";
 }
 
-// Returns whether `ECO_CALL_CENSUS` is set to a non-empty value other than
-// "0". Read once per process.
+} // namespace
+
+// Whether `ECO_CALL_CENSUS` is set to a non-empty value other than "0"
+// (declared in EcoBackend.h). Read once per process.
 bool callCensusEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_CALL_CENSUS");
@@ -206,6 +209,8 @@ bool callCensusEnabled() {
     }();
     return on;
 }
+
+namespace {
 
 // Returns whether bucket `k` is counted at run time under the value of
 // `ECO_CALL_CENSUS`: every bucket for "1", "all" or an empty value, otherwise
@@ -955,7 +960,8 @@ void applyLazyCallForms(Module &m) {
 }
 
 // The lazy-unit renaming (CGEN_106): each owned definition `n` of `m` becomes
-// `__eco_body.n`; a new declaration `n` with the same type, calling
+// `names.bodyPrefix` plus `n` (`__eco_body.n`, or `__eco_hot.n` in a tier-1
+// object, CGEN_107); a new declaration `n` with the same type, calling
 // convention and attributes, external and hidden, takes every use that is
 // not a callee use, so every address of `n` is `n`'s stub. Direct calls
 // inside the unit keep the body. Leaf import copies (available_externally)
@@ -971,7 +977,7 @@ Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
                                      "lazy unit: owned function '%s' has no "
                                      "definition after optimisation",
                                      n.c_str());
-        std::string bodyName = "__eco_body." + n;
+        std::string bodyName = names.bodyPrefix + n;
         body->setName(bodyName);
         if (body->getName() != bodyName)
             return createStringError(std::errc::invalid_argument,
@@ -995,6 +1001,70 @@ Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
         names.bodies.push_back(std::move(bodyName));
     }
     return Error::success();
+}
+
+// Unit entry counters (CGEN_108; an experiment beside the sampler,
+// plans/eco-run-tiering-06x5-counting-detector.md). With a counting form,
+// each body of the unit (`names.bodies`, so after the renaming) adds 1 to the
+// unit's counter word, the external hidden i64 `__eco_count.<owned[0]>` that
+// the engine defines as an absolute symbol inside the code slab:
+//
+//     %c  = load i64, ptr @__eco_count.<head>, align 8
+//     %c1 = add i64 %c, 1
+//     store i64 %c1, ptr @__eco_count.<head>, align 8
+//
+// at the first insertion point after the allocas of the entry block and,
+// under `EntriesAndLoops`, before the terminator of every loop latch (a block
+// that latches two loops counts once; a cycle that is not a natural loop has
+// no latch and stays uncounted). Plain, neither volatile nor atomic: only the
+// mutator runs the code, and the monitor's read is a heuristic. It runs after
+// RS4GC and after the optimiser, adds no call and so no safepoint or stack
+// map record, and defines nothing: the object gains one undefined symbol. A
+// `naked` body is skipped.
+void addUnitCounters(Module &m, const LazyUnitNames &names) {
+    if (names.counting == UnitCounting::None || names.owned.empty())
+        return;
+    LLVMContext &ctx = m.getContext();
+    IntegerType *i64 = Type::getInt64Ty(ctx);
+    const std::string name = std::string(kUnitCounterPrefix) + names.owned[0];
+    GlobalVariable *counter = m.getGlobalVariable(name, /*AllowInternal=*/true);
+    if (!counter) {
+        counter = new GlobalVariable(m, i64, /*isConstant=*/false, GlobalValue::ExternalLinkage,
+                                     nullptr, name);
+        counter->setVisibility(GlobalValue::HiddenVisibility);
+        counter->setDSOLocal(true);
+        counter->setAlignment(Align(8));
+    }
+    auto bump = [&](IRBuilder<> &b) {
+        LoadInst *c = b.CreateAlignedLoad(i64, counter, Align(8), "eco.count");
+        b.CreateAlignedStore(b.CreateAdd(c, ConstantInt::get(i64, 1), "eco.count.next"), counter,
+                             Align(8));
+    };
+    for (const std::string &bodyName : names.bodies) {
+        Function *f = m.getFunction(bodyName);
+        if (!f || f->isDeclaration() || f->hasFnAttribute(Attribute::Naked))
+            continue;
+        BasicBlock &entry = f->getEntryBlock();
+        {
+            IRBuilder<> b(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
+            bump(b);
+        }
+        if (names.counting != UnitCounting::EntriesAndLoops)
+            continue;
+        DominatorTree dt(*f);
+        LoopInfo li(dt);
+        SmallPtrSet<BasicBlock *, 8> done;
+        for (Loop *loop : li.getLoopsInPreorder()) {
+            SmallVector<BasicBlock *, 4> latches;
+            loop->getLoopLatches(latches);
+            for (BasicBlock *latch : latches) {
+                if (!done.insert(latch).second)
+                    continue;
+                IRBuilder<> b(latch->getTerminator());
+                bump(b);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -5833,6 +5903,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             if (auto err = renameLazyUnitBodies(m, *job.lazyUnit))
                 return err;
             applyLazyCallForms(m);
+            addUnitCounters(m, *job.lazyUnit);   // CGEN_108: nothing without a counting form
             job.lazyUnit->externalNames = collectExternalNames(m);
         }
         if (cancelled())

@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-18
+remaining: "the held gates on the user's go: the whole test binary and stress-test (with the JIT E2E suite), full, bootstrap; everything else is done (As built)"
 ---
 
 # `eco run` tiering 02: tier-1 unit objects in the backend (unused by the engine)
@@ -751,6 +752,101 @@ Ruled in the index, 2026-12-18 (Part 9):
    `buildSplitFacts` settle the facts build. If either shows a write to shared module or context
    state, that is a blocking finding to bring back to the index before 06.
 5. **CGEN_106's "then the body":** 03 amends it with the tier-1 redirect (index 3.7).
+
+---
+
+## As built (2026-12-18)
+
+Everything in "Goal" is built and its tests pass; the series' held gates are not run (front
+matter). Scratch is under `/tmp/ecorun/tier-build/step02/` (the brief's location; the plan says
+`/tmp/ecorun/tier/02/`). Rulings acted on: R-B5 (scratch and kept inputs under
+`/tmp/ecorun/tier-build/`), R-B7 (the "Current state" line numbers and hashes are stale and were
+re-found in the code). No ruling changes this step's design; D13 = (a) and D5 (`kTierUpLevel` 2)
+stand as step 00 left them.
+
+### Results
+
+- Tier-0 objects: `eco-native-lower-check` on Bench and HttpEcho at `-O0` and `-O2`, 13,934 files
+  (`unit-*.o`, `data.o`, `stubs.bin`, `plan.txt`), sha256-equal before and after.
+- AOT objects: the ten objects of `aot-hash.sh` sha256-equal before and after.
+- `--hot-all` at `-O0` (acceptance 4), and the compiler as a third program:
+
+  | program | summary line |
+  |---|---|
+  | Bench | `hot: units 6652 lowered 6652 refused 0 abi_unstable 0 import_copies tier0 0 tier1 3873` |
+  | HttpEcho | `hot: units 309 lowered 309 refused 0 abi_unstable 0 import_copies tier0 0 tier1 138` |
+  | the compiler (`eco-compiler-boot.mlir`) | `hot: units 74818 lowered 74818 refused 0 abi_unstable 0 import_copies tier0 0 tier1 42762` |
+
+- Census spot check: `ECO_CALL_CENSUS=1 ... --hot-unit=eco_main` exits 1, `hot-1.txt` says
+  `refused initialiser section .init_array`, and the 6,652 tier-0 objects are written.
+- The UNVERIFIED items: `buildSplitFacts` runs safely beside `cloneUnitModule` in the stress test
+  (test 8; no TSan); today's unit objects define **no** global symbol but their bodies (no allow
+  list was needed); R yields one `$cap` and one gc-leaf import copy at tier facts (the guard
+  passes, thinly); tier-1 and lazy `-O2` function sections are byte-equal (124 sections of S);
+  `--filter` matches a substring of the case name; which target builds the example MLIR files was
+  not looked up (they were present).
+
+### Deviations from this plan
+
+1. **Order of work.** The code was written before the tests, so there is no red build record
+   (Step 1's `s1-red.txt`), and test 8 was first run with the product code in place (it uses no
+   new API).
+2. **`hotObjectRefusal` refuses one thing more:** a non-empty writable section of an ELF object
+   (`writable data section <name>`), checked after the symbols. Design 6 checked named data only;
+   a local mutable global would have been a second copy of state with no symbol to see. No unit
+   of Bench, HttpEcho or the compiler has one. CGEN_107 says so.
+3. **Member order.** `cloneUnitModule` keeps the *source's* order, not member order, so test 2
+   asserts "the tier module owns exactly the members, in the order the tier-0 module has them",
+   and CGEN_107 says "the same members", not "in the same order" (the request's `owned` and the
+   object's `bodies` are in member order in both tiers).
+4. **Test 2's "import copies above 0"** holds for S with one function per unit only: under the
+   default cap S is one unit that owns `step$cap`. Asserted for `S cap 0`.
+5. **Test 4** uses `objectLoweringOptionsFor(LoadOptions)` (its real signature) for both sides
+   and skips `.strtab` in the size comparison (it holds the names). Linux only (ELF section
+   names).
+6. **Test 7** also covers the end-to-end refusal: under `ECO_CALL_CENSUS=1` the tier-0 lowering
+   of a unit succeeds and its tier-1 lowering fails with `tier-1 object refused (CGEN_107):
+   initialiser section`.
+7. **Tests 5 and 6** have a few more cases than listed (return attribute, GC strategy name,
+   attribute position, byval type; weak and constant globals, an undefined reference, a second
+   body). `noext` is compared against a plain parameter (it cannot be added to `zeroext`).
+8. **Test 10's golden lines** were written from the key code, not copied from a run of the
+   unchanged binary; the change to `appendUnitRequestKey` is one conditional line, and the 8-line
+   `KeyFieldCounts` result is unchanged.
+9. **`hot-<k>.txt`** writes one `body <name>` line per member (not a `bodies` block), adds
+   `object_bytes`, and writes `failed <text>` for a lowering failure that is not a refusal.
+   `--hot-unit` of a name that is not a function is an error too.
+10. **CGEN_107** gained three sentences over the planned text (the writable-section refusal, "under
+    `ECO_CALL_CENSUS` no tier-1 object is made", "a unit read from the cache has abiStable
+    false"). The `awk` check of CGEN_106 prints 8 before and after.
+11. **Gates.** Run: `JitHot` (7 of 7), `--filter Unit` (51 of 51, with the three
+    `EcoSplitUnitModule` cases), `--filter Jit` (96 of 96), `--filter Tls` (46 of 46),
+    `run-eco-unit-digest-test` (13 PASS), `run-eco-run-tests` (109 cases, 0 failed),
+    `run-eco-run-cache-test` (39 passed). Not run (held by the series' brief): the whole
+    `build/test/test`, `stress-test` (both heap configurations), `full`, bootstrap.
+
+### Not covered
+
+- No test makes `abiChanged` non-empty through the backend (no pass of today's pipeline changes a
+  non-local function's ABI, and no fault injection was added); the comparison is tested through
+  `memberAbiSignature` and the positive path only.
+- Mach-O and COFF: `hotObjectRefusal`'s section names and `_` prefix are written for them and not
+  run.
+
+### Figures (not gates)
+
+Object bytes (the `.o` files, ELF overhead included), tier 0 at `-O0` against tier 1 at `-O2`:
+Bench 22,951,968 and 16,396,360 (0.714); HttpEcho 1,625,200 and 1,087,456 (0.669); the compiler
+265,106,080 and 201,440,592 (0.760). Tool wall for both tiers of every unit on 12 CPUs: Bench
+7.5 s, HttpEcho 0.5 s, the compiler 81.4 s (834.6 s user, peak RSS 3.53 GiB), taken with other
+work finished but not load-gated.
+
+The untiered path, long self-build with the rebuilt stock `eco-run` (`558645efa3774ba3`), step
+01's `off-O<l>-opt-long` command, 12 CPUs, load below 1.5 at each start, output equal to the
+compiler MLIR in every run: `-O2` 147.84 s and 141.71 s (step 01: 142.92 s, 143.06 s; step 01's
+binary re-run between the two in this session: 143.70 s); `-O0` 150.41 s (step 01: 148.84 s,
+150.27 s). The first `-O2` run started within two minutes of the end of the 81 s tool run above and is the slow one;
+the repeat and the control do not show a slowdown.
 
 ---
 

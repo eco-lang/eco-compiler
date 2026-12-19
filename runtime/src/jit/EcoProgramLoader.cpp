@@ -129,9 +129,15 @@ bool applyLoadFlags(llvm::StringRef flags, LoadOptions &options, std::string &er
                 error = "--speculate expects off, plan or refs";
                 return false;
             }
+        } else if (llvm::StringRef v = w; v.consume_front("--tier=")) {
+            if (!parseTierPolicy(v.str(), options.tier)) {
+                error = "--tier expects off or on";
+                return false;
+            }
         } else {
             error = "unknown flag '" + w.str() +
-                    "' (accepted: -O0..-O3, --eager, --jit-threads=<n>, --speculate=off|plan|refs)";
+                    "' (accepted: -O0..-O3, --eager, --jit-threads=<n>, "
+                    "--speculate=off|plan|refs, --tier=off|on)";
             return false;
         }
     }
@@ -201,10 +207,35 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     const bool eager = options.eager || eagerFromEnvironment() || !lazyUnsupportedReason().empty();
     const unsigned threads = effectiveJitThreads(options.jitThreads, availableCpuCount());
     std::string speculateError;
-    const SpeculatePolicy speculate =
+    SpeculatePolicy speculate =
         resolveSpeculatePolicy(options.speculate, !eager, threads, speculateError);
     if (!speculateError.empty())
         return loadError(LoweringStage::Pipeline, speculateError);
+    // Tiering (plans/eco-run-tiering-05-hot-sampler.md, Design 7): the policy
+    // and theta, resolved before any work for the same reason. Resolving a
+    // policy that would be on reserves the sample signal (SYS_013).
+    std::string tierError;
+    TierOff tierOff = TierOff::Default;
+    // A counting detector (CGEN_108, test hosts only) uses no sample timer,
+    // so that one probe is not asked; every other condition is the sampler's.
+    TierProbes probes = processTierProbes();
+    if (options.tierDetect != TierDetect::Sample)
+        probes.timer = nullptr;
+    const TierPolicy tier = resolveTierPolicyWith(options.tier, !eager, options.optLevel, threads,
+                                                  probes, tierError, tierOff);
+    if (!tierError.empty())
+        return loadError(LoweringStage::Pipeline, tierError);
+    if (options.tierHotCalls > kTierHotCallsMax)
+        return loadError(LoweringStage::Pipeline,
+                         "the hot call count " + std::to_string(options.tierHotCalls) +
+                             " is above kTierHotCallsMax");
+    const uint64_t tierHotNs = resolveTierHotNs(options.tierHotNs, tierError);
+    if (!tierError.empty())
+        return loadError(LoweringStage::Pipeline, tierError);
+    // A test host's sync mode tiers each unit inside its first call's pause,
+    // so nothing is lowered ahead.
+    if (tier == TierPolicy::On && options.tierSync)
+        speculate = SpeculatePolicy::Off;
     // The linker, once (ECO_JIT_LINKER, plans/eco-run-jit-11-jitlink.md): a
     // bad value fails before any work.
     auto linker = selectJITLinker(options.engine.linker);
@@ -244,10 +275,23 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     eo.eager = eager;
     eo.speculate = speculate;
     eo.speculationHeldBytes = options.speculationHeldBytes;
+    eo.tier = tier;
+    eo.tierOff = tierOff;
+    eo.tierHotNs = tierHotNs;
+    eo.coreSync = tier == TierPolicy::On;   // HEAP_105: the barrier is registered in start()
+    eo.tierSelect = options.tierSelect;
+    eo.tierDrainLimit = options.tierDrainLimit;
+    eo.tierSync = options.tierSync;
+    eo.tierHoldLower = options.tierHoldLower;
+    eo.tierSeam = options.tierSeam;
+    eo.tierDetect = options.tierDetect;
+    eo.tierHotCalls = options.tierHotCalls;
+    eo.tierCountScanNs = options.tierCountScanNs;
     eo.verbose = options.verbose;
     eo.fatalPrefix = options.fatalPrefix;
     eo.lateFailure = options.lateFailure;
     eo.compileThreadHooks = options.compileThreadHooks;
+    eo.publishHooks = options.publishHooks;
     eo.unitCache = options.unitCache;
     eo.stats = options.stats;
     eo.epochMonotonicNs = options.epochMonotonicNs;
@@ -255,6 +299,8 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
                                      lowering, std::move(*jit), std::move(eo));
     if (!engine)
         return engine.takeError();
+    if (options.beforeStart)
+        options.beforeStart(**engine);
     if (llvm::Error err = (*engine)->start())
         return std::move(err);
 
@@ -268,6 +314,9 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     linked.pinnedUnits = linked.engine->pinnedUnits();
     linked.speculate = linked.engine->speculatePolicy();
     linked.speculativeThreads = linked.engine->speculativeThreads();
+    linked.tier = linked.engine->tierPolicy();
+    linked.tierOff = linked.engine->tierOff();
+    linked.tierThreads = linked.engine->tierThreads();
     return std::move(linked);
 }
 

@@ -2,6 +2,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "EcoRunner.hpp"
+#ifdef ECO_RUN_TIER_TESTING
+#include "EcoTierTesting.h"
+#endif
 
 #include <cassert>
 
@@ -127,12 +130,21 @@ public:
         lo.jitThreads = options.jitThreads;
         lo.eager = options.eager;
         lo.speculate = options.speculate;
+        lo.tier = options.tier;
         lo.engine.linker = options.linker;
         lo.fatalPrefix = "EcoRunner: ";
         // No compile thread may call exit on an LLVM fatal error; a speculative one is absorbed.
         eco::jit::installDefaultFatalHandlers("EcoRunner: ");
         std::string error;
         eco::jit::applyLoadFlags(flags_, lo, error);   // checked in the constructor
+#ifdef ECO_RUN_TIER_TESTING
+        // The forced tiering legs (plans/eco-run-tiering-06-tier-scheduler.md): this host is a test host.
+        if (!eco::jit::applyTierTestEnvironment(lo, error)) {
+            result.errorMessage = error;
+            return result;
+        }
+        eco::jit::installTierExitChecker("EcoRunner: ");
+#endif
 
         auto loaded = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(source, "eco_runner_input"), lo);
         if (!loaded) {
@@ -181,12 +193,30 @@ public:
         const eco::ProgramResult pr = eco::runProgram(hooks);
         // No compile thread works after this; the engine is destroyed with `linked`, after the heap is gone.
         linked.finishForExit();
+        {
+            const eco::jit::LazyTotals totals = linked.lazyTotals();
+            result.tierOn = totals.tierPolicy != 0;
+            result.tierPublished = totals.tierPublished;
+        }
         if (pr.status != eco::ProgramStatus::Ran) {
             result.errorMessage = pr.status == eco::ProgramStatus::StackMapFailed
                                       ? "the JIT's stack maps are incomplete"
                                       : "JIT invocation failed";
             return result;
         }
+#ifdef ECO_RUN_TIER_TESTING
+        // Every program run to main with tiering forced must have run tier-1 code.
+        {
+            bool exempt = false;
+            const std::string failed = eco::jit::tierTestCheck(&exempt);
+            if (exempt)
+                std::fprintf(stderr, "EcoRunner: tier test: no eligible unit\n");
+            if (!failed.empty()) {
+                result.errorMessage = failed;
+                return result;
+            }
+        }
+#endif
         result.success = true;
         result.returnValue = pr.mainValue;
         result.exitCode = pr.exitCode;

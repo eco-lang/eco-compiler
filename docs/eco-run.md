@@ -63,7 +63,77 @@ tuning and testing knob: `0` makes every function a unit of its own. It changes 
 so cached objects are keyed by it.
 
 `ECO_RUN_UNIT_LOG=<prefix>` writes the unit plan and a timeline of every unit compiled to five CSV
-files, `<prefix>.{functions,plan,events,code,objects}.csv`. It is for studying pauses.
+files, `<prefix>.{functions,plan,events,code,objects}.csv`. It is for studying pauses. With
+`--tier=on` a sixth, `<prefix>.hot.csv`, is written when the program ends (see "Tiering").
+
+## Tiering (`--tier`)
+
+`--tier=on` makes `eco-run` find out, while the program runs, which units the program spends its
+time in, and compile those again at `-O2` on idle compile threads. When such a unit's `-O2` code
+is linked, later calls of its functions run it; calls already in progress finish in the `-O0`
+code. The program's output is that of a run without it. It is for a program started at `-O0` (the
+default level): it starts as fast as `-O0` does and, once it has run for a while, runs close to
+`-O2` speed. The default is `--tier=off`. `ECO_RUN_TIER=off|on` sets it when no option does; any
+other value is a start-up error that names the variable.
+
+A unit is compiled again at most once, never before `main`, and only if it is at most 2048
+operations and not one of the few units linked at start for their calling convention. The work is
+done by up to two compile threads that neither serve first calls nor compile ahead (on a machine
+with too few CPUs for that, by a speculative thread when it has nothing to compile ahead). They
+run at low priority, wait when memory is short, and stop at once when the program ends; a unit
+whose second compilation fails for any reason simply stays at `-O0`. Linking the new code needs
+at least 64 MiB of the code slab free.
+
+A timer on the program thread's own CPU time interrupts that thread with real-time signal 61; the
+handler notes where the thread was. A second thread adds the notes up per unit, and calls a unit
+hot once it has 10 ms of sampled CPU time. `ECO_RUN_TIER_HOT_MS=<n>` changes the 10 (a whole
+number of milliseconds, 0 to 3600000; anything else is a start-up error). The timer's period is
+1 ms, but Linux delivers such a timer on its scheduler tick, so a signal arrives at most every
+4 ms on most kernels and stands for all the periods since the last one (its weight). Time spent in
+the runtime or in `eco-run` itself, also when a unit called it, is counted as `host` and for no
+unit.
+
+Tiering is off at `-O2` and `-O3` (there is nothing to tier up to), with `--eager`, where lazy
+lowering is off, with one compile thread, under `ECO_CALL_CENSUS`, when signal 61 cannot be had or
+the kernel refuses the timer, and when `eco-run` starts under a debugger or another tracer.
+`ECO_RUN_TIER_HOT_MS=0` treats every unit as hot from its first call and needs no timer; it is
+for testing.
+
+`eco-run --verbose` prints `eco-run: tier: on (to -O2, <k> threads, hot 10 ms)` or `eco-run: tier:
+off (<reason>)`, where the reason is `default`, `--tier=off`, `ECO_RUN_TIER=off`, `level`, `eager`,
+`platform`, `one compile thread`, `membarrier`, `timer`, `census` or `debugger`. While the program
+runs it prints `eco-run: tier: not tiering <function>: tier-0 ABI changed: <names>` for a unit
+that can never be switched, `eco-run: tier: abandoned <function>: <reason>` for a unit whose second
+compilation or link failed, and `eco-run: tier: stopped (tier split facts: <reason>)` if the
+preparation for `-O2` failed (the run goes on at `-O0`). When the program ends it prints
+`eco-run: tier: <n> samples, <s> s sampled CPU, <k> units over 10 ms, <d> dropped` and
+`eco-run: tier: <p> units tiered up of <q> queued (<a> abandoned, <c> cancelled), <s> s lowering
+and linking, <s> s facts, <e> first calls into tier-1 code`.
+
+With `ECO_RUN_UNIT_LOG`:
+
+- `<prefix>.hot.csv` has a first line `# eco-run hot samples v1` with `key=value` pairs
+  (`period_ns`, `samples` (signals), `weight` (periods they stand for), `dropped`, `stray`,
+  `overlaps`, `log_full`, `host_s`, `engine_s`, `theta_ms`, `tier1_s` (the sampled CPU spent in
+  `-O2` code)), and one row per sampled unit: `unit,samples,cpu_s,state,over_s`. `state` is the
+  unit's tier state when the run ended (`ineligible`, `cold`, `queued`, `lowering`, `linking`,
+  `hot`, `abandoned` or `cancelled`); `over_s` is when the unit was found hot, in seconds after
+  `main` started, and is empty for a unit that never was.
+- `events.csv`'s first line says `tier=<off|on> tier_hot_ms=<n> tier_level=2 tier_threads=<k>
+  tier_eligible=<n>`. Each unit compiled again has one row
+  `unit,tier,,<hot_s>,<start_s>,<lowered_s>,<published_s>,,<thread>,<object_bytes>,none,<outcome>`:
+  when it was queued, when its second compilation started and ended, when its code was switched,
+  the compile thread that compiled it, and `hot`, `abandoned`, `cancelled` (the program ended
+  first) or `fatal`. A run with tiering on ends with a row `-5,tier-check,...` whose last column
+  is `entries=<first calls that entered -O2 code> first_calls_tier0=<n> published=<units
+  switched>`.
+- `code.csv` has a fourth column `tier`: `0` for the code a unit starts with, `1` for its `-O2`
+  code. A function that was compiled again has a row of each.
+- `objects.csv` has a row of kind `hot` for each `-O2` object linked.
+
+`benchmarks/eco-run-tiering-hotcheck.py` compares a `hot.csv` with a perf attribution of the same
+run. In a crash report and in the perf map the `-O2` code of a function `f` is named
+`__eco_hot.f`, the code it started with `__eco_body.f`.
 
 ## Speculative lowering
 
@@ -138,6 +208,9 @@ Windows it always runs eagerly in this release. `eco-run --verbose` then prints
 - Short pauses the first time a part of the program runs (lazy lowering), where a native
   executable has none.
 - The crash report on stderr (see "Crash reports").
+- `eco-run` reserves real-time signal 61 for its sampler, whether `--tier` is on or not; an
+  embedded `SignalService` cannot subscribe it. Elm programs can subscribe only `SIGINT`, `SIGTERM`
+  and `SIGWINCH`, so no Elm program sees a difference.
 - The memory allocator is `eco`'s: glibc malloc in glibc builds, jemalloc in the static musl
   bundle. A native executable from the musl bundle uses mimalloc.
 - In the musl bundle, extra threads get 8 MiB stacks by default; a native musl executable's get
@@ -237,8 +310,9 @@ A `ulimit -v` below the slab size makes `eco-run` fail at start with
 - `ECO_RUN`: which `eco-run` binary `eco run` starts.
 - `ECO_RUN_*`: settings of `eco-run` that never change the compiled code: `ECO_RUN_CACHE`,
   `ECO_RUN_CACHE_MAX_SIZE`, `ECO_RUN_CACHE_REPORT`, `ECO_RUN_CODE_SLAB_MB`,
-  `ECO_RUN_REPORT_LOWERING`, `ECO_RUN_SPECULATE`, `ECO_RUN_UNIT_LOG`, `ECO_RUN_PERF_MAP`,
-  `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`, `ECO_RUN_CRASH_REPORT`.
+  `ECO_RUN_REPORT_LOWERING`, `ECO_RUN_SPECULATE`, `ECO_RUN_TIER`, `ECO_RUN_TIER_HOT_MS`,
+  `ECO_RUN_UNIT_LOG`, `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`,
+  `ECO_RUN_CRASH_REPORT`.
 - `ECO_JIT_*`: settings that change the objects or how they are linked, and so are part of the
   cache key: `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_LINKER` (`jitlink` or `rtdyld`; JITLink is the
   default on Linux x86-64) and `ECO_JIT_TLS` (`0`: JIT code calls for the thread-local words
@@ -291,11 +365,21 @@ is too slow, add `--eager`.
 
     gdb -batch -ex run -ex bt --args eco-run -O0 main.mlir
 
+**Signal 61 under a debugger.** Hot detection (`--tier=on`) is off when `eco-run` starts under a
+tracer (`eco-run: tier: off (debugger)`), so a debugging session sees no sampling signals. A
+debugger attached later to a run with `--tier=on` stops at every signal 61 unless told not to:
+
+    (gdb)  handle SIG61 nostop noprint pass
+    (lldb) process handle SIG61 -s false -p true -n false
+
+Pass the signal on (`pass`, `-p true`): the sampler needs it, and without a handler signal 61 ends
+the process.
+
 ## The lowering report
 
 `eco-run --report-lowering` (or `ECO_RUN_REPORT_LOWERING=1`) prints a report on stderr when the
 program ends (units are compiled during the run); `ECO_LOWERING_STATS_CSV=<file>` writes it as CSV
-too. Besides the time of each phase, summed over all units, it has 21 rows starting `eco-run: `:
+too. Besides the time of each phase, summed over all units, it has 23 rows starting `eco-run: `:
 
 | row | what it counts |
 |---|---|
@@ -311,6 +395,11 @@ too. Besides the time of each phase, summed over all units, it has 21 rows start
 | `eco-run: speculation` | 1 when speculation was on |
 | `eco-run: speculative units lowered`, `used`, `unused` | units compiled ahead, and how many of them the program then called |
 | `eco-run: speculation exit wait` | the wait at exit for speculative jobs to stop |
+| `eco-run: tiering` | 1 when tiering was running at `main` (`--tier=on`) |
+| `eco-run: tier samples` | the sampling signals taken, with the CPU time they stand for |
+| `eco-run: tier-up units` | the units compiled again at `-O2` and switched, with the time their compiling and linking took (summed over the threads that did it) |
+| `eco-run: tier-up units abandoned` | the units that stayed at their first code because the second compilation or link failed |
+| `eco-run: tier exit wait` | the wait at exit for tier work to stop |
 
 These rows are totals, not phases: they show `-` instead of a percentage and are not part of the
 percentage base. `--eager` (every unit before `main`: the pause rows are 0), `--jit-threads`,
@@ -359,6 +448,7 @@ writes it. Its options:
 | `--jit-threads=<n>` | compile threads, 0..256; 0 = the available CPUs, at most 8 (default 0) |
 | `--eager` | compile and link every unit before `main` |
 | `--speculate=off\|plan\|refs` | the speculation policy (default `refs`) |
+| `--tier=off\|on` | compile hot units again at `-O2` while the program runs (default `off`; see "Tiering") |
 | `--program-name=<s>` | the program's `argv[0]` (default: the input file's name without extension) |
 | `--cache-dir=<dir>` | keep and reuse compiled units in `<dir>` |
 | `--no-cache` | no object cache (of `--cache-dir` and `--no-cache`, the later wins) |

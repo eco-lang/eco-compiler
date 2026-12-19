@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <signal.h>
 #endif
 
 namespace eco::jit {
@@ -36,6 +37,12 @@ struct UnitScheduler::Thread {
     bool parked = false;
     // Whether the thread entered its speculative role (enterSpeculativeRole ran).
     bool roleEntered = false;
+    // Under mutex_: the job it runs lowers `unit` for a tier-up; it links
+    // `unit`'s tier-1 object (compile thread 0); it entered the tier role
+    // (enterTierRole ran, or was not owed).
+    bool tier = false;
+    bool tierLinking = false;
+    bool tierEntered = false;
 };
 
 namespace {
@@ -54,7 +61,42 @@ void *threadEntry(void *arg) {
 }
 #endif
 
+// Tier jobs, facts builds and tier links in flight, over every scheduler of
+// the process (tierWorkInFlightForTest).
+std::atomic<unsigned> gTierWorkInFlight{0};
+
+// Blocks every signal on the calling thread except the synchronous ones a
+// crash report needs (HEAP_106): a compile thread runs no handler of the
+// program's, whatever mask its creator had.
+void blockAsynchronousSignals() {
+#if !defined(_WIN32)
+    sigset_t set;
+    sigfillset(&set);
+    for (int signo : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS})
+        sigdelset(&set, signo);
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+#endif
+}
+
 } // namespace
+
+const char *tierStateName(TierState s) {
+    switch (s) {
+    case TierState::Ineligible: return "ineligible";
+    case TierState::Cold: return "cold";
+    case TierState::Queued: return "queued";
+    case TierState::Lowering: return "lowering";
+    case TierState::Linking: return "linking";
+    case TierState::Hot: return "hot";
+    case TierState::Abandoned: return "abandoned";
+    case TierState::Cancelled: return "cancelled";
+    }
+    return "cold";
+}
+
+unsigned UnitScheduler::tierWorkInFlightForTest() {
+    return gTierWorkInFlight.load(std::memory_order_relaxed);
+}
 
 unsigned effectiveJitThreads(unsigned requested, unsigned cpus) {
     if (requested > 0)
@@ -66,12 +108,13 @@ unsigned effectiveJitThreads(unsigned requested, unsigned cpus) {
 
 UnitScheduler::UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes,
                              const CompileThreadHooks &hooks, Lower lower, Publish publish,
-                             SpeculationOptions speculation)
+                             SpeculationOptions speculation, TierOptions tier)
     : states_(units, UnitState::NotStarted), hooks_(hooks), lower_(std::move(lower)),
       publish_(std::move(publish)), speculation_(std::move(speculation)),
       speculative_(units, 0), demanded_(units, 0), specFailed_(units, 0), joined_(units, 0),
       specLowered_(units, 0), requester_(units, kNoRequester), heldBytesOf_(units, 0),
-      specNsOf_(units, 0), anchorOf_(units, 0), depthOf_(units, 0) {
+      specNsOf_(units, 0), anchorOf_(units, 0), depthOf_(units, 0), tier_(std::move(tier)),
+      tierStates_(units, TierState::Ineligible), tierQueuedAt_(units) {
     threads = std::max(1u, threads);
     if (speculation_.policy == SpeculatePolicy::Default)
         speculation_.policy = SpeculatePolicy::Off;
@@ -84,6 +127,29 @@ UnitScheduler::UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes
                      : speculation_.policy == SpeculatePolicy::Refs ? 2
                                                                     : 0;
     totals_.specThreads = (uint16_t)speculation_.speculativeThreads;
+    // Tiering: k is at most the threads above the speculative ones; with none
+    // of those a speculative thread lowers tier jobs (the fallback), and
+    // without one of either nothing could.
+    if (tier_.policy != TierPolicy::On || !tier_.lower || !tier_.publish)
+        tier_.policy = TierPolicy::Off;
+    tier_.threads = std::min(tier_.threads, threads - 1 - speculation_.speculativeThreads);
+    if (tier_.threads > 0)
+        tier_.fallback = false;
+    else if (speculation_.speculativeThreads == 0)
+        tier_.policy = TierPolicy::Off;
+    else
+        tier_.fallback = true;
+    if (tier_.sync)
+        tier_.forced = true;
+    tier_.eligible.resize(units, 0);
+    if (!tier_.select.empty())
+        tier_.select.resize(units, 0);
+    for (uint32_t u = 0; u < units; ++u)
+        if (tier_.eligible[u])
+            tierStates_[u] = TierState::Cold;
+    tierPrepared_ = !tier_.prepare;
+    totals_.tierThreads =
+        tier_.policy != TierPolicy::On ? 0 : (uint16_t)(tier_.fallback ? 1u : tier_.threads);
     for (unsigned i = 0; i < threads; ++i) {
         auto t = std::make_unique<Thread>();
         auto *body = new std::function<void()>([this, i] { threadMain((int)i); });
@@ -212,7 +278,9 @@ bool UnitScheduler::takeSpeculative(uint32_t &unit, bool &budgetBound) {
     budgetBound = true;
     if (speculation_.heldBytes != 0 && heldBytes_ >= speculation_.heldBytes)
         return false;
-    if (speculation_.admit && !speculation_.admit(speculativeRunning_))
+    // Tier jobs and the facts build count too (HEAP_106): with tiering off
+    // this is the speculative jobs alone.
+    if (speculation_.admit && !speculation_.admit(backgroundRunning()))
         return false;
     budgetBound = false;
     if (fromSeeds) {
@@ -272,6 +340,7 @@ void UnitScheduler::offerRefsLocked(uint32_t unit, uint32_t anchor, uint32_t dep
 void UnitScheduler::threadMain(int number) {
     tlThreadNumber = number;
     tlScheduler = this;
+    blockAsynchronousSignals();
     if (hooks_.threadStarted)
         hooks_.threadStarted();
     std::unique_lock<std::mutex> lock(mutex_);
@@ -281,6 +350,13 @@ void UnitScheduler::threadMain(int number) {
         Item item{};
         if (takeItem(number, item)) {
             runItem(lock, item);
+            continue;
+        }
+        // Compile thread 0 alone links tier objects, one at a time and only
+        // when no demand or publish item is queued, at its normal priority
+        // (HEAP_106): a first call waits for at most one tier link.
+        if (number == 0 && !tierLinkQueue_.empty() && !closing_) {
+            runTierLink(lock);
             continue;
         }
         if (speculativeRole(number) && number <= (int)speculation_.speculativeThreads) {
@@ -336,6 +412,12 @@ void UnitScheduler::threadMain(int number) {
                 runSpeculative(lock, number, unit);
                 continue;
             }
+            // The fallback (no tier thread exists): when speculation has no
+            // job this thread may take now (none left, quiet, or held back by
+            // a budget, which can last for the rest of the run), it lowers
+            // tier jobs, one at a time.
+            if (tier_.fallback && tierTurn(lock, number, /*limit=*/1, /*enterRole=*/false))
+                continue;
             // Blocked only by a budget: look again after 50 ms (memory and
             // held bytes change without a notification); otherwise wait.
             if (budgetBound && !closing_) {
@@ -347,6 +429,12 @@ void UnitScheduler::threadMain(int number) {
                 queueCv_.wait_for(lock, std::chrono::milliseconds(50));
                 continue;
             }
+        } else if (tierRole(number)) {
+            // A tier thread lowers its priority only when it never serves a
+            // first call: with speculative threads (then only thread 0 does).
+            if (tierTurn(lock, number, tier_.threads,
+                         /*enterRole=*/speculation_.speculativeThreads > 0))
+                continue;
         }
         queueCv_.wait(lock);
     }
@@ -371,8 +459,16 @@ void UnitScheduler::runItem(std::unique_lock<std::mutex> &lock, const Item &item
         ok = lowered.result == LowerResult::Lowered && publish_(u, item.requester);
     }
     lock.lock();
+    // Sync mode: the unit's tier-1 object is lowered and linked here, before
+    // the unit is Published and its first call released.
+    if (ok && tier_.sync && mainStarted_ && tierOn() && !closing_ && tierCandidate(u))
+        runTierSync(lock, u);
     self.unit = UINT32_MAX;
     states_[u] = ok ? UnitState::Published : UnitState::Failed;
+    // Forced mode: hot at its publication.
+    if (ok && tier_.forced && !tier_.sync && mainStarted_ && tierOn() && !closing_ &&
+        tierCandidate(u))
+        queueTierLocked(u);
     if (ok) {
         // Policy Refs: what a published unit refers to is offered, anchored at
         // this first call's ordinal (start-up units: 0).
@@ -577,12 +673,32 @@ UnitState UnitScheduler::state(uint32_t unit) const {
 }
 
 void UnitScheduler::markMainStarted() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        mainStarted_ = true;
-        mainStartedAt_ = std::chrono::steady_clock::now();
-    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    mainStarted_ = true;
+    mainStartedAt_ = std::chrono::steady_clock::now();
+    totals_.tierPolicy = tierOn() ? 1 : 0;
+    // Forced mode: the units published before main are hot now, in id order.
+    std::vector<uint32_t> queued;
+    if (tierOn() && tier_.forced && !closing_)
+        for (uint32_t u = 0; u < states_.size(); ++u)
+            if (states_[u] == UnitState::Published && tierCandidate(u)) {
+                queueTierLocked(u);
+                queued.push_back(u);
+            }
     queueCv_.notify_all();
+    // Sync mode: main starts only once each of them is at tier 1 or will
+    // never be.
+    if (tier_.sync && !queued.empty())
+        stateCv_.wait(lock, [&] {
+            if (closing_)
+                return true;
+            for (uint32_t u : queued) {
+                const TierState s = tierStates_[u];
+                if (s != TierState::Hot && s != TierState::Abandoned && s != TierState::Cancelled)
+                    return false;
+            }
+            return true;
+        });
 }
 
 void UnitScheduler::seedSpeculation(std::span<const uint32_t> units) {
@@ -671,6 +787,25 @@ ExitWait UnitScheduler::finishForExit() {
             if (t->speculative && t->unit != UINT32_MAX && !demanded_[t->unit])
                 t->cancel.store(true, std::memory_order_relaxed);
         refsCancel_.store(true, std::memory_order_relaxed);
+        // Tier work (HEAP_106): queued units stay Queued and never run;
+        // lowered objects thread 0 has not taken are dropped; jobs that are
+        // lowering and the facts build stop at their next cancellation point;
+        // a tier link in progress finishes.
+        w.tierJobsWaited = tierRunning_ + tierLinking_ + (tierPreparing_ ? 1u : 0u);
+        closingAt_ = t0;
+        tierExitPending_ = tierBusy();
+        tierQueue_.clear();
+        for (uint32_t u : tierLinkQueue_) {
+            tierStates_[u] = TierState::Cancelled;
+            totals_.tierCancelled += 1;
+            if (tier_.dropped)
+                tier_.dropped(u, TierState::Cancelled);
+        }
+        tierLinkQueue_.clear();
+        for (auto &t : threads_)
+            if (t->tier && t->unit != UINT32_MAX)
+                t->cancel.store(true, std::memory_order_relaxed);
+        tierPrepareCancel_.store(true, std::memory_order_relaxed);
         queueCv_.notify_all();
     }
     // On one of this scheduler's compile threads inside its own item (a unit's
@@ -697,7 +832,9 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
     {
         std::unique_lock<std::mutex> lock(mutex_);
         Thread &self = *threads_[(size_t)tlThreadNumber];
-        if (!self.speculative || self.unit == UINT32_MAX)
+        // Only a job that lowers and holds no link lock: a speculative job or
+        // a tier job. Never thread 0's tier link, nor a demand item.
+        if ((!self.speculative && !self.tier) || self.unit == UINT32_MAX)
             return;
         // Before anything is published: whoever sees specFatal or the unit's failure sees the
         // thread noted (the crash report lists it as parked). Under the lock, so beforePark must
@@ -706,12 +843,24 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
             beforePark(reason);
         const uint32_t u = self.unit;
         self.unit = UINT32_MAX;
-        self.speculative = false;
         self.parked = true;
-        --speculativeRunning_;
-        speculative_[u] = 0;
-        totals_.specFatal += 1;
-        speculationFailedLocked(u);
+        if (self.tier) {
+            // The unit stays at tier 0; another tier thread takes this one's
+            // place (tierRole counts unparked threads).
+            self.tier = false;
+            --tierRunning_;
+            --inFlight_;
+            gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
+            tierStates_[u] = TierState::Abandoned;
+            totals_.tierAbandoned += 1;
+            tierWorkEndedLocked();
+        } else {
+            self.speculative = false;
+            --speculativeRunning_;
+            speculative_[u] = 0;
+            totals_.specFatal += 1;
+            speculationFailedLocked(u);
+        }
         stateCv_.notify_all();
         queueCv_.notify_all();
     }
@@ -719,6 +868,339 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
     // thread's stack may hold LLVM state that cannot be unwound.
     for (;;)
         std::this_thread::sleep_for(std::chrono::hours(24));
+}
+
+// --- Tiering (HEAP_106) ---
+
+TierState UnitScheduler::tierState(uint32_t unit) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return unit < tierStates_.size() ? tierStates_[unit] : TierState::Ineligible;
+}
+
+bool UnitScheduler::tieringRunning() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tierOn();
+}
+
+bool UnitScheduler::tierRole(int number) const {
+    if (!mainStarted_ || !tierOn() || tier_.threads == 0)
+        return false;
+    const int first = (int)speculation_.speculativeThreads + 1;
+    if (number < first || threads_[(size_t)number]->parked)
+        return false;
+    // The first k unparked threads above the speculative ones: a thread parked
+    // after an absorbed fatal error is replaced by the next one.
+    unsigned before = 0;
+    for (int n = first; n < number; ++n)
+        before += threads_[(size_t)n]->parked ? 0 : 1;
+    return before < tier_.threads;
+}
+
+bool UnitScheduler::tierCandidate(uint32_t unit) const {
+    return unit < tierStates_.size() && tierStates_[unit] == TierState::Cold &&
+           (tier_.select.empty() || tier_.select[unit]);
+}
+
+void UnitScheduler::queueTierLocked(uint32_t unit) {
+    tierStates_[unit] = TierState::Queued;
+    tierQueuedAt_[unit] = std::chrono::steady_clock::now();
+    tierQueue_.push_back(unit);
+    totals_.tierQueued += 1;
+}
+
+bool UnitScheduler::requestTierUp(uint32_t unit) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (unit >= states_.size() || !tierOn() || closing_ || !mainStarted_ || tier_.sync ||
+            !tier_.select.empty())
+            return false;
+        if (states_[unit] != UnitState::Published || tierStates_[unit] != TierState::Cold)
+            return false;
+        queueTierLocked(unit);
+    }
+    queueCv_.notify_all();
+    return true;
+}
+
+bool UnitScheduler::abandonTier(uint32_t unit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (unit >= tierStates_.size() || tierStates_[unit] != TierState::Cold)
+        return false;
+    tierStates_[unit] = TierState::Abandoned;
+    totals_.tierAbandoned += 1;
+    return true;
+}
+
+void UnitScheduler::stopTieringLocked() {
+    if (tierStopped_)
+        return;
+    tierStopped_ = true;
+    for (uint32_t u : tierQueue_) {
+        tierStates_[u] = TierState::Abandoned;
+        totals_.tierAbandoned += 1;
+    }
+    tierQueue_.clear();
+    for (uint32_t u : tierLinkQueue_) {
+        tierStates_[u] = TierState::Abandoned;
+        totals_.tierAbandoned += 1;
+        if (tier_.dropped)
+            tier_.dropped(u, TierState::Abandoned);
+    }
+    tierLinkQueue_.clear();
+}
+
+void UnitScheduler::stopTiering() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopTieringLocked();
+    }
+    stateCv_.notify_all();
+    queueCv_.notify_all();
+}
+
+bool UnitScheduler::waitTierIdle(std::chrono::steady_clock::duration limit) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (tier_.policy != TierPolicy::On)
+        return true;
+    return stateCv_.wait_for(lock, limit, [&] {
+        return !tierBusy() &&
+               (tierStopped_ || closing_ || (tierQueue_.empty() && tierLinkQueue_.empty()));
+    });
+}
+
+void UnitScheduler::tierWorkEndedLocked() {
+    if (closing_ && tierExitPending_ && !tierBusy()) {
+        tierExitPending_ = false;
+        totals_.tierExitWaitNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - closingAt_)
+                                     .count();
+    }
+}
+
+bool UnitScheduler::wantTierPrepare(bool &budgetBound) const {
+    budgetBound = false;
+    if (tierPrepared_ || tierPreparing_ || tierQueue_.empty())
+        return false;
+    if (tier_.admit && !tier_.admit(backgroundRunning(), kTierFactsBytes)) {
+        budgetBound = true;
+        return false;
+    }
+    return true;
+}
+
+void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
+    // Work in flight: finishForExit cancels it and waits for it.
+    tierPreparing_ = true;
+    ++inFlight_;
+    gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
+    lock.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    try {
+        ok = tier_.prepare(tierPrepareCancel_);
+    } catch (const std::bad_alloc &) {
+        ok = false;
+    }
+    if (tier_.refreshAdmission)
+        tier_.refreshAdmission();
+    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    lock.lock();
+    tierPreparing_ = false;
+    --inFlight_;
+    gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
+    totals_.tierFactsNs += ns;
+    if (ok)
+        tierPrepared_ = true;
+    else if (!closing_)
+        stopTieringLocked();   // tier 0 for the rest of the run
+    tierWorkEndedLocked();
+    stateCv_.notify_all();
+    queueCv_.notify_all();
+}
+
+bool UnitScheduler::takeTier(uint32_t &unit, bool &budgetBound, unsigned limit) {
+    budgetBound = false;
+    if (!tierPrepared_ || tierQueue_.empty() || tierRunning_ >= limit)
+        return false;
+    if (tier_.admit && !tier_.admit(backgroundRunning(), kTierJobBytes)) {
+        budgetBound = true;
+        return false;
+    }
+    unit = tierQueue_.front();   // FIFO by the time the unit became hot
+    tierQueue_.pop_front();
+    return true;
+}
+
+bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, unsigned limit,
+                             bool enterRole) {
+    if (!mainStarted_ || !tierOn() || closing_ || tierQueue_.empty())
+        return false;
+    Thread &self = *threads_[(size_t)number];
+    if (!self.tierEntered) {
+        self.tierEntered = true;
+        if (enterRole && tier_.enterTierRole) {
+            lock.unlock();
+            tier_.enterTierRole();
+            lock.lock();
+            return true;
+        }
+    }
+    bool budgetBound = false;
+    if (wantTierPrepare(budgetBound)) {
+        runTierPrepare(lock);
+        return true;
+    }
+    uint32_t unit = 0;
+    if (!budgetBound && takeTier(unit, budgetBound, limit)) {
+        runTier(lock, number, unit);
+        return true;
+    }
+    // Held back only by memory admission: look again after 50 ms, as
+    // speculation does.
+    if (budgetBound) {
+        if (tier_.refreshAdmission) {
+            lock.unlock();
+            tier_.refreshAdmission();
+            lock.lock();
+        }
+        queueCv_.wait_for(lock, std::chrono::milliseconds(50));
+        return true;
+    }
+    return false;
+}
+
+void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint32_t u) {
+    Thread &self = *threads_[(size_t)number];
+    tierStates_[u] = TierState::Lowering;
+    ++inFlight_;
+    ++tierRunning_;
+    gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
+    self.unit = u;
+    self.tier = true;
+    self.cancel.store(false, std::memory_order_relaxed);
+    const auto queuedAt = tierQueuedAt_[u];
+    lock.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    TierLowerResult r;
+    try {
+        r = tier_.lower(u, queuedAt, &self.cancel);
+    } catch (const std::bad_alloc &) {
+        r = TierLowerResult::Abandoned;   // no link was begun: tier 0 stays
+    }
+    if (tier_.refreshAdmission)
+        tier_.refreshAdmission();
+    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    lock.lock();
+    self.unit = UINT32_MAX;
+    self.tier = false;
+    --tierRunning_;
+    --inFlight_;
+    gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
+    totals_.tierNs += ns;
+    switch (r) {
+    case TierLowerResult::Lowered:
+        totals_.tierLowered += 1;
+        if (closing_ || tierStopped_) {
+            // Nobody will link it: at exit Cancelled, after a stop Abandoned.
+            const TierState s = closing_ ? TierState::Cancelled : TierState::Abandoned;
+            tierStates_[u] = s;
+            (closing_ ? totals_.tierCancelled : totals_.tierAbandoned) += 1;
+            if (tier_.dropped)
+                tier_.dropped(u, s);
+        } else {
+            tierStates_[u] = TierState::Linking;
+            tierLinkQueue_.push_back(u);   // compile thread 0 links it
+        }
+        break;
+    case TierLowerResult::Abandoned:
+        tierStates_[u] = TierState::Abandoned;
+        totals_.tierAbandoned += 1;
+        break;
+    case TierLowerResult::Cancelled:
+        tierStates_[u] = TierState::Cancelled;
+        totals_.tierCancelled += 1;
+        break;
+    }
+    tierWorkEndedLocked();
+    stateCv_.notify_all();
+    queueCv_.notify_all();
+}
+
+void UnitScheduler::runTierLink(std::unique_lock<std::mutex> &lock) {
+    Thread &self = *threads_[(size_t)tlThreadNumber];
+    const uint32_t u = tierLinkQueue_.front();
+    tierLinkQueue_.pop_front();
+    ++inFlight_;
+    ++tierLinking_;
+    gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
+    self.unit = u;
+    self.tierLinking = true;
+    lock.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = tier_.publish(u);
+    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    lock.lock();
+    self.unit = UINT32_MAX;
+    self.tierLinking = false;
+    --tierLinking_;
+    --inFlight_;
+    gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
+    totals_.tierNs += ns;
+    tierStates_[u] = ok ? TierState::Hot : TierState::Abandoned;
+    (ok ? totals_.tierPublished : totals_.tierAbandoned) += 1;
+    tierWorkEndedLocked();
+    stateCv_.notify_all();
+    queueCv_.notify_all();
+}
+
+void UnitScheduler::runTierSync(std::unique_lock<std::mutex> &lock, uint32_t u) {
+    // The demand item of `u` is in flight on this thread; this is part of it.
+    tierStates_[u] = TierState::Lowering;
+    tierQueuedAt_[u] = std::chrono::steady_clock::now();
+    totals_.tierQueued += 1;
+    const auto queuedAt = tierQueuedAt_[u];
+    ++tierLinking_;
+    gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
+    // What every tier job needs, once: built here, or awaited when another
+    // thread builds it. No memory admission: the mutator waits for this.
+    while (!tierPrepared_ && tierOn() && !closing_) {
+        if (tierPreparing_) {
+            stateCv_.wait(lock);
+            continue;
+        }
+        runTierPrepare(lock);
+    }
+    TierLowerResult r = TierLowerResult::Abandoned;
+    bool ok = false;
+    uint64_t ns = 0;
+    if (tierPrepared_ && tierOn() && !closing_) {
+        lock.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            r = tier_.lower(u, queuedAt, nullptr);
+        } catch (const std::bad_alloc &) {
+            r = TierLowerResult::Abandoned;
+        }
+        ok = r == TierLowerResult::Lowered && tier_.publish(u);
+        ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now() - t0)
+                 .count();
+        lock.lock();
+    }
+    --tierLinking_;
+    gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
+    totals_.tierNs += ns;
+    if (r == TierLowerResult::Lowered)
+        totals_.tierLowered += 1;
+    tierStates_[u] = ok ? TierState::Hot : TierState::Abandoned;
+    (ok ? totals_.tierPublished : totals_.tierAbandoned) += 1;
+    tierWorkEndedLocked();
 }
 
 } // namespace eco::jit

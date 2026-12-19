@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Held gates, on the user's go: the whole test binary and stress-test with and without `ECO_RUNNER_FLAGS=--tier=on` (the full sampling legs; targeted families ran), `full`, Gate B2, the static musl Docker check (the `SIGEV_THREAD_ID` shim and `REG_RIP` under musl, `timer_create` under Docker's seccomp profile), Mac and Windows builds (compile only; tiering off, reason `platform`). Acceptance 4 (sampler cost on Bench json and the Hello build) is undecided at 10 pairs and carried to 09 (As built)."
 ---
 
 # `eco run` tiering 05: hot detection by sampling the mutator (no tier-ups yet)
@@ -595,3 +596,132 @@ Ruled in the index, 2026-12-18 (Part 9):
 - Docker's default seccomp profile and `timer_create` on a thread CPU clock.
 - The paragraph location in `design_docs/theory/backend/native-drivers.md`.
 - The pattern names used with `--filter` for the new tests (checked when the tests are added).
+
+---
+
+## As built (2026-12-19)
+
+Everything in the Goal is built and its targeted tests are green; the held gates are in the front
+matter. The step report (`/tmp/ecorun/tier-build/reports/step05.md` during the build) has the test
+counts and the full measurement tables. Coordinator rulings acted on: R-B1 (theta stays the
+provisional 10 ms), R-B4 (overrun weights; what the period means, below), R-B5 (scratch under
+`/tmp/ecorun/tier-build/step05/`), R-B8 and R-B9 (load gate only; the untiered self-compile check),
+R-B11 (the structure phase 6.5 asks of this step, below), R-B12 (the debugger commands in
+`docs/eco-run.md`), U3 (the sampler-cost bound is recorded, not a stop). Step 04's hand-overs: M21
+(`UnitLog::writeFd`) and M27 (`EcoRunCache.cpp` `writeLine`) now loop on `EINTR` and short writes.
+
+### What `kTierSamplePeriod` means (R-B4)
+
+The kernel expires a CPU-time timer on its scheduler tick, so it sends **at most one signal per
+tick** (4 ms here, `CONFIG_HZ=250`) whatever interval is asked, and reports the expirations it
+folded as the overrun. So `kTierSamplePeriod` (1 ms) is the timer's interval and the **unit of
+weight**: a signal stands for `1 + overrun` periods of mutator CPU, and the sum of weights times
+the period is CPU time. It is **not** the time between signals. A period below the tick costs no
+extra signal and buys no resolution; only a period above the tick lowers the signal rate. Measured:
+mean weight 3.96 to 4.00 at 1 ms, so the effective period is 4 ms. Step 09's "period lever" can
+therefore only act above 4 ms on this kernel. No code and no test assumes one signal per period;
+`SamplerWeights` checks that sampled CPU, not the signal count, follows CPU time.
+
+### Structure: a hot source behind the monitor (R-B11, phase 6.5 "Requires of 05")
+
+The plan's one class `HotSampler` landed as three, all in `runtime/src/jit/EcoHotSampler.{h,cpp}`
+(LLVM-free):
+
+| name | what |
+|---|---|
+| `HotSource` | the seam: `start(std::string &why)`, `stop()`, `poll(nowNs, std::vector<HotVerdict>&)`, `name()`, `describe(HotLog&)`, `score(unit)`, `totals()` |
+| `HotSampler : HotSource` (name `sample`) | signal action, timer, handler, ring, `UnitCodeIndex` attribution, theta; also `unitCpuNs`, `unitSamples`, `weight`, `strays` |
+| `HotMonitor` | the thread; holds a `HotSource&`; `overAt(unit)`, `setOverListener(fn)`, `unitsOver()`, `startedNs()`, `pollNow()` |
+| `formatHotCsv(log, monitor, mainNs, state)` | `hot.csv` from `describe`'s output |
+
+Differences from the plan's Provides, all structure only: `overAt` and `setOverListener` are on
+`HotMonitor`, not `HotSampler`; `HotSampler::start` takes `std::string &why` (index and
+configuration go to the constructor); `LazyEngine::create` is the one place that names
+`HotSampler`. A source that fails to start leaves the run untiered: `TierOff::Timer`, with the
+source's text in `LazyEngine::tierOffDetail()`; `eco-run --verbose` prints `eco-run: tier: off
+(timer)` and a second line `eco-run: tier: sample source: <why>` (an addition to Design 7).
+
+### Other differences from the plan
+
+- `TierOff` has a twelfth enumerator `None` (the value when tiering is on).
+- `resolveTierPolicyWith(..., const TierProbes &, ...)` is the testable core; `resolveTierPolicy`
+  calls it with `processTierProbes()`. `LazyEngineOptions` also carries `tierOff`.
+- `resolveTierHotNs`'s `requested` is in nanoseconds (the hosts convert).
+- `hot.csv` is written once, at exit; a stale one is removed when the unit log is opened, so a run
+  with tiering off never leaves an old file beside its log.
+- **The storm hook and the sampler never share a run.** The test hook `ECO_TEST_SIGNAL_STORM_HZ`
+  installs its handler on signal 61 first (in `runOnThisThread`); `HotSampler::start` refuses a
+  signal that has a handler other than its own, so under the storm a run asked to tier goes on
+  untiered with reason `timer` and detail `signal 61 has another handler`. `run-eco-run-tests`
+  expects exactly that when the storm variable is set. For step 10: a default-on tier under the
+  storm leg tests no tiering.
+- Tests were written beside the code, not before it. The "seen failing" evidence is a mutation
+  run: with the handler's thread check removed, the weight forced to 1 and the generation check
+  removed, `SamplerWeighsCpu`, `SamplerWeights` and `SamplerStrays` failed, and passed again on
+  the restored source.
+- Test (d) of the plan (a late instance after `stop`) uses a forged late instance: Linux
+  `timer_delete` discards a pending instance, so a real one cannot be produced on demand.
+- `SamplerSkipsBlockedThread` asserts sampled CPU at most the thread's CPU time plus one period,
+  not "no sample": a thread that blocks still spends a little CPU.
+- `test/scripts/check-run-cache-env.py` classifies two new file sites (`hot.csv`, an output; the
+  `/proc/self/status` read of D16).
+- `docs/options.md` gained rows for `ECO_RUN_TIER` and `ECO_RUN_TIER_HOT_MS` (the plan said no
+  change; the page's table lists every `ECO_RUN_*` variable).
+- New target `run-eco-run-tests-sampling` (the script with `ECO_RUN_TESTS_TIER=on`, which sets
+  `ECO_RUN_TIER=on` for every run); `jit-tier-tsan` has the arms `index` and `ring`.
+
+### Measurements (2026-12-19; 12 CPUs, LLVM assertions off, `eco-run` sha256 `40baeb1fc339a5aa`, load gate below 1.5 at every start, serial)
+
+**M1 granularity.** Mean weight 4.00 on Bench json (10 runs, about 3,980 signals each), 4.01 on
+the self-build (28,981 signals): the effective period is 4.0 ms, the scheduler tick. On the Hello
+build the mean weight is 4.8 (165 signals for 0.8 s of mutator CPU): a thread that runs in bursts
+shorter than a tick collects expirations until a tick finds it running, and one signal then
+carries them all. The sum stays right; the attribution of that signal is to one address.
+
+**M2 cost** (Acceptance 4), 10 blocks of on, off and a second off per workload, order rotated:
+
+| workload | measure | on/off, median of pairs | off/off, median distance from 1 | verdict |
+|---|---|---|---|---|
+| Bench json, `--optimize` | median of the 10 timed runs | 0.992 | 3.2 % | undecided |
+| Bench json | user+sys CPU of the process | 1.003 | 0.7 % | undecided |
+| Hello build, `-O0` | wall | 1.003 | 0.8 % | undecided |
+| Hello build | user+sys CPU | 0.997 | 0.6 % | undecided |
+
+The off/off spread is above half the bar (0.5 %) everywhere, so by the criterion's own rule the
+bar is not decided at this size; it goes to 09 undecided, not passed. No row shows a cost. A
+microbenchmark of the sampler alone (one thread, fixed work, alternately sampled and not, 100
+rounds, off/off spread 0.1 %) gives the figure the benchmarks cannot: **0.79 % more thread CPU
+with the sampler on at the 4 ms effective period, about 31 us per signal**, the same with and
+without a draining thread, and 0.20 % at a 16 ms period. So the cost is per signal, it is under
+the 1 % bound at 250 signals a second, and a period above the tick lowers it in proportion. perf
+attributes under 0.1 % of that loop's cycles to the kernel and the handler, so where the 31 us go
+is not explained.
+
+**M3 agreement** (Acceptance 5 and 7), the optimized self-build at `-O0` under perf (997 Hz):
+
+| | same run | 00's run |
+|---|---|---|
+| Spearman's rho, units with at least 50 ms of perf time | 0.956 (264 units) | 0.957 (266 units) |
+| unit time, `hot.csv` / perf | 84.47 s / 84.04 s = 1.005 | 1.010 |
+| recall above 2 x theta + 4 effective periods (36 ms) | 339 of 339 | 341 of 341 |
+| dropped, strays, overlaps, log full | 0, 0, 0, 0 | |
+
+All of Acceptance 5 and 7 hold. Host share: 27.1 % by `hot.csv`, 27.4 % by perf. At theta itself
+the set is noisy, as the risk table expected: of 863 units `over`, 150 have under 10 ms by perf
+(38 under 4 ms: three signals, or one heavy one, in a unit perf barely saw), and 168 units with
+at least 10 ms by perf (none above 32 ms) are not `over`. The `over` units hold 89 % of perf's
+unit time. For 06 and 09: about one tier-up in six would go to a unit below theta.
+
+**Self-build with sampling on, no tier-up** (output equal to the compiler MLIR in every row;
+off, on, on, off per level):
+
+| level | off wall s | on wall s | on/off | off CPU s | on CPU s | peak RSS GiB off / on | signals | overruns | dropped |
+|---|---|---|---|---|---|---|---|---|---|
+| `-O0` | 150.56, 150.73 | 149.13, 151.37 | 0.997 | 274.88, 271.48 | 269.49, 270.37 | 10.09 / 10.06 | 28,616; 29,118 | 85,994; 87,615 | 0 |
+| `-O2` | 142.19, 141.57 | 142.28, 142.83 | 1.005 | 385.08, 384.73 | 384.34, 387.29 | 10.10 / 10.03 | 15,424; 15,523 | 46,524; 46,694 | 0 |
+
+The off rows are R-B9's untiered check: inside the references (149-151 s and 142-144 s; the second
+`-O2` row is 0.3 % below). 01's prototype measured +1.24 % for its sampler on the `-O0` row; here
+the difference is inside the two rows' spread. jit-core (26 workloads, `-O2`, off, on, on, off):
+geomean 87.72, 88.28, 89.54, 89.51 ms, on/off 1.003 (01: +0.30 %); the two off rows differ by
+2 %.

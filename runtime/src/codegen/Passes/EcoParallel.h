@@ -35,13 +35,18 @@ namespace eco {
 // Calls may run concurrently on different threads, so `fn` must touch only
 // state owned by the indices it is given. The call returns after every chunk
 // has finished. `fn` is captured by reference and not kept after the call.
+//
+// With `serial`, `fn(0, n)` is called once on the calling thread whatever the
+// context's setting, and nothing is scheduled on its pool: for a caller that
+// must keep the work at its own thread's priority (eco-run's tier split
+// facts, HEAP_106).
 template <typename Fn>
 void forEachChunk(mlir::MLIRContext *ctx, size_t n, Fn &&fn,
-                  size_t minPerChunk = 16) {
+                  size_t minPerChunk = 16, bool serial = false) {
     if (n == 0)
         return;
     size_t nChunks = 1;
-    if (ctx->isMultithreadingEnabled()) {
+    if (!serial && ctx->isMultithreadingEnabled()) {
         size_t byWork = (n + minPerChunk - 1) / minPerChunk;
         nChunks = std::min<size_t>(byWork, 8 * ctx->getNumThreads());
     }

@@ -32,6 +32,15 @@
 #include <unistd.h>
 #endif
 
+#if ECO_SIGNAL_STORM_HOOK
+#include "SignalReserve.hpp"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#endif
+
 namespace {
 
 // ============================================================================
@@ -259,6 +268,190 @@ bool callMainWithWalkFloor(const eco::ProgramHooks &h, int64_t *mainValue) {
     return call.called;
 }
 
+// ============================================================================
+// The signal storm (test hook)
+// ============================================================================
+
+#if ECO_SIGNAL_STORM_HOOK
+
+// Signals the current run's mutator has handled, and signals sent to it.
+std::atomic<uint64_t> g_stormHandled{0};
+std::atomic<uint64_t> g_stormSent{0};
+// Whether a storm is running whose report line has not been written.
+std::atomic<bool> g_stormReportOwed{false};
+// `<dir>/storm.txt` of the current run, or empty for no report.
+char g_stormReportPath[4096];
+
+// The storm's handler: it counts, as the sampler's handler stores a sample, and touches nothing else.
+void stormHandler(int, siginfo_t *, void *) {
+    g_stormHandled.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Appends one line for this process to the report file, with a single write so that lines of
+// concurrent processes never mix. `counts` is false for a run that was not stormed. The line is
+// cut at 4 KiB, command line included.
+void writeStormReport(bool counts) {
+    if (g_stormReportPath[0] == '\0') return;
+    char line[4096];
+    int n = counts ? std::snprintf(line, sizeof line, "%ld sent=%llu handled=%llu argv=", static_cast<long>(::getpid()),
+                                   static_cast<unsigned long long>(g_stormSent.load()),
+                                   static_cast<unsigned long long>(g_stormHandled.load()))
+                   : std::snprintf(line, sizeof line, "%ld skipped argv=", static_cast<long>(::getpid()));
+    if (n < 0) return;
+    // The command line names the program: arguments are separated by a NUL in /proc.
+    if (int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC); fd >= 0) {
+        ssize_t got;
+        do {
+            got = ::read(fd, line + n, sizeof line - static_cast<size_t>(n) - 1);
+        } while (got < 0 && errno == EINTR);
+        ::close(fd);
+        for (ssize_t i = 0; i < got; ++i) {
+            char &c = line[n + i];
+            if (c == '\0' || c == '\n') c = ' ';
+        }
+        if (got > 0) n += static_cast<int>(got);
+        while (n > 0 && line[n - 1] == ' ') --n;
+    }
+    line[n++] = '\n';
+    const int fd = ::open(g_stormReportPath, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    // Under RLIMIT_FSIZE (a test of the host's own handling of it) a write past the limit raises
+    // SIGXFSZ, whose default action ends the process. The report is not the program's write, so
+    // that instance is taken here and the line is lost instead.
+    sigset_t xfsz, old;
+    sigemptyset(&xfsz);
+    sigaddset(&xfsz, SIGXFSZ);
+    pthread_sigmask(SIG_BLOCK, &xfsz, &old);
+    ssize_t w;
+    do {
+        w = ::write(fd, line, static_cast<size_t>(n));
+    } while (w < 0 && errno == EINTR);
+    if (w < 0 && errno == EFBIG && !sigismember(&old, SIGXFSZ)) {
+        const struct timespec zero {0, 0};
+        (void)sigtimedwait(&xfsz, nullptr, &zero);   // a zero timeout never sleeps, so never EINTR
+    }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    ::close(fd);
+}
+
+// Writes the report of a storm that is still running when the process exits (a program that calls exit).
+void stormReportAtExit() {
+    if (g_stormReportOwed.exchange(false)) writeStormReport(true);
+}
+
+/**
+ * One run's storm: armed on the mutator thread when it is constructed, ended when it is destroyed.
+ * Does nothing unless `ECO_TEST_SIGNAL_STORM_HZ` asks for a storm.
+ */
+class SignalStormScope {
+public:
+    SignalStormScope() { arm(); }
+
+    // Ends the storm before the mutator thread can end, so no signal is sent to a thread id that
+    // has been given to another thread. Every signal sent has been handled when the line is
+    // written: the sender has ended, and a signal pending for this thread is delivered before a
+    // system call it makes returns.
+    ~SignalStormScope() {
+        if (!running_) return;
+        stop_.store(true);
+        pthread_join(sender_, nullptr);
+        (void)::syscall(SYS_gettid);
+        if (g_stormReportOwed.exchange(false)) writeStormReport(true);
+    }
+
+    SignalStormScope(const SignalStormScope &) = delete;
+    SignalStormScope &operator=(const SignalStormScope &) = delete;
+
+private:
+    // Starts the storm when the environment asks for one; a run that cannot be stormed says so in the report.
+    void arm() {
+        const char *hzText = std::getenv("ECO_TEST_SIGNAL_STORM_HZ");
+        if (!hzText || !*hzText) return;
+        char *end = nullptr;
+        const long hz = std::strtol(hzText, &end, 10);
+        if (*end != '\0' || hz < 1 || hz > 100000) return;
+        periodNs_ = 1000000000L / hz;
+
+        g_stormReportPath[0] = '\0';
+        if (const char *dir = std::getenv("ECO_TEST_SIGNAL_STORM_REPORT"); dir && *dir)
+            std::snprintf(g_stormReportPath, sizeof g_stormReportPath, "%s/storm.txt", dir);
+
+        // An in-process host runs many programs: the handler found may be the storm's own, from an
+        // earlier run. Any other handler owns the signal, and this run is left alone.
+        const int sig = eco::platform::kSampleSignal;
+        struct sigaction cur {};
+        if (::sigaction(sig, nullptr, &cur) != 0) return writeStormReport(false);
+        const bool own = (cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == &stormHandler;
+        if (!own) {
+            // eco_signal_reserve accepts a signal that is already reserved whatever its action is,
+            // so a handler somebody else installed since then is looked for here.
+            if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) return writeStormReport(false);
+            if (eco_signal_reserve(sig) != 0) return writeStormReport(false);
+            struct sigaction sa {};
+            sa.sa_sigaction = &stormHandler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = eco::platform::kSampleSignalFlags;
+            if (::sigaction(sig, &sa, nullptr) != 0) return writeStormReport(false);
+        }
+        static std::once_flag atExitOnce;
+        std::call_once(atExitOnce, [] { std::atexit(stormReportAtExit); });
+
+        g_stormHandled.store(0);
+        g_stormSent.store(0);
+        stop_.store(false);
+        target_ = static_cast<pid_t>(::syscall(SYS_gettid));
+        // The sender starts with every signal blocked, so it takes no asynchronous signal itself.
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        const int rc = pthread_create(&sender_, nullptr, &SignalStormScope::sendEntry, this);
+        pthread_sigmask(SIG_SETMASK, &old, nullptr);
+        if (rc != 0) return writeStormReport(false);
+        running_ = true;
+        g_stormReportOwed.store(true);
+    }
+
+    static void *sendEntry(void *self) {
+        static_cast<SignalStormScope *>(self)->send();
+        return nullptr;
+    }
+
+    // Sends at least one signal, then one each period on an absolute schedule until told to stop.
+    void send() {
+        const pid_t pid = ::getpid();
+        struct timespec next {};
+        clock_gettime(CLOCK_MONOTONIC, &next);
+        do {
+            // EAGAIN means the queue of pending real-time signals is full: that instance is not counted.
+            if (::syscall(SYS_tgkill, pid, target_, eco::platform::kSampleSignal) == 0)
+                g_stormSent.fetch_add(1, std::memory_order_relaxed);
+            next.tv_nsec += periodNs_;
+            while (next.tv_nsec >= 1000000000L) {
+                next.tv_nsec -= 1000000000L;
+                ++next.tv_sec;
+            }
+            // A sender that fell behind does not send a burst to catch up.
+            struct timespec now {};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > next.tv_sec || (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec)) next = now;
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+        } while (!stop_.load());
+    }
+
+    bool running_ = false;
+    long periodNs_ = 0;
+    pid_t target_ = 0;
+    pthread_t sender_{};
+    std::atomic<bool> stop_{false};
+};
+
+#else
+
+// Builds without the hook have no storm.
+struct SignalStormScope {};
+
+#endif // ECO_SIGNAL_STORM_HOOK
+
 // Runs the sequence of `runProgram` on the calling thread, which becomes the mutator for the run, and records the
 // outcome in `st.result`. Every path after `initThread` ends with `cleanupThread`. `callMain` is called exactly
 // once, and the call is followed by more work, so it is never a tail call.
@@ -267,6 +460,8 @@ void runOnThisThread(RunState &st) {
     auto &alloc = Elm::Allocator::instance();
     alloc.initialize();
     alloc.initThread();
+    // Test hook: signals this thread from here until the function returns (ECO_TEST_SIGNAL_STORM_HZ).
+    [[maybe_unused]] SignalStormScope storm;
     h.registerKernelGcRoots();
     // Before any compiled code runs, so no collection inside a compiled frame can see a missing map.
     if (!h.installStackMap(h.context)) {
@@ -311,6 +506,10 @@ void *threadEntry(void *arg) {
 } // namespace
 
 namespace eco {
+
+#if ECO_SIGNAL_STORM_HOOK
+uint64_t testSignalStormHandled() { return g_stormHandled.load(std::memory_order_relaxed); }
+#endif
 
 void initProgramProcess() {
     static std::once_flag once;

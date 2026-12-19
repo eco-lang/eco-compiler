@@ -48,6 +48,7 @@
 extern "C" [[noreturn]] void eco_terminate_process(int code); // RuntimeExports.cpp
 #endif
 #else
+#include "SignalReserve.hpp"
 #include <csignal>
 #include <pthread.h>
 #include <unistd.h>
@@ -245,11 +246,14 @@ inline BOOL WINAPI ignoreCtrl(DWORD type) {
 #endif
 
 // Replaces this process with argv[0] run with `argv`. Returns only on failure: -3 and the reason in
-// `err`, with the signal mask and the SIGPIPE disposition as they were before the call.
+// `err`, with the signal mask, the SIGPIPE disposition and the actions of the reserved signals as
+// they were before the call.
 //
 // First the C++ and C streams are flushed (Elm's writes are already on their descriptors).
 // - Linux and other POSIX but Apple: the calling thread's signal mask is emptied and SIGPIPE set to
-//   SIG_DFL, the two pieces of signal state eco itself changes; then `execv`. Environment, working
+//   SIG_DFL, the two pieces of signal state eco itself changes, and every signal reserved with
+//   `eco_signal_reserve` is set to be ignored (SYS_013; SignalReserve.hpp says why), so the new
+//   image starts with those ignored; then `execv`. Environment, working
 //   directory, descriptors 0-2 and the pid carry over; threads, heap and every close-on-exec
 //   descriptor go; no atexit handler runs. Inherited dispositions (an ignored SIGINT of a
 //   background job) pass on, as to a native executable; eco-run's initProgramProcess ignores
@@ -325,6 +329,11 @@ inline int replaceProcess(const std::vector<std::string> &argv, std::string &err
     sigset_t noMask, oldMask;
     sigemptyset(&noMask);
     pthread_sigmask(SIG_SETMASK, &noMask, &oldMask);
+    // After the mask is emptied, so no reserved signal is blocked: every reserved signal is ignored
+    // from here on, which discards its pending instances and every instance generated until the
+    // exec has replaced the image (SYS_013). The new image starts with them ignored.
+    ReservedExecState reserved;
+    ignoreReservedSignalsForExec(reserved);
     struct sigaction dfl {};
     struct sigaction oldPipe {};
     dfl.sa_handler = SIG_DFL;
@@ -333,6 +342,7 @@ inline int replaceProcess(const std::vector<std::string> &argv, std::string &err
     ::execv(cargv[0], cargv.data());
     const int e = errno;
     sigaction(SIGPIPE, &oldPipe, nullptr);
+    restoreReservedSignalsAfterFailedExec(reserved);
     pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
     err = "cannot start " + argv[0] + ": " + std::strerror(e);
     return -3;

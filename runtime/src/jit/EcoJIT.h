@@ -26,6 +26,12 @@
 //   registration and finalisation ran, adds its stack map section to the
 //   stack map (`Elm::StackMap::addSection`, borrowed, HEAP_100) and tells
 //   the object listeners. It never relies on ORC's listener timing.
+//   A link normally runs while no thread executes JIT code (before main, or
+//   with the mutator parked, HEAP_102), because it re-opens the page that
+//   holds the packed code end. A link with `LinkPlacement::FreshPages`
+//   starts its code on a page of its own instead and so may run while the
+//   mutator executes and walks its stack (a tier-up's link, HEAP_105); it
+//   refuses an object with initialisers, which nothing could run then.
 // - Unwind registration. Under JITLink (Linux) each object's `.eh_frame` is
 //   registered with LLVM libunwind by an allocation action
 //   (`__unw_add_dynamic_eh_frame_section`, EcoJITLink.h). Under RuntimeDyld
@@ -189,8 +195,26 @@ public:
     // The caller serialises links (one at a time). Returns the object's final
     // ranges and symbols; an object that defines no global symbol is not
     // linked at all.
-    llvm::Expected<jit::JitObject> linkObject(std::unique_ptr<llvm::MemoryBuffer> object,
-                                              llvm::ArrayRef<std::string> anchors);
+    //
+    // `placement` is where the object's code starts (CodeSlab.h). A `Packed`
+    // link may change the protection of a page that holds published code, so
+    // the caller guarantees that no thread executes JIT code during it. A
+    // `FreshPages` link changes the protection only of pages that hold
+    // nothing reachable, so it may run while JIT code runs and while the
+    // mutator walks its stack (HEAP_105); it also refuses an object with an
+    // `.init_array` section, whose initialisers nothing could run in order
+    // then, and needs one page more of the slab (`slabNeed`).
+    llvm::Expected<jit::JitObject>
+    linkObject(std::unique_ptr<llvm::MemoryBuffer> object, llvm::ArrayRef<std::string> anchors,
+               jit::LinkPlacement placement = jit::LinkPlacement::Packed);
+
+    // Returns an upper bound of the slab bytes `linkObject(object, ...,
+    // placement)` takes: the bound of the object's sections, plus under
+    // `FreshPages` the page the code end may skip. `linkObject` refuses an
+    // object whose bound exceeds the slab's free bytes. Returns an error if
+    // `object` is not an object file. The object transform is not applied.
+    llvm::Expected<uint64_t> slabNeed(const llvm::MemoryBuffer &object,
+                                      jit::LinkPlacement placement) const;
 
     // Links the data unit's slices (objects that define data and no code, and
     // refer to each other's globals) with one lookup of every global they

@@ -17,6 +17,13 @@
 // mutator waits for that unit, so links and publications keep the order of
 // HEAP_102 (HEAP_103 JitSpeculativeLowering).
 //
+// Tiering (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106): beside its
+// unit state every unit has a tier state. A published unit found hot is
+// queued (`requestTierUp`), lowered again by a tier thread (`TierOptions::
+// lower`: an idle compile thread above the speculative ones) and its object
+// handed to compile thread 0, which alone links it (`TierOptions::publish`).
+// A tier job is never a first call, a pause or a demand ordinal.
+//
 // The scheduler allocates nothing on the Elm heap and holds no lock the
 // mutator or a collector needs while it runs compiled code (HEAP_102, M33e).
 //
@@ -26,6 +33,7 @@
 #define ECO_JIT_UNIT_SCHEDULER_H
 
 #include "EcoJITTypes.h"
+#include "EcoTiering.h"
 
 #include <atomic>
 #include <chrono>
@@ -64,6 +72,94 @@ enum class WorkKind : uint8_t {
     Demand,        // lower then publish (after main only on thread 0 while speculating)
     Publish,       // publish a held unit, on thread 0
     Speculative,   // lower and hold, on threads 1..S; lowest priority
+    TierUp,        // lower a published unit again (a tier thread), then link it (thread 0)
+};
+
+/**
+ * The tier state of one unit, beside its `UnitState` (HEAP_106). A unit
+ * leaves `Cold` once and never returns to it.
+ */
+enum class TierState : uint8_t {
+    Ineligible,   // never lowered again: the data unit, a pinned unit, too many ops
+    Cold,         // at tier 0 (or not made yet)
+    Queued,       // found hot, waiting for a tier thread
+    Lowering,     // a tier thread lowers it at the tier-up level
+    Linking,      // lowered; waiting for compile thread 0, or being linked by it
+    Hot,          // its slots hold its tier-1 bodies
+    Abandoned,    // it stays at tier 0 for the run
+    Cancelled,    // its tier job was stopped at exit
+};
+
+// Returns "ineligible", "cold", "queued", "lowering", "linking", "hot",
+// "abandoned" or "cancelled".
+const char *tierStateName(TierState s);
+
+/**
+ * How a `TierOptions::lower` call ended.
+ */
+enum class TierLowerResult : uint8_t { Lowered, Abandoned, Cancelled };
+
+/**
+ * How a scheduler tiers (HEAP_106). The default tiers nothing.
+ */
+struct TierOptions {
+    TierPolicy policy = TierPolicy::Off;   // resolved: Off or On
+    // k: after main the first k compile threads above the speculative ones
+    // (S+1 .. S+k) lower tier jobs, at most k at once.
+    unsigned threads = 0;
+    // With k == 0: a speculative thread lowers tier jobs, one at a time, when
+    // speculation has no job for it.
+    bool fallback = false;
+    // Per unit (the data unit included): whether it may ever be lowered again.
+    // A missing entry is not eligible.
+    std::vector<uint8_t> eligible;
+    // Every eligible unit is hot from its publication (units published before
+    // main: from `markMainStarted`), in id order.
+    bool forced = false;
+    // Per unit, when not empty: only these are queued by the forced rule, and
+    // `requestTierUp` refuses every unit (the set is fixed for the run).
+    std::vector<uint8_t> select;
+    // With `forced`: a unit published on a first call after main is lowered
+    // and linked at tier 1 by the thread that published it, before the unit is
+    // marked Published, so its first call already runs tier-1 code; units
+    // published before main go through the tier queue and `markMainStarted`
+    // waits for them. `requestTierUp` refuses every unit. For tests.
+    bool sync = false;
+    // Memory admission: may tier work that needs `bytes` start while
+    // `running` background jobs (speculative and tier jobs, and the facts
+    // build) run? Under the mutex: it must not block. Null: always.
+    std::function<bool(unsigned running, uint64_t bytes)> admit;
+    // Refreshes what `admit` reads; called without the mutex. Null: nothing.
+    std::function<void()> refreshAdmission;
+    // Called once on each tier thread, on that thread and without the mutex,
+    // before its first tier work, when there are speculative threads (then a
+    // tier thread never serves a first call): the engine lowers the thread's
+    // priority here. Never called without speculative threads, and never on a
+    // speculative thread under the fallback (it entered its own role).
+    std::function<void()> enterTierRole;
+    // Builds what every tier job needs (the engine: the split facts of the
+    // tier-up level), once, on the first thread that has a tier job to take,
+    // without the mutex, as work in flight. `cancel` is set by
+    // `finishForExit`. False (or std::bad_alloc) stops tiering for the run
+    // unless the scheduler is closing. Null: nothing to build.
+    std::function<bool(const std::atomic<bool> &cancel)> prepare;
+    // Lowers `unit` at the tier-up level and keeps the object for `publish`.
+    // `queuedAt` is when the unit became hot. Once `cancel` is set it may
+    // return Cancelled. std::bad_alloc counts as Abandoned. Never on compile
+    // thread 0 outside sync mode.
+    std::function<TierLowerResult(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                                  const std::atomic<bool> *cancel)>
+        lower;
+    // Links and publishes the object `lower` kept for `unit`; false when the
+    // unit stays at tier 0. Only on compile thread 0 (in sync mode: on the
+    // thread that published the unit), never on a thread `enterTierRole` ran
+    // on.
+    std::function<bool(uint32_t unit)> publish;
+    // Called under the mutex for each lowered unit whose object will never be
+    // linked (dropped by `finishForExit` or `stopTiering`), with the state it
+    // moved to: the engine frees the object and writes the log row. Null:
+    // nothing.
+    std::function<void(uint32_t unit, TierState state)> dropped;
 };
 
 /**
@@ -156,6 +252,9 @@ struct ExitWait {
     unsigned jobsWaited = 0;     // items in flight when it started
     uint64_t heldBytesDropped = 0;   // held objects never published
     std::chrono::steady_clock::duration wait{};
+    // Tier work in flight when it started: tier jobs lowering, the facts
+    // build, and compile thread 0's tier link.
+    unsigned tierJobsWaited = 0;
 };
 
 /**
@@ -194,6 +293,29 @@ struct LazyTotals {
     uint64_t specUnusedNs = 0;    // the part of specNs for held units not published when read
     uint64_t heldPeakBytes = 0;
     uint64_t exitWaitNs = 0;
+    // Hot detection (plans/eco-run-tiering-05-hot-sampler.md, SYS_014),
+    // filled by the engine from its hot source; 0 with tiering off and for a
+    // source that takes no samples.
+    uint64_t tierSamples = 0;          // sample signals attributed
+    uint64_t tierSampledNs = 0;        // the mutator CPU they stand for
+    uint64_t tierSamplesDropped = 0;   // samples lost to a full ring
+    // Tier-up (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106). None of
+    // it counts in the unit, pause or speculation totals above.
+    uint8_t tierPolicy = 0;           // 1 when tiering was running as main started
+    uint16_t tierThreads = 0;         // k (1 under the fallback)
+    uint32_t tierQueued = 0;          // units queued
+    uint32_t tierLowered = 0;         // tier jobs that produced an object
+    uint32_t tierPublished = 0;       // units that reached Hot
+    uint32_t tierAbandoned = 0;       // units abandoned
+    uint32_t tierCancelled = 0;       // tier jobs and lowered objects stopped at exit
+    uint64_t tierNs = 0;              // wall time of lower + publish, summed over threads
+    uint64_t tierFactsNs = 0;         // wall time of `prepare`
+    uint64_t tierExitWaitNs = 0;      // from finishForExit to the last tier work in flight ending
+    // Filled by the engine: first calls after main that returned a tier-1
+    // body (plus 1 when eco_main's unit is Hot as main starts), and, in sync
+    // mode, first calls of a unit of the sync set that returned a tier-0 body.
+    uint64_t tierEntries = 0;
+    uint64_t tierFirstCallsTier0 = 0;
 };
 
 // The requester of a unit no call asked for (start-up, pinned and eager
@@ -234,9 +356,10 @@ public:
     // Starts `threads` compile threads (at least 1) with stacks of
     // `stackBytes` for `units` units, all NotStarted. `speculation` takes
     // effect at `markMainStarted`.
+    // `tier` takes effect at `markMainStarted` too.
     UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes,
                   const CompileThreadHooks &hooks, Lower lower, Publish publish,
-                  SpeculationOptions speculation = {});
+                  SpeculationOptions speculation = {}, TierOptions tier = {});
     ~UnitScheduler();
     UnitScheduler(const UnitScheduler &) = delete;
     UnitScheduler &operator=(const UnitScheduler &) = delete;
@@ -325,6 +448,35 @@ public:
     // Returns the number of compile threads.
     unsigned threads() const { return (unsigned)threads_.size(); }
 
+    // --- Tiering (HEAP_106) ---
+
+    // Returns `unit`'s tier state. Any thread.
+    TierState tierState(uint32_t unit) const;
+    // `unit` was found hot: queues it for a tier job and returns true, when it
+    // is Cold, its unit state is Published, main has started, tiering runs
+    // (on, not stopped, not closing), and neither a selection nor sync mode
+    // fixes the set. Otherwise returns false and changes nothing, so a unit
+    // is queued at most once. The one way detection reaches the scheduler;
+    // any thread, takes only the mutex.
+    bool requestTierUp(uint32_t unit);
+    // Moves a Cold `unit` to Abandoned (the engine: its tier-0 lowering
+    // changed an ABI); false when it was not Cold. Any thread.
+    bool abandonTier(uint32_t unit);
+    // Stops tiering for the run: every Queued unit and every lowered unit
+    // compile thread 0 has not taken becomes Abandoned, no unit is queued
+    // again, and no tier job starts. Jobs in flight finish. Idempotent.
+    void stopTiering();
+    // Whether tiering is on and not stopped.
+    bool tieringRunning() const;
+    // Waits until no tier work is queued or in flight (both queues empty, no
+    // job lowering, no facts build, no link), or tiering stopped and nothing
+    // is in flight; false when `limit` passed first. True at once with
+    // tiering off.
+    bool waitTierIdle(std::chrono::steady_clock::duration limit);
+    // The tier jobs, facts builds and tier links in flight in this process,
+    // over every scheduler. For a host's check at exit.
+    static unsigned tierWorkInFlightForTest();
+
     // Returns the calling compile thread's number (0-based, per scheduler),
     // or -1 on any other thread.
     static int currentThreadNumber();
@@ -365,6 +517,48 @@ private:
     // (failed or absorbed fatal): back to NotStarted, or on to a first call
     // that joined it.
     void speculationFailedLocked(uint32_t unit);
+
+    // --- Tiering; all under mutex_ unless said ---
+    // Whether tiering is on and not stopped.
+    bool tierOn() const { return tier_.policy == TierPolicy::On && !tierStopped_; }
+    // Whether thread `number` is a tier thread now: after main, one of the
+    // first k threads above the speculative ones that is not parked.
+    bool tierRole(int number) const;
+    // Whether `unit` is eligible, Cold and admitted by the selection.
+    bool tierCandidate(uint32_t unit) const;
+    // Queues a candidate (Cold -> Queued).
+    void queueTierLocked(uint32_t unit);
+    // The speculative and tier jobs running and the facts build.
+    unsigned backgroundRunning() const {
+        return speculativeRunning_ + tierRunning_ + (tierPreparing_ ? 1u : 0u);
+    }
+    // Whether the facts build should start now on the calling thread;
+    // `budgetBound` says only admission refused it.
+    bool wantTierPrepare(bool &budgetBound) const;
+    // Runs the facts build (lock held on entry and exit).
+    void runTierPrepare(std::unique_lock<std::mutex> &lock);
+    // The next tier job, or false; `budgetBound` says only admission refused
+    // it. At most `limit` run at once.
+    bool takeTier(uint32_t &unit, bool &budgetBound, unsigned limit);
+    // Runs a tier job of `unit` on thread `number` (lock held on entry and exit).
+    void runTier(std::unique_lock<std::mutex> &lock, int number, uint32_t unit);
+    // Compile thread 0: links the front of the tier link queue (lock held on
+    // entry and exit).
+    void runTierLink(std::unique_lock<std::mutex> &lock);
+    // Sync mode, on the thread that just published `unit` on a first call:
+    // lowers and links its tier-1 object (lock held on entry and exit).
+    void runTierSync(std::unique_lock<std::mutex> &lock, uint32_t unit);
+    // One tier-thread turn of thread `number`: enters the role, builds the
+    // facts or runs a job. Returns true when the thread should look for work
+    // again at once (something ran or it waited out a budget), false when it
+    // has nothing to do.
+    bool tierTurn(std::unique_lock<std::mutex> &lock, int number, unsigned limit, bool enterRole);
+    // stopTiering's work.
+    void stopTieringLocked();
+    // A piece of tier work in flight ended: the exit wait's end.
+    void tierWorkEndedLocked();
+    // Whether tier work is in flight.
+    bool tierBusy() const { return tierRunning_ > 0 || tierPreparing_ || tierLinking_ > 0; }
 
     mutable std::mutex mutex_;
     std::condition_variable queueCv_;   // a worker may take an item, or must stop
@@ -417,6 +611,19 @@ private:
     // came after it, and the latest one: the quiet window counts from there.
     std::chrono::steady_clock::time_point mainStartedAt_{}, lastFirstCall_{};
     bool firstCallSeen_ = false;
+    // Tiering (HEAP_106), under mutex_: the options, each unit's tier state
+    // and when it was queued, the units to lower (FIFO) and the lowered units
+    // compile thread 0 links (FIFO), the tier jobs lowering, the links and
+    // sync publications in progress, and the facts build's state.
+    TierOptions tier_;
+    std::vector<TierState> tierStates_;
+    std::vector<std::chrono::steady_clock::time_point> tierQueuedAt_;
+    std::deque<uint32_t> tierQueue_, tierLinkQueue_;
+    unsigned tierRunning_ = 0, tierLinking_ = 0;
+    bool tierPrepared_ = false, tierPreparing_ = false, tierStopped_ = false;
+    std::atomic<bool> tierPrepareCancel_{false};   // set by finishForExit
+    std::chrono::steady_clock::time_point closingAt_{};
+    bool tierExitPending_ = false;   // tier work was in flight when finishForExit began
     /**
      * A started compile thread and, under mutex_, its current job.
      */

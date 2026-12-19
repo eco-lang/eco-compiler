@@ -1,5 +1,6 @@
 // Unit tests for `eco::runProgram` (runtime/src/platform/ProgramStart.cpp), the two parts of process setup, and
-// `EcoRunner::Options::programThread` (plans/eco-run-jit-02-program-start.md, "Tests", PS-1 to PS-11).
+// `EcoRunner::Options::programThread` (plans/eco-run-jit-02-program-start.md, "Tests", PS-1 to PS-11), and for the
+// signal storm test hook of the start sequence (plans/eco-run-tiering-04-mutator-signals.md, PS-12 and PS-13).
 //
 // Unless a case says otherwise the hooks are fakes that append their name to `g_record`, so the sequence is what is
 // tested. Each case runs in a spawned child (the PlatformServices isolated suite), so heap, thread, signal-handler
@@ -12,12 +13,19 @@
 #include "../../runtime/src/allocator/RuntimeExports.h"
 #include "../../runtime/src/codegen/EcoRunner.hpp"
 #include "../../runtime/src/platform/ProgramStart.hpp"
+#include "../../runtime/src/platform/SignalReserve.hpp"
 #include "../allocator/TestHelpers.hpp"
 #include "../TestSuite.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <sstream>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -25,8 +33,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 // The Eco kernel's aggregate GC-root registrar, linked whole into the test binary (EcoKernel_MVar).
@@ -393,6 +403,172 @@ void testStatisticsHandlersSeparate() {
 
 }  // namespace
 
+#if ECO_SIGNAL_STORM_HOOK
+
+// What the body of PS-12's main found.
+struct StormSeen {
+    bool pipeOk = false;
+    uint64_t handledInMain = 0;
+};
+StormSeen g_storm;
+
+// The lines of `path`, or none when it cannot be read.
+std::vector<std::string> linesOf(const std::string &path) {
+    std::vector<std::string> out;
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) out.push_back(line);
+    return out;
+}
+
+// The number after `key` ("sent=") in a report line, or -1.
+long long reportField(const std::string &line, const std::string &key) {
+    const auto at = line.find(" " + key);
+    if (at == std::string::npos) return -1;
+    return std::atoll(line.c_str() + at + 1 + key.size());
+}
+
+// The body of the stormed main: it waits until the handler has run 200 times, however long the
+// sender takes, sleeps once more, and pushes 64 KiB through a pipe that a second thread drains.
+void stormedMainBody() {
+    while (eco::testSignalStormHandled() < 200) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    int fds[2];
+    if (::pipe(fds) != 0) return;
+    constexpr size_t kTotal = 64 * 1024;
+    std::string got;
+    std::thread reader([&] {
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, nullptr);
+        char buf[1024];
+        for (;;) {
+            const ssize_t n = ::read(fds[0], buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got.append(buf, static_cast<size_t>(n));
+        }
+    });
+    std::string data(kTotal, 'x');
+    for (size_t i = 0; i < kTotal; ++i) data[i] = static_cast<char>('a' + i % 23);
+    FILE *out = ::fdopen(fds[1], "w");
+    bool wroteAll = false;
+    if (out) {
+        std::setvbuf(out, nullptr, _IONBF, 0);
+        wroteAll = std::fwrite(data.data(), 1, kTotal, out) == kTotal && std::ferror(out) == 0;
+        std::fclose(out);
+    } else {
+        ::close(fds[1]);
+    }
+    reader.join();
+    ::close(fds[0]);
+    g_storm.pipeOk = wroteAll && got == data;
+    g_storm.handledInMain = eco::testSignalStormHandled();
+}
+
+struct sigaction sampleSignalAction() {
+    struct sigaction sa {};
+    ::sigaction(eco::platform::kSampleSignal, nullptr, &sa);
+    return sa;
+}
+
+// PS-12: with ECO_TEST_SIGNAL_STORM_HZ set, every run in the process is stormed (an in-process host
+// runs many programs), the program is unharmed, each run reports one line with handled = sent, and
+// the signal stays reserved.
+void testSignalStorm() {
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("eco-program-start-storm-" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    setenv("ECO_TEST_SIGNAL_STORM_HZ", "2000", 1);
+    setenv("ECO_TEST_SIGNAL_STORM_REPORT", dir.c_str(), 1);
+    TEST_ASSERT(eco_signal_reserved(eco::platform::kSampleSignal) == 0);
+
+    for (int run = 0; run < 3; ++run) {
+        if (run > 0) resetHeap();
+        g_record.clear();
+        g_storm = StormSeen{};
+        Behaviour b;
+        b.mainBody = &stormedMainBody;
+        b.mainValue = 11 + run;
+        eco::ProgramHooks h = fakeHooks(b);
+        h.newThread = run != 1;   // on a thread of its own, on the calling thread, and again
+        const eco::ProgramResult r = eco::runProgram(h);
+        TEST_ASSERT(r.status == eco::ProgramStatus::Ran);
+        TEST_ASSERT(r.mainValue == 11 + run);
+        if (joined(g_record) != "roots,stackmap,globals,effects,before,main,after")
+            TEST_FAIL("record was " + joined(g_record));
+        TEST_ASSERT(g_storm.pipeOk);
+        TEST_ASSERT(g_storm.handledInMain >= 200);
+
+        const std::vector<std::string> lines = linesOf(dir + "/storm.txt");
+        if (lines.size() != static_cast<size_t>(run + 1))
+            TEST_FAIL("after run " + std::to_string(run) + " the report has " + std::to_string(lines.size()) +
+                      " lines");
+        const std::string &line = lines.back();
+        const long long sent = reportField(line, "sent="), handled = reportField(line, "handled=");
+        std::cout << "  " << line << std::endl;
+        if (std::atoll(line.c_str()) != static_cast<long long>(::getpid()))
+            TEST_FAIL("the line does not start with this pid: " + line);
+        if (handled < 200 || sent != handled)
+            TEST_FAIL("run " + std::to_string(run) + ": " + line);
+        TEST_ASSERT(line.find(" argv=") != std::string::npos);
+        TEST_ASSERT(line.find("--isolated-child") != std::string::npos);
+
+        TEST_ASSERT(eco_signal_reserved(eco::platform::kSampleSignal) == 1);
+        const struct sigaction sa = sampleSignalAction();
+        TEST_ASSERT((sa.sa_flags & eco::platform::kSampleSignalFlags) == eco::platform::kSampleSignalFlags);
+    }
+
+    // A run that finds somebody else's handler is not stormed, and says so.
+    struct sigaction foreign {};
+    foreign.sa_handler = [](int) {};
+    sigemptyset(&foreign.sa_mask);
+    TEST_ASSERT(::sigaction(eco::platform::kSampleSignal, &foreign, nullptr) == 0);
+    resetHeap();
+    {
+        g_record.clear();
+        Behaviour b;
+        TEST_ASSERT(eco::runProgram(fakeHooks(b)).status == eco::ProgramStatus::Ran);
+        const std::vector<std::string> lines = linesOf(dir + "/storm.txt");
+        TEST_ASSERT(lines.size() == 4);
+        if (lines.back().find(" skipped argv=") == std::string::npos) TEST_FAIL("not skipped: " + lines.back());
+        TEST_ASSERT(sampleSignalAction().sa_handler == foreign.sa_handler);
+    }
+    unsetenv("ECO_TEST_SIGNAL_STORM_HZ");
+    unsetenv("ECO_TEST_SIGNAL_STORM_REPORT");
+    std::filesystem::remove_all(dir);
+}
+
+// PS-13: without the variable, and with a value that is not a rate, a run installs nothing,
+// reserves nothing and writes no report.
+void testNoSignalStormByDefault() {
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("eco-program-start-nostorm-" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    unsetenv("ECO_TEST_SIGNAL_STORM_HZ");
+    setenv("ECO_TEST_SIGNAL_STORM_REPORT", dir.c_str(), 1);
+    const char *values[] = {nullptr, "", "0", "-5", "100001", "12x", "fast"};
+    bool first = true;
+    for (const char *v : values) {
+        if (v) setenv("ECO_TEST_SIGNAL_STORM_HZ", v, 1);
+        if (!first) resetHeap();
+        first = false;
+        g_record.clear();
+        Behaviour b;
+        TEST_ASSERT(eco::runProgram(fakeHooks(b)).status == eco::ProgramStatus::Ran);
+        TEST_ASSERT(sampleSignalAction().sa_handler == SIG_DFL);
+        TEST_ASSERT(eco_signal_reserved(eco::platform::kSampleSignal) == 0);
+        TEST_ASSERT(eco::testSignalStormHandled() == 0);
+        TEST_ASSERT(!std::filesystem::exists(dir + "/storm.txt"));
+    }
+    unsetenv("ECO_TEST_SIGNAL_STORM_HZ");
+    unsetenv("ECO_TEST_SIGNAL_STORM_REPORT");
+    std::filesystem::remove_all(dir);
+}
+
+#endif // ECO_SIGNAL_STORM_HOOK
+
 void registerProgramStartTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
     suite.add(Testing::TestCase("program-start/PS-1 order", testOrder));
     suite.add(Testing::TestCase("program-start/PS-2 exit code and value", testExitCodeAndValue));
@@ -410,5 +586,9 @@ void registerProgramStartTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite)
 #endif
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("program-start/PS-11 statistics handlers are separate", testStatisticsHandlersSeparate));
+#endif
+#if ECO_SIGNAL_STORM_HOOK
+    suite.add(Testing::TestCase("program-start/PS-12 the signal storm hook storms every run", testSignalStorm));
+    suite.add(Testing::TestCase("program-start/PS-13 no signal storm unless asked", testNoSignalStormByDefault));
 #endif
 }

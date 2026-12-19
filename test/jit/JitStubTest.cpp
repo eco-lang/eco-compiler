@@ -6,6 +6,7 @@
 #include "JitTests.hpp"
 #include "JitTestSupport.hpp"
 
+#include "../ForkedChild.hpp"
 #include "../../runtime/src/allocator/StackMap.hpp"
 #include "../../runtime/src/allocator/StackUnwind.hpp"
 #include "../../runtime/src/allocator/StackUnwindCapture.hpp"
@@ -20,6 +21,7 @@
 #include "llvm/TargetParser/Triple.h"
 
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -457,6 +459,93 @@ void testArm64BytesParse() {
     TEST_ASSERT(cies == 1 && fdes == 1);
 }
 
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+// What a redirect scenario does after `publish`.
+enum class RedirectCase { Published, LazyEntry, OutsideSlab, NotCovered };
+
+// A stub block for three functions in a slab of its own; function 1 is published at a 16-byte
+// `ret` in the slab, then redirected as `which` says. Returns 0 if the redirect returned and the
+// slot holds the new body.
+int redirectScenario(RedirectCase which) {
+    auto slabOr = eco::jit::CodeSlab::create(16u << 20);
+    if (!slabOr) {
+        std::fprintf(stderr, "CodeSlab::create: %s\n", llvm::toString(slabOr.takeError()).c_str());
+        return 1;
+    }
+    eco::jit::CodeSlab &slab = **slabOr;
+    std::vector<eco::IndexedFunction> fns(3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        fns[i].name = std::string(1, static_cast<char>('f' + i));
+        fns[i].unit = i;
+    }
+    auto stubsOr = eco::jit::StubBlock::create(slab, fns, 0, 3,
+                                              reinterpret_cast<const void *>(&__eco_jit_resolver));
+    if (!stubsOr) {
+        std::fprintf(stderr, "StubBlock::create: %s\n", llvm::toString(stubsOr.takeError()).c_str());
+        return 1;
+    }
+    eco::jit::StubBlock &stubs = **stubsOr;
+    uint64_t bodies[2];
+    for (uint64_t &body : bodies) {
+        if (!slab.prepareLink(4096).empty()) return 1;
+        uint8_t *p = slab.allocateCode(16, 16);
+        if (!p) return 1;
+        p[0] = 0xC3;
+        if (!slab.sealCode(p, 16) || !slab.endLink()) return 1;
+        body = reinterpret_cast<uint64_t>(p);
+    }
+    static const uint8_t outside[16] = {0xC3};
+    switch (which) {
+    case RedirectCase::Published:
+        stubs.publish(1, bodies[0]);
+        stubs.redirect(1, bodies[1]);
+        if (stubs.slotValue(1) != bodies[1]) return 1;
+        // The other slots still hold their lazy entries.
+        return stubs.slotValue(0) == stubs.lazyEntryAddress(0) &&
+                       stubs.slotValue(2) == stubs.lazyEntryAddress(2)
+                   ? 0
+                   : 1;
+    case RedirectCase::LazyEntry:
+        stubs.redirect(1, bodies[1]);
+        return 0;
+    case RedirectCase::OutsideSlab:
+        stubs.publish(1, bodies[0]);
+        stubs.redirect(1, reinterpret_cast<uint64_t>(&outside[0]));
+        return 0;
+    case RedirectCase::NotCovered:
+        stubs.redirect(3, bodies[1]);
+        return 0;
+    }
+    return 1;
+}
+
+// RedirectNeedsPublishedSlot (HEAP_105): `redirect` stores the new body of a published function
+// and leaves the other slots alone; it aborts, naming HEAP_105, for a slot that still holds its
+// lazy entry, for a body outside the code slab and for a function the block does not cover.
+void testRedirectNeedsPublishedSlot() {
+    ForkedChild::ChildResult ok =
+        ForkedChild::runInChild([] { return redirectScenario(RedirectCase::Published); });
+    if (!WIFEXITED(ok.status) || WEXITSTATUS(ok.status) != 0)
+        TEST_FAIL("redirect of a published slot failed (status " + std::to_string(ok.status) +
+                  "): " + ok.stderrText);
+    const std::pair<RedirectCase, const char *> refusals[] = {
+        {RedirectCase::LazyEntry, "whose slot holds its lazy entry"},
+        {RedirectCase::OutsideSlab, "to a body outside the code slab"},
+        {RedirectCase::NotCovered, "which this stub block does not cover"},
+    };
+    for (const auto &[which, why] : refusals) {
+        const RedirectCase w = which;
+        ForkedChild::ChildResult r = ForkedChild::runInChild([w] { return redirectScenario(w); });
+        if (!WIFSIGNALED(r.status) || WTERMSIG(r.status) != SIGABRT)
+            TEST_FAIL(std::string("redirect ") + why + " did not abort (status " +
+                      std::to_string(r.status) + "): " + r.stderrText);
+        if (r.stderrText.find("HEAP_105") == std::string::npos ||
+            r.stderrText.find(why) == std::string::npos)
+            TEST_FAIL("wrong message: " + r.stderrText);
+    }
+}
+#endif
+
 }  // namespace
 
 void registerJitStubTests(Testing::TestSuite& suite) {
@@ -469,4 +558,7 @@ void registerJitStubTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitStub: rax and r10 survive the resolver", testResolverKeepsRaxR10));
     suite.add(Testing::TestCase("JitStub: the arm64 stub, lazy entry and unwind bytes decode",
                                 testArm64BytesParse));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+    suite.add(Testing::TestCase("JitStub/RedirectNeedsPublishedSlot", testRedirectNeedsPublishedSlot));
+#endif
 }

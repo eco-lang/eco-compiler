@@ -3,6 +3,7 @@
 #include "EcoLazyEngine.h"
 
 #include "EcoJitTls.h"
+#include "EcoTiering.h"
 #include "EcoUnitDigest.h"
 #include "EcoUnitLoweringKey.h"
 
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <cstdarg>
@@ -29,6 +31,7 @@
 #include <ctime>
 #include <iostream>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #if defined(_WIN32)
@@ -120,6 +123,11 @@ public:
     static std::unique_ptr<UnitLog> open(const std::string &prefix, int64_t epochNs) {
         auto log = std::unique_ptr<UnitLog>(new UnitLog());
         log->epochNs_ = epochNs;
+        // `<prefix>.hot.csv` is written only at the end of a run that
+        // detected hot units (`writeHot`): one left by an earlier run goes
+        // now, so the files of a prefix are always of one run.
+        log->hotPath_ = prefix + ".hot.csv";
+        std::remove(log->hotPath_.c_str());
         const char *names[] = {"functions", "plan", "events", "code", "objects"};
         for (int k = 0; k < 5; ++k) {
             std::string path = prefix + "." + names[k] + ".csv";
@@ -168,18 +176,45 @@ public:
     }
     // Writes `text` (any length) to `file` as one write.
     void text(File file, const std::string &s) { writeAll(file, s.data(), s.size()); }
+    // Writes `<prefix>.hot.csv` with `s` as its whole content. Returns false
+    // after a message on stderr when the file cannot be created.
+    bool writeHot(const std::string &s) {
+#if defined(_WIN32)
+        int fd = _open(hotPath_.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
+#else
+        int fd = ::open(hotPath_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
+        if (fd < 0) {
+            std::fprintf(stderr, "eco JIT: cannot write the unit log %s\n", hotPath_.c_str());
+            return false;
+        }
+        writeFd(fd, s.data(), s.size());
+#if defined(_WIN32)
+        _close(fd);
+#else
+        ::close(fd);
+#endif
+        return true;
+    }
     // Seconds since the epoch, for a monotonic time `ns`.
     double seconds(int64_t ns) const { return (double)(ns - epochNs_) / 1e9; }
     int64_t epochNs() const { return epochNs_; }
 
 private:
     UnitLog() = default;
-    void writeAll(File file, const char *p, size_t n) {
+    void writeAll(File file, const char *p, size_t n) { writeFd(fd_[file], p, n); }
+    // Writes all `n` bytes at `p` to `fd`: a write a signal interrupted is
+    // made again and a short one continued (rows are written on the mutator
+    // too, which takes the sample signal, SYS_013). Any other error ends the
+    // row there.
+    static void writeFd(int fd, const char *p, size_t n) {
         while (n > 0) {
 #if defined(_WIN32)
-            int w = _write(fd_[file], p, (unsigned)n);
+            int w = _write(fd, p, (unsigned)n);
 #else
-            ssize_t w = ::write(fd_[file], p, n);
+            ssize_t w = ::write(fd, p, n);
+            if (w < 0 && errno == EINTR)
+                continue;
 #endif
             if (w <= 0)
                 return;
@@ -189,6 +224,7 @@ private:
     }
     int fd_[5] = {-1, -1, -1, -1, -1};
     int64_t epochNs_ = 0;
+    std::string hotPath_;
 };
 
 namespace {
@@ -232,6 +268,19 @@ std::pair<uint64_t, uint64_t> span(const std::vector<std::pair<uint64_t, uint64_
         size += b - a;
     }
     return {ranges.empty() ? 0 : lo, size};
+}
+
+// Returns the lowest start and the highest end of `ranges` ({0, 0} for none):
+// what a publication hook is told an object's code is.
+std::pair<uint64_t, uint64_t> bounds(const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
+    if (ranges.empty())
+        return {0, 0};
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (auto [a, b] : ranges) {
+        lo = std::min(lo, a);
+        hi = std::max(hi, b);
+    }
+    return {lo, hi};
 }
 
 } // namespace
@@ -295,14 +344,146 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                                                        prefix);
     }
     e->held_.resize(units + 1);
-    LazyEngine *self = e.get();
+    e->hot_.assign(units, 0);
+    // The compile threads, the speculative ones among them (S) and the tier
+    // threads (k), all known before anything is lowered.
     const unsigned threads = effectiveJitThreads(e->options_.threads, availableCpuCount());
     SpeculationOptions spec;
-    spec.policy = e->options_.speculate;
+    // Sync mode tiers inside the first call's pause: every unit published
+    // after main is then a demand publication.
+    spec.policy = e->options_.tierSync && e->options_.tier == TierPolicy::On
+                      ? SpeculatePolicy::Off
+                      : e->options_.speculate;
     spec.speculativeThreads = speculativeThreadCount(threads, !e->options_.eager, spec.policy);
     if (spec.speculativeThreads == 0)
         spec.policy = SpeculatePolicy::Off;
     e->options_.speculate = spec.policy;
+    // Tier-up (HEAP_106): which units may ever be lowered again, the policy
+    // as the load resolved it, and what this engine itself rules out.
+    e->tierEligible_.assign(units + 1, 0);
+    for (uint32_t u = 0; u < units; ++u)
+        if (eco::jit::tierEligible(e->plan_.units[u].ops, e->plan_.units[u].pinned, /*isData=*/false)) {
+            e->tierEligible_[u] = 1;
+            e->tierEligibleCount_ += 1;
+        }
+    e->tierZeroAbiStable_.assign(units + 1, 0);
+    e->tierLowered_.resize(units + 1);
+    e->tierRecords_ = std::make_unique<TierRecord[]>(units + 1);
+    e->tierOn_ = e->options_.tier == TierPolicy::On;
+    e->tierOff_ = e->tierOn_ ? TierOff::None
+                             : e->options_.tierOff == TierOff::None ? TierOff::Default
+                                                                    : e->options_.tierOff;
+    unsigned tierK = 0;
+    bool tierFallback = false;
+    if (e->tierOn_) {
+        tierK = tierThreadCount(threads, spec.speculativeThreads, availableCpuCount());
+        tierFallback = tierK == 0 && spec.speculativeThreads > 0;
+        const TierOff why = e->options_.eager                           ? TierOff::Eager
+                            : lowering.optLevel >= kTierUpLevel         ? TierOff::Level
+                            : threads < 2 || (tierK == 0 && !tierFallback) ? TierOff::OneThread
+                                                                           : TierOff::None;
+        if (why != TierOff::None) {
+            e->tierOn_ = false;
+            e->tierOff_ = why;
+            e->options_.tier = TierPolicy::Off;
+        }
+    }
+    if (e->tierOn_) {
+        e->tierThreads_ = tierFallback ? 1 : tierK;
+        e->options_.coreSync = true;   // the barrier is registered in `start`
+        e->hotBody_ = std::make_unique<std::atomic<uint64_t>[]>(e->plan_.index.functions.size());
+        for (size_t i = 0; i < e->plan_.index.functions.size(); ++i)
+            e->hotBody_[i].store(0, std::memory_order_relaxed);
+        // The selection, by unit.
+        const TierSelection &sel = e->options_.tierSelect;
+        if (sel.kind == TierSelection::Kind::Half) {
+            e->tierSelected_.assign(units + 1, 0);
+            bool take = true;
+            for (uint32_t u = 0; u < units; ++u)
+                if (e->tierEligible_[u]) {
+                    e->tierSelected_[u] = take ? 1 : 0;
+                    take = !take;
+                }
+        } else if (sel.kind == TierSelection::Kind::Heads) {
+            e->tierSelected_.assign(units + 1, 0);
+            for (const std::string &head : sel.heads) {
+                auto it = e->plan_.index.byName.find(head);
+                const uint32_t u =
+                    it == e->plan_.index.byName.end() ? units : e->plan_.index.functions[it->second].unit;
+                if (u >= units || e->plan_.index.functions[e->plan_.units[u].members[0]].name != head)
+                    return llvm::make_error<LoweringError>(
+                        LoweringStage::Plan, "the tier selection names " + head +
+                                                 ", which is not the head of a unit");
+                e->tierSelected_[u] = 1;
+            }
+        }
+    }
+    // The counting detector (CGEN_108, test hosts only): which units count,
+    // fixed here for the run, so `request(unit)` gives the same answer for
+    // every lowering of a unit. Only with tiering on, and only units that may
+    // tier. A stop of tiering later (membarrier, facts) leaves them counting.
+    if (e->options_.tierHotCalls == 0)
+        e->options_.tierHotCalls = kTierHotCalls;
+    if (e->tierOn_ && tierDetectCounts(e->options_.tierDetect)) {
+        const UnitCounting form = tierDetectCountsLoops(e->options_.tierDetect)
+                                      ? UnitCounting::EntriesAndLoops
+                                      : UnitCounting::Entries;
+        e->counting_.assign(units + 1, (uint8_t)UnitCounting::None);
+        for (uint32_t u = 0; u < units; ++u)
+            if (e->tierEligible_[u])
+                e->counting_[u] = (uint8_t)form;
+    }
+    // Hot detection (SYS_014). The index's hook is the engine's own and comes
+    // first, so it sees every publication `start` makes. This is the one
+    // place that names the kind of hot source.
+    if (e->tierOn_) {
+        HotMonitor::Config mc;
+        std::unique_ptr<HotSource> sampler;
+        std::unique_ptr<CountSource> counter;
+        if (e->counting_.empty() || tierDetectSamples(e->options_.tierDetect)) {
+            e->codeIndex_ = std::make_unique<UnitCodeIndex>();
+            UnitCodeIndex *index = e->codeIndex_.get();
+            e->addPublishHook([index](uint32_t unit, int tier, uint64_t codeLo, uint64_t codeHi) {
+                index->add(codeLo, codeHi, unit, tier);
+            });
+            HotSampler::Config sc;
+            sc.units = units;
+            sc.hotNs = e->options_.tierHotNs;
+            sampler = std::make_unique<HotSampler>(*index, sc);
+        }
+        if (!e->counting_.empty()) {
+            // The count source reads the counter page `start` makes. Alone it
+            // needs no index, no hook, no signal and no timer.
+            CountSource::Config cc;
+            cc.counted.assign(e->counting_.begin(), e->counting_.begin() + units);
+            cc.hotCalls = e->options_.tierHotCalls;
+            cc.loops = tierDetectCountsLoops(e->options_.tierDetect);
+            counter = std::make_unique<CountSource>(std::move(cc));
+            e->countSource_ = counter.get();
+            if (e->options_.tierCountScanNs)
+                mc.period = std::chrono::nanoseconds(e->options_.tierCountScanNs);
+        }
+        if (sampler && counter) {
+            // Either detector (`both`, `both-loops`): one source over the two,
+            // so the monitor and its one listener call stay as they are.
+            auto either = std::make_unique<EitherSource>(std::move(sampler), std::move(counter), units);
+            e->eitherSource_ = either.get();
+            e->hotSource_ = std::move(either);
+        } else if (counter) {
+            e->hotSource_ = std::move(counter);
+        } else {
+            e->hotSource_ = std::move(sampler);
+        }
+        mc.units = units;
+        // Registered with the host like a compile thread; it lowers nothing,
+        // so the unit hooks are never called on it.
+        mc.threadStarted = e->options_.compileThreadHooks.threadStarted;
+        mc.threadEnding = e->options_.compileThreadHooks.threadEnding;
+        e->hotMonitor_ = std::make_unique<HotMonitor>(*e->hotSource_, mc);
+    }
+    for (const PublishHook &hook : e->options_.publishHooks)
+        e->addPublishHook(hook);
+    LazyEngine *self = e.get();
     spec.heldBytes = e->options_.speculationHeldBytes ? e->options_.speculationHeldBytes
                                                       : kDefaultSpeculationHeldBytes;
     // Memory admission (Design 7). The scheduler calls `admit` under its
@@ -315,7 +496,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         std::mutex refreshing;          // one reader of the files at a time
     };
     auto reading = std::make_shared<Reading>();
-    if (spec.policy != SpeculatePolicy::Off) {
+    if (spec.policy != SpeculatePolicy::Off || e->tierOn_) {
         reading->bytes.store(availableMemoryBytes());
         reading->atNs.store(monotonicNs());
     }
@@ -352,18 +533,58 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     spec.buildDeepRefs = [self](const std::atomic<bool> &cancel) {
         return buildSpeculationRefs(*self->facts_, self->plan_, &cancel, kSpeculationDeepEdgeKinds);
     };
+    // Tier-up (HEAP_106): the scheduler's callbacks. Admission reads the same
+    // cached value as speculation's, and each counts the other's jobs.
+    TierOptions tier;
+    if (e->tierOn_) {
+        tier.policy = TierPolicy::On;
+        tier.threads = tierK;
+        tier.fallback = tierFallback;
+        tier.eligible = e->tierEligible_;
+        tier.select = e->tierSelected_;
+        tier.forced = e->options_.tierHotNs == 0 || e->options_.tierSync;
+        tier.sync = e->options_.tierSync;
+        tier.admit = [reading](unsigned running, uint64_t bytes) {
+            const uint64_t need = kSpeculationMemoryFloor + (uint64_t)running * kTierJobBytes + bytes;
+            return reading->bytes.load(std::memory_order_relaxed) >= need;
+        };
+        tier.refreshAdmission = spec.refreshAdmission;
+        tier.enterTierRole = [] { setSpeculativePriority(); };
+        tier.prepare = [self](const std::atomic<bool> &cancel) { return self->prepareTier(cancel); };
+        tier.lower = [self](uint32_t u, std::chrono::steady_clock::time_point queuedAt,
+                            const std::atomic<bool> *cancel) {
+            return self->lowerHot(u, queuedAt, cancel);
+        };
+        tier.publish = [self](uint32_t u) { return self->publishHotUnit(u); };
+        // A lowered object nobody will link (the exit, or a stop): freed, and
+        // its row written. Under the scheduler's mutex.
+        tier.dropped = [self](uint32_t u, TierState state) {
+            self->tierLowered_[u].reset();
+            self->logTierRow(u, state == TierState::Cancelled ? "cancelled" : "abandoned");
+        };
+    }
     e->scheduler_ = std::make_unique<UnitScheduler>(
         units + 1, threads, kCompileThreadStackBytes, e->options_.compileThreadHooks,
         [self](uint32_t u, uint32_t requester, LowerReason why, const std::atomic<bool> *cancel) {
             return self->lowerUnit(u, requester, why, cancel);
         },
         [self](uint32_t u, uint32_t requester) { return self->publishUnit(u, requester); },
-        std::move(spec));
+        std::move(spec), std::move(tier));
     e->scheduler_->setPlanTotals(e->plan_.index.functions.size(), units, ops);
+    // Detection reaches the scheduler through this one call (HEAP_106): the
+    // monitor's listener runs on the monitor thread with no lock held.
+    if (e->hotMonitor_) {
+        UnitScheduler *scheduler = e->scheduler_.get();
+        e->hotMonitor_->setOverListener(
+            [scheduler](uint32_t unit, uint64_t) { (void)scheduler->requestTierUp(unit); });
+    }
     return std::move(e);
 }
 
 LazyEngine::~LazyEngine() {
+    // A host that never called `finishForExit` (a failed run, a test): the
+    // timer and the monitor end here, before the index they read is freed.
+    stopHotDetection(/*writeLog=*/false);
     if (scheduler_)
         scheduler_->finishForExit();
     {
@@ -383,9 +604,13 @@ LazyEngine::~LazyEngine() {
     for (uint64_t id : jitCodeIds_)
         Elm::StackUnwind::JitCode::remove(id);
     jitCodeIds_.clear();
+    tierLowered_.clear();
     stubs_.reset();
     jit_.reset();
     log_.reset();
+    hotMonitor_.reset();
+    hotSource_.reset();
+    codeIndex_.reset();
 }
 
 LazyEngine *LazyEngine::running() { return gRunning.load(); }
@@ -446,7 +671,7 @@ llvm::Error preLinkCheck(const LoweredUnit &l, bool isData, const UnitRequest &r
             return bad("the facts name " + llvm::Twine(l.bodies.size()) + " bodies for " +
                        llvm::Twine(request.owned.size()) + " members");
         for (size_t k = 0; k < request.owned.size(); ++k)
-            if (l.bodies[k] != "__eco_body." + request.owned[k])
+            if (l.bodies[k] != request.bodyPrefix + request.owned[k])
                 return bad("the facts name " + l.bodies[k] + " for member " + request.owned[k]);
         want = l.bodies;
     }
@@ -688,10 +913,22 @@ std::vector<size_t> implicatedHits(llvm::StringRef error,
 } // namespace
 
 llvm::Error LazyEngine::publishHeld(uint32_t unit, HeldUnit held) {
+    TierZeroAbi abi;
+    return publishHeldWith(unit, std::move(held), abi);
+}
+
+llvm::Error LazyEngine::publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAbi &abi) {
     if (!held.lowered.diagnostics.empty()) {
         std::fwrite(held.lowered.diagnostics.data(), 1, held.lowered.diagnostics.size(), stderr);
         std::fflush(stderr);
     }
+    // The tier-0 ABI rule (CGEN_107, HEAP_106): a fresh lowering says whether
+    // every member kept its ABI; a cached object does, because an object
+    // whose lowering did not is never stored (below, JITC_003).
+    const bool isCode = unit != dataUnitId();
+    const bool firstHit = !held.cached.empty() && held.cached[0].hit;
+    abi.stable = !isCode || firstHit || held.lowered.abiStable;
+    abi.changed = abi.stable ? std::vector<std::string>() : held.lowered.abiChanged;
     UnitObjectCache *cache = options_.unitCache;
     if (!cache || held.cached.empty())
         return linkAndPublish(unit, std::move(held.lowered));
@@ -730,6 +967,8 @@ llvm::Error LazyEngine::publishHeld(uint32_t unit, HeldUnit held) {
         }
         std::vector<HeldCacheEntry> cached = std::move(entries);
         entries = std::move(fresh->cached);
+        abi.stable = !isCode || fresh->lowered.abiStable;
+        abi.changed = abi.stable ? std::vector<std::string>() : fresh->lowered.abiChanged;
         copies = storeCopies(fresh->lowered, entries);
         err = linkAndPublish(unit, std::move(fresh->lowered));
         if (err) {
@@ -746,16 +985,21 @@ llvm::Error LazyEngine::publishHeld(uint32_t unit, HeldUnit held) {
     if (err)
         return err;
     // Committed only after the unit linked and was published (JITC_003).
+    // A code unit's object whose lowering changed a member's ABI is linked but
+    // never stored, so every tier-0 cache hit is abiStable.
     const LowerReason why = currentLoweringReason();
     for (size_t k = 0; k < entries.size(); ++k)
-        cache->linked(entries[k].key, why, std::move(copies[k]));
+        cache->linked(entries[k].key, why,
+                      abi.stable ? std::move(copies[k]) : std::optional<CachedUnit>());
     return llvm::Error::success();
 }
 
 UnitRequest LazyEngine::request(uint32_t unit) const {
     if (unit == dataUnitId())
         return dataUnitRequest(lowering_);
-    return unitRequestFor(plan_, unit, lowering_);
+    UnitRequest r = unitRequestFor(plan_, unit, lowering_);
+    r.counting = unitCounting(unit);   // CGEN_108: None unless a test host's detector counts
+    return r;
 }
 
 uint64_t LazyEngine::address(llvm::StringRef n) const {
@@ -780,6 +1024,26 @@ llvm::Error LazyEngine::start() {
     const uint32_t units = (uint32_t)plan_.units.size();
     const auto &fns = plan_.index.functions;
     const int64_t tid = currentTid();
+    // From here on the publication hooks are fixed (HEAP_105).
+    started_ = true;
+    // Whether this engine can publish tier-1 objects. Never a failure of the
+    // load: the host reads `hotPublication()` and runs without tiering.
+#if defined(__linux__) && defined(__x86_64__)
+    if (!CoreSync::publicUnwinderLocked())
+        hotPublication_ = HotPublication::UnwinderUnlocked;
+    else if (options_.coreSync)
+        hotPublication_ = CoreSync::registerProcess() ? HotPublication::Ready
+                                                      : HotPublication::NoMembarrier;
+    else
+        hotPublication_ = HotPublication::Off;
+#else
+    hotPublication_ = HotPublication::Platform;
+#endif
+    // Tiering needs it: without the barrier (or off the platform) the run
+    // goes on at tier 0.
+    if (tierOn_.load() && hotPublication_.load() != HotPublication::Ready)
+        stopTiering(hotPublication_.load() == HotPublication::NoMembarrier ? TierOff::CoreSync
+                                                                          : TierOff::Platform);
 
     if (log_) {
         const std::string hash = planHash(plan_);
@@ -804,13 +1068,21 @@ llvm::Error LazyEngine::start() {
         }
         log_->row(UnitLog::Events,
                   "# eco-run unit events v1 epoch_monotonic_ns=%" PRId64
-                  " level=%u mode=%s threads=%u plan_hash=%s speculate=%s spec_threads=%u\n",
+                  " level=%u mode=%s threads=%u plan_hash=%s speculate=%s spec_threads=%u"
+                  " tier=%s tier_hot_ms=%.6g tier_level=%u tier_threads=%u tier_eligible=%u%s\n",
                   log_->epochNs(), lowering_.optLevel, options_.eager ? "eager" : "lazy",
                   scheduler_->threads(), hash.c_str(), speculatePolicyName(options_.speculate),
-                  speculativeThreads());
+                  speculativeThreads(), tierPolicyName(tierPolicy()),
+                  (double)options_.tierHotNs / 1e6, kTierUpLevel, tierThreads_,
+                  tierEligibleCount_,
+                  // Only under a counting detector (CGEN_108): the sampler's line is unchanged.
+                  counting_.empty() ? ""
+                                    : (std::string(" tier_detect=") + tierDetectName(options_.tierDetect) +
+                                       " tier_hot_calls=" + std::to_string(options_.tierHotCalls))
+                                          .c_str());
         log_->text(UnitLog::Events, "unit,trigger,requester_tid,request_s,start_s,lowered_s,"
                                     "published_s,released_s,thread,object_bytes,cache,spec\n");
-        log_->text(UnitLog::Code, "function,start,size\n");
+        log_->text(UnitLog::Code, "function,start,size,tier\n");
         log_->text(UnitLog::Objects,
                    "object,unit,code_start,code_size,data_start,data_size,link_s,sha256\n");
     }
@@ -849,6 +1121,10 @@ llvm::Error LazyEngine::start() {
             jitCodeIds_.push_back(JitCode::add(slabLo, slabHi, JitCode::Kind::Code));
             const auto [stubLo, stubHi] = stubs_->codeRange();
             jitCodeIds_.push_back(JitCode::add(stubLo, stubHi, JitCode::Kind::Stubs));
+            // SYS_014: a sample in a stub or a lazy entry is the engine's.
+            // No unit is linked yet, so this is the index's first record.
+            if (codeIndex_)
+                codeIndex_->add(stubLo, stubHi, kEngineUnit, 0);
 #if defined(__x86_64__) && defined(__ELF__)
             // The resolver written for lazy use (M33c); elsewhere no resolver frame can exist.
             jitCodeIds_.push_back(JitCode::add(reinterpret_cast<uintptr_t>(&__eco_jit_resolver),
@@ -858,11 +1134,37 @@ llvm::Error LazyEngine::start() {
         }
         if (log_) {
             auto [cs, ce] = stubs_->codeRange();
-            log_->row(UnitLog::Code, "-2,%" PRIx64 ",%" PRIu64 "\n", cs, ce - cs);
+            log_->row(UnitLog::Code, "-2,%" PRIx64 ",%" PRIu64 ",0\n", cs, ce - cs);
             auto [ds, dsize] = span(stubObject.data);
             log_->row(UnitLog::Objects, "stub,-2,%" PRIx64 ",%" PRIu64 ",%" PRIx64 ",%" PRIu64 ",%.6f,\n",
                       cs, ce - cs, ds, dsize, log_->seconds(monotonicNs()));
         }
+    }
+    // The counter page (CGEN_108), only under a counting detector: one word
+    // per unit, taken from the slab here, after the stub block and before any
+    // unit is linked, so that no link ever re-protects its pages and every
+    // unit reaches its word with a 32-bit pc-relative displacement. Each
+    // counting unit's word is an absolute symbol, as a slot is. The pages
+    // hold integers only: never a root, and no pc is ever inside them.
+    if (!counting_.empty()) {
+        std::string error;
+        counterPage_ = CounterPage::create(jit_->codeSlab(), units, error);
+        if (!counterPage_)
+            return llvm::make_error<LoweringError>(LoweringStage::Link, error);
+        std::vector<std::pair<std::string, uint64_t>> counterSyms;
+        for (uint32_t u = 0; u < units; ++u)
+            if (counting_[u])
+                counterSyms.push_back({std::string(kUnitCounterPrefix) + fns[plan_.units[u].members[0]].name,
+                                       counterPage_->address(u)});
+        if (llvm::Error err = jit_->defineAbsolute(counterSyms, /*callable=*/false))
+            return llvm::make_error<LoweringError>(LoweringStage::Link,
+                                                   llvm::toString(std::move(err)));
+        if (countSource_)
+            countSource_->attach(counterPage_->words());
+        if (log_)
+            log_->row(UnitLog::Objects, "counters,-4,%" PRIx64 ",0,%" PRIx64 ",%" PRIu64 ",%.6f,\n",
+                      counterPage_->start(), counterPage_->start(), counterPage_->bytes(),
+                      log_->seconds(monotonicNs()));
     }
     LazyEngine *expected = nullptr;
     if (!gRunning.compare_exchange_strong(expected, this) || !setResolveTarget(this)) {
@@ -994,6 +1296,8 @@ LowerOutcome LazyEngine::lowerUnit(uint32_t unit, uint32_t requester, LowerReaso
         return finish({LowerResult::Failed, 0});
     }
     r.loweredNs.store(loweredNs, std::memory_order_relaxed);
+    if (options_.tierSeam && unit != dataUnitId() && !(held->cached.size() && held->cached[0].hit))
+        (void)options_.tierSeam(TierSeam::TierZeroLowered, unit, &held->lowered);
     uint64_t objectBytes = held->lowered.object->getBufferSize();
     for (const auto &more : held->lowered.moreObjects)
         objectBytes += more->getBufferSize();
@@ -1023,8 +1327,22 @@ bool LazyEngine::publishUnit(uint32_t unit, uint32_t requester) {
     } else {
         HeldUnit held = std::move(*held_[unit]);
         held_[unit].reset();
-        if (llvm::Error err = publishHeld(unit, std::move(held)))
+        TierZeroAbi abi;
+        if (llvm::Error err = publishHeldWith(unit, std::move(held), abi))
             error = llvm::toString(std::move(err));
+        else if (!isData) {
+            // Before the scheduler marks the unit Published: a unit whose
+            // tier-0 lowering changed an ABI is never tiered (HEAP_106), since
+            // a redirect is sound only between two lowerings that kept it.
+            tierZeroAbiStable_[unit] = abi.stable ? 1 : 0;
+            if (!abi.stable && scheduler_->abandonTier(unit) && options_.verbose) {
+                std::string names;
+                for (const std::string &n : abi.changed)
+                    names += (names.empty() ? "" : " ") + n;
+                std::fprintf(stderr, "%stier: not tiering %s: tier-0 ABI changed: %s\n",
+                             options_.fatalPrefix.c_str(), headName(unit), names.c_str());
+            }
+        }
     }
     const bool ok = error.empty();
     const int64_t publishedNs = monotonicNs();
@@ -1136,17 +1454,34 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
     // which the stub block defines) and the GC-leaf ledger, before anything
     // is linked.
     std::vector<std::string> outside;
-    // No object references a body it does not define (CGEN_106: every other
-    // unit's function is reached through its stub or slot; review finding F4).
+    // No object references a body, of either tier, that it does not define
+    // (CGEN_106, CGEN_107: every other unit's function is reached through its
+    // stub or slot; review finding F4).
     for (const std::string &n : lowered.externalNames)
-        if (llvm::StringRef(n).starts_with("__eco_body."))
+        if (llvm::StringRef(n).starts_with(kLazyBodyPrefix) ||
+            llvm::StringRef(n).starts_with(kHotBodyPrefix))
             return llvm::make_error<LinkLeftNoTrace>(
-                "the unit references " + n + ", the body of a function of another unit (CGEN_106)");
-    for (const std::string &n : lowered.externalNames)
+                "the unit references " + n +
+                ", the body of a function of another unit (CGEN_106, CGEN_107)");
+    // A unit names no counter but its own, and only when its request counts
+    // (CGEN_108): an object lowered for another request (a cached entry used
+    // where it must not be) fails here with no trace and is lowered afresh.
+    const std::string ownCounter =
+        !isData && unitCounting(unit) != UnitCounting::None
+            ? std::string(kUnitCounterPrefix) + plan_.index.functions[plan_.units[unit].members[0]].name
+            : std::string();
+    for (const std::string &n : lowered.externalNames) {
+        if (llvm::StringRef(n).starts_with(kUnitCounterPrefix)) {
+            if (n != ownCounter)
+                return llvm::make_error<LinkLeftNoTrace>(
+                    "the unit references the counter " + n + ", which is not its own (CGEN_108)");
+            continue;
+        }
         if (!programNames_.contains(n) &&
             !(llvm::StringRef(n).starts_with("__eco_slot.") &&
               plan_.index.byName.contains(llvm::StringRef(n).drop_front(11))))
             outside.push_back(n);
+    }
     if (llvm::Error err = jit_->checkUnitSymbols(outside))
         return llvm::make_error<LinkLeftNoTrace>(llvm::toString(std::move(err)));
     if (llvm::Error err = ledger_.check(lowered.gcReport))
@@ -1212,7 +1547,7 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
                 sizes[s.name] = s.size;
             const Unit &u = plan_.units[unit];
             for (size_t k = 0; k < u.members.size(); ++k)
-                log_->row(UnitLog::Code, "%u,%" PRIx64 ",%" PRIu64 "\n", u.members[k], bodies[k],
+                log_->row(UnitLog::Code, "%u,%" PRIx64 ",%" PRIu64 ",0\n", u.members[k], bodies[k],
                           sizes.lookup(lowered.bodies[k]));
         }
         for (size_t k = 0; k < linked.size(); ++k) {
@@ -1223,6 +1558,13 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
                       isData ? "data" : "unit", isData ? -3 : (int)unit, cs, csize, ds, dsize,
                       log_->seconds(now), shas.lookup(linked[k].name).c_str());
         }
+    }
+    // The publication hooks (HEAP_105): the object is linked and described,
+    // and no slot points at it yet.
+    if (!isData && !publishHooks_.empty()) {
+        const auto [codeLo, codeHi] = bounds(object->code);
+        for (const PublishHook &hook : publishHooks_)
+            hook(unit, 0, codeLo, codeHi);
     }
     // 8. One release store per slot, in member order.
     if (!isData) {
@@ -1237,6 +1579,186 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
                                                                          : "  JIT link (RuntimeDyld)",
                                tLinked - tLink);
         options_.stats->record("  JIT publish", t1 - tLinked);
+    }
+    return llvm::Error::success();
+}
+
+void LazyEngine::addPublishHook(PublishHook hook) {
+    if (started_.load()) {
+        std::fprintf(stderr,
+                     "%sinternal error: a publication hook was added after start() began "
+                     "(the hook list is read without a lock, HEAP_105)\n",
+                     options_.fatalPrefix.c_str());
+        std::fflush(nullptr);
+        std::abort();
+    }
+    if (hook)
+        publishHooks_.push_back(std::move(hook));
+}
+
+llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
+    auto refuse = [unit](const std::string &why) {
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "tier-1 object of unit %u refused: %s (HEAP_105)", unit,
+                                       why.c_str());
+    };
+    // Before start() returned nothing is tiered: the loading thread links
+    // packed, and the stub block may not exist yet.
+    if (!loaded_.load())
+        return refuse("the engine has not started");
+    std::lock_guard<std::mutex> lock(linkMutex_);
+    // Whether this engine can publish hot at all. Without the option the
+    // barrier is registered here, late: it is needed only before the first
+    // redirect.
+    if (hotPublication_.load() == HotPublication::Off)
+        hotPublication_ = CoreSync::registerProcess() ? HotPublication::Ready
+                                                      : HotPublication::NoMembarrier;
+    switch (hotPublication_.load()) {
+    case HotPublication::Ready:
+        break;
+    case HotPublication::NoMembarrier:
+        return refuse("membarrier SYNC_CORE is not available, so no core can be made to see the new "
+                      "code before a slot names it");
+    case HotPublication::UnwinderUnlocked:
+        return refuse("the public libunwind has no FDE-cache lock (ECO_PUBLIC_UNWIND_LOCKED), so "
+                      "unwind data cannot be registered beside a stack walk");
+    case HotPublication::Platform:
+    case HotPublication::Off:
+        return refuse("hot publication is built for Linux x86-64 only");
+    }
+    if (unit == dataUnitId())
+        return refuse("the data unit has no tier 1");
+    if (unit >= plan_.units.size())
+        return refuse("no such unit");
+    const Unit &u = plan_.units[unit];
+    if (u.pinned)
+        return refuse("a pinned unit is never lowered again (CGEN_107)");
+    // Exact under the link lock: tier-0 publication holds it too.
+    for (uint32_t member : u.members)
+        if (stubs_->slotValue(member) == stubs_->lazyEntryAddress(member))
+            return refuse("the unit is not published (the slot of " +
+                          plan_.index.functions[member].name + " holds its lazy entry)");
+    if (hot_[unit])
+        return refuse("the unit was already published hot");
+    if (!lowered.object)
+        return refuse("the lowering has no object");
+    if (!lowered.abiStable)
+        return refuse("the lowering is not abiStable (CGEN_107)");
+    if (!lowered.moreObjects.empty())
+        return refuse("a tier-1 lowering is one object");
+    if (lowered.bodies.size() != u.members.size())
+        return refuse("the lowering has " + std::to_string(lowered.bodies.size()) +
+                      " bodies and the unit " + std::to_string(u.members.size()) + " members");
+    for (size_t k = 0; k < u.members.size(); ++k)
+        if (lowered.bodies[k] != kHotBodyPrefix + plan_.index.functions[u.members[k]].name)
+            return refuse("body " + lowered.bodies[k] + " is not " + kHotBodyPrefix +
+                          plan_.index.functions[u.members[k]].name);
+    // No object references a body, of either tier, that it does not define
+    // (CGEN_106, CGEN_107), then the per-unit symbol check and the GC-leaf
+    // ledger, as `linkAndPublish`.
+    std::vector<std::string> outside;
+    for (const std::string &n : lowered.externalNames) {
+        if (llvm::StringRef(n).starts_with(kLazyBodyPrefix) ||
+            llvm::StringRef(n).starts_with(kHotBodyPrefix))
+            return refuse("the object references " + n +
+                          ", a body it does not define (CGEN_106, CGEN_107)");
+        // Tier-1 code never counts (CGEN_108).
+        if (llvm::StringRef(n).starts_with(kUnitCounterPrefix))
+            return refuse("the object references the counter " + n +
+                          ": a tier-1 object carries no counter (CGEN_108)");
+        if (!programNames_.contains(n) &&
+            !(llvm::StringRef(n).starts_with("__eco_slot.") &&
+              plan_.index.byName.contains(llvm::StringRef(n).drop_front(11))))
+            outside.push_back(n);
+    }
+    if (llvm::Error err = jit_->checkUnitSymbols(outside))
+        return refuse(oneLine(llvm::toString(std::move(err))));
+    // A leaf declaration of an unstamped owner would skip a safepoint, and so
+    // would a tier-1 body that can collect where its tier-0 body could not:
+    // units linked since may call it without one.
+    if (llvm::Error err = ledger_.check(lowered.gcReport))
+        return refuse(oneLine(llvm::toString(std::move(err))));
+    if (llvm::Error err = ledger_.checkRelower(lowered.gcReport))
+        return refuse(oneLine(llvm::toString(std::move(err))));
+    // The slab's reserve. Exact under the link lock: only links take slab.
+    auto need = jit_->slabNeed(*lowered.object, LinkPlacement::FreshPages);
+    if (!need)
+        return refuse(oneLine(llvm::toString(need.takeError())));
+    if (const uint64_t freeBytes = jit_->codeSlab().freeBytes(); freeBytes < *need + kTierSlabReserve)
+        return refuse("the code slab has " + std::to_string(freeBytes) + " bytes free, and the link of up to " +
+                      std::to_string(*need) + " bytes must leave " + std::to_string(kTierSlabReserve) +
+                      " (kTierSlabReserve)");
+
+    // The object's hash for the unit log, before the link takes the buffer.
+    const std::string sha = log_ ? objectHash(lowered.object->getBuffer()) : std::string();
+    if (options_.tierSeam)
+        (void)options_.tierSeam(TierSeam::HotBeforeLink, unit, &lowered);
+
+    // From here on the order is HEAP_105's. Running out of memory is not a
+    // refusal any more: an exception would skip the returns that close the
+    // slab's link window, so it ends the run as a late failure does.
+    try {
+        // 1. The link on fresh pages: relocation, unwind registration, the
+        // stack map section, the object listeners. A failure leaves no
+        // definition and the window closed.
+        auto object = jit_->linkObject(std::move(lowered.object), lowered.bodies,
+                                       LinkPlacement::FreshPages);
+        if (!object)
+            return refuse("the link failed: " + oneLine(llvm::toString(object.takeError())));
+        if (options_.tierSeam)
+            (void)options_.tierSeam(TierSeam::HotAfterLink, unit, &lowered);
+        // 2. The ledger: the unit's leaf declarations (its definitions are tier 0's).
+        ledger_.commitRelower(lowered.gcReport);
+        // 3. Every member's tier-1 body address, before any store.
+        llvm::StringMap<uint64_t> where;
+        for (const JitSymbol &s : object->symbols)
+            where[s.name] = s.address;
+        std::vector<uint64_t> bodies(u.members.size(), 0);
+        for (size_t k = 0; k < u.members.size(); ++k) {
+            auto it = where.find(lowered.bodies[k]);
+            if (it == where.end() || !jit_->codeSlab().contains(it->second))
+                // Linked, but a body cannot be found: the object stays in
+                // the slab and nothing points into it.
+                return refuse("the linked object has no address for " + lowered.bodies[k]);
+            bodies[k] = it->second;
+        }
+        // The unit log's rows of the tier-1 object (HEAP_106): its members'
+        // bodies with tier 1, repeating the function indices, and the object
+        // as kind `hot`.
+        if (log_) {
+            llvm::StringMap<uint64_t> sizes;
+            for (const JitSymbol &s : object->symbols)
+                sizes[s.name] = s.size;
+            for (size_t k = 0; k < u.members.size(); ++k)
+                log_->row(UnitLog::Code, "%u,%" PRIx64 ",%" PRIu64 ",1\n", u.members[k], bodies[k],
+                          sizes.lookup(lowered.bodies[k]));
+            auto [cs, csize] = span(object->code);
+            auto [ds, dsize] = span(object->data);
+            log_->row(UnitLog::Objects,
+                      "hot,%u,%" PRIx64 ",%" PRIu64 ",%" PRIx64 ",%" PRIu64 ",%.6f,%s\n", unit, cs,
+                      csize, ds, dsize, log_->seconds(monotonicNs()), sha.c_str());
+        }
+        // 4. The publication hooks.
+        if (!publishHooks_.empty()) {
+            const auto [codeLo, codeHi] = bounds(object->code);
+            for (const PublishHook &hook : publishHooks_)
+                hook(unit, 1, codeLo, codeHi);
+        }
+        if (hotBody_)
+            for (size_t k = 0; k < u.members.size(); ++k)
+                hotBody_[u.members[k]].store(bodies[k], std::memory_order_release);
+        if (options_.tierSeam && options_.tierSeam(TierSeam::HotBeforeStores, unit, &lowered))
+            return llvm::Error::success();
+        // 5. The barrier: every core passes a point after all the writes
+        // above before a slot can lead the mutator to the new code.
+        CoreSync::beforeRedirect();
+        // 6. The stores. Nothing from here on can fail.
+        hot_[unit] = 1;
+        for (size_t k = 0; k < u.members.size(); ++k)
+            stubs_->redirect(u.members[k], bodies[k]);
+    } catch (const std::bad_alloc &) {
+        reportFatal(plan_.index.functions[u.members[0]].name,
+                    "out of memory while linking its unit's tier-1 object");
     }
     return llvm::Error::success();
 }
@@ -1258,7 +1780,19 @@ void *LazyEngine::resolve(uint32_t i) {
     scheduler_->recordPause(std::chrono::steady_clock::now() - t0);
     LoweringStats::timelineMark("lazy pause", false);
     serializeInstructionStream();
-    return reinterpret_cast<void *>(stubs_->slotValue(i));
+    const uint64_t body = stubs_->slotValue(i);
+    // The evidence that tier-1 code runs (HEAP_106): a first call after main
+    // that enters a tier-1 body; in sync mode every first call of a unit of
+    // the set must.
+    if (hotBody_ && mainStartedFlag_.load(std::memory_order_relaxed)) {
+        if (body != 0 && body == hotBody_[i].load(std::memory_order_acquire))
+            tierEntries_.fetch_add(1, std::memory_order_relaxed);
+        else if (options_.tierSync && tierEligible_[unit] &&
+                 (tierSelected_.empty() || tierSelected_[unit]) &&
+                 scheduler_->tierState(unit) != TierState::Abandoned)
+            tierFirstCallsTier0_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return reinterpret_cast<void *>(body);
 }
 
 void LazyEngine::failFromInitialiser(uint32_t i) {
@@ -1272,7 +1806,37 @@ void LazyEngine::failFromInitialiser(uint32_t i) {
 }
 
 void LazyEngine::markMainStarted() {
+    // Hot detection first (SYS_014), on the mutator: whether the source runs
+    // is known before the scheduler queues anything for after main.
+    if (hotMonitor_ && tierOn_.load()) {
+        std::string why;
+        if (hotMonitor_->start(why)) {
+            mainNs_ = hotMonitor_->startedNs();
+            // Either detector: a sampler that cannot start leaves the run on
+            // counting alone (CGEN_108).
+            if (eitherSource_ && !eitherSource_->sampling()) {
+                tierSamplingOffDetail_ = eitherSource_->sampleOff();
+                if (options_.verbose)
+                    std::fprintf(stderr, "%stier: sampling off (%s), counting alone\n",
+                                 options_.fatalPrefix.c_str(), tierSamplingOffDetail_.c_str());
+            }
+        } else {
+            tierOffDetail_ = why;
+            // Forced mode needs no detection: tiering goes on without it.
+            if (options_.tierHotNs != 0 && !options_.tierSync)
+                stopTiering(TierOff::Timer);
+            else if (options_.verbose)
+                std::fprintf(stderr, "%stier: sampling off (timer)\n", options_.fatalPrefix.c_str());
+        }
+    }
     scheduler_->markMainStarted();
+    mainStartedFlag_.store(true, std::memory_order_relaxed);
+    // The host enters main through eco_main's stub: when its unit is already
+    // hot (sync mode), main itself starts in tier-1 code.
+    if (hotBody_)
+        if (auto it = plan_.index.byName.find("eco_main"); it != plan_.index.byName.end())
+            if (scheduler_->tierState(plan_.index.functions[it->second].unit) == TierState::Hot)
+                tierEntries_.fetch_add(1, std::memory_order_relaxed);
     if (log_) {
         const double now = log_->seconds(monotonicNs());
         log_->row(UnitLog::Events, "-1,main,%" PRId64 ",%.6f,,,,%.6f,,,,none\n", currentTid(), now,
@@ -1302,7 +1866,39 @@ bool LazyEngine::stackMapsComplete() {
     return true;
 }
 
-LazyTotals LazyEngine::totals() const { return scheduler_->totals(); }
+LazyTotals LazyEngine::totals() const {
+    LazyTotals t = scheduler_->totals();
+    if (hotSource_) {
+        const HotSourceTotals h = hotSource_->totals();
+        t.tierSamples = h.samples;
+        t.tierSampledNs = h.sampledNs;
+        t.tierSamplesDropped = h.dropped;
+    }
+    t.tierEntries = tierEntries_.load(std::memory_order_relaxed);
+    t.tierFirstCallsTier0 = tierFirstCallsTier0_.load(std::memory_order_relaxed);
+    return t;
+}
+
+void LazyEngine::stopHotDetection(bool writeLog) {
+    if (!hotMonitor_)
+        return;
+    std::lock_guard<std::mutex> lock(hotStopMutex_);
+    // The timer goes first, then the monitor makes its last round and is
+    // joined (HotMonitor::stop). Idempotent.
+    const bool ran = hotMonitor_->startedNs() != 0;
+    hotMonitor_->stop();
+    if (!writeLog || !log_ || !ran || hotLogWritten_)
+        return;
+    hotLogWritten_ = true;
+    HotLog hot;
+    hotSource_->describe(hot);
+    // The state is the unit's tier state as the run ends (HEAP_106).
+    HotMonitor *monitor = hotMonitor_.get();
+    UnitScheduler *scheduler = scheduler_.get();
+    log_->writeHot(formatHotCsv(hot, *monitor, mainNs_.load(), [scheduler](uint32_t unit) {
+        return tierStateName(scheduler->tierState(unit));
+    }));
+}
 
 SpeculationNote LazyEngine::speculationNote(uint32_t unit) const {
     return scheduler_->speculationNote(unit);
@@ -1311,18 +1907,261 @@ SpeculationNote LazyEngine::speculationNote(uint32_t unit) const {
 void LazyEngine::finishForExit() {
     if (!scheduler_)
         return;
+    // A test host's drain (HEAP_106): the tier queues empty before anything
+    // is cancelled, so the exit path sees every tier-up land.
+    bool drainTimedOut = false;
+    const bool firstCall = !exitNoted_.exchange(true);
+    // Under a counting detector (CGEN_108) a drain first takes the counts as
+    // the program left them: the monitor makes its last round here, so every
+    // unit at or above the threshold at exit has its verdict and is queued
+    // before the drain waits, however short the program was. (The sampler
+    // alone keeps its order: it stops after the drain, below. With either
+    // detector the sample timer stops here too, which is before the
+    // scheduler closes, as SYS_014 asks.)
+    if (firstCall && options_.tierDrainLimit.count() > 0 && !counting_.empty())
+        stopHotDetection(/*writeLog=*/false);
+    if (firstCall && options_.tierDrainLimit.count() > 0 &&
+        !scheduler_->waitTierIdle(options_.tierDrainLimit)) {
+        drainTimedOut = true;
+        std::fprintf(stderr, "%stier test: drain timed out\n", options_.fatalPrefix.c_str());
+    }
+    // SYS_014: the sample timer and then the monitor stop before anything
+    // else, so no unit is queued while the scheduler closes.
+    stopHotDetection(/*writeLog=*/false);
     const int64_t startNs = monotonicNs();
     const ExitWait w = scheduler_->finishForExit();
+    // Then the unit log gets its `hot.csv`, with each unit's final tier state.
+    stopHotDetection(/*writeLog=*/true);
     if (log_ && w.first && options_.speculate != SpeculatePolicy::Off) {
         const int64_t endNs = startNs + std::chrono::duration_cast<std::chrono::nanoseconds>(w.wait).count();
         log_->row(UnitLog::Events, "-4,exit,%" PRId64 ",%.6f,,,,%.6f,%u,%" PRIu64 ",none,exit\n",
                   currentTid(), log_->seconds(startNs), log_->seconds(endNs), w.jobsWaited,
                   w.heldBytesDropped);
     }
+    if (!w.first)
+        return;
+    // What tiering came to: the unit log's `tier-check` row when tiering ran,
+    // and the process-wide record a host's check reads after the engine is
+    // gone.
+    const LazyTotals t = totals();
+    if (log_ && t.tierPolicy)
+        log_->row(UnitLog::Events,
+                  "-5,tier-check,,%.6f,,,,,,,none,entries=%" PRIu64 " first_calls_tier0=%" PRIu64
+                  " published=%u\n",
+                  log_->seconds(monotonicNs()), t.tierEntries, t.tierFirstCallsTier0,
+                  t.tierPublished);
+    TierTestSnapshot snap;
+    snap.filled = true;
+    snap.ran = t.tierPolicy != 0;
+    snap.mainStarted = mainStartedFlag_.load();
+    snap.sync = options_.tierSync;
+    snap.drained = options_.tierDrainLimit.count() > 0;
+    snap.drainTimedOut = drainTimedOut;
+    snap.eligible = tierEligibleCount_;
+    snap.queued = t.tierQueued;
+    snap.published = t.tierPublished;
+    snap.abandoned = t.tierAbandoned;
+    snap.cancelled = t.tierCancelled;
+    snap.entries = t.tierEntries;
+    snap.firstCallsTier0 = t.tierFirstCallsTier0;
+    setTierTestSnapshot(snap);
+}
+
+TierState LazyEngine::tierState(uint32_t unit) const { return scheduler_->tierState(unit); }
+
+void LazyEngine::stopTiering(TierOff why) {
+    tierOff_ = why;
+    tierOn_ = false;
+    if (scheduler_)
+        scheduler_->stopTiering();
+}
+
+void LazyEngine::logTierRow(uint32_t unit, const char *outcome) {
+    if (!log_)
+        return;
+    const TierRecord &r = tierRecords_[unit];
+    auto cell = [&](const std::atomic<int64_t> &ns, char *buf, size_t size) {
+        const int64_t v = ns.load(std::memory_order_relaxed);
+        if (v)
+            std::snprintf(buf, size, "%.6f", log_->seconds(v));
+        else
+            buf[0] = 0;
+    };
+    char hot[32], start[32], lowered[32], published[32], thread[16] = "";
+    cell(r.hotNs, hot, sizeof hot);
+    cell(r.startNs, start, sizeof start);
+    cell(r.loweredNs, lowered, sizeof lowered);
+    cell(r.publishedNs, published, sizeof published);
+    if (const int n = r.thread.load(std::memory_order_relaxed); n >= 0)
+        std::snprintf(thread, sizeof thread, "%d", n);
+    log_->row(UnitLog::Events, "%u,tier,,%s,%s,%s,%s,,%s,%" PRIu64 ",none,%s\n", unit, hot, start,
+              lowered, published, thread, r.objectBytes.load(std::memory_order_relaxed), outcome);
+}
+
+void LazyEngine::noteTierAbandoned(uint32_t unit, const std::string &reason) {
+    if (options_.verbose)
+        std::fprintf(stderr, "%stier: abandoned %s: %s\n", options_.fatalPrefix.c_str(),
+                     headName(unit), reason.c_str());
+}
+
+namespace {
+// Whether two levels' split facts are the same set.
+bool sameFactsParams(const SplitFactsParams &a, const SplitFactsParams &b) {
+    return a.imports == b.imports && a.leafMaxOps == b.leafMaxOps && a.soloThreshold == b.soloThreshold;
+}
+} // namespace
+
+bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
+    const SplitFactsParams tp = splitFactsParamsForLevel(kTierUpLevel);
+    if (sameFactsParams(tp, splitFactsParamsForLevel(lowering_.optLevel))) {
+        tierFactsUsed_ = facts_.get();
+        return true;
+    }
+    // Serial, on this (tier) thread at its priority, and cancellable: the
+    // build reads the frozen module beside the units other threads clone.
+    std::string why;
+    try {
+        auto facts = buildSplitFacts(*module_, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
+                                     /*serial=*/true);
+        if (facts) {
+            tierFacts_ = std::move(*facts);
+            tierFactsUsed_ = tierFacts_.get();
+            return true;
+        }
+        llvm::Error err = facts.takeError();
+        if (err.isA<LoweringCancelled>()) {
+            llvm::consumeError(std::move(err));
+            return false;
+        }
+        why = oneLine(llvm::toString(std::move(err)));
+    } catch (const std::bad_alloc &) {
+        why = "out of memory";
+    }
+    if (options_.verbose)
+        std::fprintf(stderr, "%stier: stopped (tier split facts: %s)\n",
+                     options_.fatalPrefix.c_str(), why.c_str());
+    return false;
+}
+
+TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                                     const std::atomic<bool> *cancel) {
+    TierRecord &rec = tierRecords_[unit];
+    // The scheduler's clock is the log's (CLOCK_MONOTONIC), as the driver's
+    // epoch assumes.
+    rec.hotNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(queuedAt.time_since_epoch())
+                        .count(),
+                    std::memory_order_relaxed);
+    rec.thread.store(UnitScheduler::currentThreadNumber(), std::memory_order_relaxed);
+    setOnCompileThread(true);
+    tlLoweringFunction = plan_.index.functions[plan_.units[unit].members[0]].name;
+    tlLoweringReason = LowerReason::TierUp;
+    tlInUnit = true;
+    if (options_.compileThreadHooks.unitBegins)
+        options_.compileThreadHooks.unitBegins(headName(unit));
+    rec.startNs.store(monotonicNs(), std::memory_order_relaxed);
+    // Every path ends here. A job that ends without an object writes its row
+    // now; a lowered one when it is linked or dropped.
+    auto finish = [&](TierLowerResult result, const std::string &why) {
+        rec.loweredNs.store(monotonicNs(), std::memory_order_relaxed);
+        if (result == TierLowerResult::Abandoned) {
+            logTierRow(unit, "abandoned");
+            noteTierAbandoned(unit, why);
+        } else if (result == TierLowerResult::Cancelled) {
+            logTierRow(unit, "cancelled");
+        }
+        if (options_.compileThreadHooks.unitEnds)
+            options_.compileThreadHooks.unitEnds();
+        tlInUnit = false;
+        tlLoweringFunction = llvm::StringRef();
+        tlLoweringReason = LowerReason::Start;
+        setOnCompileThread(false);
+        return result;
+    };
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    // A test's latch: the job stays in flight until the exit cancels it.
+    if (options_.tierHoldLower && cancel) {
+        while (!cancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return finish(TierLowerResult::Cancelled, "");
+    }
+    if (cancelled())
+        return finish(TierLowerResult::Cancelled, "");
+    if (!tierFactsUsed_)
+        return finish(TierLowerResult::Abandoned, "lowering: the tier split facts were not built");
+    // Stage 1 with the tier facts, stage 2 at the tier level with hot bodies.
+    // No statistics (the shared phase rows stay tier 0's) and no cache.
+    // Running out of memory here abandons the unit: no link was begun.
+    try {
+        auto m = buildUnitModuleFor(*module_, *tierFactsUsed_, plan_, unit);
+        if (!m)
+            return finish(TierLowerResult::Abandoned,
+                          "lowering: " + oneLine(llvm::toString(m.takeError())));
+        auto lowered = lowerUnitModule(**m, hotUnitRequestFor(plan_, unit, lowering_),
+                                       /*stats=*/nullptr, cancel);
+        m->release()->erase();
+        if (!lowered) {
+            llvm::Error err = lowered.takeError();
+            if (err.isA<LoweringCancelled>()) {
+                llvm::consumeError(std::move(err));
+                return finish(TierLowerResult::Cancelled, "");
+            }
+            return finish(TierLowerResult::Abandoned,
+                          "lowering: " + oneLine(llvm::toString(std::move(err))));
+        }
+        if (!lowered->abiStable) {
+            std::string names;
+            for (const std::string &n : lowered->abiChanged)
+                names += (names.empty() ? "" : " ") + n;
+            return finish(TierLowerResult::Abandoned, "ABI changed: " + names);
+        }
+        lowered->diagnostics.clear();   // the unit printed its own at tier 0
+        rec.objectBytes.store(lowered->object->getBufferSize(), std::memory_order_relaxed);
+        tierLowered_[unit] = std::move(*lowered);
+    } catch (const std::bad_alloc &) {
+        return finish(TierLowerResult::Abandoned, "lowering: out of memory");
+    }
+    return finish(TierLowerResult::Lowered, "");
+}
+
+bool LazyEngine::publishHotUnit(uint32_t unit) {
+    TierRecord &rec = tierRecords_[unit];
+    setOnCompileThread(true);
+    tlLoweringFunction = plan_.index.functions[plan_.units[unit].members[0]].name;
+    tlLoweringReason = LowerReason::TierUp;
+    tlInUnit = true;
+    if (options_.compileThreadHooks.unitBegins)
+        options_.compileThreadHooks.unitBegins(headName(unit));
+    std::string error;
+    if (!tierLowered_[unit]) {
+        error = "no lowered object";
+    } else {
+        LoweredUnit lowered = std::move(*tierLowered_[unit]);
+        tierLowered_[unit].reset();
+        try {
+            if (llvm::Error err = publishHot(unit, std::move(lowered)))
+                error = oneLine(llvm::toString(std::move(err)));
+        } catch (const std::bad_alloc &) {
+            // Before the link began (publishHot ends the run itself once it
+            // has): nothing of the object is linked.
+            error = "out of memory before the link";
+        }
+    }
+    const bool ok = error.empty();
+    rec.publishedNs.store(ok ? monotonicNs() : 0, std::memory_order_relaxed);
+    logTierRow(unit, ok ? "hot" : "abandoned");
+    if (!ok)
+        noteTierAbandoned(unit, "link: " + error);
+    if (options_.compileThreadHooks.unitEnds)
+        options_.compileThreadHooks.unitEnds();
+    tlInUnit = false;
+    tlLoweringFunction = llvm::StringRef();
+    tlLoweringReason = LowerReason::Start;
+    setOnCompileThread(false);
+    return ok;
 }
 
 void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason)) {
-    if (tlLoweringReason != LowerReason::Speculative || !onCompileThread())
+    if (!absorbableLowerReason(tlLoweringReason) || !onCompileThread())
         return;
     // Only inside the backend stage: before it (cloning from, or translating
     // out of, the shared MLIR context) the fatal error may have left a shared
@@ -1337,9 +2176,13 @@ void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *r
     const int number = UnitScheduler::currentThreadNumber();
     if (e->log_) {
         auto it = e->plan_.index.byName.find(tlLoweringFunction);
-        if (it != e->plan_.index.byName.end())
-            e->log_->row(UnitLog::Events, "%u,spec,,,,,,,%d,0,none,fatal\n",
-                         e->plan_.index.functions[it->second].unit, number);
+        if (it != e->plan_.index.byName.end()) {
+            const uint32_t unit = e->plan_.index.functions[it->second].unit;
+            if (tlLoweringReason == LowerReason::TierUp)
+                e->logTierRow(unit, "fatal");
+            else
+                e->log_->row(UnitLog::Events, "%u,spec,,,,,,,%d,0,none,fatal\n", unit, number);
+        }
     }
     e->scheduler_->absorbFatalOnThisThread(beforePark, reason);   // never returns on a speculative job
 }

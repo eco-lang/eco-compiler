@@ -55,6 +55,7 @@ set(ECO_TEST_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ExternalSort.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Supervisor.cpp
     ${CMAKE_SOURCE_DIR}/runtime/src/platform/Spawn.cpp
+    ${CMAKE_SOURCE_DIR}/runtime/src/platform/SignalReserve.cpp
     ${ECO_TEST_EMBEDDED}
 )
 

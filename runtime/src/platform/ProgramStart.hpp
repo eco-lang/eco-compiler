@@ -17,10 +17,37 @@
 
 #pragma once
 
+#include "TestHooks.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
+/// Whether this build has the signal storm test hook (`ECO_TEST_SIGNAL_STORM_HZ`, below).
+#if ECO_TEST_HOOKS && defined(__linux__)
+#define ECO_SIGNAL_STORM_HOOK 1
+#else
+#define ECO_SIGNAL_STORM_HOOK 0
+#endif
+
 namespace eco {
+
+#if ECO_SIGNAL_STORM_HOOK
+// The signal storm, a test hook (SYS_013; plans/eco-run-tiering-04-mutator-signals.md). When the
+// environment variable `ECO_TEST_SIGNAL_STORM_HZ` holds a whole number n from 1 to 100000, every
+// `runProgram` signals its mutator thread with `eco::platform::kSampleSignal` n times a second, from
+// the moment the thread has its heap until the run's cleanup is done, or until the process exits. It
+// reserves the signal and installs a handler that only counts, with the flags the tiering sampler
+// uses. A run that finds another handler installed for the signal is not stormed.
+//
+// With `ECO_TEST_SIGNAL_STORM_REPORT=<dir>` each run appends one line to `<dir>/storm.txt` when it
+// ends: `<pid> sent=<s> handled=<h> argv=<the process's command line>`, or
+// `<pid> skipped argv=<...>` for a run that was not stormed. A run that ends normally has
+// handled = sent >= 1; a program that calls exit writes its line while the storm still runs, so its
+// two counts are those of that moment. Nothing is written to stdout or stderr.
+
+/// Returns how many storm signals the current run's mutator has handled so far, or 0 without a storm.
+uint64_t testSignalStormHandled();
+#endif
 
 /// Stack size, in bytes (64 MiB), of the thread `runProgram` makes when `ProgramHooks::newThread` is set.
 ///

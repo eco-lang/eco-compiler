@@ -138,6 +138,7 @@ enum class LowerReason : uint8_t {
     Eager,         // a unit lowered before main in eager mode
     Demand,        // a first call
     Speculative,   // lowered ahead of any call, and held until one
+    TierUp,        // a published unit lowered again at the tier-up level (HEAP_106)
 };
 
 } // namespace eco::jit

@@ -11,7 +11,10 @@
 //   - `ok` execs /bin/sh, which prints the SigBlk and SigIgn lines of its own /proc status: the
 //     new image must start with an empty mask and SIGPIPE not ignored (invariant ExecHandOver);
 //   - `fail` execs a program that does not exist: `replaceProcess` must return -3 with the path
-//     and the reason, and leave the mask and the SIGPIPE disposition as they were.
+//     and the reason, and leave the mask and the SIGPIPE disposition as they were;
+//   - `reserved` and `reserved-fail` do the same after reserving the sampler's signal and
+//     installing a handler for it (SYS_013): the new image must start with that signal ignored
+//     and not pending, and a failed exec must leave the handler installed.
 // The exec tests run on Linux only (they read /proc); elsewhere they say so and pass.
 //
 //===----------------------------------------------------------------------===//
@@ -19,11 +22,13 @@
 #include "EcoRunLaunchTest.hpp"
 #include "../../runtime/src/platform/EcoRunLaunch.hpp"
 #include "../../runtime/src/platform/PlatformPaths.hpp"
+#include "../../runtime/src/platform/SignalReserve.hpp"
 #include "../../runtime/src/platform/Spawn.hpp"
 #include "../SpawnedChildren.hpp"
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -302,7 +307,47 @@ void testExecFailureRestores() {
     TEST_ASSERT(contains(out, "sigpipe-ign=1\n"));
 }
 
+// The exec leaves a reserved signal ignored and not pending (SYS_013): the handler the old image
+// had is gone after an exec, and the default action of a real-time signal ends the process, so an
+// instance generated during the exec must find the signal ignored.
+void testExecIgnoresReservedSignals() {
+    const auto [code, out] = runExecChild("reserved");
+    if (code != 0)
+        throw std::runtime_error("exit " + std::to_string(code) + ": " + out);
+    const long long bit = 1LL << (eco::platform::kSampleSignal - 1);
+    const long long ign = statusMask(out, "SigIgn:");
+    const long long pnd = statusMask(out, "SigPnd:");
+    const long long shd = statusMask(out, "ShdPnd:");
+    if (ign < 0 || pnd < 0 || shd < 0)
+        throw std::runtime_error("no signal lines: " + out);
+    TEST_ASSERT(statusMask(out, "SigBlk:") == 0);
+    if ((ign & bit) == 0)
+        throw std::runtime_error("the reserved signal is not ignored after the exec: " + out);
+    TEST_ASSERT((pnd & bit) == 0);
+    TEST_ASSERT((shd & bit) == 0);
+    TEST_ASSERT((ign & (1LL << (SIGPIPE - 1))) == 0);
+}
+
+// A failed exec puts the reserved signal's handler back.
+void testExecFailureRestoresReserved() {
+    const auto [code, out] = runExecChild("reserved-fail");
+    if (code != 0)
+        throw std::runtime_error("exit " + std::to_string(code) + ": " + out);
+    TEST_ASSERT(contains(out, "rc=-3\n"));
+    if (!contains(out, "reserved-handler=1\n"))
+        throw std::runtime_error("the handler was not restored: " + out);
+    TEST_ASSERT(contains(out, "reserved-delivered=1\n"));
+}
+
 #else
+
+void testExecIgnoresReservedSignals() {
+    std::cout << "  (skipped: the exec tests read /proc and run on Linux only)" << std::endl;
+}
+
+void testExecFailureRestoresReserved() {
+    std::cout << "  (skipped: the exec tests read /proc and run on Linux only)" << std::endl;
+}
 
 void testExecResetsSignals() {
     std::cout << "  (skipped: the exec tests read /proc and run on Linux only)" << std::endl;
@@ -322,9 +367,34 @@ struct ExecChildJob {
     int status = 2;
 };
 
+// How often the handler of the reserved signal ran in this process.
+std::atomic<int> g_reservedHits{0};
+void reservedSignalHandler(int, siginfo_t *, void *) { g_reservedHits.fetch_add(1); }
+
 void *execChildThread(void *arg) {
     auto *job = static_cast<ExecChildJob *>(arg);
     std::string err;
+    if (job->mode == "reserved") {
+        replaceProcess({"/bin/sh", "-c", "grep -E '^(Sig(Blk|Ign|Pnd)|ShdPnd):' /proc/$$/status"}, err);
+        std::cout << "exec failed: " << err << std::endl;
+        job->status = 3;
+        return nullptr;
+    }
+    if (job->mode == "reserved-fail") {
+        const int rc = replaceProcess({"/nonexistent/eco-run-probe"}, err);
+        struct sigaction now {};
+        sigaction(eco::platform::kSampleSignal, nullptr, &now);
+        const bool back = (now.sa_flags & SA_SIGINFO) && now.sa_sigaction == &reservedSignalHandler;
+        // Delivered to this thread before raise returns when the handler is back and unblocked.
+        const int before = g_reservedHits.load();
+        if (back) ::raise(eco::platform::kSampleSignal);
+        std::cout << "rc=" << rc << "\n"
+                  << "reserved-handler=" << (back ? 1 : 0) << "\n"
+                  << "reserved-delivered=" << (g_reservedHits.load() == before + 1 ? 1 : 0) << "\n"
+                  << std::flush;
+        job->status = 0;
+        return nullptr;
+    }
     if (job->mode == "ok") {
         replaceProcess({"/bin/sh", "-c", "grep -E '^Sig(Blk|Ign):' /proc/$$/status"}, err);
         std::cout << "exec failed: " << err << std::endl;
@@ -356,9 +426,21 @@ int runEcoRunExecChild(const std::string &mode) {
     std::cerr << "eco-run-exec: POSIX only\n";
     return 2;
 #else
-    if (mode != "ok" && mode != "fail") {
+    if (mode != "ok" && mode != "fail" && mode != "reserved" && mode != "reserved-fail") {
         std::cerr << "eco-run-exec: unknown mode '" << mode << "'\n";
         return 2;
+    }
+    if (mode == "reserved" || mode == "reserved-fail") {
+        // What a tiering eco has: the sampler's signal reserved, with a handler.
+        if (eco_signal_reserve(eco::platform::kSampleSignal) != 0) {
+            std::cerr << "eco-run-exec: cannot reserve the signal\n";
+            return 2;
+        }
+        struct sigaction sa {};
+        sa.sa_sigaction = &reservedSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = eco::platform::kSampleSignalFlags;
+        sigaction(eco::platform::kSampleSignal, &sa, nullptr);
     }
     // The signal state eco has when it execs: SIGPIPE ignored; SIGUSR1 blocked stands for any mask
     // the calling thread might carry. The thread created below inherits the mask.
@@ -403,4 +485,6 @@ void registerEcoRunLaunchTests(Testing::TestSuite &suite) {
     suite.add(Testing::UnitTest("EcoRunLaunch: refusal here", testRefusalHere));
     suite.add(Testing::UnitTest("EcoRunLaunch: launch-exec-resets-signals", testExecResetsSignals));
     suite.add(Testing::UnitTest("EcoRunLaunch: launch-exec-failure-restores", testExecFailureRestores));
+    suite.add(Testing::UnitTest("EcoRunLaunch: launch-exec-ignores-reserved-signals", testExecIgnoresReservedSignals));
+    suite.add(Testing::UnitTest("EcoRunLaunch: launch-exec-failure-restores-reserved", testExecFailureRestoresReserved));
 }

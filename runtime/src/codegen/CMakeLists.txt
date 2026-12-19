@@ -373,6 +373,7 @@ add_llvm_executable(ecoc
     ../platform/TimerService.cpp
     ../platform/WaitService.cpp
     ../platform/Spawn.cpp
+    ../platform/SignalReserve.cpp
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
@@ -430,6 +431,8 @@ endif()
 
 # Need pthreads for the runtime
 find_package(Threads REQUIRED)
+# ecoc's -emit=jit is a test host of eco-run's tiering, as EcoRunner is (EcoTierTesting.h).
+target_compile_definitions(ecoc PRIVATE ECO_RUN_TIER_TESTING=1)
 target_link_libraries(ecoc PRIVATE Threads::Threads)
 
 # libunwind for stack unwinding in GC root scanning — LLVM's libunwind,
@@ -495,6 +498,7 @@ add_mlir_library(EcoRunner
     ../platform/TimerService.cpp
     ../platform/WaitService.cpp
     ../platform/Spawn.cpp
+    ../platform/SignalReserve.cpp
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
@@ -530,6 +534,9 @@ endif()
 if(ECO_LOWERING_VALIDATION)
     target_compile_definitions(obj.EcoRunner PRIVATE ECO_LOWERING_VALIDATION=1)
 endif()
+# EcoRunner is a test host of eco-run's tiering (plans/eco-run-tiering-06-tier-scheduler.md,
+# Design 10): it reads the ECO_RUN_TIER_TEST_* variables and checks each forced run.
+target_compile_definitions(obj.EcoRunner PRIVATE ECO_RUN_TIER_TESTING=1)
 target_link_libraries(obj.EcoRunner PRIVATE Threads::Threads)
 # PUBLIC so that test/stress-test, which link against EcoRunner, transitively
 # get LLVM libunwind's include dir, library, and rpath flag.
@@ -619,6 +626,7 @@ add_library(EcoRuntimeStatic STATIC
     ../platform/TimerService.cpp
     ../platform/WaitService.cpp
     ../platform/Spawn.cpp
+    ../platform/SignalReserve.cpp
     ../platform/HttpService.cpp
     ../platform/PlatformRuntime.cpp
     ../platform/PortRuntime.cpp
@@ -826,9 +834,13 @@ add_library(EcoProgramLoader STATIC
     ../jit/CodeSlab.cpp
     ../jit/EcoUnitScheduler.cpp
     ../jit/EcoStubBlock.cpp
+    ../jit/EcoCoreSync.cpp
     ../jit/EcoJitResolver.cpp
     ../jit/EcoLazyEngine.cpp
     ../jit/EcoSpeculation.cpp
+    ../jit/EcoTiering.cpp
+    ../jit/EcoHotSampler.cpp
+    ../jit/EcoUnitCounters.cpp
     ../jit/EcoJIT.cpp
     ../jit/EcoJITLink.cpp
     ../jit/EcoJitTls.cpp
@@ -837,6 +849,14 @@ add_library(EcoProgramLoader STATIC
     RuntimeSymbols.cpp
     ../jit/JitEngineSymbols.cpp
 )
+# HEAP_105: whether the public libunwind locks its FDE cache (cmake/LLVMLibunwind.cmake). On this
+# one source only, so that no other target's definition can disagree with what the engine reads
+# (`CoreSync::publicUnwinderLocked`).
+if(NOT DEFINED ECO_PUBLIC_UNWIND_LOCKED)
+    set(ECO_PUBLIC_UNWIND_LOCKED 0)
+endif()
+set_source_files_properties(../jit/EcoCoreSync.cpp PROPERTIES
+    COMPILE_DEFINITIONS "ECO_PUBLIC_UNWIND_LOCKED=${ECO_PUBLIC_UNWIND_LOCKED}")
 target_include_directories(EcoProgramLoader PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../jit

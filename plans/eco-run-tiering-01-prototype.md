@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-18
 ---
 
@@ -894,3 +894,149 @@ UNVERIFIED in this plan:
 - whether `run-jit-run-e2e-quick` passes `ECO_PROTO_*` to `eco-run` (step 5.2 checks);
 - whether `run-jit-run-e2e` takes a filter;
 - the patch size estimate.
+
+---
+
+## Decision record (2026-12-18)
+
+All tables, every row and the notes are in `benchmarks/eco-run-tiering-proto/results.md`; what the
+patch is and is not is in `benchmarks/eco-run-tiering-proto/NOTES.md`. Every `list` row is
+**optimistic** (step 00's hot units tiered at the modelled times: no detection lag, no wrong
+guesses). No verdict here stops the series (U3).
+
+### Inputs
+
+- Prototype binary `/tmp/ecorun/tier-build/keep/tier01/eco-run-proto`, sha256
+  `a8672092ee228915b829fb6b50f4964c1c1b69e79158384855ccac895073fbd5`; `step.patch` sha256
+  `f33edee30e901788911bab600e6ba7d7cbb1469b47a5de7ee3c91e89903c623f` (15 files). The tree was
+  restored: stock `eco-run` is `2f82eb2c6908…` again.
+- Step 00's inputs from `/tmp/ecorun/tier-build/keep/tier00/` (checksums verified): the dev-mode
+  compiler MLIR, `hotlist-<mode>-<a|b>.csv` (theta 10 ms, k 2, cap 2,048 ops; 864 dev and 781 opt
+  units under (a)). Compiler MLIR `78a2e6c2…`. The keep and scratch folders are those of the
+  series' brief, not the `/home/dev/ecorun-keep/tier0x` and `/tmp/ecorun/tier/01` of this plan.
+- 12 CPUs (T = 8, S = 3), about 24 GiB free. Every timed row started at a 1-minute load below 1.5
+  (largest 1.49), one at a time. 57 compiler rows, 9 jit-core peak rows, 15 json-long runs, 54
+  Bench correctness processes; every compiler row wrote the fixed-point output.
+- Drift against step 00: own untiered means are +0.6 % to +1.0 % above 00's (within 3 %); every
+  repeat pair is within 2 %.
+
+### The decisions
+
+Self-build wall, mean of two interleaved runs (spread):
+
+| arm | dev | opt |
+|---|---|---|
+| untiered `-O0` | 180.05 s (1.24 %) | 149.56 s (0.96 %) |
+| untiered `-O2` | 170.45 s (0.52 %) | 142.99 s (0.10 %) |
+| P2k2, idle threads, k = 2 (D3 (a)) | 139.73 s (0.17 %) | 111.38 s (0.58 %) |
+| P2k4, idle threads, k = 4 | 138.66 s (0.24 %) | 111.21 s (0.27 %) |
+| P3, quiet (D3 (b')) | 139.37 s (0.35 %) | 111.27 s (0.13 %) |
+| P4, ahead (D3 (b)) | 139.00 s (0.42 %) | 111.16 s (0.16 %) |
+| P6, `pause:100` (D2 (a')) | 138.86 s (0.09 %) | 111.24 s (0.36 %) |
+
+- **D3 = (b') by the written rule, and the rule decides nothing.** Thresholds n = 1.00 % (dev) and
+  1.17 % (opt, from P2k2's 0.58 % spread). P2k2 against P3 is "not worse" in both modes
+  (+0.26 %, +0.10 %), so (a) does not beat (b') and the rule's "else" gives (b'). The four arms
+  lie within 0.8 % of each other in dev and 0.2 % in opt: on this workload and this hot list the
+  thread rule does not matter. **For the master:** the rule's asymmetry picked (b') over the
+  index's default (a) without evidence for either; (a) costs nothing measurable and leaves
+  HEAP_103 unamended. P4 does not beat both.
+- **k = 2.** P2k4 against P2k2: -0.77 % dev, -0.15 % opt, "not worse", no win. The median wait of
+  a tier job for a thread is 0.1 ms at k = 2. On 4 CPUs the effective k is 1.
+- **D2 = (a), fresh pages.** Layout cost = max(jit-core 0.9885, json-long 1.0427) - 1 = +4.27 %,
+  threshold max(2 %, 2 x 5.13 %) = 10.26 %. On jit-core fresh pages are 1.2 % faster than packed
+  (pairs 0.9861, 0.9909); the json-long figure is inside its own run-to-run spread. P6 is not
+  worse than P5 either (dev 138.86 against 139.24 s, opt 111.24 against 111.33 s), and packing
+  saves about 0.6 MiB of 5.6 MiB of slab. `kTierPackWaitMs` is not needed.
+- **D13 stays (a)** (step 00). Information: `Pb` (base facts, hot list b), one run per mode, is
+  136.06 s dev and 109.89 s opt, 2.3 % and 1.3 % below the chosen arm. The tier facts cost 0.25 to
+  0.37 s once, on the first tier job.
+- **Layout cost and steady state.** jit-core against lazy `-O2`: 0.983 (fresh), 0.995 (packed).
+  json-long pooled medians: fresh 61.0 ms, packed 58.5 ms, lazy `-O2` 64.5 ms (lazy was bimodal,
+  8.5 % spread; 00 had 62.0 ms).
+- **4 CPUs** (`taskset -c 0-3`, T = 4, S = 1, k = 1, one run each): dev 144.22 s against 189.64 s
+  (`-O0`) and 196.01 s (`-O2`); opt 119.89 s against 159.28 s and 175.18 s. Both would pass bars
+  1 and 2 (limits 156.22 s opt, 169.46 s dev), before the sampler's cost.
+- **P8, a 1 ms sampler with no consumer:** +1.24 % on the self-build (pairs 1.0176, 1.0073; the
+  off rows' own spread is 0.68 %) and +0.30 % on the jit-core geomean (pairs 1.0125, 0.9936).
+  **The timer delivered one signal per 4 ms of mutator CPU time** (about 29,000 samples and
+  87,000 overruns per run): per-thread CPU-time timers fire on the scheduler tick. No leg broke
+  with the sampler at 100 us (`run-eco-run-tests` 109 / 0 failed; quick list 138 pass, and the
+  same 20 "no JIT-suite MLIR" failures with and without it).
+
+### GO / NO-GO per use
+
+| use | bar | value | limit | result |
+|---|---|---|---|---|
+| A-opt | 1: long wall + sampler cost | 111.33 s x 1.0124 = 112.71 s | 127.51 s (00's bar rescaled) and 135.84 s (0.95 x own `-O2`) | PASS |
+| A-opt | 3: short wall | 31.13 s | 32.58 s (1.05 x own 31.02 s) | PASS |
+| A-opt | 4: steady state | jit-core 0.983, json-long 0.946 of lazy `-O2` | 1.10, 1.05 | PASS |
+| A-opt | 5: peak RSS | 10.18 GiB | 12 GiB; 11.07 GiB (00) | PASS |
+| A-dev | 2: long wall + sampler cost | 139.24 s x 1.0124 = 140.97 s | 160.88 s (00's bar rescaled) and 162.04 s (0.90 x own `-O0`) | PASS |
+| A-dev | 3: short wall | 31.23 s | 32.69 s (1.05 x own 31.13 s) | PASS |
+| A-dev | 4: steady state | as A-opt | | PASS |
+| A-dev | 5: peak RSS | 10.03 GiB | 12 GiB; 10.97 GiB (00) | PASS |
+| both | 6: correctness | every row's output equal; `P1walk` clean; Bench under forced tiering 26 of 27 on both linkers, the one failure a stock GC abort (below) | | PASS for tiering |
+
+**A-opt: GO. A-dev: GO.** Necessary, not sufficient: the detector's lag and wrong guesses are not
+in these rows. The tiered self-build is 22 % (dev) and 26 % (opt) below untiered `-O0`, and 18 %
+and 22 % below untiered `-O2`; step 00's model predicted 140.5 s and 111.9 s, and the measured
+walls are 139.2 s and 111.3 s.
+
+### Findings for later steps
+
+- **03 (placement, libunwind, membarrier).** Fresh-page links with the mutator running, a
+  `membarrier(PRIVATE_EXPEDITED_SYNC_CORE)` per publication and slot stores gave no wrong output
+  in any row: 16 list rows of about 860 and 780 publications, forced tiering of 11,079 units on
+  the Hello build under the walk check, and 2,709 publications over Bench on each linker under
+  the tiny nursery and the walk check. HEAP_100 (concurrent `addSection`) and HEAP_101 (the
+  public libunwind under concurrent FDE registration) showed no failure; that is absence of
+  evidence from these runs, not a proof, and no TSan leg was run. With thread 0 linking (R-A),
+  27 to 64 demand pauses per self-build waited behind a tier link, 4 to 10 ms in total; a tier
+  object waits 0.18 ms (median) for thread 0, up to 25 ms. Letting the tier thread link its own
+  object changes no wall time. Tier-1 code took 5.6 MiB (dev) and 4.9 MiB (opt) of slab with
+  fresh pages; 133 to 150 KB against 57 KB packed for a 30-unit program, so the page rounding is
+  what a small program pays.
+- **03 (redirect).** A slot redirected while the mutator loops through it works
+  (`ProtoRedirectWhileRunning`). The test needs the callee in another unit than the loop: a
+  function called from a certain block joins the caller's unit.
+- **02 (prefix, ABI).** `__eco_hot.` bodies and the ABI comparison work; `abandoned_abi` was 0 in
+  every run (no unit's ABI changed between the tier-0 and the tier-1 lowering). No tier-1
+  lowering lost a GC-leaf stamp.
+- **04 (signals).** No breakage with a 100 us sampler in the two script legs. No `EINTR`
+  evidence: the legs' programs are too short to be sampled much. The self-build ran to the
+  fixed point with about 29,000 signals delivered to the mutator, twice.
+- **05 (sampler).** Measured cost +1.24 % (self-build) and +0.30 % (jit-core) for a timer asked
+  for at 1 ms that fires every 4 ms. A `kTierSamplePeriod` below the tick (4 ms here) is not
+  delivered by `timer_create` on the thread CPU clock; the overrun count says how many periods a
+  signal stands for.
+- **06 (scheduler).** Exit wait for tier work: 0.1 to 12 ms when the queue is dropped. No unit was
+  abandoned. The tier facts build takes 0.25 to 0.37 s on the first tier job on 12 CPUs, up to
+  0.57 s on 4 (fanned out over the MLIR pool in the prototype). On the short probe the chosen
+  (b') rule published 36 of 37 queued units in dev mode but only 21 of 55 in opt mode (34 still
+  queued at exit, the speculative threads being busy until then); an untimed trial of (a) on the
+  same probe published 55 of 55. The short walls do not differ. Tier lowering CPU: 17.2 s (dev) and 15.3 s (opt) for the list.
+  The last publication is at 122 s of 139 s (dev) and 93 s of 111 s (opt). Sync tiering inside
+  the demand pause needs the start-up units handled apart (the prototype tiers them on the
+  compile threads before `main`).
+- **09 (theta, information).** The theta = 1 ms lists (3,810 and 3,590 units) give 134.80 s dev
+  and 107.09 s opt, 3.2 % and 3.8 % below the 10 ms lists, for 36 s more CPU and 21 MiB of tier
+  code; one run per mode, oracle lists. At k = 2 the opt run's tier jobs then wait 0.46 s
+  (median) for a thread.
+- **Outside the series: a stock GC abort.** `bench-opt.mlir` with
+  `string-search-split-rope=2900` under `test/support/heap-tiny-nursery.json` aborts with
+  `[gc] FATAL: tenure grant: exhausted (the per-class survivor histogram is wrong) (class 3, 0 / 0)`
+  on the stock `eco-run` (`-O0` and `-O2`) and on the prototype with tiering off.
+- **Outside the series: `run-jit-run-e2e-quick` as a target.** Its two `sh -c "[ -n … ] || …"`
+  commands fail with `/bin/sh: 1:  sh /work/test/scripts/…: not found` in this tree, with stock
+  or prototype `eco-run`.
+
+### Index changes for the master
+
+- Part 3.3 rules 2-3 and Part 4 D3: the measurement does not separate (a), (b') and (b). The
+  written rule gives (b'); the master should choose between following it and keeping (a).
+- Part 4 D2: (a). `kTierPackWaitMs` can go.
+- `kTierThreadsMax` = 2, with the effective-k formula as written (k = 1 on 4 CPUs measured).
+- Part 5, "Sampler cost": note the 4 ms delivery floor of the CPU-time timer on this kernel.
+- The short probe's untiered walls were 3 % (dev) and 6 % (opt) above step 00's single runs;
+  bar 3 was judged on this session's own rows.

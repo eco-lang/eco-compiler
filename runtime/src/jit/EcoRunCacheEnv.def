@@ -44,6 +44,10 @@ ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_ALLOC_CENSUS")
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_PERSITE_ZERO")
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_RUNNER_FLAGS")
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_JIT_EAGER")
+// The signal storm test hook of the program start sequence (SYS_013): it signals the mutator, and
+// writes a report, and changes no object.
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_HZ")
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_REPORT")
 
 // Run-only although lowering code names them: report outputs (M12).
 ECO_RUN_CACHE_ENV_RUN_ONLY_AUDITED("ECO_LOWERING_STATS_CSV", "LoweringStats::print writes the totals as CSV")

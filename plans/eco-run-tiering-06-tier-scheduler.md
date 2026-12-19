@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Held gates, on the user's go: the whole test binary and stress-test (plain, tiny-nursery, and the forced and sampler-driven tier legs beyond the families that ran), `full`, `check`, `bootstrap`, the static musl Docker check, Mac and Windows builds (compile only; tiering off, reason `platform`). Tests of the plan's table not written: FactsSerial, the cache-store half of TierZeroAbiUnstable, an ASan child for DestroyWithoutFinish, a fatal error inside a tier job's backend stage (no trigger known). Everything else is built (As built)."
 ---
 
 # `eco run` tiering 06: the tier scheduler (tiering end to end, off by default)
@@ -1377,3 +1378,143 @@ Ruled in the index, 2026-12-18 (Part 9):
 - The `test` binary's filter names for the JIT E2E suites.
 - The build cost of `eco-run-tiertest`.
 - A construct that lowers at `-O0` but raises an LLVM fatal error only at `-O2`.
+
+## As built (2026-12-19)
+
+Sub-steps 06.1 to 06.6 are built (06.4b does not exist: D2 = fresh pages, R-B3) and the targeted
+tests are green; the held gates are in the front matter. The step report
+(`/tmp/ecorun/tier-build/reports/step06.md` during the build) has the test counts and the full
+measurement tables. Tiering stays opt-in (`--tier=on`); the default is off until step 10.
+
+Coordinator rulings acted on: R-B1 (theta stays 10 ms, provisional, not re-tuned here), R-B2
+(D3 = (a): tier work on idle compile threads, k = 2, effective 1 on 4 CPUs), R-B3 (D2 = fresh
+pages: no `kTierPackWaitMs`, no `kTierLinksPerPause`, no 06.4b), R-B5 (scratch under
+`/tmp/ecorun/tier-build/step06/`, kept inputs in `/tmp/ecorun/tier-build/keep/`), R-B6 (known
+defects left alone: the tiny-nursery tenure-grant abort on Bench string-search, and the broken
+`run-jit-run-e2e-quick` target), R-B8 (load gate only: 1-minute load below 1.5 at each start),
+R-B9 (the untiered self-compile check against the references), R-B10, R-B11 (the names phase 6.5
+needs; its detector variable is `ECO_RUN_TIER_TEST_DETECT`), R-B12 (gdb and signal 61), R-B13.
+
+### Names as landed
+
+| name | where | note |
+|---|---|---|
+| `TierState { Ineligible, Cold, Queued, Lowering, Linking, Hot, Abandoned, Cancelled }`, `tierStateName` | `runtime/src/jit/EcoTiering.h` | as the index's 3.2 |
+| `tierThreadCount(threads, speculative, cpus)`, `tierEligible(ops, pinned, isData)` | `EcoTiering.h` | `constexpr`. **Deviation:** `tierEligible` takes the three facts, not a plan and a unit, so the header stays LLVM-free and plan-free; the engine computes them once per unit in `create` |
+| `kTierThreadsMax` 2, `kTierMaxUnitOps` 2048, `kTierJobBytes` 32 MiB, `kTierFactsBytes` 160 MiB, `kTierSlabReserve` 64 MiB | `EcoTiering.h` | all provisional until 09 |
+| `TierOff::{Level, OneThread, CoreSync, Census}` beside 05's | `EcoTiering.h` | `--verbose` reasons `level`, `one compile thread`, `membarrier`, `census` |
+| `TierSelection { All, Half, Heads }` | `EcoTiering.h` | the test hosts' select |
+| `UnitScheduler::requestTierUp(unit)`, `tierState(unit)`, `TierOptions` | `EcoUnitScheduler.{h,cpp}` | the one way detection reaches the scheduler |
+| `LazyEngine::{prepareTier, lowerHot, publishHotUnit, stopTiering, tierThreads, tierEligible, tierEligibleUnits, tierState}` | `EcoLazyEngine.{h,cpp}` | `lowerHot` builds its request with `hotUnitRequestFor(plan_, unit, lowering_)` |
+| `TierSeam { TierZeroLowered, HotBeforeLink, HotAfterLink, HotBeforeStores }`, `LazyEngineOptions::tierSeam` | `EcoLazyEngine.h` | **new, not in the plan:** fault-injection points for the unit tests; a plain `std::function`, null in every host |
+| `LoadOptions::{tierSelect, tierDrainLimit, tierSync, tierHoldLower, tierSeam}`, `LinkedProgram::tierThreads` | `EcoProgramLoader.h` | plain fields; no shipped host sets them |
+| `applyTierTestEnvironment`, `tierTestCheck`, `installTierExitChecker`, `kTierTestDrainLimit` (120 s) | new `runtime/src/jit/EcoTierTesting.h` | included only where `ECO_RUN_TIER_TESTING` is defined |
+| `eco-run-tiertest` (library `EcoRunDriverTierTest`), the macro on `obj.EcoRunner`, `ecoc` and `test/jit/JitTierTestEnvTest.cpp` | `runtime/src/jit/EcoRun.cmake`, `runtime/src/codegen/CMakeLists.txt`, `test/CMakeLists.txt` | `eco-run-tiertest` is `EXCLUDE_FROM_ALL` and differs from `eco-run` only by the macro on the driver library |
+| `ECO_RUN_TIER_TEST_SELECT`, `_SYNC`, `_DRAIN`, `_HOLD` | `EcoTierTesting.h` | read by the test hosts only; the shipped `eco-run` reads none (case `tier-test-env`) |
+| targets `run-eco-run-tests-tier`, `run-eco-run-tests-tier-drain` | top-level `CMakeLists.txt` | the forced legs of the eco-run script (8th and 9th script arguments `tier [drain]`) |
+| `test/jit/JitTierUpTest.cpp` (17 `JitTier/` cases), `test/jit/JitTierTestEnvTest.cpp` (2) | | **Deviation:** the plan's file name `JitTierTest.cpp` was taken by 03's publication tests |
+| HEAP_106 (new); HEAP_102, HEAP_103, HEAP_105, SYS_009, SYS_014, CGEN_107, JITC_003 (amended) | `design_docs/invariants.csv` | SYS_014's amendment (the listener, the stop order, `hot.csv`'s states and `tier1_s`) is beyond the plan's list |
+
+### Observability as landed
+
+- `--verbose`: `eco-run: tier: on (to -O2, <k> threads, hot <theta> ms)`; `tier: off (<reason>)`;
+  `tier: not tiering <head>: tier-0 ABI changed: <names>`; `tier: abandoned <head>: <reason>`;
+  `tier: stopped (tier split facts: <why>)`; `tier: sampling off (timer)` (forced mode, whose
+  tiering goes on without the timer); at exit `tier: <n> units tiered up of <m> queued (...)`.
+- Report rows: `eco-run: tier-up units`, `eco-run: tier-up units abandoned`, `eco-run: tier exit
+  wait` (26 rows in all).
+- Unit log: `events.csv` first-line pairs `tier_level=2 tier_threads=<k> tier_eligible=<n>`; one
+  `tier` row per tier job that ended (`unit,tier,,hot_s,start_s,lowered_s,published_s,,thread,
+  object_bytes,none,<hot|abandoned|cancelled|fatal>`); a last row `-5,tier-check,...,entries=<n>
+  first_calls_tier0=<n> published=<n>`; `code.csv` column `tier`; `objects.csv` kind `hot`;
+  `hot.csv` state is the unit's tier state at exit, and its first line gains the pair `tier1_s`
+  (**new, not in the plan**: sampled CPU in tier-1 bodies).
+- A crash backtrace and the perf map name tier-1 code `__eco_hot.<f>`.
+
+### Deviations from the plan
+
+1. **Which threads are tier threads.** The plan fixes them as S+1..S+k. As built they are the
+   first k compile threads above the speculative ones that are **not parked**: an absorbed LLVM
+   fatal error parks its thread for ever, and with fixed numbers a parked tier thread would have
+   taken its share of the tier work with it. HEAP_106 says so.
+2. **The k = 0 fallback** (S >= 1) lowers a tier job whenever speculation has no job it may take,
+   including while speculation is held back by its byte budget, not only "after speculation has no
+   new job". Found by test: with the plan's rule a budget-bound speculation starved the tier queue
+   for the whole run.
+3. **`-O2 --tier=on` is `tier: off (level)`**, so the eco-run script's forced and sampling legs
+   run at `-O0` (`$LV`); its other cases keep `-O2`.
+4. **Eight eco-run script cases run untiered inside the forced legs** (`t0` / `$T0`): they assert
+   tier-0 specifics (`__eco_body.` names in a crash report or the perf map, speculation counts)
+   that a forced run legitimately changes: speculate-verbose, exit-now-speculate, perf-map-lazy,
+   crash-null, crash-null-all-fp, crash-null-stubs, crash-long-name, crash-null-cached.
+5. **Sync mode** lowers and links a unit's tier-1 object on the compile thread that serves its
+   first call (thread 0 after main), before the unit is `Published`; speculation is off in sync
+   mode.
+6. **A `std::bad_alloc` while a tier job lowers** (before any link) abandons the unit with its row
+   written; it does not end the run.
+7. **Exit order:** the sample timer and the monitor stop **before** the scheduler closes (so
+   nothing is queued while it closes), and `hot.csv` is written after it (so it has the final tier
+   states).
+8. **Tests of the plan's table not written:** `FactsSerial` (needs a counting thread pool);
+   the cache-store half of `TierZeroAbiUnstable` (needs a fake cache; the "never queued for
+   storing" rule is one branch in `cacheStore`); the census case of the engine-level `OffReasons`
+   (`callCensusEnabled()` caches the environment once per process: covered at policy level and
+   by the script); the "at most one link" timing detail of `TierDemandFirst`; an ASan child for
+   `DestroyWithoutFinish` (the case runs under the normal build); a fatal error inside the backend
+   stage of a tier job (no construct known that lowers at `-O0` and is fatal only at `-O2`; the
+   fatal paths before the backend and during the link are tested through `TierSeam`).
+
+### The exit audit (06.4, 14 A.8)
+
+Every way the process ends while compile threads may run, and what stops tier work first:
+
+| exit path | where | tier work stopped by |
+|---|---|---|
+| `main` returns | `runPreparedProgram` -> `finishRun` (`EcoRunDriver.cpp`) | `finishForExit` |
+| `Process.exit` / `System.exit` (`std::exit`) | `system-kernel/src/eco-system/System/System.cpp:300` | `eco_run_before_exit_hook()` just before it -> `stopEngineBeforeExit` -> `finishForExit` |
+| `eco_terminate_process` (`std::exit`): `Debug.todo`, crash with a message, `exitNow` | `runtime/src/allocator/RuntimeExports.cpp:3322` | the same hook, called at `:3312` |
+| an LLVM fatal error, a failed link, an unresolved symbol, incomplete stack maps (`_Exit(125)`) | `EcoJitResolver.cpp`, `EcoRunDriver.cpp`, `EcoLazyEngine.cpp`, `EcoUnitScheduler.cpp` | nothing, by design: `_Exit` runs no destructor and no `atexit`, so no thread is joined or freed under |
+| a fatal signal (SIGSEGV and the like) | the crash reporter, then the default action | nothing, by design (the process dies with its threads) |
+| `runtime/src/jit/eco_jit_link_bench.cpp:85` (`std::exit`) | a bench tool, not a host of the lazy engine | not applicable |
+
+No path was found on which `std::exit` (so static destructors) runs while tier work is in flight
+without the hook before it; the script's `tier-exit-{return,set,now,crash}` cases and their
+control pass in the forced legs, and the test hosts' exit checker ("tier test: tier work in flight
+at exit", 125) never fired. No pre-main warm-up was added.
+
+### Requires of phase 6.5 (its items 7 to 12)
+
+| item | state |
+|---|---|
+| 7. detection reaches the scheduler only through `requestTierUp` | met: the monitor's over-listener calls it; no scheduler file names `HotSampler`; the engine names it once, in `create` |
+| 8. tier-0 requests in `LazyEngine::request`, tier-1 with `hotUnitRequestFor(plan_, unit, lowering_)` | met (`lowerHot`); no tier-0 `UnitRequest` is copied |
+| 9. eligibility and the resolved policy known in `create` | met: `tierEligible_` and the policy are set in `create`, readable through `tierEligible(u)`, `tierEligibleUnits()`, `tierPolicy()` before `start()` |
+| 10. `hot.csv` rows and `tier` rows | met: one `hot.csv` row per unit with a score, `over_s` for every verdict whether or not its job ran; one `tier` row per tier job that ended, with the four times |
+| 11. one function reads the test variables; `eco-run-tiertest` differs only by the macro | met (`applyTierTestEnvironment`; the same driver sources) |
+| 12. `ECO_RUN_TIER_HOT_MS=3600000` keeps sampler and monitor running and queues nothing | met (only 0 is forced mode). Checked by hand on `GcChurnRun` (18 samples, 0 units over, 0 queued, no `tier` row, `tier-check ... published=0`; the same run at 10 ms tiers 1 unit); no script case runs at 3600000 |
+
+
+### Measured (12 CPUs, load gate 1.5, serial; full tables in the step report)
+
+| job | untiered `-O0` | untiered `-O2` | tiered from `-O0` | prototype (01) | bar |
+|---|---|---|---|---|---|
+| compiler self-build, optimized compiler MLIR, wall | 149.62 / 150.22 s | 142.41 / 143.21 / 141.78 s | 108.53 / 107.82 / 108.77 / 108.30 / 108.27 s | 111.3 s | 126.31 s: met |
+| the same, user+sys | 269.9 s | 387.6 s | 246.5 to 249.9 s | | |
+| the same, dev-mode compiler MLIR, wall | 178.01 s | 170.66 s | 134.60 / 133.79 s | 139.2 s | 159.35 s: met |
+| the same on 4 CPUs (`taskset -c 0-3`), optimized MLIR, wall | 159.89 s | 173.79 s | 117.97 / 117.85 s | 119.9 s | |
+| Hello build, wall (3 runs each) | 30.63 / 30.45 / 30.14 s | | 30.30 / 30.31 / 30.78 s | | 31.67 s: met |
+| Bench jit-core, 26 workloads, geomean of medians | 190.5 ms | 88.0 / 88.6 ms | 96.2 / 96.1 ms (1.093x and 1.085x of `-O2`) | | 1.10x: met, narrowly |
+
+A tiered self-build tiers 818 to 832 units (943 and 981 with the dev-mode MLIR) with 15.0 to 15.6 s
+of tier lowering; none was abandoned or cancelled; publication follows the hot verdict by 13 ms
+(median) and 55 to 70 ms (p95), and by 1.3 to 1.7 s for the first units, which wait for the tier
+split facts. Tier-1 code is 1.5 MB in about 940 fresh pages (3.7 MiB), against a reserve of 64 MiB
+and a slab of 1536 MiB. Peak RSS is unchanged (10.5 GiB either way). The exit wait was 0.5 to
+1.4 ms. Every output was equal to the untiered one.
+
+Two things 09 should know. **`kTierMaxUnitOps` costs Bench its worst workload:** `dc-list-mapn`
+spends 0.72 s of its 0.95 s in one function of 8036 ops, which is ineligible, and runs at 2.6x of
+`-O2` (160 ms against 61). **The tier split facts delay the first tier-ups of a short run:** on
+Bench they take 0.18 s, so `array-map-captured` (32 ms a run at `-O2`) gets its tier-1 code 0.4 s
+after `main`, when most of its timed runs are over (60 ms against 32). Its later runs still
+take about 52 ms in a single diagnostic run, which the delay does not explain; not looked into.

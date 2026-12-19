@@ -3,6 +3,7 @@
 #include "EcoUnitLowering.h"
 
 #include "LoweringStats.h"
+#include "../jit/EcoTiering.h"
 
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
@@ -14,8 +15,13 @@
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Object/ELFObjectFile.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/SmallVectorMemoryBuffer.h"
 #include "llvm/Target/TargetMachine.h"
+
+#include <algorithm>
+#include <utility>
 
 namespace eco {
 
@@ -103,6 +109,108 @@ UnitRequest unitRequestFor(const UnitPlan &plan, uint32_t u,
         r.owned.push_back(plan.index.functions[m].name);
     r.lowering = lowering;
     return r;
+}
+
+UnitRequest hotUnitRequestFor(const UnitPlan &plan, uint32_t u,
+                              const ObjectLoweringOptions &lowering) {
+    // The members come from the one unit plan, so they are tier 0's.
+    UnitRequest r = unitRequestFor(plan, u, lowering);
+    r.moduleName = "eco-hot-" + plan.index.functions[plan.units[u].members[0]].name;
+    r.bodyPrefix = kHotBodyPrefix;
+    r.lowering.optLevel = jit::kTierUpLevel;
+    return r;
+}
+
+std::string memberAbiSignature(const llvm::Function &function) {
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    function.getFunctionType()->print(os);
+    os << " cc=" << function.getCallingConv()
+       << " gc=" << (function.hasGC() ? function.getGC() : std::string());
+    // One slot (the return value or a parameter): its ABI attributes in kind
+    // order, whatever order the set holds them in.
+    auto slot = [&](llvm::AttributeSet set) {
+        std::vector<std::pair<unsigned, std::string>> kept;
+        bool inMemory = false;
+        for (llvm::Attribute a : set) {
+            if (a.isStringAttribute())
+                continue;
+            const llvm::Attribute::AttrKind kind = a.getKindAsEnum();
+            inMemory = inMemory || kind == llvm::Attribute::ByVal ||
+                       kind == llvm::Attribute::ByRef || kind == llvm::Attribute::StructRet ||
+                       kind == llvm::Attribute::InAlloca ||
+                       kind == llvm::Attribute::Preallocated;
+            if (llvm::Attribute::isABIAttr(kind))
+                kept.emplace_back((unsigned)kind, a.getAsString());
+        }
+        // `align` fixes the layout of an argument passed in memory; on any
+        // other slot it is a fact about the value.
+        if (inMemory && set.hasAttribute(llvm::Attribute::Alignment))
+            kept.emplace_back((unsigned)llvm::Attribute::Alignment,
+                              set.getAttribute(llvm::Attribute::Alignment).getAsString());
+        std::sort(kept.begin(), kept.end());
+        os << " [";
+        for (size_t k = 0; k < kept.size(); ++k)
+            os << (k ? " " : "") << kept[k].second;
+        os << "]";
+    };
+    const llvm::AttributeList attrs = function.getAttributes();
+    slot(attrs.getRetAttrs());
+    for (unsigned p = 0; p < function.arg_size(); ++p)
+        slot(attrs.getParamAttrs(p));
+    return out;
+}
+
+std::string hotObjectRefusal(llvm::MemoryBufferRef object,
+                             llvm::ArrayRef<std::string> bodies) {
+    auto obj = llvm::object::ObjectFile::createObjectFile(object);
+    if (!obj)
+        return "does not parse: " + llvm::toString(obj.takeError());
+    // Sections whose contents run, or are run through, at load or unload.
+    static const char *const kInitSections[] = {".init_array", ".fini_array", ".ctors",
+                                                ".dtors",      ".preinit_array"};
+    for (const llvm::object::SectionRef &section : (*obj)->sections()) {
+        llvm::Expected<llvm::StringRef> name = section.getName();
+        if (!name)
+            return "does not parse: " + llvm::toString(name.takeError());
+        bool init = *name == "__mod_init_func" || *name == "__mod_term_func";
+        for (llvm::StringRef base : kInitSections)
+            init = init || *name == base ||
+                   (name->starts_with(base) && name->substr(base.size()).starts_with("."));
+        if (init)
+            return ("initialiser section " + *name).str();
+    }
+    llvm::StringSet<> allowed;
+    for (const std::string &b : bodies)
+        allowed.insert(b);
+    for (const llvm::object::SymbolRef &symbol : (*obj)->symbols()) {
+        llvm::Expected<uint32_t> flags = symbol.getFlags();
+        if (!flags)
+            return "does not parse: " + llvm::toString(flags.takeError());
+        if (!(*flags & llvm::object::SymbolRef::SF_Global) ||
+            (*flags & llvm::object::SymbolRef::SF_Undefined))
+            continue;
+        llvm::Expected<llvm::StringRef> name = symbol.getName();
+        if (!name)
+            return "does not parse: " + llvm::toString(name.takeError());
+        llvm::StringRef n = *name;
+        if ((*obj)->isMachO())
+            n.consume_front("_");   // Mach-O's prefix on every global name
+        if (!allowed.contains(n))
+            return ("defines " + n + ", not a body").str();
+    }
+    // Writable bytes of its own, named or not, would be program state beside
+    // the data unit's (ELF only: the flag is read from the section header).
+    if ((*obj)->isELF())
+        for (const llvm::object::SectionRef &section : (*obj)->sections())
+            if (section.getSize() > 0 &&
+                (llvm::object::ELFSectionRef(section).getFlags() & llvm::ELF::SHF_WRITE)) {
+                llvm::Expected<llvm::StringRef> name = section.getName();
+                if (!name)
+                    return "does not parse: " + llvm::toString(name.takeError());
+                return ("writable data section " + *name).str();
+            }
+    return std::string();
 }
 
 UnitRequest dataUnitRequest(const ObjectLoweringOptions &lowering) {
@@ -213,6 +321,20 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (request.lowering.flavour == ObjectFlavour::Linker && request.lowering.jitInlineTls)
         return llvm::make_error<LoweringError>(LoweringStage::Backend,
                                                "jitInlineTls applies to the Jit flavour only");
+    // The body prefixes are a closed set (CGEN_107), and only a unit with
+    // code has a tier-1 object.
+    const bool hot = request.bodyPrefix == kHotBodyPrefix;
+    if (!hot && request.bodyPrefix != kLazyBodyPrefix)
+        return fail("unknown body prefix '" + request.bodyPrefix + "'");
+    if (hot && request.owned.empty())
+        return fail("the hot body prefix needs an owned function (the data unit has no tier 1)");
+    // Only a tier-0 code unit counts (CGEN_108).
+    if (request.counting != UnitCounting::None) {
+        if (hot)
+            return fail("a tier-1 request carries no counting form (CGEN_108)");
+        if (request.owned.empty())
+            return fail("the data unit carries no counting form (CGEN_108)");
+    }
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     if (cancelled())
         return llvm::make_error<LoweringCancelled>();
@@ -252,6 +374,14 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     // The C entry's name, as the AOT partition worker renames it.
     if (llvm::Function *mf = lm->getFunction("main"))
         mf->setName("eco_main");
+    // The calling interface of each member as translated, before any pass of
+    // the backend ran (CGEN_107). Reads only: `getFunction` never creates a
+    // declaration. A member the module lacks gets no text and so compares
+    // unequal below (the renaming fails such a unit first).
+    std::vector<std::string> translatedAbi(request.owned.size());
+    for (size_t k = 0; k < request.owned.size(); ++k)
+        if (const llvm::Function *f = lm->getFunction(request.owned[k]))
+            translatedAbi[k] = memberAbiSignature(*f);
     if (hasReachabilityStamp(*lm))
         if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
             return fail(llvm::toString(std::move(err)));
@@ -267,7 +397,9 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     PartitionWorkerInfo info;
     info.exports = request.owned;
     LazyUnitNames names;
+    names.bodyPrefix = request.bodyPrefix;
     names.owned = request.owned;
+    names.counting = request.counting;
     llvm::SmallVector<char, 0> buffer;
 
     EcoBackendJob job;
@@ -299,6 +431,21 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     LoweredUnit out;
     out.object = std::make_unique<llvm::SmallVectorMemoryBuffer>(
         std::move(buffer), request.moduleName, /*RequiresNullTerminator=*/false);
+    // The calling-interface check (CGEN_107): the body as emitted against the
+    // member as translated. `lm` is the module the object was emitted from.
+    for (size_t k = 0; k < request.owned.size(); ++k) {
+        const llvm::Function *body =
+            k < names.bodies.size() ? lm->getFunction(names.bodies[k]) : nullptr;
+        if (!body || translatedAbi[k].empty() || memberAbiSignature(*body) != translatedAbi[k])
+            out.abiChanged.push_back(request.owned[k]);
+    }
+    out.abiStable = out.abiChanged.empty();
+    if (hot) {
+        const std::string refusal =
+            hotObjectRefusal(out.object->getMemBufferRef(), names.bodies);
+        if (!refusal.empty())
+            return fail("tier-1 object refused (CGEN_107): " + refusal);
+    }
     out.bodies = std::move(names.bodies);
     out.gcReport = std::move(info.gcReport);
     out.externalNames = std::move(names.externalNames);
@@ -323,6 +470,25 @@ llvm::Error GcLeafLedger::check(const GcLeafPartitionReport &report) const {
         if (pendingLeafDecls_.contains(n) && !stampedHere.contains(n))
             return error(n);
     return llvm::Error::success();
+}
+
+llvm::Error GcLeafLedger::checkRelower(const GcLeafPartitionReport &report) const {
+    llvm::StringSet<> stampedHere;
+    for (const std::string &n : report.stampedDefs)
+        stampedHere.insert(n);
+    for (const std::string &n : report.allDefs)
+        if (stamped_.contains(n) && !stampedHere.contains(n))
+            return llvm::createStringError(std::errc::invalid_argument,
+                                           "the tier-1 body of '%s' lost the gc-leaf stamp its "
+                                           "tier-0 body has (CGEN_072 X, CGEN_107)",
+                                           n.c_str());
+    return llvm::Error::success();
+}
+
+void GcLeafLedger::commitRelower(const GcLeafPartitionReport &report) {
+    for (const std::string &n : report.leafDecls)
+        if (!defs_.contains(n))
+            pendingLeafDecls_.insert(n);
 }
 
 void GcLeafLedger::commit(const GcLeafPartitionReport &report) {

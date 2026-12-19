@@ -175,3 +175,37 @@ endif()
 message(STATUS "LLVM libunwind:")
 message(STATUS "  header:  ${LLVM_LIBUNWIND_INCLUDE_DIR}/libunwind.h")
 message(STATUS "  library: ${LLVM_LIBUNWIND_LIBRARY}")
+
+# HEAP_105 (plans/eco-run-tiering-03-concurrent-publication.md): whether this
+# libunwind takes its reader-writer lock around the FDE cache. A tier-up
+# registers a unit's FDEs while the mutator's GC walk may be stepping a frame
+# with the same library, which is sound only with that lock; without it the
+# engine refuses hot publication (`CoreSync::publicUnwinderLocked`,
+# `HotPublication::UnwinderUnlocked`). The evidence is the library's imports
+# (test/scripts/check-public-unwind.sh). Apple and Windows hosts have no lazy
+# tiering, so the result is 0 there.
+find_program(ECO_PUBLIC_UNWIND_NM NAMES llvm-nm nm
+    HINTS "${LLVM_INSTALL_PREFIX}/bin" /opt/llvm-mlir/bin)
+set(ECO_PUBLIC_UNWIND_LOCKED 0)
+if(NOT APPLE AND NOT WIN32 AND ECO_PUBLIC_UNWIND_NM)
+    execute_process(
+        COMMAND sh "${CMAKE_SOURCE_DIR}/test/scripts/check-public-unwind.sh" --quiet
+                "${LLVM_LIBUNWIND_LIBRARY}" "${ECO_PUBLIC_UNWIND_NM}"
+        RESULT_VARIABLE _eco_public_unwind_result
+        OUTPUT_QUIET ERROR_QUIET)
+    if(_eco_public_unwind_result EQUAL 0)
+        set(ECO_PUBLIC_UNWIND_LOCKED 1)
+    endif()
+endif()
+message(STATUS "  FDE cache lock: ECO_PUBLIC_UNWIND_LOCKED=${ECO_PUBLIC_UNWIND_LOCKED}")
+
+# The same check, failing loudly, with the script's self-test. Run by `check`.
+if(NOT APPLE AND NOT WIN32 AND ECO_PUBLIC_UNWIND_NM)
+    add_custom_target(check-public-unwind
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-public-unwind.sh --self-test
+                ${CMAKE_C_COMPILER} ${ECO_PUBLIC_UNWIND_NM}
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-public-unwind.sh
+                ${LLVM_LIBUNWIND_LIBRARY} ${ECO_PUBLIC_UNWIND_NM}
+        COMMENT "Checking the public libunwind's FDE-cache lock (HEAP_105)"
+        VERBATIM)
+endif()

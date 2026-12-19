@@ -238,6 +238,70 @@ int main() {
         result("KeyFieldCounts", ok, lines + codegen + request);
     }
     {
+        // A tier-1 request (CGEN_107) is the same request plus one `bodyPrefix` line, so its
+        // key differs from tier 0's.
+        eco::UnitRequest r;
+        r.moduleName = "eco-unit-x";
+        r.owned = {"x", "y"};
+        std::string cold, hot;
+        eco::jit::appendUnitRequestKey(r, cold);
+        r.bodyPrefix = eco::kHotBodyPrefix;
+        eco::jit::appendUnitRequestKey(r, hot);
+        auto count = [](const std::string &s) { return std::count(s.begin(), s.end(), '\n'); };
+        const std::string want = "bodyPrefix=__eco_hot.\n";
+        const size_t at = hot.find(want);
+        bool ok = count(hot) == 9 && at != std::string::npos &&
+                  hot.find("bodyPrefix=", at + 1) == std::string::npos &&
+                  (at == 0 || hot[at - 1] == '\n') && hot != cold &&
+                  cold.find("bodyPrefix") == std::string::npos &&
+                  // the other eight lines are tier 0's, in order
+                  hot.substr(0, at) + hot.substr(at + want.size()) == cold;
+        result("HotRequestKey", ok, hot);
+    }
+    {
+        // A counted request (CGEN_108) is the same request plus one `counting` line, different
+        // for the two forms, so counted, loop-counted and uncounted objects never share a key.
+        eco::UnitRequest r;
+        r.moduleName = "eco-unit-x";
+        r.owned = {"x", "y"};
+        std::string plain, entries, loops;
+        eco::jit::appendUnitRequestKey(r, plain);
+        r.counting = eco::UnitCounting::Entries;
+        eco::jit::appendUnitRequestKey(r, entries);
+        r.counting = eco::UnitCounting::EntriesAndLoops;
+        eco::jit::appendUnitRequestKey(r, loops);
+        auto count = [](const std::string &s) { return std::count(s.begin(), s.end(), '\n'); };
+        auto without = [](std::string s, const std::string &line) {
+            const size_t at = s.find(line);
+            return at == std::string::npos ? std::string("?") : s.erase(at, line.size());
+        };
+        bool ok = plain.find("counting") == std::string::npos && count(entries) == 9 &&
+                  count(loops) == 9 && entries != loops &&
+                  without(entries, "counting=entries\n") == plain &&
+                  without(loops, "counting=entries+loops\n") == plain;
+        result("CountingRequestKey", ok, entries + loops);
+    }
+    {
+        // The lines of a tier-0 request are byte for byte the ones written before
+        // UnitRequest::bodyPrefix existed (plans/eco-run-tiering-02-hot-objects.md), so no
+        // cached tier-0 entry changed key. A new line in tier-0 requests fails here: that is a
+        // key change to make on purpose (with the key version), not by adding a field.
+        eco::UnitRequest r;
+        r.moduleName = "eco-unit-x";
+        r.owned = {"x", "y"};
+        std::string lines;
+        eco::jit::appendUnitRequestKey(r, lines);
+        const std::string golden = "moduleName=eco-unit-x\n"
+                                   "owned=x\x1fy\n"
+                                   "lowering.optLevel=2\n"
+                                   "lowering.flavour=Jit\n"
+                                   "lowering.unitMaxOps=1024\n"
+                                   "lowering.functionSections=1\n"
+                                   "lowering.dataSliceGlobals=0\n"
+                                   "lowering.jitInlineTls=0\n";
+        result("Tier0RequestLinesUnchanged", lines == golden, lines);
+    }
+    {
         // The request lines are injective in the owned names (13 review K10): a name holding the
         // separator 0x1f, or a newline, never gives the lines of another list.
         auto linesOf = [](std::vector<std::string> owned) {

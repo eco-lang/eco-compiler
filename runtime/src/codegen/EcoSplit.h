@@ -177,9 +177,17 @@ void prepareSplitSource(mlir::ModuleOp module);
 // copies only when `imports` is set, leaf import copies of at most
 // `leafMaxOps` ops only when it is above 0, and solo-callee stamps with
 // `soloThreshold` only when it is above 0. Reads `module` without changing it.
+//
+// `cancel`, when given, is read once per top-level function walked and
+// between the phases of the build: once it is set the call returns
+// `LoweringCancelled` and no facts. With `serial` the whole build runs on the
+// calling thread and schedules nothing on the context's thread pool (the
+// facts are the same either way); otherwise it fans out over the pool when
+// the context has multithreading on.
 llvm::Expected<std::unique_ptr<SplitFacts>> buildSplitFacts(
     mlir::ModuleOp module, bool imports, unsigned leafMaxOps,
-    unsigned soloThreshold);
+    unsigned soloThreshold, const std::atomic<bool> *cancel = nullptr,
+    bool serial = false);
 
 // Returns the graph node index of each name in `names`, or UINT32_MAX for a
 // name that is not a top-level symbol of the facts' module.

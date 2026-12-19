@@ -1,0 +1,1701 @@
+diff -ruN a/runtime/src/jit/CodeSlab.cpp b/runtime/src/jit/CodeSlab.cpp
+--- a/runtime/src/jit/CodeSlab.cpp	2026-12-17 10:39:50.000000000 +0000
++++ b/runtime/src/jit/CodeSlab.cpp	2026-12-18 18:50:55.958628172 +0000
+@@ -161,8 +161,14 @@
+     return base_ + start;
+ }
+ 
+-std::string CodeSlab::prepareLink(uint64_t bytes) {
++std::string CodeSlab::prepareLink(uint64_t bytes, LinkPlacement placement) {
+     std::lock_guard<std::mutex> lock(mutex_);
++    // PROTO (tiering 01): no page holding published code becomes writable.
++    if (placement == LinkPlacement::FreshPages && bytes != 0) {
++        const uint64_t fresh = roundUp(low_, pageSize());
++        if (fresh < size_ - roundUp(high_, pageSize()))
++            low_ = fresh;
++    }
+     const uint64_t gapLo = roundUp(low_, pageSize());
+     const uint64_t gapHi = size_ - roundUp(high_, pageSize());
+     if (bytes == 0 || gapLo >= gapHi)
+diff -ruN a/runtime/src/jit/CodeSlab.h b/runtime/src/jit/CodeSlab.h
+--- a/runtime/src/jit/CodeSlab.h	2026-12-17 10:39:50.000000000 +0000
++++ b/runtime/src/jit/CodeSlab.h	2026-12-18 18:50:55.958628172 +0000
+@@ -53,6 +53,11 @@
+ // naming the variable.
+ llvm::Expected<uint64_t> codeSlabBytesFromEnvironment();
+ 
++// PROTO (tiering 01): where a link's code goes. `FreshPages`: the code end
++// first moves to a page boundary, so the link window's first page holds no
++// published code and the link may run while JIT code runs.
++enum class LinkPlacement { Packed, FreshPages };
++
+ /**
+  * One reserved region of `size()` bytes from which all JIT memory comes.
+  *
+@@ -95,7 +100,7 @@
+     // an error text if the protection cannot be changed, empty on success.
+     // Every `prepareLink` is followed by `endLink`, after the link succeeded
+     // or failed.
+-    std::string prepareLink(uint64_t bytes);
++    std::string prepareLink(uint64_t bytes, LinkPlacement placement = LinkPlacement::Packed);
+     // Ends the window of `prepareLink`: every page that holds code (from the
+     // page that held the code end at `prepareLink` to the code end now) is
+     // made readable and executable again, also when the link allocated no
+diff -ruN a/runtime/src/jit/EcoJIT.cpp b/runtime/src/jit/EcoJIT.cpp
+--- a/runtime/src/jit/EcoJIT.cpp	2026-12-17 08:23:53.000000000 +0000
++++ b/runtime/src/jit/EcoJIT.cpp	2026-12-18 18:50:55.958628172 +0000
+@@ -720,7 +720,8 @@
+ }
+ 
+ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object,
+-                                            ArrayRef<std::string> anchors) {
++                                            ArrayRef<std::string> anchors,
++                                            jit::LinkPlacement placement) {
+     if (!slab_)
+         return makeStringError("linkObject needs an object-mode engine");
+     // The object transform, before anything else sees the object.
+@@ -745,7 +746,7 @@
+     // Commit the pages the object can take now (review finding F3): making
+     // pages writable can fail (strict overcommit, the map count), and
+     // RuntimeDyld would turn a failed allocation into a fatal error.
+-    if (std::string error = slab_->prepareLink(need); !error.empty()) {
++    if (std::string error = slab_->prepareLink(need, placement); !error.empty()) {
+         (void)slab_->endLink();
+         return makeStringError(objectName + ": " + error);
+     }
+diff -ruN a/runtime/src/jit/EcoJIT.h b/runtime/src/jit/EcoJIT.h
+--- a/runtime/src/jit/EcoJIT.h	2026-12-17 08:23:59.000000000 +0000
++++ b/runtime/src/jit/EcoJIT.h	2026-12-18 18:50:55.958628172 +0000
+@@ -189,8 +189,10 @@
+     // The caller serialises links (one at a time). Returns the object's final
+     // ranges and symbols; an object that defines no global symbol is not
+     // linked at all.
+-    llvm::Expected<jit::JitObject> linkObject(std::unique_ptr<llvm::MemoryBuffer> object,
+-                                              llvm::ArrayRef<std::string> anchors);
++    // PROTO (tiering 01): `placement` is passed to `CodeSlab::prepareLink`.
++    llvm::Expected<jit::JitObject>
++    linkObject(std::unique_ptr<llvm::MemoryBuffer> object, llvm::ArrayRef<std::string> anchors,
++               jit::LinkPlacement placement = jit::LinkPlacement::Packed);
+ 
+     // Links the data unit's slices (objects that define data and no code, and
+     // refer to each other's globals) with one lookup of every global they
+diff -ruN a/runtime/src/jit/EcoLazyEngine.cpp b/runtime/src/jit/EcoLazyEngine.cpp
+--- a/runtime/src/jit/EcoLazyEngine.cpp	2026-12-18 16:42:20.000000000 +0000
++++ b/runtime/src/jit/EcoLazyEngine.cpp	2026-12-18 18:50:55.958628172 +0000
+@@ -40,6 +40,12 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #endif
++#if defined(__linux__)   // PROTO (tiering 01)
++#include <csignal>
++#include <linux/membarrier.h>
++#include <pthread.h>
++#include <ucontext.h>
++#endif
+ 
+ namespace eco::jit {
+ 
+@@ -106,6 +112,49 @@
+ 
+ llvm::StringRef currentLoweringFunction() { return tlLoweringFunction; }
+ 
++namespace {   // PROTO (tiering 01): defined with the prototype, below
++bool protoRegisterMembarrier();
++void protoStartSampler(unsigned periodUs);
++void protoStopSampler();
++} // namespace
++
++struct LazyEngine::ProtoState {
++    ProtoTier::Mode mode = ProtoTier::Mode::Off;
++    ProtoTier::Threads threads = ProtoTier::Threads::Idle;
++    ProtoTier::Place place = ProtoTier::Place::Fresh;
++    unsigned k = 2, maxOps = 2048, packWaitMs = 100, samplerUs = 0;
++    bool factsBase = false, drain = false;
++    std::string modeText = "off", threadsText = "idle", placeText = "fresh", logPath, listPath;
++
++    std::once_flag factsOnce;
++    std::unique_ptr<SplitFacts> tierFacts;
++    const SplitFacts *facts = nullptr;
++    double factsMs = 0;
++    std::string factsError;
++
++    struct Row {
++        double hotS = -1;
++        int64_t queuedNs = 0, startNs = 0, loweredNs = 0, linkNs = 0, publishedNs = 0;
++        int thread = -1;
++        const char *placement = "";
++        uint64_t objectBytes = 0, slabBytes = 0;
++        std::string outcome;   // empty: never queued
++    };
++    std::mutex mutex;   // rows, lowered
++    std::vector<Row> rows;
++    std::vector<std::optional<LoweredUnit>> lowered;
++    std::atomic<int64_t> tierCpuNs{0}, linkCpuNs{0}, mainNs{0};
++
++    std::vector<std::pair<double, uint32_t>> list;   // (hot_s, unit), sorted
++    unsigned listMissing = 0;
++    std::atomic<unsigned> listIneligible{0};
++    std::mutex monitorMutex;
++    std::thread monitor;
++    std::atomic<bool> stop{false};
++    bool logWritten = false;
++};
++
++
+ LowerReason currentLoweringReason() { return tlLoweringReason; }
+ 
+ /**
+@@ -360,12 +409,12 @@
+         [self](uint32_t u, uint32_t requester) { return self->publishUnit(u, requester); },
+         std::move(spec));
+     e->scheduler_->setPlanTotals(e->plan_.index.functions.size(), units, ops);
++    e->protoConfigure();   // PROTO (tiering 01)
+     return std::move(e);
+ }
+ 
+ LazyEngine::~LazyEngine() {
+-    if (scheduler_)
+-        scheduler_->finishForExit();
++    finishForExit();   // PROTO (tiering 01): also stops the sampler and the list monitor
+     {
+         // Stop being the running engine before anything is freed, so the
+         // before-exit hook cannot reach this one any more; this waits while
+@@ -780,6 +829,12 @@
+     const uint32_t units = (uint32_t)plan_.units.size();
+     const auto &fns = plan_.index.functions;
+     const int64_t tid = currentTid();
++    // PROTO (tiering 01): no silent degradation.
++    if (proto_ && proto_->mode != ProtoTier::Mode::Off && !protoRegisterMembarrier()) {
++        std::fprintf(stderr, "eco-run-proto: membarrier unavailable\n");
++        std::fflush(nullptr);
++        std::_Exit(3);
++    }
+ 
+     if (log_) {
+         const std::string hash = planHash(plan_);
+@@ -1241,6 +1296,572 @@
+     return llvm::Error::success();
+ }
+ 
++// ===========================================================================
++// PROTO (tiering 01): the throw-away prototype of hot re-lowering. Inert
++// unless an ECO_PROTO_* variable is set. Never landed; see
++// benchmarks/eco-run-tiering-proto/NOTES.md.
++// ===========================================================================
++
++namespace {
++
++bool protoRegisterMembarrier() {
++#if defined(__linux__)
++    static std::once_flag once;
++    static bool ok = false;
++    std::call_once(once, [] {
++        ok = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0;
++    });
++    return ok;
++#else
++    return false;
++#endif
++}
++
++int64_t protoThreadCpuNs() {
++#if defined(__linux__)
++    timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++#else
++    return 0;
++#endif
++}
++
++// The sampler (arm P8): a CPU-time timer of the mutator, a handler that stores
++// the pc into a ring, no consumer.
++struct ProtoSample {
++    uint64_t pc;
++    int overrun;
++};
++ProtoSample gProtoRing[4096];
++std::atomic<uint64_t> gProtoSamples{0}, gProtoOverruns{0};
++std::atomic<bool> gProtoTimerOn{false};
++#if defined(__linux__)
++timer_t gProtoTimer;
++
++void protoSampleHandler(int, siginfo_t *info, void *context) {
++    const uint64_t i = gProtoSamples.fetch_add(1, std::memory_order_relaxed);
++    ProtoSample &s = gProtoRing[i & 4095];
++#if defined(__x86_64__)
++    s.pc = (uint64_t) static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_RIP];
++#else
++    s.pc = 0;
++    (void)context;
++#endif
++    s.overrun = info->si_overrun;
++    if (info->si_overrun > 0)
++        gProtoOverruns.fetch_add((uint64_t)info->si_overrun, std::memory_order_relaxed);
++}
++#endif
++
++void protoStartSampler(unsigned periodUs) {
++#if defined(__linux__)
++    if (periodUs == 0 || gProtoTimerOn.load())
++        return;
++    const int signo = SIGRTMIN + 4;
++    struct sigaction sa {};
++    sa.sa_sigaction = &protoSampleHandler;
++    sa.sa_flags = SA_SIGINFO | SA_RESTART;
++    sigemptyset(&sa.sa_mask);
++    clockid_t clock;
++    sigevent sev{};
++    sev.sigev_notify = SIGEV_THREAD_ID;
++    sev.sigev_signo = signo;
++    sev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
++    itimerspec its{};
++    its.it_interval.tv_sec = periodUs / 1000000;
++    its.it_interval.tv_nsec = (long)(periodUs % 1000000) * 1000;
++    its.it_value = its.it_interval;
++    if (sigaction(signo, &sa, nullptr) != 0 || pthread_getcpuclockid(pthread_self(), &clock) != 0 ||
++        timer_create(clock, &sev, &gProtoTimer) != 0 ||
++        timer_settime(gProtoTimer, 0, &its, nullptr) != 0) {
++        std::fprintf(stderr, "eco-run-proto: cannot start the sample timer\n");
++        std::fflush(nullptr);
++        std::_Exit(3);
++    }
++    gProtoTimerOn.store(true);
++#else
++    (void)periodUs;
++#endif
++}
++
++void protoStopSampler() {
++#if defined(__linux__)
++    if (gProtoTimerOn.exchange(false))
++        timer_delete(gProtoTimer);
++#endif
++}
++
++[[noreturn]] void protoBadValue(const char *name, const char *value) {
++    std::fprintf(stderr, "eco-run-proto: bad %s=%s\n", name, value);
++    std::fflush(nullptr);
++    std::_Exit(3);
++}
++
++} // namespace
++
++void LazyEngine::protoEnsure() {
++    if (proto_)
++        return;
++    proto_ = std::make_shared<ProtoState>();
++    proto_->rows.resize(plan_.units.size() + 1);
++    proto_->lowered.resize(plan_.units.size() + 1);
++}
++
++void LazyEngine::protoConfigure() {
++    auto env = [](const char *n) -> const char * {
++        const char *v = std::getenv(n);
++        return v && *v ? v : nullptr;
++    };
++    const char *mode = env("ECO_PROTO_TIER");
++    const char *log = env("ECO_PROTO_TIER_LOG");
++    const char *sampler = env("ECO_PROTO_SAMPLER");
++    if (mode && std::string(mode) == "off")
++        mode = nullptr;
++    if (!mode && !log && !sampler)
++        return;
++    protoEnsure();
++    ProtoState &p = *proto_;
++    if (log)
++        p.logPath = log;
++    if (sampler) {
++        p.samplerUs = (unsigned)std::strtoul(sampler, nullptr, 10);
++        if (p.samplerUs == 0)
++            protoBadValue("ECO_PROTO_SAMPLER", sampler);
++    }
++    if (!mode)
++        return;
++    const std::string m = mode;
++    p.modeText = m;
++    if (m == "list")
++        p.mode = ProtoTier::Mode::List;
++    else if (m == "all")
++        p.mode = ProtoTier::Mode::All;
++    else
++        protoBadValue("ECO_PROTO_TIER", mode);
++    if (const char *v = env("ECO_PROTO_TIER_THREADS")) {
++        p.threadsText = v;
++        if (p.threadsText == "idle")
++            p.threads = ProtoTier::Threads::Idle;
++        else if (p.threadsText == "quiet")
++            p.threads = ProtoTier::Threads::Quiet;
++        else if (p.threadsText == "ahead")
++            p.threads = ProtoTier::Threads::Ahead;
++        else
++            protoBadValue("ECO_PROTO_TIER_THREADS", v);
++    }
++    if (const char *v = env("ECO_PROTO_TIER_K")) {
++        p.k = (unsigned)std::strtoul(v, nullptr, 10);
++        if (p.k == 0)
++            protoBadValue("ECO_PROTO_TIER_K", v);
++    }
++    if (const char *v = env("ECO_PROTO_TIER_PLACE")) {
++        p.placeText = v;
++        if (p.placeText == "fresh")
++            p.place = ProtoTier::Place::Fresh;
++        else if (p.placeText == "fresh-self")
++            p.place = ProtoTier::Place::FreshSelf;
++        else if (p.placeText == "sync-fresh")
++            p.place = ProtoTier::Place::SyncFresh;
++        else if (p.placeText == "sync-packed")
++            p.place = ProtoTier::Place::SyncPacked;
++        else if (p.placeText.rfind("pause:", 0) == 0) {
++            p.place = ProtoTier::Place::Pause;
++            p.packWaitMs = (unsigned)std::strtoul(v + 6, nullptr, 10);
++        } else
++            protoBadValue("ECO_PROTO_TIER_PLACE", v);
++    }
++    if (const char *v = env("ECO_PROTO_TIER_FACTS")) {
++        if (std::string(v) == "base")
++            p.factsBase = true;
++        else if (std::string(v) != "tier")
++            protoBadValue("ECO_PROTO_TIER_FACTS", v);
++    }
++    if (const char *v = env("ECO_PROTO_TIER_MAX_OPS"))
++        p.maxOps = (unsigned)std::strtoul(v, nullptr, 10);
++    if (const char *v = env("ECO_PROTO_TIER_DRAIN"))
++        p.drain = std::string(v) == "1";
++    const bool sync = p.place == ProtoTier::Place::SyncFresh || p.place == ProtoTier::Place::SyncPacked;
++    if (sync && p.mode != ProtoTier::Mode::All)
++        protoBadValue("ECO_PROTO_TIER_PLACE (sync arms need ECO_PROTO_TIER=all)", p.placeText.c_str());
++    if (p.mode == ProtoTier::Mode::List) {
++        const char *path = env("ECO_PROTO_TIER_LIST");
++        if (!path)
++            protoBadValue("ECO_PROTO_TIER_LIST", "(unset)");
++        p.listPath = path;
++        FILE *f = std::fopen(path, "r");
++        if (!f)
++            protoBadValue("ECO_PROTO_TIER_LIST", path);
++        char line[4096];
++        bool first = true;
++        while (std::fgets(line, sizeof line, f)) {
++            if (first) {
++                first = false;
++                continue;   // the header
++            }
++            llvm::SmallVector<llvm::StringRef, 8> cols;
++            llvm::StringRef(line).rtrim("\r\n").split(cols, ',');
++            double hot = 0;
++            if (cols.size() < 4 || cols[3].getAsDouble(hot))
++                continue;
++            auto it = plan_.index.byName.find(cols[0]);
++            if (it == plan_.index.byName.end()) {
++                p.listMissing += 1;
++                continue;
++            }
++            p.list.push_back({hot, plan_.index.functions[it->second].unit});
++        }
++        std::fclose(f);
++        std::stable_sort(p.list.begin(), p.list.end(),
++                         [](const auto &a, const auto &b) { return a.first < b.first; });
++        for (const auto &[hot, u] : p.list)
++            p.rows[u].hotS = hot;
++    }
++    ProtoTier t;
++    t.mode = p.mode;
++    t.threads = p.threads;
++    t.place = p.place;
++    t.k = p.k;
++    t.packWaitMs = p.packWaitMs;
++    t.drain = p.drain;
++    t.eligible.assign(plan_.units.size() + 1, 0);
++    for (uint32_t u = 0; u < plan_.units.size(); ++u)
++        t.eligible[u] = !plan_.units[u].pinned && plan_.units[u].ops <= p.maxOps;
++    ProtoState *state = proto_.get();
++    t.queued = [state](uint32_t u) {
++        std::lock_guard<std::mutex> lock(state->mutex);
++        state->rows[u].queuedNs = monotonicNs();
++        state->rows[u].outcome = "queued";
++    };
++    t.lower = [this](uint32_t u, const std::atomic<bool> *cancel) { return protoTierJob(u, cancel); };
++    t.link = [this](uint32_t u, bool packed) { protoLink(u, packed); };
++    t.dropped = [state](uint32_t u) {
++        std::lock_guard<std::mutex> lock(state->mutex);
++        state->lowered[u].reset();
++        state->rows[u].outcome = "cancelled";
++    };
++    scheduler_->setProtoTier(std::move(t));
++}
++
++llvm::Expected<LoweredUnit> LazyEngine::protoLowerHot(uint32_t unit,
++                                                      const std::atomic<bool> *cancel) {
++    protoEnsure();
++    ProtoState &p = *proto_;
++    if (unit >= plan_.units.size())
++        return llvm::createStringError("not a code unit");
++    std::call_once(p.factsOnce, [&] {
++        if (p.factsBase) {
++            p.facts = facts_.get();
++            return;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        SplitFactsParams fp = splitFactsParamsForLevel(2);
++        auto facts = buildSplitFacts(*module_, fp.imports, fp.leafMaxOps, fp.soloThreshold);
++        if (!facts) {
++            p.factsError = llvm::toString(facts.takeError());
++            return;
++        }
++        p.tierFacts = std::move(*facts);
++        p.facts = p.tierFacts.get();
++        p.factsMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    });
++    if (!p.facts)
++        return llvm::createStringError("tier split facts: " + p.factsError);
++    if (cancel && cancel->load(std::memory_order_relaxed))
++        return llvm::make_error<LoweringCancelled>();
++    auto m = buildUnitModuleFor(*module_, *p.facts, plan_, unit);
++    if (!m)
++        return m.takeError();
++    UnitRequest req = unitRequestFor(plan_, unit, lowering_);
++    req.lowering.optLevel = 2;   // kTierUpLevel
++    req.moduleName = std::string("eco-hot-") + headName(unit);
++    protoSetTierLowering(true);
++    auto lowered = lowerUnitModule(**m, req, nullptr, cancel);
++    protoSetTierLowering(false);
++    m->release()->erase();
++    return lowered;
++}
++
++bool LazyEngine::protoTierJob(uint32_t unit, const std::atomic<bool> *cancel) {
++    ProtoState &p = *proto_;
++    const bool sync = p.place == ProtoTier::Place::SyncFresh || p.place == ProtoTier::Place::SyncPacked;
++    const int64_t startNs = monotonicNs();
++    // A tier job's LLVM fatal error inside the backend stage is absorbed as a
++    // speculative job's is (the sync arms keep the publishing item's reason).
++    const bool wasCompile = onCompileThread();
++    const LowerReason wasReason = tlLoweringReason;
++    const llvm::StringRef wasFunction = tlLoweringFunction;
++    setOnCompileThread(true);
++    if (!sync) {
++        tlLoweringReason = LowerReason::Speculative;
++        tlLoweringFunction = llvm::StringRef();
++    }
++    const int64_t cpu0 = protoThreadCpuNs();
++    auto lowered = protoLowerHot(unit, cancel);
++    p.tierCpuNs.fetch_add(protoThreadCpuNs() - cpu0);
++    tlLoweringReason = wasReason;
++    tlLoweringFunction = wasFunction;
++    setOnCompileThread(wasCompile);
++    const int64_t loweredNs = monotonicNs();
++    std::string outcome;
++    uint64_t objectBytes = 0;
++    if (!lowered) {
++        llvm::Error err = lowered.takeError();
++        if (err.isA<LoweringCancelled>()) {
++            llvm::consumeError(std::move(err));
++            outcome = "cancelled";
++        } else {
++            const std::string text = oneLine(llvm::toString(std::move(err)));
++            outcome = text.find("ABI of '") != std::string::npos ? "abandoned:abi"
++                                                                  : "abandoned:" + text.substr(0, 60);
++        }
++    } else {
++        objectBytes = lowered->object->getBufferSize();
++    }
++    {
++        std::lock_guard<std::mutex> lock(p.mutex);
++        ProtoState::Row &r = p.rows[unit];
++        if (r.queuedNs == 0)
++            r.queuedNs = startNs;   // the sync arms have no queue
++        r.startNs = startNs;
++        r.loweredNs = loweredNs;
++        r.thread = UnitScheduler::currentThreadNumber();
++        r.objectBytes = objectBytes;
++        r.outcome = lowered ? "lowered" : outcome;
++        if (lowered && p.place != ProtoTier::Place::FreshSelf)
++            p.lowered[unit] = std::move(*lowered);
++    }
++    if (!lowered)
++        return false;
++    if (p.place == ProtoTier::Place::FreshSelf) {
++        // The control arm: the (niced) tier thread links its own object.
++        {
++            std::lock_guard<std::mutex> lock(p.mutex);
++            p.lowered[unit] = std::move(*lowered);
++        }
++        protoLink(unit, false);
++        return false;
++    }
++    return true;
++}
++
++void LazyEngine::protoLink(uint32_t unit, bool packed) {
++    ProtoState &p = *proto_;
++    std::optional<LoweredUnit> lowered;
++    {
++        std::lock_guard<std::mutex> lock(p.mutex);
++        lowered = std::move(p.lowered[unit]);
++        p.lowered[unit].reset();
++    }
++    if (!lowered)
++        return;
++    const int64_t linkNs = monotonicNs();
++    const int64_t cpu0 = protoThreadCpuNs();
++    uint64_t slabBytes = 0;
++    llvm::Error err = publishHot(unit, std::move(*lowered),
++                                 packed ? LinkPlacement::Packed : LinkPlacement::FreshPages, &slabBytes);
++    p.linkCpuNs.fetch_add(protoThreadCpuNs() - cpu0);
++    std::string outcome = "hot";
++    if (err)
++        outcome = "abandoned:" + oneLine(llvm::toString(std::move(err))).substr(0, 60);
++    std::lock_guard<std::mutex> lock(p.mutex);
++    ProtoState::Row &r = p.rows[unit];
++    r.linkNs = linkNs;
++    r.publishedNs = monotonicNs();
++    r.placement = packed ? "packed" : "fresh";
++    r.slabBytes = slabBytes;
++    r.outcome = std::move(outcome);
++}
++
++llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered, LinkPlacement placement,
++                                   uint64_t *slabBytes) {
++    if (unit >= plan_.units.size())
++        return llvm::createStringError("not a code unit");
++    if (placement == LinkPlacement::Packed && loaded_.load() && parked_.load() == 0) {
++        std::fprintf(stderr,
++                     "%sinternal error: tier unit %u would be linked packed while JIT code may run\n",
++                     options_.fatalPrefix.c_str(), unit);
++        std::fflush(nullptr);
++        std::abort();
++    }
++    if (placement == LinkPlacement::FreshPages && !protoRegisterMembarrier())
++        return llvm::createStringError("membarrier unavailable");
++    std::lock_guard<std::mutex> lock(linkMutex_);
++    for (const std::string &n : lowered.externalNames)
++        if (llvm::StringRef(n).starts_with("__eco_body.") || llvm::StringRef(n).starts_with("__eco_hot."))
++            return llvm::createStringError("the tier unit references " + n + " (CGEN_106)");
++    std::vector<std::string> outside;
++    for (const std::string &n : lowered.externalNames)
++        if (!programNames_.contains(n) &&
++            !(llvm::StringRef(n).starts_with("__eco_slot.") &&
++              plan_.index.byName.contains(llvm::StringRef(n).drop_front(11))))
++            outside.push_back(n);
++    if (llvm::Error err = jit_->checkUnitSymbols(outside))
++        return err;
++    if (llvm::Error err = ledger_.check(lowered.gcReport))
++        return err;
++    if (llvm::Error err = ledger_.protoCheckRelower(lowered.gcReport))
++        return err;
++    if (!lowered.moreObjects.empty())
++        return llvm::createStringError("a tier unit has one object");
++    const uint64_t usedBefore = jit_->codeSlab().usedBytes();
++    auto object = jit_->linkObject(std::move(lowered.object), lowered.bodies, placement);
++    if (slabBytes)
++        *slabBytes = jit_->codeSlab().usedBytes() - usedBefore;
++    if (!object)
++        return object.takeError();
++    // From here on a failure leaves the object linked and unreachable.
++    if (object->initArray.second > object->initArray.first)
++        return llvm::createStringError("init: the tier object has initialisers");
++    // Only the leaf declarations: the definitions and their stamps are tier 0's.
++    GcLeafPartitionReport decls;
++    decls.leafDecls = lowered.gcReport.leafDecls;
++    ledger_.commit(decls);
++    llvm::StringMap<uint64_t> where;
++    for (const JitSymbol &s : object->symbols)
++        where[s.name] = s.address;
++    const Unit &u = plan_.units[unit];
++    if (lowered.bodies.size() != u.members.size())
++        return llvm::createStringError("the tier unit's bodies do not match its members");
++    std::vector<uint64_t> bodies(lowered.bodies.size(), 0);
++    for (size_t k = 0; k < lowered.bodies.size(); ++k) {
++        auto it = where.find(lowered.bodies[k]);
++        if (it == where.end() || it->second == 0)
++            return llvm::createStringError("no address for " + lowered.bodies[k]);
++        bodies[k] = it->second;
++    }
++#if defined(__linux__)
++    // Every core that may run the mutator serialises before a slot names the
++    // new code (a parked mutator serialises itself when it leaves `resolve`).
++    if (placement == LinkPlacement::FreshPages &&
++        syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) != 0)
++        return llvm::createStringError("membarrier failed");
++#endif
++    for (size_t k = 0; k < u.members.size(); ++k)
++        stubs_->publish(u.members[k], bodies[k]);
++    return llvm::Error::success();
++}
++
++void LazyEngine::protoStartMonitor() {
++    ProtoState &p = *proto_;
++    if (p.mode != ProtoTier::Mode::List || p.list.empty())
++        return;
++    std::lock_guard<std::mutex> lock(p.monitorMutex);
++    if (p.monitor.joinable())
++        return;
++#if !defined(_WIN32)
++    sigset_t all, old;
++    sigfillset(&all);
++    pthread_sigmask(SIG_BLOCK, &all, &old);   // the new thread inherits the mask
++#endif
++    p.monitor = std::thread([this] {
++        ProtoState &p = *proto_;
++        size_t next = 0;
++        std::vector<uint32_t> waiting;
++        while (!p.stop.load(std::memory_order_relaxed)) {
++            const double now = (double)(monotonicNs() - p.mainNs.load()) / 1e9;
++            while (next < p.list.size() && p.list[next].first <= now)
++                waiting.push_back(p.list[next++].second);
++            // A unit not yet published is looked at again next round.
++            size_t keep = 0;
++            for (uint32_t u : waiting) {
++                if (scheduler_->state(u) != UnitState::Published)
++                    waiting[keep++] = u;
++                else if (!scheduler_->requestTierUp(u))
++                    p.listIneligible.fetch_add(1);
++            }
++            waiting.resize(keep);
++            if (next >= p.list.size() && waiting.empty())
++                break;
++            double sleepS = 0.010;
++            if (waiting.empty() && next < p.list.size())
++                sleepS = std::min(0.010, std::max(0.0002, p.list[next].first - now));
++            std::this_thread::sleep_for(std::chrono::duration<double>(sleepS));
++        }
++    });
++#if !defined(_WIN32)
++    pthread_sigmask(SIG_SETMASK, &old, nullptr);
++#endif
++}
++
++void LazyEngine::protoWriteLog() {
++    ProtoState &p = *proto_;
++    if (p.logWritten || p.logPath.empty())
++        return;
++    p.logWritten = true;
++    FILE *f = std::fopen(p.logPath.c_str(), "w");
++    if (!f) {
++        std::fprintf(stderr, "eco-run-proto: cannot write %s\n", p.logPath.c_str());
++        return;
++    }
++    const LazyTotals totals = scheduler_->totals();
++    const ProtoTierStats stats = scheduler_->protoStats();
++    std::fprintf(f,
++                 "# eco-run proto v1 mode=%s threads=%s k=%u place=%s facts=%s max_ops=%u T=%u S=%u\n",
++                 p.modeText.c_str(), p.threadsText.c_str(), p.k, p.placeText.c_str(),
++                 p.factsBase ? "base" : "tier", p.maxOps, scheduler_->threads(),
++                 (unsigned)totals.specThreads);
++    std::fprintf(f, "unit,head,ops,hot_s,queued_s,start_s,lowered_s,linked_s,published_s,thread,"
++                    "placement,object_bytes,slab_bytes,outcome\n");
++    const int64_t mainNs = p.mainNs.load();
++    auto at = [&](int64_t ns, char *buf, size_t n) {
++        if (ns == 0)
++            buf[0] = 0;
++        else
++            std::snprintf(buf, n, "%.6f", (double)(ns - mainNs) / 1e9);
++        return buf;
++    };
++    uint64_t queued = 0, lowered = 0, published = 0, abandoned = 0, abi = 0, cancelled = 0,
++             packed = 0, fresh = 0, slab = 0, eligible = 0;
++    std::lock_guard<std::mutex> lock(p.mutex);
++    for (uint32_t u = 0; u < plan_.units.size(); ++u) {
++        eligible += !plan_.units[u].pinned && plan_.units[u].ops <= p.maxOps;
++        const ProtoState::Row &r = p.rows[u];
++        if (r.outcome.empty())
++            continue;
++        queued += 1;
++        lowered += r.loweredNs != 0 && r.objectBytes != 0;
++        slab += r.slabBytes;
++        if (r.outcome == "hot") {
++            published += 1;
++            (std::string(r.placement) == "packed" ? packed : fresh) += 1;
++        } else if (r.outcome.rfind("abandoned", 0) == 0) {
++            abandoned += 1;
++            abi += r.outcome == "abandoned:abi";
++        } else {
++            cancelled += 1;   // cancelled, or still queued or lowered at exit
++        }
++        char hot[32] = "", b1[32], b2[32], b3[32], b4[32], b5[32];
++        if (r.hotS >= 0)
++            std::snprintf(hot, sizeof hot, "%.6f", r.hotS);
++        std::string outcome = r.outcome;
++        std::replace(outcome.begin(), outcome.end(), ',', ';');
++        std::fprintf(f, "%u,%s,%u,%s,%s,%s,%s,%s,%s,%d,%s,%" PRIu64 ",%" PRIu64 ",%s\n", u,
++                     headName(u), plan_.units[u].ops, hot, at(r.queuedNs, b1, sizeof b1),
++                     at(r.startNs, b2, sizeof b2), at(r.loweredNs, b3, sizeof b3),
++                     at(r.linkNs, b4, sizeof b4), at(r.publishedNs, b5, sizeof b5), r.thread,
++                     r.placement, r.objectBytes, r.slabBytes, outcome.c_str());
++    }
++    std::fprintf(f,
++                 "# end queued=%" PRIu64 " lowered=%" PRIu64 " published=%" PRIu64 " abandoned=%" PRIu64
++                 " abandoned_abi=%" PRIu64 " cancelled=%" PRIu64 " packed=%" PRIu64 " fresh=%" PRIu64
++                 " tier_cpu_s=%.3f link_cpu_s=%.3f facts_ms=%.1f exit_wait_ms=%.1f drain_ms=%.1f"
++                 " list_missing=%u list_ineligible=%u eligible=%" PRIu64 " slab_bytes=%" PRIu64
++                 " startup_tiered=%" PRIu64 " fatal=%" PRIu64 " pauses_behind_link=%" PRIu64
++                 " behind_link_ms=%.3f samples=%" PRIu64 " overruns=%" PRIu64 " wraps=%" PRIu64 "\n",
++                 queued, lowered, published, abandoned, abi, cancelled, packed, fresh,
++                 (double)p.tierCpuNs.load() / 1e9, (double)p.linkCpuNs.load() / 1e9, p.factsMs,
++                 (double)totals.exitWaitNs / 1e6, (double)stats.drainNs / 1e6, p.listMissing,
++                 p.listIneligible.load(), eligible, slab, stats.startupTiered, stats.fatal,
++                 stats.pausesBehindLink, (double)stats.behindLinkNs / 1e6, gProtoSamples.load(),
++                 gProtoOverruns.load(), gProtoSamples.load() / 4096);
++    std::fclose(f);
++}
++
++// ===========================================================================
++// end PROTO
++// ===========================================================================
++
+ void *LazyEngine::resolve(uint32_t i) {
+     LoweringStats::timelineMark("lazy pause", true);
+     const auto t0 = std::chrono::steady_clock::now();
+@@ -1272,7 +1893,19 @@
+ }
+ 
+ void LazyEngine::markMainStarted() {
+-    scheduler_->markMainStarted();
++    if (proto_) {
++        // PROTO (tiering 01): the sync arms tier the start-up units inside this
++        // call, on compile threads, while the caller (the mutator) waits.
++        MutatorParked parked(*this);
++        scheduler_->markMainStarted();
++    } else {
++        scheduler_->markMainStarted();
++    }
++    if (proto_) {
++        proto_->mainNs.store(monotonicNs());
++        protoStartSampler(proto_->samplerUs);
++        protoStartMonitor();
++    }
+     if (log_) {
+         const double now = log_->seconds(monotonicNs());
+         log_->row(UnitLog::Events, "-1,main,%" PRId64 ",%.6f,,,,%.6f,,,,none\n", currentTid(), now,
+@@ -1311,8 +1944,17 @@
+ void LazyEngine::finishForExit() {
+     if (!scheduler_)
+         return;
++    if (proto_) {   // PROTO (tiering 01): the timer first, then the list monitor
++        protoStopSampler();
++        proto_->stop.store(true);
++        std::lock_guard<std::mutex> lock(proto_->monitorMutex);
++        if (proto_->monitor.joinable() && proto_->monitor.get_id() != std::this_thread::get_id())
++            proto_->monitor.join();
++    }
+     const int64_t startNs = monotonicNs();
+     const ExitWait w = scheduler_->finishForExit();
++    if (proto_ && w.first)
++        protoWriteLog();
+     if (log_ && w.first && options_.speculate != SpeculatePolicy::Off) {
+         const int64_t endNs = startNs + std::chrono::duration_cast<std::chrono::nanoseconds>(w.wait).count();
+         log_->row(UnitLog::Events, "-4,exit,%" PRId64 ",%.6f,,,,%.6f,%u,%" PRIu64 ",none,exit\n",
+diff -ruN a/runtime/src/jit/EcoLazyEngine.h b/runtime/src/jit/EcoLazyEngine.h
+--- a/runtime/src/jit/EcoLazyEngine.h	2026-12-18 04:07:41.000000000 +0000
++++ b/runtime/src/jit/EcoLazyEngine.h	2026-12-18 18:50:55.958628172 +0000
+@@ -192,6 +192,20 @@
+     // before the link took is a `LinkLeftNoTrace`. Serialised (`linkMutex_`).
+     // `unit` is the data unit for `dataUnitId()`.
+     llvm::Error linkAndPublish(uint32_t unit, LoweredUnit lowered);
++    // PROTO (tiering 01). Stages 1-2 of `unit` at the tier level (2), from the
++    // tier split facts (built on the first call; ECO_PROTO_TIER_FACTS=base: the
++    // engine's own), as module `eco-hot-<head>` with `__eco_hot.` bodies and
++    // the ABI check. Any thread.
++    llvm::Expected<LoweredUnit> protoLowerHot(uint32_t unit, const std::atomic<bool> *cancel);
++    // PROTO (tiering 01). Links a tier-1 object of the published code unit
++    // `unit` and redirects its members' slots: the checks of `linkAndPublish`,
++    // the link with `placement`, no initialisers (an init section abandons), no
++    // unit-log rows, then for FreshPages one membarrier SYNC_CORE, then one
++    // release store per slot. `Packed` needs a parked mutator. An error means
++    // "abandon": tier 0 stays. `slabBytes` gets the slab bytes the link used.
++    llvm::Error publishHot(uint32_t unit, LoweredUnit lowered,
++                           LinkPlacement placement = LinkPlacement::FreshPages,
++                           uint64_t *slabBytes = nullptr);
+     // The request stage 2 gets for `unit` (or the data unit).
+     UnitRequest request(uint32_t unit) const;
+     // Stages 1-2 of `unit` (or the data unit) into a `HeldUnit`:
+@@ -356,6 +370,16 @@
+         std::atomic<uint8_t> cache{0};   // the unit log's cache column: 0 none, 1 hit, 2 miss
+     };
+     std::unique_ptr<Request[]> requests_;
++    // PROTO (tiering 01): everything else of the prototype (EcoLazyEngine.cpp).
++    struct ProtoState;
++    std::shared_ptr<ProtoState> proto_;
++    void protoConfigure();
++    void protoEnsure();
++    bool protoTierJob(uint32_t unit, const std::atomic<bool> *cancel);
++    void protoLink(uint32_t unit, bool packed);
++    void protoStartMonitor();
++    void protoWriteLog();
++
+     // Per unit: the lowered object between `Lower` and `Publish`. Written only
+     // by the thread that lowers it, before it reports to the scheduler; read
+     // only by the thread the scheduler then gives the unit's `Publish`.
+diff -ruN a/runtime/src/jit/EcoUnitLoweringKey.cpp b/runtime/src/jit/EcoUnitLoweringKey.cpp
+--- a/runtime/src/jit/EcoUnitLoweringKey.cpp	2026-12-17 10:39:50.000000000 +0000
++++ b/runtime/src/jit/EcoUnitLoweringKey.cpp	2026-12-18 18:50:55.958628172 +0000
+@@ -56,7 +56,7 @@
+ // index: 0 in every unit (a constant of lowerUnitModule, covered by the build ID); exports:
+ // UnitRequest::owned (keyed in the request lines); exportsLate: empty in every unit (a
+ // constant); deletedLate, markedSurvivors, gcReport: outputs (gcReport reaches the facts).
+-constexpr std::size_t kLazyUnitNamesFields = 3;
++constexpr std::size_t kLazyUnitNamesFields = 5;   // PROTO (tiering 01): + bodyPrefix, abiBefore (unkeyed)
+ // owned: UnitRequest::owned (keyed); bodies, externalNames: outputs (in the facts).
+ static_assert(fieldCount<eco::PartitionWorkerInfo>() == kPartitionWorkerInfoFields,
+               "PartitionWorkerInfo: classify the new field for the eco-run cache key");
+diff -ruN a/runtime/src/jit/EcoUnitScheduler.cpp b/runtime/src/jit/EcoUnitScheduler.cpp
+--- a/runtime/src/jit/EcoUnitScheduler.cpp	2026-12-18 10:56:00.000000000 +0000
++++ b/runtime/src/jit/EcoUnitScheduler.cpp	2026-12-18 18:50:55.958628172 +0000
+@@ -36,6 +36,8 @@
+     bool parked = false;
+     // Whether the thread entered its speculative role (enterSpeculativeRole ran).
+     bool roleEntered = false;
++    // PROTO (tiering 01): the job is a tier job (speculative is set too).
++    bool tier = false;
+ };
+ 
+ namespace {
+@@ -269,6 +271,141 @@
+         noteReferencesLocked(anchor, depth, unit, graph[unit]);
+ }
+ 
++// ---- PROTO (tiering 01) ----------------------------------------------------
++
++void UnitScheduler::setProtoTier(ProtoTier proto) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    proto_ = std::move(proto);
++    proto_.eligible.resize(states_.size(), 0);
++    tierRequested_.assign(states_.size(), 0);
++}
++
++ProtoTierStats UnitScheduler::protoStats() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return protoStats_;
++}
++
++bool UnitScheduler::requestTierUpLocked(uint32_t u) {
++    if (closing_ || proto_.mode == ProtoTier::Mode::Off || proto_.sync() || u >= states_.size() ||
++        !proto_.eligible[u] || tierRequested_[u] || states_[u] != UnitState::Published)
++        return false;
++    tierRequested_[u] = 1;
++    tierQueue_.push_back(u);
++    protoStats_.queued += 1;
++    if (proto_.queued)
++        proto_.queued(u);
++    return true;
++}
++
++bool UnitScheduler::requestTierUp(uint32_t unit) {
++    bool queued;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        queued = requestTierUpLocked(unit);
++    }
++    if (queued)
++        queueCv_.notify_all();
++    return queued;
++}
++
++bool UnitScheduler::tierRunnable() const {
++    return !closing_ && proto_.mode != ProtoTier::Mode::Off && !proto_.sync() && mainStarted_ &&
++           !tierQueue_.empty() && tierRunning_ < proto_.k;
++}
++
++// One piece of prototype work for thread `number`, or false: a start-up unit
++// of a sync arm (any thread), a tier link (thread 0), a tier job (rule `idle`).
++bool UnitScheduler::protoStep(std::unique_lock<std::mutex> &lock, int number) {
++    if (proto_.mode == ProtoTier::Mode::Off || closing_)
++        return false;
++    if (!syncQueue_.empty()) {
++        const uint32_t u = syncQueue_.front();
++        syncQueue_.pop_front();
++        ++inFlight_;
++        ++syncRunning_;
++        lock.unlock();
++        if (proto_.lower(u, nullptr))
++            proto_.link(u, proto_.place == ProtoTier::Place::SyncPacked);
++        lock.lock();
++        --syncRunning_;
++        --inFlight_;
++        stateCv_.notify_all();
++        return true;
++    }
++    if (number == 0 && mainStarted_ && !tierLinkQueue_.empty()) {
++        // Place::Pause keeps an object for a demand pause until its deadline.
++        if (proto_.place == ProtoTier::Place::Pause &&
++            std::chrono::steady_clock::now() < tierLinkQueue_.front().deadline)
++            return false;
++        const uint32_t u = tierLinkQueue_.front().unit;
++        tierLinkQueue_.pop_front();
++        ++inFlight_;
++        tierLinking_ = true;
++        lock.unlock();
++        proto_.link(u, false);
++        lock.lock();
++        tierLinking_ = false;
++        if (behindSet_) {
++            behindSet_ = false;
++            protoStats_.pausesBehindLink += 1;
++            protoStats_.behindLinkNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                            std::chrono::steady_clock::now() - behindSince_)
++                                            .count();
++        }
++        --inFlight_;
++        stateCv_.notify_all();
++        return true;
++    }
++    if (proto_.threads == ProtoTier::Threads::Idle && number > (int)speculation_.speculativeThreads &&
++        tierRunnable()) {
++        runTier(lock, number);
++        return true;
++    }
++    return false;
++}
++
++void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number) {
++    Thread &self = *threads_[(size_t)number];
++    const uint32_t u = tierQueue_.front();
++    tierQueue_.pop_front();
++    ++tierRunning_;
++    ++inFlight_;
++    self.unit = u;
++    self.speculative = true;   // finishForExit's cancel loop and the fatal absorb see it
++    self.tier = true;
++    self.cancel.store(false, std::memory_order_relaxed);
++    const bool enterRole = !self.roleEntered;
++    self.roleEntered = true;
++    lock.unlock();
++    if (enterRole && speculation_.enterSpeculativeRole)
++        speculation_.enterSpeculativeRole();
++    bool waits = false;
++    try {
++        waits = proto_.lower(u, &self.cancel);
++    } catch (const std::bad_alloc &) {
++        waits = false;
++    }
++    lock.lock();
++    self.unit = UINT32_MAX;
++    self.speculative = false;
++    self.tier = false;
++    --tierRunning_;
++    if (waits) {
++        if (closing_) {
++            if (proto_.dropped)
++                proto_.dropped(u);
++        } else {
++            tierLinkQueue_.push_back({u, std::chrono::steady_clock::now() +
++                                             std::chrono::milliseconds(proto_.packWaitMs)});
++        }
++    }
++    --inFlight_;
++    stateCv_.notify_all();
++    queueCv_.notify_all();
++}
++
++// ---- end PROTO -------------------------------------------------------------
++
+ void UnitScheduler::threadMain(int number) {
+     tlThreadNumber = number;
+     tlScheduler = this;
+@@ -283,6 +420,8 @@
+             runItem(lock, item);
+             continue;
+         }
++        if (protoStep(lock, number))   // PROTO (tiering 01)
++            continue;
+         if (speculativeRole(number) && number <= (int)speculation_.speculativeThreads) {
+             // Once, before any speculative work on this thread (the engine lowers
+             // its priority there), without the mutex.
+@@ -330,12 +469,23 @@
+                 queueCv_.notify_all();
+                 continue;
+             }
++            // PROTO (tiering 01), rule `ahead`: tier jobs before new speculative work.
++            if (proto_.threads == ProtoTier::Threads::Ahead && tierRunnable()) {
++                runTier(lock, number);
++                continue;
++            }
+             uint32_t unit;
+             bool budgetBound = false;
+             if (takeSpeculative(unit, budgetBound)) {
+                 runSpeculative(lock, number, unit);
+                 continue;
+             }
++            // PROTO (tiering 01), rule `quiet`: tier jobs once speculation has
++            // nothing to start (empty heap or the quiet stop), not on a budget.
++            if (!budgetBound && proto_.threads == ProtoTier::Threads::Quiet && tierRunnable()) {
++                runTier(lock, number);
++                continue;
++            }
+             // Blocked only by a budget: look again after 50 ms (memory and
+             // held bytes change without a notification); otherwise wait.
+             if (budgetBound && !closing_) {
+@@ -348,6 +498,12 @@
+                 continue;
+             }
+         }
++        // PROTO (tiering 01): thread 0 wakes at the oldest pack-wait deadline.
++        if (number == 0 && proto_.place == ProtoTier::Place::Pause && !tierLinkQueue_.empty() &&
++            !closing_) {
++            queueCv_.wait_until(lock, tierLinkQueue_.front().deadline);
++            continue;
++        }
+         queueCv_.wait(lock);
+     }
+     lock.unlock();
+@@ -362,6 +518,9 @@
+         ++inFlight_;
+     self.unit = u;
+     self.speculative = false;
++    // PROTO (tiering 01): a demand pause after main (the mutator waits in `demand`).
++    const bool protoPause = proto_.mode != ProtoTier::Mode::Off && mainStarted_ &&
++                            item.requester != kNoRequester;
+     lock.unlock();
+     bool ok;
+     if (item.kind == WorkKind::Publish) {
+@@ -370,9 +529,36 @@
+         LowerOutcome lowered = lower_(u, item.requester, LowerReason::Demand, nullptr);
+         ok = lowered.result == LowerResult::Lowered && publish_(u, item.requester);
+     }
++    if (ok && protoPause) {
++        // Before the unit is marked Published: the mutator is still parked.
++        if (proto_.sync()) {
++            bool mine = false;
++            {
++                std::lock_guard<std::mutex> g(mutex_);
++                if (proto_.eligible[u] && !tierRequested_[u])
++                    mine = tierRequested_[u] = 1;
++            }
++            if (mine && proto_.lower(u, nullptr))
++                proto_.link(u, proto_.place == ProtoTier::Place::SyncPacked);
++        } else if (proto_.place == ProtoTier::Place::Pause) {
++            std::vector<uint32_t> take;
++            {
++                std::lock_guard<std::mutex> g(mutex_);
++                while (!tierLinkQueue_.empty() && take.size() < 8) {
++                    take.push_back(tierLinkQueue_.front().unit);
++                    tierLinkQueue_.pop_front();
++                }
++            }
++            for (uint32_t t : take)
++                proto_.link(t, true);
++        }
++    }
+     lock.lock();
+     self.unit = UINT32_MAX;
+     states_[u] = ok ? UnitState::Published : UnitState::Failed;
++    // PROTO (tiering 01), forced mode: hot at its publication.
++    if (ok && proto_.mode == ProtoTier::Mode::All && mainStarted_)
++        requestTierUpLocked(u);
+     if (ok) {
+         // Policy Refs: what a published unit refers to is offered, anchored at
+         // this first call's ordinal (start-up units: 0).
+@@ -533,8 +719,16 @@
+             requester_[unit] = requester;
+             demandQueue_.push_back({unit, requester, WorkKind::Demand});
+             queueCv_.notify_all();
++            if (tierLinking_ && !behindSet_) {   // PROTO: this pause waits behind a tier link
++                behindSet_ = true;
++                behindSince_ = std::chrono::steady_clock::now();
++            }
+             break;
+         case UnitState::Held:
++            if (tierLinking_ && !behindSet_) {   // PROTO
++                behindSet_ = true;
++                behindSince_ = std::chrono::steady_clock::now();
++            }
+             states_[unit] = UnitState::InProgress;
+             demanded_[unit] = 1;
+             requester_[unit] = requester;
+@@ -578,9 +772,25 @@
+ 
+ void UnitScheduler::markMainStarted() {
+     {
+-        std::lock_guard<std::mutex> lock(mutex_);
++        std::unique_lock<std::mutex> lock(mutex_);
++        // PROTO (tiering 01), sync arms: every eligible start-up unit is tiered
++        // by the compile threads before main runs; the caller waits (parked).
++        if (proto_.mode == ProtoTier::Mode::All && proto_.sync() && !closing_) {
++            for (uint32_t u = 0; u < states_.size(); ++u)
++                if (states_[u] == UnitState::Published && proto_.eligible[u] && !tierRequested_[u]) {
++                    tierRequested_[u] = 1;
++                    syncQueue_.push_back(u);
++                    protoStats_.startupTiered += 1;
++                }
++            queueCv_.notify_all();
++            stateCv_.wait(lock, [&] { return syncQueue_.empty() && syncRunning_ == 0; });
++        }
+         mainStarted_ = true;
+         mainStartedAt_ = std::chrono::steady_clock::now();
++        // PROTO (tiering 01), forced mode: units published before main are hot now.
++        if (proto_.mode == ProtoTier::Mode::All && !proto_.sync())
++            for (uint32_t u = 0; u < states_.size(); ++u)
++                requestTierUpLocked(u);
+     }
+     queueCv_.notify_all();
+ }
+@@ -658,10 +868,28 @@
+     ExitWait w;
+     const auto t0 = std::chrono::steady_clock::now();
+     std::unique_lock<std::mutex> lock(mutex_);
++    // PROTO (tiering 01): the drain, before anything is cancelled.
++    if (!closing_ && proto_.drain && proto_.mode != ProtoTier::Mode::Off &&
++        !(tlScheduler == this && tlThreadNumber >= 0)) {
++        stateCv_.wait_for(lock, std::chrono::seconds(120), [&] {
++            return closing_ || (tierQueue_.empty() && tierRunning_ == 0 && tierLinkQueue_.empty() &&
++                                !tierLinking_ && syncQueue_.empty() && syncRunning_ == 0);
++        });
++        protoStats_.drainNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                  std::chrono::steady_clock::now() - t0)
++                                  .count();
++    }
+     if (!closing_) {
+         w.first = true;
+         closing_ = true;
+         w.jobsWaited = inFlight_;
++        // PROTO (tiering 01): queued tier work is dropped.
++        tierQueue_.clear();
++        syncQueue_.clear();
++        for (const TierLink &l : tierLinkQueue_)
++            if (proto_.dropped)
++                proto_.dropped(l.unit);
++        tierLinkQueue_.clear();
+         seeds_.clear();
+         heap_.clear();
+         next_ = (uint32_t)states_.size();
+@@ -703,6 +931,20 @@
+         self.unit = UINT32_MAX;
+         self.speculative = false;
+         self.parked = true;
++        if (self.tier) {
++            // PROTO (tiering 01): a tier job's fatal error: the unit stays at tier 0.
++            self.tier = false;
++            --tierRunning_;
++            --inFlight_;
++            protoStats_.fatal += 1;
++            stateCv_.notify_all();
++            queueCv_.notify_all();
++            lock.unlock();
++            if (beforePark)
++                beforePark(reason);
++            for (;;)
++                std::this_thread::sleep_for(std::chrono::hours(24));
++        }
+         --speculativeRunning_;
+         speculative_[u] = 0;
+         totals_.specFatal += 1;
+diff -ruN a/runtime/src/jit/EcoUnitScheduler.h b/runtime/src/jit/EcoUnitScheduler.h
+--- a/runtime/src/jit/EcoUnitScheduler.h	2026-12-18 10:56:00.000000000 +0000
++++ b/runtime/src/jit/EcoUnitScheduler.h	2026-12-18 18:50:55.958628172 +0000
+@@ -196,6 +196,43 @@
+     uint64_t exitWaitNs = 0;
+ };
+ 
++/**
++ * PROTO (tiering 01): the prototype's tier configuration and callbacks. Inert
++ * while `mode` is Off. Never landed.
++ */
++struct ProtoTier {
++    enum class Mode : uint8_t { Off, List, All };
++    enum class Threads : uint8_t { Idle, Quiet, Ahead };
++    enum class Place : uint8_t { Fresh, FreshSelf, Pause, SyncFresh, SyncPacked };
++    Mode mode = Mode::Off;
++    Threads threads = Threads::Idle;
++    Place place = Place::Fresh;
++    unsigned k = 2;             // most tier jobs in flight
++    unsigned packWaitMs = 100;  // Place::Pause: fresh pages after this long without a pause
++    bool drain = false;         // finishForExit first waits for the tier work (at most 120 s)
++    std::vector<char> eligible; // per unit
++    // Under the scheduler's mutex: `unit` entered the tier queue.
++    std::function<void(uint32_t unit)> queued;
++    // On a tier thread (sync arms: the publishing thread), no lock held: lowers
++    // `unit` at the tier level; true when an object now waits for its link.
++    std::function<bool(uint32_t unit, const std::atomic<bool> *cancel)> lower;
++    // On compile thread 0 (sync arms: the publishing thread), no lock held: links
++    // the waiting object, packed (the mutator is parked) or on fresh pages.
++    std::function<void(uint32_t unit, bool packed)> link;
++    // Under the scheduler's mutex: the waiting object of `unit` is dropped (exit).
++    std::function<void(uint32_t unit)> dropped;
++    bool sync() const { return place == Place::SyncFresh || place == Place::SyncPacked; }
++};
++
++/**
++ * PROTO (tiering 01): what the tier queue did.
++ */
++struct ProtoTierStats {
++    uint64_t queued = 0, startupTiered = 0, fatal = 0;
++    uint64_t pausesBehindLink = 0, behindLinkNs = 0;   // demand items that arrived during a tier link
++    uint64_t drainNs = 0;
++};
++
+ // The requester of a unit no call asked for (start-up, pinned and eager
+ // units): the engine reports such a unit by its head.
+ constexpr uint32_t kNoRequester = UINT32_MAX;
+@@ -324,6 +361,12 @@
+     // Returns the number of compile threads.
+     unsigned threads() const { return (unsigned)threads_.size(); }
+ 
++    // PROTO (tiering 01). `setProtoTier` before any unit is requested;
++    // `requestTierUp` queues a Published, eligible unit once (false otherwise).
++    void setProtoTier(ProtoTier proto);
++    bool requestTierUp(uint32_t unit);
++    ProtoTierStats protoStats() const;
++
+     // Returns the calling compile thread's number (0-based, per scheduler),
+     // or -1 on any other thread.
+     static int currentThreadNumber();
+@@ -365,6 +408,24 @@
+     // that joined it.
+     void speculationFailedLocked(uint32_t unit);
+ 
++    // PROTO (tiering 01), all under mutex_.
++    bool requestTierUpLocked(uint32_t unit);
++    bool tierRunnable() const;
++    bool protoStep(std::unique_lock<std::mutex> &lock, int number);
++    void runTier(std::unique_lock<std::mutex> &lock, int number);
++    struct TierLink {
++        uint32_t unit;
++        std::chrono::steady_clock::time_point deadline;
++    };
++    ProtoTier proto_;
++    ProtoTierStats protoStats_;
++    std::deque<uint32_t> tierQueue_, syncQueue_;
++    std::deque<TierLink> tierLinkQueue_;
++    std::vector<char> tierRequested_;
++    unsigned tierRunning_ = 0, syncRunning_ = 0;
++    bool tierLinking_ = false, behindSet_ = false;
++    std::chrono::steady_clock::time_point behindSince_{};
++
+     mutable std::mutex mutex_;
+     std::condition_variable queueCv_;   // a worker may take an item, or must stop
+     std::condition_variable stateCv_;   // a unit changed state, or inFlight_ dropped
+diff -ruN a/runtime/src/codegen/EcoBackend.cpp b/runtime/src/codegen/EcoBackend.cpp
+--- a/runtime/src/codegen/EcoBackend.cpp	2026-12-17 07:34:32.000000000 +0000
++++ b/runtime/src/codegen/EcoBackend.cpp	2026-12-18 18:50:55.962628434 +0000
+@@ -971,7 +971,13 @@
+                                      "lazy unit: owned function '%s' has no "
+                                      "definition after optimisation",
+                                      n.c_str());
+-        std::string bodyName = "__eco_body." + n;
++        // PROTO (tiering 01): the ABI check (D6 (a)) and the tier's prefix.
++        const size_t at = names.bodies.size();
++        if (at < names.abiBefore.size() && !names.abiBefore[at].empty() &&
++            protoMemberAbi(*body) != names.abiBefore[at])
++            return createStringError(std::errc::invalid_argument,
++                                     "lazy unit: ABI of '%s' changed", n.c_str());
++        std::string bodyName = names.bodyPrefix + n;
+         body->setName(bodyName);
+         if (body->getName() != bodyName)
+             return createStringError(std::errc::invalid_argument,
+@@ -999,6 +1005,29 @@
+ 
+ } // namespace
+ 
++std::string protoMemberAbi(const Function &f) {
++    std::string out;
++    raw_string_ostream os(out);
++    f.getFunctionType()->print(os);
++    os << " cc" << (unsigned)f.getCallingConv() << " gc=" << (f.hasGC() ? f.getGC() : "");
++    static const Attribute::AttrKind kinds[] = {
++        Attribute::ZExt,        Attribute::SExt,       Attribute::InReg,
++        Attribute::ByVal,       Attribute::StructRet,  Attribute::Nest,
++        Attribute::SwiftSelf,   Attribute::SwiftError, Attribute::SwiftAsync,
++        Attribute::Preallocated, Attribute::InAlloca,  Attribute::ByRef};
++    const AttributeList al = f.getAttributes();
++    auto one = [&](AttributeSet set) {
++        for (Attribute::AttrKind k : kinds)
++            if (set.hasAttribute(k))
++                os << ' ' << set.getAttribute(k).getAsString();
++        os << ';';
++    };
++    one(al.getRetAttrs());
++    for (unsigned i = 0; i < f.arg_size(); ++i)
++        one(al.getParamAttrs(i));
++    return os.str();
++}
++
+ Error joinPartitionGcLeafReports(
+     const std::vector<GcLeafPartitionReport> &reports) {
+     return checkCrossPartitionGcLeaf(reports);
+diff -ruN a/runtime/src/codegen/EcoBackend.h b/runtime/src/codegen/EcoBackend.h
+--- a/runtime/src/codegen/EcoBackend.h	2026-12-17 07:34:32.000000000 +0000
++++ b/runtime/src/codegen/EcoBackend.h	2026-12-18 18:50:55.962628434 +0000
+@@ -284,8 +284,23 @@
+     // Output: the names the final module uses but does not define
+     // (`collectExternalNames`), for the JIT's per-unit symbol check.
+     std::vector<std::string> externalNames;
++    // PROTO (tiering 01): the prefix of the bodies' names (`__eco_hot.` for a
++    // tier-1 lowering), and, when not empty, the translated ABI of each owned
++    // function (`protoMemberAbi`; an empty string means no check): a body whose
++    // final ABI differs fails the lowering.
++    std::string bodyPrefix = "__eco_body.";
++    std::vector<std::string> abiBefore;
+ };
+ 
++} // namespace eco
++namespace llvm {
++class Function;
++}
++namespace eco {
++// PROTO (tiering 01): the ABI of `f` as a string: its type, calling convention,
++// GC name, and the ABI-relevant return and parameter attributes.
++std::string protoMemberAbi(const llvm::Function &f);
++
+ /**
+  * The settings for one `runEcoBackend` call: what to produce, and how.
+  */
+diff -ruN a/runtime/src/codegen/EcoUnitLowering.cpp b/runtime/src/codegen/EcoUnitLowering.cpp
+--- a/runtime/src/codegen/EcoUnitLowering.cpp	2026-12-17 07:09:53.000000000 +0000
++++ b/runtime/src/codegen/EcoUnitLowering.cpp	2026-12-18 18:50:55.962628434 +0000
+@@ -182,6 +182,12 @@
+     return m;
+ }
+ 
++// PROTO (tiering 01): the calling thread's tier switch and test fault.
++static thread_local bool tlProtoTier = false;
++static thread_local const char *tlProtoAbiFault = nullptr;
++void protoSetTierLowering(bool on) { tlProtoTier = on; }
++void protoSetAbiFault(const char *member) { tlProtoAbiFault = member; }
++
+ void installUnitDiagnosticRouting(mlir::MLIRContext &context) {
+     context.getDiagEngine().registerHandler([](mlir::Diagnostic &diag) -> mlir::LogicalResult {
+         if (!tlUnitDiagnostics)
+@@ -268,6 +274,18 @@
+     info.exports = request.owned;
+     LazyUnitNames names;
+     names.owned = request.owned;
++    // PROTO (tiering 01): a tier-1 lowering names its bodies `__eco_hot.<n>`
++    // and checks each body's final ABI against the translated one.
++    if (tlProtoTier) {
++        names.bodyPrefix = "__eco_hot.";
++        for (const std::string &n : names.owned) {
++            const llvm::Function *f = lm->getFunction(n);
++            std::string abi = f ? protoMemberAbi(*f) : std::string();
++            if (tlProtoAbiFault && n == tlProtoAbiFault)
++                abi += " (fault)";
++            names.abiBefore.push_back(std::move(abi));
++        }
++    }
+     llvm::SmallVector<char, 0> buffer;
+ 
+     EcoBackendJob job;
+@@ -325,6 +343,17 @@
+     return llvm::Error::success();
+ }
+ 
++llvm::Error GcLeafLedger::protoCheckRelower(const GcLeafPartitionReport &report) const {
++    llvm::StringSet<> stampedHere;
++    for (const std::string &n : report.stampedDefs)
++        stampedHere.insert(n);
++    for (const std::string &n : report.allDefs)
++        if (stamped_.contains(n) && !stampedHere.contains(n))
++            return llvm::createStringError(std::errc::invalid_argument,
++                                           "tier-1 '%s' lost its gc-leaf stamp", n.c_str());
++    return llvm::Error::success();
++}
++
+ void GcLeafLedger::commit(const GcLeafPartitionReport &report) {
+     for (const std::string &n : report.allDefs) {
+         defs_.insert(n);
+diff -ruN a/runtime/src/codegen/EcoUnitLowering.h b/runtime/src/codegen/EcoUnitLowering.h
+--- a/runtime/src/codegen/EcoUnitLowering.h	2026-12-17 07:09:56.000000000 +0000
++++ b/runtime/src/codegen/EcoUnitLowering.h	2026-12-18 18:50:55.966628696 +0000
+@@ -132,6 +132,12 @@
+                                             LoweringStats *stats = nullptr,
+                                             const std::atomic<bool> *cancel = nullptr);
+ 
++// PROTO (tiering 01): while on for the calling thread, `lowerUnitModule` makes
++// a tier-1 object: bodies named `__eco_hot.<n>`, each checked for an unchanged
++// ABI. `protoSetAbiFault(member)` (tests) makes that member's check fail.
++void protoSetTierLowering(bool on);
++void protoSetAbiFault(const char *member);
++
+ // Whether the calling thread is inside `lowerUnitModule`'s backend stage:
+ // after the unit was translated to LLVM IR, until the object is made. There
+ // the work touches only the call's own LLVMContext, TargetMachine and module,
+@@ -163,6 +169,10 @@
+     llvm::Error check(const GcLeafPartitionReport &report) const;
+     // Records `report` (after its unit linked).
+     void commit(const GcLeafPartitionReport &report);
++    // PROTO (tiering 01): for the tier-1 object of an already committed unit:
++    // an error if it leaves unstamped a function the committed definition
++    // stamped (a leaf declaration elsewhere may rely on the stamp).
++    llvm::Error protoCheckRelower(const GcLeafPartitionReport &report) const;
+ 
+ private:
+     llvm::StringSet<> defs_, stamped_, pendingLeafDecls_;
+diff -ruN a/test/jit/JitLazyTest.cpp b/test/jit/JitLazyTest.cpp
+--- a/test/jit/JitLazyTest.cpp	2026-12-18 16:18:38.000000000 +0000
++++ b/test/jit/JitLazyTest.cpp	2026-12-18 18:50:55.970628958 +0000
+@@ -575,9 +575,175 @@
+ #endif
+ }
+ 
++// ---- PROTO (tiering 01): tests of the throw-away prototype, in the patch only ----
++
++// main calls @step N times in a loop entered from a block that depends on @flag (not certain to
++// run), so @step is a unit of its own;
++// @step counts its calls in @count (external linkage: the test reads it). The result is 3 * N.
++std::string protoLoopProgram(uint64_t n) {
++    return R"mlir(
++module {
++  llvm.mlir.global internal @flag(1 : i64) : i64
++  llvm.mlir.global external @count(0 : i64) : i64
++  llvm.func @step(%x: i64) -> i64 {
++    %p = llvm.mlir.addressof @count : !llvm.ptr
++    %c = llvm.load %p : !llvm.ptr -> i64
++    %one = llvm.mlir.constant(1 : i64) : i64
++    %c1 = llvm.add %c, %one : i64
++    llvm.store %c1, %p : i64, !llvm.ptr
++    %three = llvm.mlir.constant(3 : i64) : i64
++    %r = llvm.add %x, %three : i64
++    llvm.return %r : i64
++  }
++  llvm.func @main() -> i64 {
++    %p = llvm.mlir.addressof @flag : !llvm.ptr
++    %f = llvm.load %p : !llvm.ptr -> i64
++    %zero = llvm.mlir.constant(0 : i64) : i64
++    %one = llvm.mlir.constant(1 : i64) : i64
++    %n = llvm.mlir.constant()mlir" + std::to_string(n) + R"mlir( : i64) : i64
++    %on = llvm.icmp "ne" %f, %zero : i64
++    llvm.cond_br %on, ^pre, ^done(%zero : i64)
++  ^pre:
++    llvm.br ^head(%zero, %zero : i64, i64)
++  ^head(%i: i64, %acc: i64):
++    %more = llvm.icmp "slt" %i, %n : i64
++    llvm.cond_br %more, ^body, ^done(%acc : i64)
++  ^body:
++    %a = llvm.call @step(%acc) : (i64) -> i64
++    %i1 = llvm.add %i, %one : i64
++    llvm.br ^head(%i1, %a : i64, i64)
++  ^done(%r: i64):
++    llvm.return %r : i64
++  }
++}
++)mlir";
++}
++
++#if !defined(_WIN32)
++// ProtoHotBodyPrefix: the tier-1 lowering of a real unit has the same members, `__eco_hot.`
++// bodies, and an object with no `__eco_body.` symbol.
++void testProtoHotBodyPrefix() {
++    inChild([] {
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.speculate = eco::jit::SpeculatePolicy::Off;
++        auto p = load(kBasic, o);
++        eco::jit::LazyEngine &e = *p.engine;
++        const uint32_t u = e.plan().index.functions[e.plan().index.byName.lookup("wide")].unit;
++        auto m0 = e.buildUnitModule(u);
++        CHILD_CHECK(!!m0);
++        auto cold = eco::lowerUnitModule(**m0, e.request(u));
++        CHILD_CHECK(!!cold);
++        auto hot = e.protoLowerHot(u, nullptr);
++        if (!hot) {
++            std::fprintf(stderr, "%s\n", llvm::toString(hot.takeError()).c_str());
++            return 1;
++        }
++        CHILD_CHECK(hot->bodies.size() == cold->bodies.size() && !hot->bodies.empty());
++        for (size_t k = 0; k < hot->bodies.size(); ++k) {
++            CHILD_CHECK(llvm::StringRef(cold->bodies[k]).starts_with("__eco_body."));
++            CHILD_CHECK(llvm::StringRef(hot->bodies[k]).starts_with("__eco_hot."));
++            CHILD_CHECK(llvm::StringRef(hot->bodies[k]).drop_front(10) ==
++                        llvm::StringRef(cold->bodies[k]).drop_front(11));
++        }
++        CHILD_CHECK(hot->object->getBufferIdentifier().starts_with("eco-hot-"));
++        CHILD_CHECK(hot->object->getBuffer().contains("__eco_hot.wide"));
++        CHILD_CHECK(!hot->object->getBuffer().contains("__eco_body."));
++        CHILD_CHECK(cold->object->getBuffer().contains("__eco_body.wide"));
++        for (const std::string &n : hot->externalNames)
++            CHILD_CHECK(!llvm::StringRef(n).starts_with("__eco_body."));
++        return 0;
++    });
++}
++
++// ProtoAbiCheck: a member whose final ABI differs from its translated one fails the tier-1 lowering.
++void testProtoAbiCheck() {
++    inChild([] {
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.speculate = eco::jit::SpeculatePolicy::Off;
++        auto p = load(kBasic, o);
++        eco::jit::LazyEngine &e = *p.engine;
++        const uint32_t u = e.plan().index.functions[e.plan().index.byName.lookup("wide")].unit;
++        eco::protoSetAbiFault("wide");
++        auto hot = e.protoLowerHot(u, nullptr);
++        eco::protoSetAbiFault(nullptr);
++        CHILD_CHECK(!hot);
++        const std::string text = llvm::toString(hot.takeError());
++        if (text.find("ABI of 'wide' changed") == std::string::npos) {
++            std::fprintf(stderr, "wrong error: %s\n", text.c_str());
++            return 1;
++        }
++        // The control: without the fault the same lowering passes the check.
++        auto ok = e.protoLowerHot(u, nullptr);
++        CHILD_CHECK(!!ok);
++        return 0;
++    });
++}
++
++// ProtoRedirectWhileRunning: a slot redirected to an `__eco_hot.` body on fresh pages while the
++// mutator loops through it gives the unchanged result, and the redirect happens mid-loop.
++void testProtoRedirectWhileRunning() {
++    inChild([] {
++        constexpr uint64_t kCalls = 300'000'000;
++        eco::jit::LoadOptions o;
++        o.optLevel = 0;
++        o.speculate = eco::jit::SpeculatePolicy::Off;
++        auto p = load(protoLoopProgram(kCalls), o);
++        eco::jit::LazyEngine &e = *p.engine;
++        CHILD_CHECK(p.stackMapsComplete());
++        const uint32_t step = e.plan().index.byName.lookup("step");
++        const uint32_t u = e.plan().index.functions[step].unit;
++        CHILD_CHECK(u != e.plan().index.functions[e.plan().index.byName.lookup("eco_main")].unit);
++        auto countAt = e.jit().lookupAll({"count"});
++        CHILD_CHECK(!!countAt);
++        const volatile int64_t *count = reinterpret_cast<const volatile int64_t *>((*countAt)[0]);
++        std::atomic<int64_t> atRedirect{-1}, failed{0};
++        std::thread second([&] {
++            auto hot = e.protoLowerHot(u, nullptr);
++            if (!hot) {
++                llvm::consumeError(hot.takeError());
++                failed = 1;
++                return;
++            }
++            while (*count < 1000)
++                std::this_thread::yield();
++            if (llvm::Error err = e.publishHot(u, std::move(*hot), eco::jit::LinkPlacement::FreshPages)) {
++                std::fprintf(stderr, "publishHot: %s\n", llvm::toString(std::move(err)).c_str());
++                failed = 2;
++                return;
++            }
++            atRedirect = *count;
++        });
++        p.engine->markMainStarted();
++        const int64_t result = p.entry();
++        second.join();
++        CHILD_CHECK(failed == 0);
++        CHILD_CHECK(result == (int64_t)(3 * kCalls));
++        CHILD_CHECK(*count == (int64_t)kCalls);
++        if (atRedirect < 1000 || atRedirect > (int64_t)kCalls - 1000) {
++            std::fprintf(stderr, "the redirect was not mid-loop: count %lld of %llu\n",
++                         (long long)atRedirect.load(), (unsigned long long)kCalls);
++            return 1;
++        }
++        auto hotAt = e.jit().lookupAll({"__eco_hot.step"});
++        CHILD_CHECK(!!hotAt);
++        CHILD_CHECK(e.stubs()->slotValue(step) == (*hotAt)[0]);
++        std::fprintf(stderr, "redirect at call %lld of %llu\n", (long long)atRedirect.load(),
++                     (unsigned long long)kCalls);
++        return 0;
++    });
++}
++#endif
++
+ }  // namespace
+ 
+ void registerJitLazyTests(Testing::TestSuite& suite) {
++#if !defined(_WIN32)
++    suite.add(Testing::TestCase("JitLazy/ProtoHotBodyPrefix", testProtoHotBodyPrefix));
++    suite.add(Testing::TestCase("JitLazy/ProtoAbiCheck", testProtoAbiCheck));
++    suite.add(Testing::TestCase("JitLazy/ProtoRedirectWhileRunning", testProtoRedirectWhileRunning));
++#endif
+ #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+     suite.add(Testing::TestCase("JitLazy/Basic", testBasic));
+     suite.add(Testing::TestCase("JitLazy/Pinned", testPinned));
+diff -ruN a/test/jit/JitLinkTest.cpp b/test/jit/JitLinkTest.cpp
+--- a/test/jit/JitLinkTest.cpp	2026-12-17 07:13:15.000000000 +0000
++++ b/test/jit/JitLinkTest.cpp	2026-12-18 18:50:55.970628958 +0000
+@@ -1348,6 +1348,89 @@
+     if (text != "LoadOptions::dataSliceGlobals needs the JITLink linker") TEST_FAIL("wrong error: " + text);
+ }
+ 
++// ---- PROTO (tiering 01): tests of the throw-away prototype, in the patch only ----
++
++// The permissions ("r-xp", "rw-p", ...) of the mapping holding `address`, from /proc/self/maps.
++std::string protoPagePerms(uint64_t address) {
++    FILE *f = std::fopen("/proc/self/maps", "r");
++    if (!f) return "";
++    char line[512];
++    std::string perms;
++    while (std::fgets(line, sizeof line, f)) {
++        unsigned long lo = 0, hi = 0;
++        char p[8] = "";
++        if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, p) == 3 && address >= lo && address < hi) {
++            perms = p;
++            break;
++        }
++    }
++    std::fclose(f);
++    return perms;
++}
++
++// ProtoFreshPagesPlacement: a fresh-page link never makes a page holding published code writable,
++// and its code starts on a new page (the slab alone, then a real link on both linkers).
++void testProtoFreshPagesPlacement() {
++    const uint64_t page = 4096;
++    {
++        auto slab = eco::jit::CodeSlab::create(4u << 20);
++        if (!slab) TEST_FAIL(llvm::toString(slab.takeError()));
++        eco::jit::CodeSlab &s = **slab;
++        // Published code: 100 bytes, sealed.
++        TEST_ASSERT(s.prepareLink(8192).empty());
++        uint8_t *a = s.allocateCode(100, 16);
++        TEST_ASSERT(a != nullptr);
++        TEST_ASSERT(s.endLink());
++        const uint64_t aPage = reinterpret_cast<uint64_t>(a) & ~(page - 1);
++        TEST_ASSERT(protoPagePerms(aPage).substr(0, 3) == "r-x");
++        // A fresh-page window: the published page stays executable while it is open.
++        TEST_ASSERT(s.prepareLink(8192, eco::jit::LinkPlacement::FreshPages).empty());
++        if (protoPagePerms(aPage).substr(0, 3) != "r-x")
++            TEST_FAIL("a FreshPages window made the published page " + protoPagePerms(aPage));
++        uint8_t *b = s.allocateCode(100, 16);
++        TEST_ASSERT(b != nullptr);
++        TEST_ASSERT((reinterpret_cast<uint64_t>(b) & (page - 1)) == 0);
++        TEST_ASSERT(reinterpret_cast<uint64_t>(b) >= aPage + page);
++        TEST_ASSERT(protoPagePerms(reinterpret_cast<uint64_t>(b)).substr(0, 3) == "rw-");
++        TEST_ASSERT(s.endLink());
++        TEST_ASSERT(protoPagePerms(reinterpret_cast<uint64_t>(b)).substr(0, 3) == "r-x");
++        // The control: a packed window does make the page holding the code end writable.
++        TEST_ASSERT(s.prepareLink(8192).empty());
++        TEST_ASSERT(protoPagePerms(reinterpret_cast<uint64_t>(b)).substr(0, 3) == "rw-");
++        TEST_ASSERT(s.endLink());
++    }
++    for (eco::jit::JITLinkerKind kind :
++         {eco::jit::JITLinkerKind::JITLink, eco::jit::JITLinkerKind::RuntimeDyld}) {
++        Elm::StackMap map;
++        JitTestSupport::initNativeTarget();
++        eco::EcoJITOptions o;
++        o.codeSlabBytes = 4u << 20;
++        o.stackMap = &map;
++        o.linker = kind;
++        auto made = eco::EcoJIT::create(o);
++        if (!made) TEST_FAIL("EcoJIT::create: " + llvm::toString(made.takeError()));
++        auto &e = *made;
++        auto a = e->linkObject(objectBuffer(compileIR(smallUnit(1)), "unit-1"), {"u1"});
++        if (!a) TEST_FAIL(llvm::toString(a.takeError()));
++        auto b = e->linkObject(objectBuffer(compileIR(smallUnit(2)), "unit-2"), {"u2"},
++                               eco::jit::LinkPlacement::FreshPages);
++        if (!b) TEST_FAIL(llvm::toString(b.takeError()));
++        TEST_ASSERT(!a->code.empty() && !b->code.empty());
++        uint64_t aEnd = 0, bStart = UINT64_MAX;
++        for (auto [lo, hi] : a->code) aEnd = std::max(aEnd, hi);
++        for (auto [lo, hi] : b->code) bStart = std::min(bStart, lo);
++        if ((bStart & (page - 1)) != 0 || bStart < ((aEnd - 1) & ~(page - 1)) + page)
++            TEST_FAIL("fresh-page code at " + std::to_string(bStart) + " after packed code ending at " +
++                      std::to_string(aEnd));
++        TEST_ASSERT(protoPagePerms(aEnd - 1).substr(0, 3) == "r-x");
++        TEST_ASSERT(protoPagePerms(bStart).substr(0, 3) == "r-x");
++        auto f = e->lookupAll({"u1", "u2"});
++        if (!f) TEST_FAIL(llvm::toString(f.takeError()));
++        TEST_ASSERT(reinterpret_cast<int64_t (*)(int64_t)>((*f)[0])(1) == 2);
++        TEST_ASSERT(reinterpret_cast<int64_t (*)(int64_t)>((*f)[1])(1) == 3);
++    }
++}
++
+ #define JITLINK_CASE(name, fn) suite.add(Testing::TestCase("JitLink/" name, fn))
+ 
+ #else
+@@ -1387,4 +1470,7 @@
+     JITLINK_CASE("dataSliceFailureLeavesNothing", testDataSliceFailureLeavesNothing);
+     JITLINK_CASE("dataSliceRefusals", testDataSliceRefusals);
+     JITLINK_CASE("lazyDataSlices", testLazyDataSlices);
++#if defined(__linux__) && defined(__x86_64__)
++    JITLINK_CASE("ProtoFreshPagesPlacement", testProtoFreshPagesPlacement);   // PROTO (tiering 01)
++#endif
+ }

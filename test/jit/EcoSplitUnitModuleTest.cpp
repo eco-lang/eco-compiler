@@ -2,11 +2,13 @@
 // JitTests.hpp.
 
 #include "JitTests.hpp"
+#include "JitTestSupport.hpp"
 
 #include "../allocator/TestHelpers.hpp"
 #include "../../runtime/src/codegen/EcoPipeline.h"
 #include "../../runtime/src/codegen/EcoSplit.h"
 #include "../../runtime/src/codegen/EcoUnitPlan.h"
+#include "../../runtime/src/jit/EcoTiering.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -16,6 +18,7 @@
 #include "mlir/Parser/Parser.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <atomic>
 #include <set>
 #include <string>
 #include <thread>
@@ -23,46 +26,7 @@
 
 namespace {
 
-// A program of `n` functions in the LLVM dialect: f<i> calls f<i+1> and f<2i> when they exist,
-// `step$cap` (a `$cap` body, import-copied at -O1 and above) in a loop, and reads global g<i mod 7>,
-// whose initializer takes the address of f<i>. main calls f0.
-std::string syntheticProgram(int n) {
-    std::string s = "module {\n";
-    s += "  llvm.func @step$cap(%x: i64) -> i64 {\n"
-         "    %one = llvm.mlir.constant(1 : i64) : i64\n"
-         "    %r = llvm.add %x, %one : i64\n"
-         "    llvm.return %r : i64\n  }\n";
-    for (int i = 0; i < 7 && i < n; ++i)
-        s += "  llvm.mlir.global internal @g" + std::to_string(i) + "() : !llvm.ptr {\n"
-             "    %a = llvm.mlir.addressof @f" + std::to_string(i) + " : !llvm.ptr\n"
-             "    llvm.return %a : !llvm.ptr\n  }\n";
-    for (int i = 0; i < n; ++i) {
-        std::string f = "f" + std::to_string(i);
-        s += "  llvm.func @" + f + "(%x: i64) -> i64 {\n";
-        s += "    %p = llvm.mlir.addressof @g" + std::to_string(i % 7) + " : !llvm.ptr\n";
-        s += "    %q = llvm.load %p : !llvm.ptr -> !llvm.ptr\n";
-        s += "    %qi = llvm.ptrtoint %q : !llvm.ptr to i64\n";
-        s += "    %v0 = llvm.call @step$cap(%x) : (i64) -> i64\n";
-        s += "    %v1 = llvm.add %v0, %qi : i64\n";
-        std::string last = "%v1";
-        if (i + 1 < n) {
-            s += "    %c1 = llvm.call @f" + std::to_string(i + 1) + "(%x) : (i64) -> i64\n";
-            s += "    %v2 = llvm.add " + last + ", %c1 : i64\n";
-            last = "%v2";
-        }
-        if (i > 0 && 2 * i < n) {
-            s += "    %c2 = llvm.call @f" + std::to_string(2 * i) + "(%x) : (i64) -> i64\n";
-            s += "    %v3 = llvm.add " + last + ", %c2 : i64\n";
-            last = "%v3";
-        }
-        s += "    llvm.return " + last + " : i64\n  }\n";
-    }
-    s += "  llvm.func @main() -> i64 {\n"
-         "    %z = llvm.mlir.constant(0 : i64) : i64\n"
-         "    %r = llvm.call @f0(%z) : (i64) -> i64\n"
-         "    llvm.return %r : i64\n  }\n}\n";
-    return s;
-}
+using JitTestSupport::syntheticProgram;
 
 std::string printed(mlir::Operation *op) {
     std::string out;
@@ -73,7 +37,7 @@ std::string printed(mlir::Operation *op) {
 
 /**
  * A synthetic program lowered closed world and prepared for extraction, with its unit plan and
- * split facts at -O2.
+ * split facts at `factsLevel` (-O2 unless given).
  */
 struct Prepared {
     mlir::MLIRContext ctx;
@@ -81,7 +45,7 @@ struct Prepared {
     eco::UnitPlan plan;
     std::unique_ptr<eco::SplitFacts> facts;
 
-    explicit Prepared(int n, unsigned cap) {
+    explicit Prepared(int n, unsigned cap, unsigned factsLevel = 2) {
         mlir::DialectRegistry registry;
         eco::registerRequiredDialects(registry);
         ctx.appendDialectRegistry(registry);
@@ -94,25 +58,33 @@ struct Prepared {
         auto p = eco::buildUnitPlan(*module, cap);
         if (!p) TEST_FAIL("buildUnitPlan: " + llvm::toString(p.takeError()));
         plan = std::move(*p);
-        eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(2);
+        facts = factsFor(factsLevel);
+    }
+
+    // Builds the split facts of the module as a run at `level` builds them.
+    std::unique_ptr<eco::SplitFacts> factsFor(unsigned level) {
+        eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
         auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
         if (!f) TEST_FAIL("buildSplitFacts: " + llvm::toString(f.takeError()));
-        facts = std::move(*f);
+        return std::move(*f);
     }
 
     // Extracts unit `u` (hidden program declarations), or the data unit for u = -1, and returns
     // its printed form.
-    std::string extract(int u) {
+    std::string extract(int u) { return extract(u, *facts); }
+
+    // The same with `facts`, another fact set of the same module.
+    std::string extract(int u, const eco::SplitFacts &facts) {
         std::vector<llvm::StringRef> names;
         if (u >= 0)
             for (uint32_t m : plan.units[u].members) names.push_back(plan.index.functions[m].mlirName);
-        std::vector<uint32_t> nodes = eco::splitFactsNodes(*facts, names);
+        std::vector<uint32_t> nodes = eco::splitFactsNodes(facts, names);
         eco::UnitModuleSpec spec;
         spec.owned = nodes;
         spec.withGlobals = u < 0;
         spec.hiddenProgramDecls = true;
         eco::PartitionWorkerInfo info;
-        auto m = eco::cloneUnitModule(*module, *facts, spec, info);
+        auto m = eco::cloneUnitModule(*module, facts, spec, info);
         if (!m) TEST_FAIL("cloneUnitModule: " + llvm::toString(m.takeError()));
         if (mlir::failed(mlir::verify(**m))) TEST_FAIL("a unit module does not verify");
         if (u >= 0 && info.exports.size() != plan.units[u].members.size())
@@ -190,6 +162,64 @@ void testConcurrentExtractionMatchesSerial() {
     if (printed(p.module->getOperation()) != before) TEST_FAIL("concurrent extraction changed the source module");
 }
 
+// The tier split facts (those of eco::jit::kTierUpLevel, CGEN_107) can be built from a module
+// while other threads extract units from it with the base facts: seven threads extract every unit
+// over and over while one builds the tier facts twice. Every extraction equals the serial one,
+// the source is unchanged, and the two tier fact sets give equal tier modules. This pins what the
+// tiering engine relies on (plans/eco-run-tiering.md, 3.3 rule 12): thread safety only, nothing
+// about where the build's work runs or what it costs.
+void testTierFactsBuildAlongsideExtraction() {
+    Prepared p(200, 0, /*factsLevel=*/0);   // one function per unit, the facts of a -O0 run
+    const std::string before = printed(p.module->getOperation());
+    const size_t n = p.plan.units.size();
+    std::vector<std::string> serial(n);
+    for (size_t u = 0; u < n; ++u) serial[u] = p.extract((int)u);
+
+    std::atomic<bool> built{false};
+    std::unique_ptr<eco::SplitFacts> tierA, tierB;
+    std::string buildError;
+    std::vector<std::string> errors(7);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 7; ++t)
+        threads.emplace_back([&, t] {
+            try {
+                // At least one whole pass, and passes until both fact sets are built.
+                do {
+                    for (size_t k = 0; k < n; ++k) {
+                        size_t u = (k * 7 + t) % n;
+                        if (p.extract((int)u) != serial[u]) errors[t] = "unit " + std::to_string(u) + " differs";
+                    }
+                } while (!built.load());
+            } catch (const std::exception &e) {
+                errors[t] = e.what();
+            }
+        });
+    std::thread builder([&] {
+        try {
+            tierA = p.factsFor(eco::jit::kTierUpLevel);
+            tierB = p.factsFor(eco::jit::kTierUpLevel);
+        } catch (const std::exception &e) {
+            buildError = e.what();
+        }
+        built.store(true);
+    });
+    builder.join();
+    for (auto &t : threads) t.join();
+    if (!buildError.empty()) TEST_FAIL("tier facts: " + buildError);
+    for (const std::string &e : errors)
+        if (!e.empty()) TEST_FAIL("extraction beside the tier facts build: " + e);
+    if (printed(p.module->getOperation()) != before) TEST_FAIL("the tier facts build changed the source module");
+    bool anyDiffers = false;
+    for (size_t u = 0; u < n; ++u) {
+        const std::string a = p.extract((int)u, *tierA);
+        if (a != p.extract((int)u, *tierB))
+            TEST_FAIL("the two tier fact sets give different modules for unit " + std::to_string(u));
+        anyDiffers = anyDiffers || a != serial[u];
+    }
+    // The control: the tier facts are not the base facts (step$cap is import-copied above -O0).
+    if (!anyDiffers) TEST_FAIL("the tier modules equal the -O0 modules: the fixture shows nothing");
+}
+
 }  // namespace
 
 void registerEcoSplitUnitModuleTests(Testing::TestSuite& suite) {
@@ -197,4 +227,6 @@ void registerEcoSplitUnitModuleTests(Testing::TestSuite& suite) {
                                 testExtractionLeavesSourceUnchanged));
     suite.add(Testing::TestCase("EcoSplitUnitModule: eight threads extract what one thread does",
                                 testConcurrentExtractionMatchesSerial));
+    suite.add(Testing::TestCase("EcoSplitUnitModule: tier facts build alongside extraction",
+                                testTierFactsBuildAlongsideExtraction));
 }

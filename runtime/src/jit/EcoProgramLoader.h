@@ -20,6 +20,7 @@
 #include "EcoJIT.h"
 #include "EcoJITTypes.h"
 #include "EcoLazyEngine.h"
+#include "EcoTiering.h"
 #include "EcoObjectLowering.h"
 #include "EcoUnitScheduler.h"
 
@@ -31,9 +32,11 @@
 #include "llvm/Support/MemoryBuffer.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace eco {
 class LoweringStats;
@@ -63,12 +66,46 @@ struct LoadOptions {
     // (stage Pipeline).
     SpeculatePolicy speculate = SpeculatePolicy::Default;
     uint64_t speculationHeldBytes = 0;     // held-object budget; 0: kDefaultSpeculationHeldBytes
+    // Tiering (plans/eco-run-tiering-05-hot-sampler.md): Default: ECO_RUN_TIER,
+    // else Off (`resolveTierPolicy`; a host that wants another default maps
+    // Default itself before it loads, as eco-run does). A bad ECO_RUN_TIER
+    // fails the load (stage Pipeline). When the policy resolves to On, the
+    // load reserves the sample signal (SYS_013).
+    TierPolicy tier = TierPolicy::Default;
+    // Theta in nanoseconds; unset: ECO_RUN_TIER_HOT_MS, else kTierHotCpu
+    // (`resolveTierHotNs`; a bad value fails the load, stage Pipeline).
+    std::optional<uint64_t> tierHotNs;
+    // Plain fields no shipped host sets; the test hosts fill them from their
+    // variables (EcoTierTesting.h). They go to the engine as they are
+    // (`LazyEngineOptions` says what each does). `tierSync` also turns
+    // speculation off for the run.
+    TierSelection tierSelect;
+    std::chrono::milliseconds tierDrainLimit{0};
+    bool tierSync = false;
+    bool tierHoldLower = false;
+    std::function<bool(TierSeam point, uint32_t unit, LoweredUnit *lowered)> tierSeam;
+    // The hot detector, also plain fields no shipped host sets (CGEN_108;
+    // `LazyEngineOptions` says what each does). Under `Count` or
+    // `CountLoops` the load does not probe for a sample timer: the run uses
+    // none. Under `Both` or `BothLoops` it does not probe either: a sampler
+    // that cannot start leaves the run on counting alone. `tierHotCalls` 0 is `kTierHotCalls`; a value above
+    // `kTierHotCallsMax` fails the load (stage Pipeline).
+    TierDetect tierDetect = TierDetect::Sample;
+    uint64_t tierHotCalls = 0;
+    uint64_t tierCountScanNs = 0;
     // At most this many global definitions per data-unit object under JITLink
     // (ObjectLoweringOptions::dataSliceGlobals); empty: kJITLinkDataSliceGlobals.
     // Must be at least 1. Under RuntimeDyld the data unit is one object and a
     // value here fails the load (11 review L3: lets callers and tests choose
     // the slicing).
     std::optional<unsigned> dataSliceGlobals;
+    // Publication hooks (HEAP_105; `eco::jit::PublishHook` has the contract),
+    // registered by `LazyEngine::create` in this order, so they see every
+    // unit published while the program loads as well.
+    std::vector<PublishHook> publishHooks;
+    // A test seam: called with the engine after `LazyEngine::create` and
+    // before `start()`. Shipped callers leave it empty.
+    std::function<void(LazyEngine &)> beforeStart;
 };
 
 /**
@@ -83,6 +120,12 @@ struct LinkedProgram {
     unsigned pinnedUnits = 0;              // Design 8; 07 prints it under --verbose
     SpeculatePolicy speculate = SpeculatePolicy::Off;   // resolved (06)
     unsigned speculativeThreads = 0;       // S (06)
+    // Tiering as the load resolved it: On, or Off with the reason. The
+    // engine's `tierPolicy()` and `tierOff()` also show a hot source that
+    // failed to start at main.
+    TierPolicy tier = TierPolicy::Off;
+    TierOff tierOff = TierOff::Default;
+    unsigned tierThreads = 0;              // k: tier jobs lowered at once (0 when off)
 
     LazyTotals lazyTotals() const { return engine->totals(); }
     bool stackMapsComplete() const { return engine->stackMapsComplete(); }
@@ -139,7 +182,8 @@ struct EngineKeyFacts {
 llvm::Expected<EngineKeyFacts> engineKeyFacts(const LoadOptions &options);
 
 // Applies blank-separated flags in eco-run's spelling: -O0..-O3, --eager,
-// --jit-threads=<n> (0..256), --speculate=off|plan|refs. The last occurrence wins.
+// --jit-threads=<n> (0..256), --speculate=off|plan|refs, --tier=off|on. The
+// last occurrence wins.
 // For ECO_RUNNER_FLAGS.
 // Returns false with a message naming the flag in `error`.
 bool applyLoadFlags(llvm::StringRef flags, LoadOptions &options, std::string &error);

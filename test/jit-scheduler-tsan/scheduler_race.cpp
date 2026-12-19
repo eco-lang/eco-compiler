@@ -12,7 +12,17 @@
 // demanded unit is published, and that the held-byte totals stay consistent. Bounded rounds
 // (bounded speculation) add a reach of 1 or 2 under refs, checked against the graph, and a
 // quiet window of 100-200 us, so speculation goes quiet and is re-armed by first calls many
-// times; every round checks that a thread enters the speculative role at most once. Prints "ok".
+// times; every round checks that a thread enters the speculative role at most once.
+//
+// Tier rounds (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106): threads in {2, 4, 8},
+// speculative threads in {0, 1, 3} where they fit, k from `tierThreadCount`. A fake tier `lower`
+// sleeps 0-200 us and fails 2 %; the fake tier `publish` writes a second value into the slot with
+// a release store. A monitor thread calls `requestTierUp` on random units, or forced mode is on.
+// Each round checks that no unit is tier-lowered or tier-published twice, that tier jobs run only
+// on tier-role threads (or the speculative thread under the fallback) and tier links only on
+// thread 0, that a Hot unit's slot holds the tier value, that the two admissions never admit
+// more background jobs than the fake memory allows, that `waitTierIdle` ends with nothing queued,
+// and that nothing tier-related runs after `finishForExit`. Prints "ok".
 
 #include "EcoUnitScheduler.h"
 
@@ -248,6 +258,166 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
     if (!exitEarly) delete s;   // joins the threads (an early-exit round leaks it: its demander may block)
 }
 
+// One tier round (HEAP_106).
+void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32_t seed) {
+    using eco::jit::TierLowerResult;
+    using eco::jit::TierState;
+    constexpr uint32_t n = kUnits;
+    const unsigned k = eco::jit::tierThreadCount(threads, S, threads + 2);
+    const bool fallback = k == 0 && S >= 1;
+    if (k == 0 && !fallback) return;   // nothing to tier with
+    auto *slots = new std::vector<std::atomic<uint64_t>>(n);
+    auto *tierLowered = new std::vector<std::atomic<uint32_t>>(n);
+    auto *tierPublished = new std::vector<std::atomic<uint32_t>>(n);
+    auto *background = new std::atomic<int>(0);     // speculative and tier jobs running
+    auto *afterExit = new std::atomic<bool>(false);
+    auto *prepares = new std::atomic<uint32_t>(0);
+    auto *roles = new std::atomic<uint32_t>(0);
+    constexpr int kMemoryJobs = 3;                  // the fake memory: at most this many at once
+    eco::jit::SpeculationOptions spec;
+    spec.policy = S ? eco::jit::SpeculatePolicy::Plan : eco::jit::SpeculatePolicy::Off;
+    spec.speculativeThreads = S;
+    spec.heldBytes = 64;
+    spec.admit = [=](unsigned running) { return (int)running < kMemoryJobs; };
+    eco::jit::TierOptions tier;
+    tier.policy = eco::jit::TierPolicy::On;
+    tier.threads = k;
+    tier.fallback = fallback;
+    tier.eligible.assign(n, 1);
+    for (uint32_t u = 0; u < n; u += 97) tier.eligible[u] = 0;
+    tier.forced = forced;
+    tier.admit = [=](unsigned running, uint64_t) { return (int)running < kMemoryJobs; };
+    tier.enterTierRole = [=] { ++*roles; };
+    tier.prepare = [=](const std::atomic<bool> &) {
+        ++*prepares;
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+        return true;
+    };
+    tier.lower = [=](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *cancel) {
+        if (afterExit->load()) fail("a tier job ran after finishForExit", u);
+        const int t = UnitScheduler::currentThreadNumber();
+        if (fallback ? (t < 1 || t > (int)S) : (t < (int)S + 1 || t > (int)(S + k)))
+            fail("a tier job ran on a thread without the tier role", u);
+        if (prepares->load() != 1) fail("a tier job ran before prepare", u);
+        if (background->fetch_add(1) + 1 > kMemoryJobs) fail("memory admission was overcommitted", u);
+        thread_local std::mt19937 rng(seed * 104729 + u);
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 201));
+        background->fetch_sub(1);
+        if (cancel && cancel->load(std::memory_order_relaxed)) return TierLowerResult::Cancelled;
+        if (rng() % 100 < 2) return TierLowerResult::Abandoned;
+        if (++(*tierLowered)[u] != 1) fail("a unit was tier-lowered twice", u);
+        return TierLowerResult::Lowered;
+    };
+    tier.publish = [=](uint32_t u) {
+        if (afterExit->load()) fail("a tier link ran after finishForExit", u);
+        if (UnitScheduler::currentThreadNumber() != 0) fail("a tier link ran off thread 0", u);
+        if ((*tierLowered)[u].load() != 1) fail("a tier link without a lowered object", u);
+        if (++(*tierPublished)[u] != 1) fail("a unit was tier-published twice", u);
+        if ((*slots)[u].load(std::memory_order_acquire) != u + 1) fail("a tier link before tier 0", u);
+        (*slots)[u].store(u + 1 + kUnits, std::memory_order_release);
+        return true;
+    };
+    auto *s = new UnitScheduler(
+        n, threads, eco::jit::kCompileThreadStackBytes, {},
+        [=](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *cancel) {
+            thread_local std::mt19937 rng(seed * 7919 + u);
+            const bool speculative = why == LowerReason::Speculative;
+            if (speculative && background->fetch_add(1) + 1 > kMemoryJobs)
+                fail("memory admission was overcommitted (speculation)", u);
+            std::this_thread::sleep_for(std::chrono::microseconds(rng() % 51));
+            if (speculative) background->fetch_sub(1);
+            if (speculative && cancel && cancel->load(std::memory_order_relaxed))
+                return LowerOutcome{LowerResult::Cancelled, 0};
+            return LowerOutcome{LowerResult::Lowered, 1};
+        },
+        [=](uint32_t u, uint32_t) {
+            (*slots)[u].store(u + 1, std::memory_order_release);
+            return true;
+        },
+        spec, tier);
+    s->setAfterExitHandler([](const char *) {
+        for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+    });
+    // A few units are published before main: forced mode queues them at markMainStarted.
+    for (uint32_t u = 1; u < 20; ++u) s->demand(u, u);
+    s->markMainStarted();
+    std::vector<uint32_t> order(n);
+    for (uint32_t u = 0; u < n; ++u) order[u] = u;
+    std::shuffle(order.begin(), order.end(), std::mt19937(seed));
+    order.resize(n / 3);
+    auto *stop = new std::atomic<bool>(false);
+    std::thread demander([s, slots, order] {
+        for (uint32_t u : order) {
+            s->demand(u, u);
+            const uint64_t v = (*slots)[u].load(std::memory_order_acquire);
+            if (v != u + 1 && v != u + 1 + kUnits) fail("stale slot (tier)", u);
+        }
+    });
+    // The monitor: random units, published or not; most requests are refused.
+    std::thread monitor([s, stop, seed, forced] {
+        std::mt19937 rng(seed ^ 0x9e3779b9u);
+        while (!stop->load()) {
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t u = rng() % n;
+                const bool queued = s->requestTierUp(u);
+                if (queued && forced && s->state(u) != UnitState::Published)
+                    fail("a request queued an unpublished unit", u);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    });
+    if (exitEarly) {
+        demander.detach();
+        std::this_thread::sleep_for(std::chrono::microseconds(std::mt19937(seed)() % 30000));
+    } else {
+        demander.join();
+        if (!s->waitTierIdle(std::chrono::seconds(120))) fail("waitTierIdle reached its limit", 0);
+    }
+    stop->store(true);
+    monitor.join();
+    if (!exitEarly) {
+        // the monitor may have queued more after the wait: drain once more, with no requester left
+        if (!s->waitTierIdle(std::chrono::seconds(120))) fail("waitTierIdle reached its limit", 1);
+        for (uint32_t u = 0; u < n; ++u) {
+            const TierState st = s->tierState(u);
+            if (st == TierState::Queued || st == TierState::Lowering || st == TierState::Linking)
+                fail("tier work left after waitTierIdle", u);
+        }
+    }
+    s->finishForExit();
+    afterExit->store(true);
+    if (UnitScheduler::tierWorkInFlightForTest() != 0) fail("tier work in flight after finishForExit", 0);
+    const eco::jit::LazyTotals t = s->totals();
+    uint32_t hot = 0;
+    for (uint32_t u = 0; u < n; ++u) {
+        const TierState st = s->tierState(u);
+        if (st == TierState::Lowering || st == TierState::Linking) fail("a tier job outlived the exit", u);
+        if (!tier.eligible[u] && st != TierState::Ineligible) fail("an ineligible unit changed state", u);
+        if (st == TierState::Hot) {
+            ++hot;
+            if ((*slots)[u].load(std::memory_order_acquire) != u + 1 + kUnits)
+                fail("a hot unit's slot does not hold the tier value", u);
+            if ((*tierPublished)[u].load() != 1) fail("a hot unit was not published once", u);
+        } else if ((*tierPublished)[u].load() != 0) {
+            fail("a unit that is not hot was tier-published", u);
+        }
+        if (st != TierState::Cold && st != TierState::Ineligible && s->state(u) != UnitState::Published)
+            fail("a unit left Cold without being published", u);
+    }
+    if (hot != t.tierPublished) fail("tierPublished disagrees with the Hot units", t.tierPublished);
+    if (t.tierPublished + t.tierAbandoned + t.tierCancelled > t.tierQueued)
+        fail("more tier outcomes than queued units", t.tierQueued);
+    if (!exitEarly && t.tierPublished + t.tierAbandoned != t.tierQueued)
+        fail("a drained round left a queued unit without an outcome", t.tierQueued);
+    if (!exitEarly && forced && t.tierQueued == 0) fail("forced mode queued nothing", 0);
+    if (prepares->load() > 1) fail("prepare ran twice", prepares->load());
+    if (roles->load() > k) fail("more threads entered the tier role than k", roles->load());
+    if (S == 0 && roles->load() != 0) fail("a tier thread entered the role without speculation", roles->load());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));   // anything running now fails above
+    s->finishForExit();   // idempotent
+    if (!exitEarly) delete s;
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +440,14 @@ int main() {
         for (bool early : {false, true}) {
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Refs, 1 + threads % 2, 200us);
             speculativeRound(threads, 4, early, seed++, eco::jit::SpeculatePolicy::Plan, UINT32_MAX, 100us);
+        }
+    // Tier rounds: sampled (the monitor requests) and forced, drained and with an early exit.
+    for (unsigned threads : {2u, 4u, 8u})
+        for (unsigned S : {0u, 1u, 3u}) {
+            if (S >= threads) continue;
+            for (bool forced : {false, true})
+                for (bool early : {false, true})
+                    tierRound(threads, S, forced, early, seed++);
         }
     std::printf("ok\n");
     std::fflush(stdout);

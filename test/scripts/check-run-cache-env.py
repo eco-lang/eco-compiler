@@ -43,8 +43,19 @@ READ_SITES = {"runtime/src/codegen/EcoBackend.cpp": 1,                 # ECO_CAP
               "runtime/src/codegen/EcoBootConfig.cpp": 1,
               # The JVM backend (eco-jvmc, EcoJvmDriverStatic): the runtime jar's path.
               "runtime/src/codegen/jvm/EcoJvmNativeAPI.cpp": 1,
-              # The unit log's output files (05, ECO_RUN_UNIT_LOG): written, never read.
-              "runtime/src/jit/EcoLazyEngine.cpp": 2,
+              # The unit log's output files (05, ECO_RUN_UNIT_LOG): written, never read. The third
+              # is hot.csv (tiering 05), an output as well.
+              "runtime/src/jit/EcoLazyEngine.cpp": 3,
+              # Tiering 05: /proc/self/status (is a tracer attached, D16): decides whether the
+              # run samples, never what an object holds.
+              "runtime/src/jit/EcoTiering.cpp": 1,
+              # Tiering 06, test hosts only (ECO_RUN_TIER_TESTING): the list file of
+              # ECO_RUN_TIER_TEST_SELECT=list:<file>, which says which units a forced run tiers,
+              # never what a cached (tier-0) object holds.
+              "runtime/src/jit/EcoTierTesting.h": 1,
+              # The counting detector experiment (CGEN_108): the definition of
+              # `CounterPage::read`, a relaxed load of a counter word. No file.
+              "runtime/src/jit/EcoUnitCounters.cpp": 1,
               # The code slab: an anonymous mapping, no file.
               "runtime/src/jit/CodeSlab.cpp": 1,
               # 06's memory admission (/proc/meminfo and the cgroup's memory files): decides

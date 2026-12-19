@@ -13,9 +13,25 @@
 //
 // The objects differ from AOT partition objects only in their flavour
 // (CGEN_103: TLS by calls, DWARF unwind on Apple) and the lazy renaming
-// (CGEN_106: every owned `n` becomes `__eco_body.n`, every address of `n` is
-// its stub, program symbols are declared hidden). `GcLeafLedger` keeps the
+// (CGEN_106: every owned `n` becomes the request's body prefix plus `n`,
+// `__eco_body.n` at tier 0 and `__eco_hot.n` at tier 1; every address of `n`
+// is its stub; program symbols are declared hidden). `GcLeafLedger` keeps the
 // cross-partition GC-leaf check of CGEN_072 across units linked one by one.
+//
+// A unit has up to two objects (CGEN_107, plans/eco-run-tiering.md). Its
+// tier-0 object is lowered with `unitRequestFor` from the unit module
+// extracted with the run's base split facts. Its tier-1 object is lowered
+// with `hotUnitRequestFor` from the tier-1 unit module: the same call,
+// `buildUnitModuleFor(module, tierFacts, plan, u)`, with
+// `tierFacts = buildSplitFacts(module, p.imports, p.leafMaxOps,
+// p.soloThreshold)` for `p = splitFactsParamsForLevel(eco::jit::kTierUpLevel)`
+// over the same frozen module. That module has the unit's members in the same
+// order (the unit plan has no level) and the import copies and solo stamps a
+// lazy run at that level has. When the base level's parameters equal the tier
+// level's, the base facts are the tier facts. `lowerUnitModule` checks, for
+// both tiers, that no member's calling interface changed between translation
+// and emission (`LoweredUnit::abiStable`), which is what lets a slot switch
+// from the tier-0 body to the tier-1 body.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,6 +45,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -42,6 +59,9 @@
 namespace mlir {
 class MLIRContext;
 }
+namespace llvm {
+class Function;
+}
 
 namespace eco {
 
@@ -49,9 +69,18 @@ namespace eco {
  * Every argument of `lowerUnitModule` other than the module (13 keys it).
  */
 struct UnitRequest {
-    std::string moduleName;               // "eco-unit-<head public name>"; "eco-data"
+    // "eco-unit-<head public name>"; "eco-hot-<head public name>" (tier 1); "eco-data"
+    std::string moduleName;
     std::vector<std::string> owned;       // public names, member order (empty for the data unit)
+    // `kLazyBodyPrefix` (tier 0) or `kHotBodyPrefix` (tier 1, CGEN_107);
+    // keyed when it is not the default.
+    std::string bodyPrefix = kLazyBodyPrefix;
     ObjectLoweringOptions lowering;       // level, flavour Jit
+    // What the object counts (CGEN_108): `None` except for a tier-0 unit that
+    // may tier in a run of a test host whose detector counts. Keyed when it
+    // is not `None`. Never set with `kHotBodyPrefix` or for the data unit:
+    // `lowerUnitModule` refuses both.
+    UnitCounting counting = UnitCounting::None;
 };
 
 /**
@@ -60,7 +89,9 @@ struct UnitRequest {
  */
 struct LoweredUnit {
     std::unique_ptr<llvm::MemoryBuffer> object;
-    std::vector<std::string> bodies;          // "__eco_body.<n>" per member, member order
+    // The request's body prefix plus `<n>` per member, member order
+    // ("__eco_body.<n>" at tier 0, "__eco_hot.<n>" at tier 1).
+    std::vector<std::string> bodies;
     GcLeafPartitionReport gcReport;           // original names
     std::vector<std::string> externalNames;   // of the final LLVM module, for 03's per-unit check
     // The data unit's further objects when it is sliced
@@ -73,6 +104,16 @@ struct LoweredUnit {
     // it is published (a speculatively lowered unit that is never called
     // prints nothing, plans/eco-run-jit-06-speculative-lowering.md Design 8).
     std::string diagnostics;
+    // The calling-interface check (CGEN_107): whether every member's final
+    // `memberAbiSignature` (the body, after optimisation and renaming) equals
+    // the one it had right after translation. `abiChanged` names the members,
+    // by public name in member order, for which it does not. Set by
+    // `lowerUnitModule` only (true for the data unit, which has no member);
+    // the check reads the module and never changes the object.
+    // `decodeUnitFacts` does not set them, so a unit read from the cache has
+    // `abiStable` false, "not known", until its reader says otherwise.
+    bool abiStable = false;
+    std::vector<std::string> abiChanged;
 };
 
 // The target-machine options of every JIT unit: the one source 13 keys.
@@ -83,6 +124,16 @@ EcoObjectCodegenOptions unitCodegenOptions();
 // `eco-unit-<head public name>`, the members' public names, `lowering`.
 UnitRequest unitRequestFor(const UnitPlan &plan, uint32_t u,
                            const ObjectLoweringOptions &lowering);
+
+// Returns the tier-1 request for code unit `u` of `plan` (CGEN_107): the
+// members of `unitRequestFor`, module name `eco-hot-<head public name>`, body
+// prefix `kHotBodyPrefix`, and `lowering` with `optLevel` set to
+// `eco::jit::kTierUpLevel` (every other field unchanged: one flavour, cap and
+// TLS form per run). The unit module to lower with it is the tier-1 unit
+// module (the header comment above). `u` must be a code unit; whether a unit
+// may be re-lowered at all (not pinned) is the caller's check.
+UnitRequest hotUnitRequestFor(const UnitPlan &plan, uint32_t u,
+                              const ObjectLoweringOptions &lowering);
 
 // Returns the request for the data unit: module name `eco-data`, no member.
 UnitRequest dataUnitRequest(const ObjectLoweringOptions &lowering);
@@ -112,9 +163,41 @@ buildDataUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
                        unsigned maxGlobalsPerObject = 0, unsigned part = 0,
                        uint64_t *definitions = nullptr);
 
+// Returns the text `lowerUnitModule` compares to decide that a member's
+// calling interface did not change (CGEN_107): the function type, the calling
+// convention, the GC strategy and, for the return value and each parameter,
+// the attributes LLVM classes as ABI-affecting (`llvm::Attribute::isABIAttr`:
+// zeroext, signext, inreg, byval, sret and the like, with their types), plus
+// `align` where the slot is passed in memory (byval, byref, sret, inalloca or
+// preallocated; elsewhere `align` is a hint the optimiser may change). Two
+// functions with equal texts can be called through one call site. Attributes
+// that do not change how a call is made (noundef, nonnull, function
+// attributes) are not part of it.
+std::string memberAbiSignature(const llvm::Function &function);
+
+// Returns why `object` is not acceptable as a tier-1 object (CGEN_107), or an
+// empty string when it is. A tier-1 object is linked beside its unit's tier-0
+// object and may define nothing but its bodies:
+// - "initialiser section <name>": a section `.init_array`, `.fini_array`,
+//   `.ctors`, `.dtors` or `.preinit_array` (or a prioritised `<name>.<n>`
+//   variant), `__mod_init_func` or `__mod_term_func`;
+// - "defines <name>, not a body": a defined non-local symbol whose name is
+//   not one of `bodies` (data, or a function another object may define too);
+// - "writable data section <name>": a writable section that is not empty
+//   (ELF objects only), so unnamed state is refused too; read-only data
+//   (constant pools, jump tables, stack maps) is not;
+// - "does not parse: <text>".
+// `bodies` are `LoweredUnit::bodies`. Reads only.
+std::string hotObjectRefusal(llvm::MemoryBufferRef object,
+                             llvm::ArrayRef<std::string> bodies);
+
 // Stage 2: translates `unitModule` (one LLVMContext per call), runs the eco
 // backend as a partition worker with the request's level, renames the bodies
 // (CGEN_106) and emits one object into memory named `request.moduleName`.
+// `request.bodyPrefix` must be `kLazyBodyPrefix` or `kHotBodyPrefix`; the hot
+// prefix needs at least one owned function (the data unit has no tier 1), and
+// an object lowered with it that `hotObjectRefusal` does not accept fails the
+// call. Every call fills `LoweredUnit::abiStable` and `abiChanged`.
 // Thread-safe. An error diagnostic of LLVM (an inline assembly error, for
 // example) or of MLIR during translation makes the unit fail with its text
 // instead of LLVM's default handling; warnings and remarks are returned in
@@ -163,6 +246,18 @@ public:
     llvm::Error check(const GcLeafPartitionReport &report) const;
     // Records `report` (after its unit linked).
     void commit(const GcLeafPartitionReport &report);
+    // For the tier-1 object of a unit whose tier-0 report is committed
+    // (CGEN_107, HEAP_105): returns an error naming the first function the
+    // committed report stamped gc-leaf that `report` defines unstamped. A
+    // unit linked since may call that function without a safepoint on the
+    // strength of the stamp, so a body that can collect must never replace
+    // it. Changes nothing.
+    llvm::Error checkRelower(const GcLeafPartitionReport &report) const;
+    // Records the tier-1 `report` of a unit whose tier-0 report is committed:
+    // its leaf declarations only. The definitions and their stamps stay the
+    // tier-0 report's, so a stamp tier 1 gained is never relied on while
+    // tier-0 code of the function can still run.
+    void commitRelower(const GcLeafPartitionReport &report);
 
 private:
     llvm::StringSet<> defs_, stamped_, pendingLeafDecls_;

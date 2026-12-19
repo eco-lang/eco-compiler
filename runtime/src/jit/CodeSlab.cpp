@@ -98,7 +98,48 @@ CodeSlab::~CodeSlab() {
 #endif
 }
 
-bool CodeSlab::makeWritable(uint8_t *lo, uint8_t *hi) { return protect(lo, hi, /*exec=*/false); }
+bool CodeSlab::makeWritable(uint8_t *lo, uint8_t *hi) {
+    if (!protect(lo, hi, /*exec=*/false))
+        return false;
+    if (!pages_.empty() && lo < hi)
+        for (uint64_t i = (uint64_t)(lo - base_) / pageSize(),
+                      e = roundUp((uint64_t)(hi - base_), pageSize()) / pageSize();
+             i < e; ++i) {
+            pages_[i].protection = PageState::ReadWrite;
+            pages_[i].codeMadeWritable |= pages_[i].code;
+        }
+    return true;
+}
+
+bool CodeSlab::makeExecutable(uint8_t *lo, uint8_t *hi) {
+    if (!protect(lo, hi, /*exec=*/true))
+        return false;
+    if (!pages_.empty() && lo < hi)
+        for (uint64_t i = (uint64_t)(lo - base_) / pageSize(),
+                      e = roundUp((uint64_t)(hi - base_), pageSize()) / pageSize();
+             i < e; ++i) {
+            pages_[i].protection = PageState::ReadExecute;
+            pages_[i].dataMadeExecutable |= pages_[i].data;
+        }
+    return true;
+}
+
+void CodeSlab::markPages(uint64_t lo, uint64_t hi, bool PageState::*flag) {
+    if (pages_.empty() || lo >= hi)
+        return;
+    for (uint64_t i = lo / pageSize(), e = roundUp(hi, pageSize()) / pageSize(); i < e; ++i)
+        pages_[i].*flag = true;
+}
+
+void CodeSlab::trackPages() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pages_.assign(size_ / pageSize(), PageState{});
+}
+
+std::vector<CodeSlab::PageState> CodeSlab::pageStates() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pages_;
+}
 
 llvm::sys::MemoryBlock CodeSlab::allocate(uint64_t bytes) {
     bytes = roundUp(bytes == 0 ? 1 : bytes, pageSize());
@@ -133,8 +174,12 @@ bool CodeSlab::sealCode(uint8_t *p, uint64_t bytes) {
     if (bytes == 0)
         return true;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!protect(p, p + bytes, /*exec=*/true))
+    if (!makeExecutable(p, p + bytes))
         return false;
+    // Outside a link window the range is finished code from here on; inside
+    // one, `endLink` says so for the whole window.
+    if (codeWritableHi_ == 0)
+        markPages((uint64_t)(p - base_), (uint64_t)(p - base_) + bytes, &PageState::code);
     llvm::sys::Memory::InvalidateInstructionCache(p, bytes);
     return true;
 }
@@ -158,11 +203,19 @@ uint8_t *CodeSlab::allocateData(uint64_t bytes, unsigned align) {
         dataMapped_ = roundUp(newHigh, pageSize());
     }
     high_ = newHigh;
+    markPages(start, start + std::max<uint64_t>(bytes, 1), &PageState::data);
     return base_ + start;
 }
 
-std::string CodeSlab::prepareLink(uint64_t bytes) {
+std::string CodeSlab::prepareLink(uint64_t bytes, LinkPlacement placement) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // FreshPages (HEAP_105): the code end moves to a page boundary, so the
+    // window below starts on a page that holds nothing, and no page holding
+    // code handed out before changes protection until `endLink` returns. The
+    // boundary is never above the data's lowest page (`allocateData` keeps
+    // data above `roundUp(low_, page)`), so a full slab stays full.
+    if (placement == LinkPlacement::FreshPages)
+        low_ = roundUp(low_, pageSize());
     const uint64_t gapLo = roundUp(low_, pageSize());
     const uint64_t gapHi = size_ - roundUp(high_, pageSize());
     if (bytes == 0 || gapLo >= gapHi)
@@ -196,11 +249,13 @@ bool CodeSlab::endLink() {
     // allocated or sealed any of it (a data-only object allocates no code).
     const uint64_t lo = roundDown(codeWritableLo_, pageSize());
     const uint64_t hi = roundUp(low_, pageSize());
+    const uint64_t codeLo = codeWritableLo_;
     codeWritableLo_ = codeWritableHi_ = 0;
     if (hi <= lo)
         return true;
-    if (!protect(base_ + lo, base_ + hi, /*exec=*/true))
+    if (!makeExecutable(base_ + lo, base_ + hi))
         return false;
+    markPages(codeLo, low_, &PageState::code);
     llvm::sys::Memory::InvalidateInstructionCache(base_ + lo, hi - lo);
     return true;
 }

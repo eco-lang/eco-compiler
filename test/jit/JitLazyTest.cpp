@@ -551,13 +551,88 @@ void testLinkNeedsParkedMutator() {
 }
 #endif
 
-// NoGcInResolve: the resolver, the scheduler and the engine reference no allocator entry point
-// and no safepoint (M33e, HEAP_102).
+// PublishHook (HEAP_105): a publication hook given through LoadOptions is called once per code
+// unit with tier 0 and the unit's code range, before the unit's slot stores, for the units
+// `start()` publishes and for the one linked at its first call; never for the data unit. A hook
+// cannot be added once `start()` began.
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+void testPublishHook() {
+    inChild([] {
+        struct Call {
+            uint32_t unit;
+            int tier;
+            uint64_t lo, hi;
+            bool slotsLazy;   // every member's slot held its lazy entry at the call
+        };
+        static std::vector<Call> calls;
+        static eco::jit::LazyEngine *engine = nullptr;
+        static bool beforeStartRan = false;
+        eco::jit::LoadOptions o;
+        o.optLevel = 0;
+        o.speculate = eco::jit::SpeculatePolicy::Off;
+        o.beforeStart = [](eco::jit::LazyEngine &e) {
+            engine = &e;
+            beforeStartRan = true;
+            // Legal here: start() has not begun. The control of the abort below.
+            e.addPublishHook([](uint32_t, int, uint64_t, uint64_t) {});
+        };
+        o.publishHooks.push_back([](uint32_t unit, int tier, uint64_t lo, uint64_t hi) {
+            bool lazy = engine != nullptr;
+            if (engine && unit < engine->plan().units.size())
+                for (uint32_t m : engine->plan().units[unit].members)
+                    lazy &= engine->stubs()->slotValue(m) == engine->stubs()->lazyEntryAddress(m);
+            calls.push_back({unit, tier, lo, hi, lazy});
+        });
+        auto p = load(kBasic, o);
+        CHILD_CHECK(beforeStartRan);
+        eco::jit::LazyEngine &e = *p.engine;
+        const eco::UnitPlan &plan = e.plan();
+        const uint32_t wide = plan.index.functions[plan.index.byName.lookup("wide")].unit;
+        // Before main: every unit start() published was reported, and wide's was not.
+        const size_t atLoad = calls.size();
+        CHILD_CHECK(atLoad == p.lazyTotals().unitsLowered);
+        for (const Call &c : calls) CHILD_CHECK(c.unit != wide);
+        p.engine->markMainStarted();
+        CHILD_CHECK(p.entry() == 156);
+        CHILD_CHECK(calls.size() == atLoad + 1 && calls.back().unit == wide);
+        std::vector<int> perUnit(plan.units.size(), 0);
+        for (const Call &c : calls) {
+            CHILD_CHECK(c.tier == 0);
+            CHILD_CHECK(c.unit < plan.units.size() && c.unit != e.dataUnitId());
+            CHILD_CHECK(c.lo < c.hi);
+            CHILD_CHECK(c.slotsLazy);   // the hook ran before the slot stores
+            ++perUnit[c.unit];
+            for (uint32_t m : plan.units[c.unit].members) {
+                const uint64_t body = e.stubs()->slotValue(m);
+                CHILD_CHECK(body >= c.lo && body < c.hi);
+            }
+        }
+        for (int n : perUnit) CHILD_CHECK(n <= 1);
+        CHILD_CHECK(calls.size() == p.lazyTotals().unitsLowered);
+        return 0;
+    });
+    // After start() began the hook list is read without a lock: adding to it aborts.
+    ForkedChild::ChildResult r = ForkedChild::runInChild([] {
+        eco::jit::LoadOptions o;
+        o.optLevel = 0;
+        auto p = load(kBasic, o);
+        p.engine->addPublishHook([](uint32_t, int, uint64_t, uint64_t) {});
+        return 0;
+    });
+    if (!WIFSIGNALED(r.status) || WTERMSIG(r.status) != SIGABRT)
+        TEST_FAIL("addPublishHook after start() did not abort (status " + std::to_string(r.status) + ")");
+    if (r.stderrText.find("HEAP_105") == std::string::npos) TEST_FAIL("no message: " + r.stderrText);
+}
+#endif
+
+// NoGcInResolve: the resolver, the scheduler, the engine and the cross-core barrier reference no
+// allocator entry point and no safepoint (M33e, HEAP_102).
 void testNoGcInResolve() {
 #if defined(BUILD_DIR) && !defined(_WIN32)
     const std::string dir = std::string(BUILD_DIR) +
                             "/runtime/src/codegen/CMakeFiles/EcoProgramLoader.dir/__/jit/";
-    for (const char *obj : {"EcoJitResolver.cpp.o", "EcoUnitScheduler.cpp.o", "EcoLazyEngine.cpp.o"}) {
+    for (const char *obj : {"EcoJitResolver.cpp.o", "EcoUnitScheduler.cpp.o", "EcoLazyEngine.cpp.o",
+                            "EcoCoreSync.cpp.o"}) {
         const std::string path = dir + obj;
         if (!std::filesystem::exists(path)) TEST_FAIL("no object file " + path);
         std::string cmd = "nm -u -C '" + path + "' 2>&1";
@@ -593,5 +668,6 @@ void registerJitLazyTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("JitLazy/NoGcInResolve", testNoGcInResolve));
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
     suite.add(Testing::TestCase("JitLazy/LinkNeedsParkedMutator", testLinkNeedsParkedMutator));
+    suite.add(Testing::TestCase("JitLazy/PublishHook", testPublishHook));
 #endif
 }

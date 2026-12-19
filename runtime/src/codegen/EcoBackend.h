@@ -43,6 +43,8 @@
 #ifndef ECO_BACKEND_H
 #define ECO_BACKEND_H
 
+#include "EcoObjectLowering.h"
+
 #include <atomic>
 #include <memory>
 #include <string>
@@ -273,13 +275,21 @@ struct PartitionWorkerInfo {
  * reports back.
  *
  * After optimisation and before emission, each owned definition `n` becomes
- * `__eco_body.n`, and a new hidden declaration `n` takes every use that is
+ * `bodyPrefix` plus `n` (`__eco_body.n` at tier 0, `__eco_hot.n` in a tier-1
+ * object, CGEN_107), and a new hidden declaration `n` takes every use that is
  * not the callee of a call, so every address of `n` is the function's stub.
  */
 struct LazyUnitNames {
+    // The prefix of the body names: `UnitRequest::bodyPrefix`, one of
+    // `kLazyBodyPrefix` and `kHotBodyPrefix`.
+    std::string bodyPrefix = kLazyBodyPrefix;
     // The unit's functions, by their LLVM names (`main` is `eco_main`).
     std::vector<std::string> owned;
-    // Output: `__eco_body.<n>` for each of `owned`, in the same order.
+    // `UnitRequest::counting` (CGEN_108): with anything but `None`, each body
+    // adds 1 to `__eco_count.<owned[0]>` at its entry (and, under
+    // `EntriesAndLoops`, in each loop latch), after the renaming.
+    UnitCounting counting = UnitCounting::None;
+    // Output: `bodyPrefix` plus `<n>` for each of `owned`, in the same order.
     std::vector<std::string> bodies;
     // Output: the names the final module uses but does not define
     // (`collectExternalNames`), for the JIT's per-unit symbol check.
@@ -503,6 +513,12 @@ llvm::Error checkAddressTaken(const llvm::Module &m,
 // analysis that took at least 0.05 s, summed over every thread, longest
 // first, with the total. Does nothing unless `ECO_OPT_PASS_TIMES` is set.
 void printOptPassTimes(llvm::raw_ostream &os);
+
+// Whether the call census is on in this process: `ECO_CALL_CENSUS` set to a
+// non-empty value other than "0", read once. Every object lowered under it
+// has an initialiser (its registration), so a tier-1 object is refused
+// (CGEN_107) and eco-run's tiering is off (HEAP_106).
+bool callCensusEnabled();
 
 } // namespace eco
 

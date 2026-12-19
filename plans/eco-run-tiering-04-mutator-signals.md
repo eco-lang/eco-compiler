@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Held gates, on the user's go: `full`, Gate B2 with leg (d) of `run-signal-storm` (`--with-eco-run-e2e`, never run), the static musl Docker check (T1 and T7 there), Mac and Windows builds (the API must compile). Hardening of M21 and M27 is step 05's. The two `close`-retry defects stay with the eco/system series."
 ---
 
 # `eco run` tiering 04: a reserved signal on the mutator, and the `EINTR` audit
@@ -555,3 +556,176 @@ Ruled in the index, 2026-12-18 (Part 9):
 - The `--filter` patterns of Step 8 and the environment of spawned test children (the leg's
   checks prove both).
 - signal(7)'s restart list (Index issue 3).
+
+---
+
+## As built (2026-12-19)
+
+Everything in Goal 1-4 is built and its targeted tests are green; the held gates are in the front
+matter. The step report (`/tmp/ecorun/tier-build/reports/step04.md` during the build) has the test
+counts and timings. Coordinator rulings acted on: R-B5 (scratch under `/tmp/ecorun/tier-build/step04/`,
+not `/tmp/ecorun/tier/04/`), R-B6 (the `run-jit-run-e2e` family of targets was not run), R-B8 and
+R-B9 (the untiered self-compile check).
+
+### Names as landed
+
+| name | where | note |
+|---|---|---|
+| `eco::platform::kSampleSignal` = 61, `kSampleSignalFlags` | `runtime/src/platform/SignalReserve.hpp` | as planned; the flags constant exists outside Windows only |
+| `eco_signal_reserve`, `eco_signal_reserved` | `SignalReserve.{hpp,cpp}` | as planned. `reserve` returns `EINVAL` also for a number outside 1..127 |
+| `addReservedSignals`, `ReservedExecState`, `ignoreReservedSignalsForExec`, `restoreReservedSignalsAfterFailedExec` | same | `ReservedExecState` holds at most 33 actions in fixed arrays (no allocation before an exec) |
+| `ECO_TEST_SIGNAL_STORM_HZ`, `ECO_TEST_SIGNAL_STORM_REPORT` | `runtime/src/platform/ProgramStart.{hpp,cpp}` | see "The storm hook" below |
+| `ECO_SIGNAL_STORM_HOOK` (macro, 1 when `ECO_TEST_HOOKS` on Linux), `eco::testSignalStormHandled()` | `ProgramStart.hpp` | new: the accessor lets a test wait for a number of handled signals instead of a time |
+| target `run-signal-storm`, `test/scripts/run-signal-storm.sh <repo> <build> <out> [--with-eco-run-e2e]` | top-level `CMakeLists.txt` | report in `<build>/test/signal-storm/` |
+| SYS_013 (new), SYS_003 (amended) | `design_docs/invariants.csv` | SYS_003 has six fields, not eight; the text was appended to the fifth |
+
+`SignalReserve.cpp` is in the three runtime source lists, `eco-run-cache-test`, `mlir-equivalence`,
+`aot-e2e-runner` and `eco-test` (`eco-test/CMakeLists.txt`, which the plan did not list and which
+also compiles `Spawn.cpp` on its own).
+
+### Tests as landed
+
+| plan id | where | cases |
+|---|---|---|
+| T1 | `test/platform/SignalReserveTest.cpp` | `signal-reserve/SR-1` to `SR-4` |
+| T2 | `test/eco-system-core/SignalTest.cpp` | `signal/reserved-refused` (SIG-05); failed before the change (`subscribed=1 listener=1 default=0`) |
+| T3 | `test/platform/SpawnTest.cpp` | `spawn/S10`, with an ignored `SIGUSR2` as the control; failed before the change (`SigIgn` had bit 60) |
+| T4 | `test/platform/EcoRunLaunchTest.cpp` | `EcoRunLaunch: launch-exec-ignores-reserved-signals` (failed before the change) and `launch-exec-failure-restores-reserved`; child modes `reserved`, `reserved-fail` |
+| T6, T7 | `test/platform/EintrAuditTest.cpp` | `eintr-audit/EA-1` (control: the storm interrupts `nanosleep`) to `EA-7` (`ExecuteAndWait`). All passed at once: no FIX row was added |
+| T8 | `test/platform/ProgramStartTest.cpp` | `program-start/PS-12` (three runs in one process, then a run under a foreign handler, which is skipped) and `PS-13` (nothing without the variable or with a bad value) |
+
+No test asserts a rate or an upper bound on time: the storm cases check `handled == sent` after the
+sender has ended, and PS-12's main waits for 200 handled signals, however long that takes.
+
+### The storm hook: differences from Design 6
+
+1. **The report line is `<pid> sent=<s> handled=<h> argv=<command line>`** (or `<pid> skipped
+   argv=...`), not `<pid> <program> ...`. `ProgramHooks` has no program name and `runProgram` is
+   given none, so the plan's `<program>` field did not exist; the process's command line
+   (`/proc/self/cmdline`) names the program for every host without changing five hosts. The leg
+   matches `<family>/src/<Name>.elm` in it.
+2. **The storm ends when `runOnThisThread` returns, after `cleanupThread`**, not before it (a scope
+   object on the frame). The thread is still alive there, so no signal goes to an ended thread, and
+   the exit-time waits of the collector (M3) run under the storm too.
+3. **The sender always sends at least one signal, and the line is written after the sender is
+   joined and the mutator has made one more system call**, so a run that ends normally has
+   `handled == sent >= 1` whatever its length (programs of the E2E suite run for less than a
+   millisecond). A program that calls `exit` writes its line from `atexit` with the storm still
+   running; its counts can differ by one.
+4. **`SIG_IGN` is accepted like `SIG_DFL`** when the hook installs its handler (after F1 an exec'd
+   `eco-run` starts with 61 ignored). A handler other than the hook's own means `skipped`, also
+   when the signal was already reserved.
+5. **The report write takes its own `SIGXFSZ`.** Three cases of `run-eco-run-tests` run `eco-run`
+   under `ulimit -f`; the first storm leg lost them to the report's own write (status 153). The
+   write now blocks `SIGXFSZ` and takes the instance it raised, as `EcoRunCache`'s report does.
+6. **Linux only** (`tgkill`, `/proc`).
+
+### The stress leg: differences from Step 8, and what it found
+
+- Families: `eco-system/` (301 tests, 298 programs: three have a `COMPILE-ERROR` directive and run
+  nothing), `elm-http/` (28), `elm-time/` (4), and `eco-kernel/` (21: `MVar`, `NativeDriver`,
+  added because M17 and M23 are there). The plan's `--filter elm-kernel-time` selects nothing in
+  `build/test/test`: the time kernel's unit tests are a separate binary that runs no program, so
+  it is not a leg.
+- The `eco-run` leg cannot match lines to programs (its script runs `eco-run` about 140 times, some
+  of which never reach `main`); it checks that the suite passes, that no run was skipped or
+  handled nothing, and that runs of the `eco-run` binary were stormed (139 of them, plus 11 native
+  executables).
+- Leg (d) is behind `--with-eco-run-e2e` and has never been run (held with Gate B2). Whether
+  `aot-e2e-runner` passes the two variables to `eco-run` is **UNVERIFIED**.
+- **Findings of the first run** (9 of 109 `run-eco-run-tests` cases failed; all four E2E families
+  passed at once):
+  1. Three `ulimit -f` cases: the hook's own report write (item 5 above). Fixed in the hook.
+  2. Six gdb cases (`crash-in-resolver`, `crash-compile-thread`, `crash-compile-thread-speculative`,
+     `crash-parked-listed`, `gdb-names`, `gdb-names-off`): gdb stops at a real-time signal by
+     default, so it stopped at the first signal 61. Not a defect of the runtime, but it is what a
+     user debugging a tiering `eco-run` will see. `test/eco-run/run-eco-run-tests.sh` now gives
+     every gdb run `handle SIG61 nostop noprint pass`; SYS_013 says so; **05 must put the same line
+     in `docs/eco-run.md`** when it makes `eco-run` send the signal.
+  No blocking call on the mutator failed under the storm.
+- A negative control of the checker (`ECO_SIGNAL_STORM_HZ=0`, one unknown family) fails with
+  "no storm line for ...", "the filter ... selected no test" and "no run of the eco-run binary was
+  stormed".
+
+### F1: the evidence run (Step 5)
+
+A scratch harness (`/tmp/ecorun/tier-build/step04/exec-race/race.cpp`: a child installs a handler
+for 61, a second thread sends it to the exec'ing thread every 100 us with `tgkill`, the child calls
+`replaceProcess({"/bin/true"})`), 1,000 children each way, Linux 6.12.90:
+
+| state | exited 0 | killed by signal 61 |
+|---|---|---|
+| before F1 (nothing reserved, so nothing ignored) | 964 | 36 |
+| after F1 (61 reserved) | 1,000 | 0 |
+
+So the hazard of M15 is real for a signal sent by another thread: an instance pending on the
+exec'ing thread survives the exec and meets the default action. Whether a deleted POSIX timer's
+instance does the same stays **UNVERIFIED** (05's sampler is the first user); F1 covers it either
+way.
+
+### The audit, re-checked against the code (2026-12-19)
+
+An independent reading of the six folders confirmed every class in the table and found no
+mutator-reachable call that is unsafe under an `SA_RESTART` handler. Corrections and additions:
+
+| row | correction |
+|---|---|
+| M2 | `EcoUnitScheduler.cpp:504` (`runAll`) runs on the loading thread before `runProgram`, not in a demand pause; `:564` is the demand pause, `:683` the exiting thread. Class unchanged |
+| M7 | `Terminal.cpp:162` is `restoreAtFatal` (any thread, before a fatal exit); the at-exit restore goes through `restoreOriginal` (`TCSADRAIN` with the `EINTR` loop, M6) |
+| M17 | also `EcoNativeDriver.cpp:864` (clang-cl, Windows) and the JVM lowering body (`NativeDriver.cpp:136` to `EcoJvmDriver.cpp`, `JarWriter.cpp`): pool waits and regular files, no child process. `ExecuteAndWait` is pinned by EA-7 (20 children of 0.3 s, exit code 7 reported each time) |
+| M18 | `System.cpp:299` is `fflush(nullptr)` before `exit`, not a print; `Crash.cpp:27` also calls `backtrace_symbols_fd` (diagnostic, just before termination) |
+| M21 | `markMainStarted` is at `EcoLazyEngine.cpp:1465-1472`. The storm (unlike 05's sampler) is already running when the ready file is written; still a regular file |
+| M27 | on the mutator only the `exit` line, when the guest calls `exit` |
+| M28 | the mutator also writes `[timeline]` lines at every lazy pause (`LazyEngine::resolve`) |
+
+| new row | site | call | class |
+|---|---|---|---|
+| M30 | `system-kernel/src/eco-system/Core/FdChannel.cpp:610-616` (`State::wake`) | `write` of one byte to the channel's non-blocking wake pipe, on every `requestRead`/`requestWrite`/`close`/`shutdown` | S-loop |
+| M31 | `HttpStream/HttpTransfer.cpp:283` (`abortLocked`: `curl_multi_wakeup`), `:738` (`curl_global_init`) | libcurl **is** called on the mutator for a cancel and at first use (the transfers themselves are not) | S-benign: the result is ignored and the transfer thread's `curl_multi_poll` wait is bounded. libcurl's own `EINTR` handling **UNVERIFIED** |
+| M32 | `WebSocket/WsHandshake.cpp:174` (`RAND_bytes` for the handshake key), `Tls/TlsContext.cpp:266` (`OPENSSL_init_ssl`) | OpenSSL **is** called on the mutator for these two | S-lib: `getrandom` of at most 256 bytes is not interrupted once the pool is initialised. OpenSSL's retry **UNVERIFIED**; a failure there aborts |
+| M33 | `Core/IoReactor.cpp:677-680` (`closeAll`), `:691` (`quiesce`), `~UnitScheduler` (`pthread_join`), `EcoLazyEngine.cpp:90-93` (`blockForever`) | condition-variable waits and a join at stop and exit; `sleep_for` in an endless loop | S-lib |
+| M34 | `runtime/src/platform/StackMapSection.hpp:165-193` | `fopen`/`fread` of the program's own executable in `installStackMap` (native and embedded programs) | S-file |
+| M35 | `PlatformVirtualMemory_posix.cpp:112-123`, `System/System.cpp:139`, `RuntimeExports.cpp:458-467` | `/proc` reads through stdio | S-file |
+| M36 | `ThreadLocalHeap.cpp:252` (`ECO_LARGE_PTR_TRACE`), `EcoRunDriver.cpp:243, 313-390` and `EcoJvmNativeAPI.cpp:76` (`llvm::errs()`) | single diagnostic writes | S-benign (as M28) |
+| M37 | `runtime/src/platform/Spawn.cpp:587` | `open("/dev/null")` with no `EINTR` retry | S-file (a device open that never blocks) |
+
+So the plan's sentences "libcurl ... never on the mutator" and "OpenSSL runs on the reactor
+thread" are true of transfers and of TLS I/O, not of every call into the two libraries; SYS_013
+says "libcurl transfers".
+
+**Found on the way, state unchanged (not fixed, index Part 9, 04 Q3):**
+
+- `system-kernel/src/eco-system/Core/SocketUtil.cpp:94-98` (`closeQuietly`) retries `close` on
+  `EINTR`. On Linux it is dead code: its two callers are in the branches for platforms without
+  `SOCK_CLOEXEC` / `accept4`. On macOS and the BSDs it runs on pool workers and the reactor.
+- `HttpServer/HttpServerService.cpp:30-35` (`closeFd`) retries `close` on `EINTR`; callers `:273`
+  and `:279` in `listenOn`, on a pool worker.
+
+### Other deviations
+
+- **`JitTier/PackedLinkFaultsRunningCode` and the packed half of `JitTier/LinkFreshWhileRunning`**
+  (a clean-up carried from step 03, not in this plan): the control passes with
+  `control not observed` when its child ends normally without a fault, and still fails on any
+  other end. Pinned to one CPU (`taskset -c 0`) both still faulted here, so that line has not been
+  seen printed.
+- The plan's Gates name `build/test/test` (all of it), `stress-test` and a tiny-nursery
+  `stress-test`: held by the coordinator's brief. Run instead: the new cases, `--filter Jit`,
+  `--filter Unit`, `eco-system-core-test`, `run-eco-run-tests`, `run-eco-run-cache-test`,
+  `run-eco-unit-digest-test`, `check-run-cache-env` and its self-test, the three TSan drivers,
+  and the object hashes (10 AOT objects and 13,934 tier-0 files equal to step 03's).
+- No file under `runtime/src/allocator/` changed.
+
+### For step 05
+
+- Reserve with `eco_signal_reserve(eco::platform::kSampleSignal)`; on a non-zero result turn
+  tiering off with reason `timer`. Install the handler with `eco::platform::kSampleSignalFlags`.
+- The storm hook and the sampler exclude each other per run: a run that finds the sampler's
+  handler is `skipped` by the hook, and `run-signal-storm` fails on a skipped run. A storm leg
+  therefore needs tiering off, or the sampler must yield to the storm's handler in test builds.
+- After F1 an `eco-run` started by `eco run` begins with signal 61 ignored: install the handler
+  with `sigaction` whatever the action found is (`eco_signal_reserve` accepts `SIG_IGN`).
+- `docs/eco-run.md`: the declared difference (a guest's `SignalService` cannot subscribe 61) and
+  the gdb line `handle SIG61 nostop noprint pass`.
+- M21 and M27 (the unit log's `writeAll` and the cache report's `writeLine`) still have no
+  `EINTR` or short-write loop.
+

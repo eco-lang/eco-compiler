@@ -25,9 +25,44 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstdint>
 #include <string>
 
 namespace eco {
+
+// The prefix of a lazy unit's body names (CGEN_106): a tier-0 object names the
+// body of its owned function `n` `__eco_body.n`, a tier-1 object (the
+// re-lowering of a hot unit at `eco::jit::kTierUpLevel`, CGEN_107)
+// `__eco_hot.n`. The set is closed: `lowerUnitModule` takes no other prefix.
+// Both are reserved, no program symbol starts with either.
+inline constexpr char kLazyBodyPrefix[] = "__eco_body.";
+inline constexpr char kHotBodyPrefix[] = "__eco_hot.";
+
+/**
+ * What a tier-0 unit object counts (CGEN_108; an experiment beside the
+ * sampler, plans/eco-run-tiering-06x5-counting-detector.md). `None` in every
+ * shipped host. A counted object adds 1 to its unit's counter word, the i64
+ * `__eco_count.<head public name>`, at the entry of each body, and under
+ * `EntriesAndLoops` also in each loop latch. A tier-1 object and the data
+ * unit never count.
+ */
+enum class UnitCounting : uint8_t {
+    None,
+    Entries,
+    EntriesAndLoops,
+};
+
+// The prefix of a unit's counter symbol (CGEN_108): the engine defines
+// `__eco_count.<head public name>` as an absolute symbol naming the unit's
+// word in its counter page. Reserved, as the body prefixes are.
+inline constexpr char kUnitCounterPrefix[] = "__eco_count.";
+
+// "none", "entries" or "entries+loops": the value of the request key line.
+constexpr const char *unitCountingName(UnitCounting c) {
+    return c == UnitCounting::Entries           ? "entries"
+           : c == UnitCounting::EntriesAndLoops ? "entries+loops"
+                                                : "none";
+}
 
 /**
  * Which consumer an object is lowered for (CGEN_103).

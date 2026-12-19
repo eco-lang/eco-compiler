@@ -1,6 +1,7 @@
 ---
-status: not-started
+status: partial
 updated: 2026-12-18
+remaining: "the held gates on the user's go: check-public-unwind on the static musl build and membarrier under Docker's seccomp profile (the Docker check), the whole test binary and stress-test, full, bootstrap; everything else is done (As built)"
 ---
 
 # `eco run` tiering 03: publication while the mutator runs
@@ -1254,3 +1255,155 @@ Ruled in the index, 2026-12-18 (Part 9):
 - That g++ links `LLVMSupport` into the TSan project.
 - That CI runs `check`.
 - The IPI cost estimate.
+
+---
+
+## As built (2026-12-18)
+
+Everything in "Goal" is built in the D2 (a) line and its tests pass; the series' held gates are
+not run (front matter). Nothing in shipped code calls `publishHot`. Scratch is under
+`/tmp/ecorun/tier-build/step03/` (the brief's location; this plan says `/tmp/ecorun/tier/03/`).
+
+Rulings acted on:
+
+- **R-B3** (D2 = (a), fresh pages): Design 8 and Steps 9a-9b are not built. `publishHot` is
+  `publishHot(uint32_t unit, LoweredUnit lowered)`, with no `placement` and no `hold` parameter;
+  HEAP_105 is written without its last sentence ("Under D2 (a') ..."); `kTierPackWaitMs` and
+  `kTierLinksPerPause` do not exist. The index's "hot publication" row says so.
+- **R-B2** (D3 = (a)): nothing here depends on it.
+- **R-B5**: scratch and kept inputs under `/tmp/ecorun/tier-build/`.
+- **R-B6**: neither known defect was met (no Bench run under the tiny nursery; no
+  `run-jit-run-e2e-quick`).
+- **R-B7**: the "Current state" file:line references are stale and were re-found in the code.
+
+### Names as landed
+
+| what | where |
+|---|---|
+| `enum class LinkPlacement { Packed, FreshPages }`; `CodeSlab::prepareLink(bytes, placement = Packed)`; test-only `CodeSlab::trackPages()`, `pageStates()`, `PageState { protection, code, data, codeMadeWritable, dataMadeExecutable }` | `runtime/src/jit/CodeSlab.{h,cpp}` |
+| `EcoJIT::linkObject(object, anchors, placement = Packed)`; `EcoJIT::slabNeed(object, placement) -> Expected<uint64_t>` | `runtime/src/jit/EcoJIT.{h,cpp}` |
+| `slotLoad`, `slotStore` | `runtime/src/jit/EcoSlot.h` |
+| `StubBlock::redirect(i, body)` | `runtime/src/jit/EcoStubBlock.{h,cpp}` |
+| `CoreSync::registerProcess`, `registered`, `beforeRedirect`, `publicUnwinderLocked` | `runtime/src/jit/EcoCoreSync.{h,cpp}` |
+| `kTierSlabReserve` (64 MiB, provisional) | `runtime/src/jit/EcoTiering.h` |
+| `eco::jit::PublishHook` (and the alias `LazyEngine::PublishHook`), `HotPublication`, `LazyEngineOptions::coreSync` and `publishHooks`, `LazyEngine::publishHot`, `hotPublication`, `addPublishHook` | `runtime/src/jit/EcoLazyEngine.{h,cpp}` |
+| `LoadOptions::publishHooks`, `LoadOptions::beforeStart` | `runtime/src/jit/EcoProgramLoader.{h,cpp}` |
+| `GcLeafLedger::checkRelower`, `commitRelower` | `runtime/src/codegen/EcoUnitLowering.{h,cpp}` |
+| `ECO_PUBLIC_UNWIND_LOCKED`, `ECO_PUBLIC_UNWIND_NM`, target `check-public-unwind` (a dependency of `check`) | `cmake/LLVMLibunwind.cmake`, `test/scripts/check-public-unwind.sh` |
+| suites `JitTier` (12 cases, forked children) and `JitTierRun` (2 cases, one spawned process each); `JitStub/RedirectNeedsPublishedSlot`; `JitLazy/PublishHook` | `test/jit/JitTierTest.cpp`, `JitStubTest.cpp`, `JitLazyTest.cpp`, `test/main.cpp` |
+| fixture and generator | `test/jit/tier_redirect.mlir`, `test/jit/gen_tier_redirect.py` |
+| target `jit-tier-tsan` | `test/jit-tier-tsan/`, `test/CMakeLists.txt` |
+
+Every refusal of `publishHot` reads `tier-1 object of unit <u> refused: <reason> (HEAP_105)`.
+
+### Step 1: `__register_frame` at source level
+
+The pinned LLVM is `8d4fc8f1d17e64e1826346a0230a87b50ec371e4` (`deps/versions.env`). In its
+`libunwind/src/UnwindLevel1-gcc-ext.c`, `__register_frame` (`:266-269`) only calls
+`__unw_add_dynamic_fde`, and `__deregister_frame` (`:276-279`) only calls
+`__unw_remove_dynamic_fde`. `__unw_add_dynamic_fde` (`src/libunwind.cpp:358`) parses the FDE and
+calls `DwarfFDECache::add` (`src/UnwindCursor.hpp:197`), which takes the cache's write lock for
+that one entry; `__unw_remove_dynamic_fde` (`libunwind.cpp:377`) calls `removeAllIn`
+(`UnwindCursor.hpp:229`) under the write lock; `findFDE` (`:181`) takes the read lock; the
+eh-frame-section entry points are `libunwind.cpp:382` and `:404`. So both registration paths
+(RuntimeDyld's per-FDE `__register_frame` and JITLink's section call) hold the write lock for
+one `add` at a time, as Design 6 W5 assumes. The file was fetched from
+`raw.githubusercontent.com` (kept at `/tmp/ecorun/d14/fetched/`).
+
+### Results
+
+- `JitTier/RedirectWhileRunning`, R = 1,000, both linkers, plain and under
+  `ECO_GC_WALK_CHECK=1` with `test/support/heap-tiny-nursery.json`: 1,000 of 1,000 rounds, main
+  returns 0, about 3.7 s per linker. Per run: about 1.7 million probe calls from tier-1 code,
+  about 47,000 collections inside a tier-1 frame, about 41,000 walks over stacks holding both
+  tiers, 3 walks holding both bodies of one unit (the three `h` units, by the hold point). So R
+  stays 1,000 in the plain leg (Step 8.4).
+- Scratch control: with `StubBlock::redirect` made a no-op the case fails in its first round
+  ("the slot does not hold the tier-1 body").
+- `jit-tier-tsan`: four arms `ok`, no ThreadSanitizer warning. g++ 12 links `LLVMSupport`
+  (`find_package(LLVM CONFIG)`, `llvm_map_components_to_libnames(support)`); the `CodeSlabCore`
+  fallback was not needed.
+- `check-public-unwind` passes on the glibc build
+  (`/opt/llvm-mlir/lib/x86_64-unknown-linux-gnu/libunwind.so` imports the three
+  `pthread_rwlock_*` functions), with its self-test.
+- Tier-0 objects (13,934 files of Bench and HttpEcho at `-O0` and `-O2`) and the ten AOT objects
+  are sha256-equal to step 02's. No file under `runtime/src/allocator/` changed.
+- Characterisation numbers (printed by the cases, taken inside test runs on a machine that was
+  not load-gated, so indicative only):
+
+  | what | value |
+  |---|---|
+  | `publishHot` per object (one-function unit, both linkers) | median 127-151 us, mean 141-178 us; one outlier of 19-35 ms per run, cause not looked into |
+  | tier-1 lowering of such a unit (`lowerUnitModule`, `-O2`) | median 2.8-3.1 ms |
+  | `CoreSync::beforeRedirect` (membarrier, 3 busy threads, 12 CPUs) | 2.0-2.4 us |
+  | slab per tier-1 object of the fixture | 4,732-4,740 bytes (one code page and about 640 bytes of data) |
+  | slab per FreshPages link of a one-function object | 4,160 bytes; 22-23 us per link (JITLink) |
+  | public-libunwind lookup (`unw_get_proc_info`) of the first function linked, with 0 / 1,000 / 5,000 / 20,000 further objects | 330-430 ns, flat |
+  | the same for the newest function | 0.33 / 1.2-1.3 / 3.9-4.6 / 13.5-13.7 us (linear in the registrations) |
+
+  The slab figure is the cost of FreshPages for small units: at least one page per tier-1
+  object whatever its code size. 09 has it for `kTierSlabReserve`.
+
+- The untiered path (the long self-build with the rebuilt stock `eco-run`, output equal to the
+  compiler MLIR each time): `-O2` 143.61 s; `-O0` 163.88 s, then 150.74 s in a repeat, with step
+  01's binary at 150.10 s as the control. Step 01 had 142.92 / 143.06 s and 148.84 / 150.27 s.
+  The first `-O0` run is an unexplained outlier (step report, section 5).
+
+### Deviations from this plan
+
+1. **Order of work.** The product code was written before the tests, so the "see it fail"
+   steps have no red-build record. What stands in for them: the controls inside the cases
+   (`PackedLinkFaultsRunningCode`, the packed halves of `LinkFreshWhileRunning`,
+   `FreshPagesProtocol` and the `slab-pages` arm), and the no-op `redirect` scratch control
+   above.
+2. **`FreshPages` always moves the code end** to the next page boundary (the prototype moved it
+   only when the page held code). `CodeSlab::freeBytes()` already rounds the code end up, so the
+   skip costs nothing against it; `slabNeed` still adds one page.
+3. **The `slab-pages` control is in the test, not a scratch patch.** `CodeSlab` records page
+   states when `trackPages()` was called (tests only), with two sticky violation flags. The
+   packed placement is the control: it must set `codeMadeWritable`. `JitTier/FreshPagesProtocol`
+   is the same check in the main test binary, single-threaded.
+4. **The GC-leaf ledger at a relower** (left to this step by 02): `publishHot` runs the
+   ledger's ordinary check and `checkRelower` (a tier-1 report that leaves unstamped a function
+   its tier-0 report stamped is refused: a unit linked since may call it with no safepoint),
+   and commits with `commitRelower` (leaf declarations only, so a stamp only the tier-1 body has
+   is never relied on). `JitTier/LedgerRelower`.
+5. **`RedirectWhileRunning` runs in a spawned process per linker** (suite `JitTierRun`, cases
+   `JitTier/RedirectWhileRunning (RuntimeDyld)` and `(JITLink)`), because it runs a program with
+   a heap through `eco::runProgram`, which no forked-child case does. `--filter JitTier` runs
+   them with the rest.
+6. **The fixture has a fourth kind of unit, `@mk`**, which builds the tuple. With the tuple
+   built inside `f<i>`, LLVM at `-O2` removed the allocation and the tier-1 frame held no root.
+7. **"`public unwinder lookups:` above 0 under `ECO_GC_WALK_CHECK=1`" (Step 8.2) is wrong for
+   this program**, and so is Design 6 W5's reading of it. That statistic (`public_lookups`)
+   counts only the fast walk's single steps over a JIT frame *without a record*, and at a
+   collection every JIT frame of the fixture is at a call with a record, so it stays 0. What
+   check mode does do is walk the whole stack with the public libunwind at every collection and
+   at every resolver entry. The case asserts `checked_walks > 0` instead and prints all three
+   counts (about 75,000 whole-stack walks and 1,004 resolver check walks per run, beside 1,000
+   registrations). A JIT frame without a record under a collection is not exercised by this
+   step's tests.
+8. **`PublicUnwinderConcurrent` and `PublicUnwinderCost` look up by `unw_set_reg(UNW_REG_IP)`
+   and `unw_get_proc_info`** on a local cursor, not by stepping a built stack, and make their
+   2,000 / 20,000 objects by writing another 9-character symbol name into one compiled object.
+9. **`StubBlock::redirect` also aborts for a function its block does not cover**, and
+   `linkObject` under `FreshPages` refuses `__mod_init_func` as well as `.init_array`.
+10. **A `std::bad_alloc` once the link began ends the run** (R-I, the index's row), which
+    HEAP_105 now says; the plan's row text said "never ends the run" without the exception.
+11. **CGEN_107** is unchanged, as "Rows checked" says; HEAP_105 carries the FreshPages
+    initialiser refusal.
+
+### Still unverified
+
+- `check-public-unwind` on the static musl archive, and `membarrier` under Docker's default
+  seccomp profile and in the static image: the Docker check, on the user's go.
+- That CI runs `check` (and so `check-public-unwind`): not looked up; no workflow was edited.
+- `PackedLinkFaultsRunningCode` and the packed half of `LinkFreshWhileRunning` need the caller
+  thread to run on another CPU during a link's writable window to fault. They did in every run
+  here (12 CPUs); on a one-CPU host the control could fail to fault. **Changed in step 04
+  (2026-12-18):** both controls now pass with the line `control not observed` when the child ends
+  normally without a fault (`faultControl` in `test/jit/JitTierTest.cpp`); they still fail on any
+  other end. The deterministic control is the packed half of `JitTier/FreshPagesProtocol`. The
+  FreshPages assertions are unchanged.
+- macOS arm64 and Windows: `publishHot` refuses (`HotPublication::Platform`); not built or run.
+

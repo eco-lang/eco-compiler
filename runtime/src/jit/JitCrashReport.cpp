@@ -45,6 +45,7 @@
 #include <ucontext.h>
 #endif
 
+#include "EcoTiering.h"
 #include "JitCodeMap.h"
 #include "JitSymbolTable.h"
 
@@ -302,6 +303,10 @@ void installHandlers() {
     sigemptyset(&mine.sa_mask);
     for (int sig : kSignals)
         sigaddset(&mine.sa_mask, sig);
+#if defined(__linux__)
+    // SYS_014: no sample interrupts a crash report.
+    sigaddset(&mine.sa_mask, eco::jit::kTierSampleSignal);
+#endif
     for (int sig : kSignals) {
         struct sigaction cur;
         if (sigaction(sig, nullptr, &cur) != 0)

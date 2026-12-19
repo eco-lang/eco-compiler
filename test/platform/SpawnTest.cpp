@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SpawnTest.hpp"
+#include "../../runtime/src/platform/SignalReserve.hpp"
 #include "../../runtime/src/platform/Spawn.hpp"
 #include "../TestSuite.hpp"
 #include "../allocator/TestHelpers.hpp"
@@ -179,6 +180,32 @@ void test_spawn_poll_and_kill() {
     releaseChild(c);
 }
 
+#if defined(__linux__)
+// S10: a child never inherits an ignored reserved signal (SYS_013). exec keeps an ignored signal
+// ignored, and the process `eco run` execs starts with the sampler's signal ignored, so spawnChild
+// resets every reserved signal to its default. SIGUSR2, ignored the same way but not reserved,
+// stays ignored: the control that shows the mask is read from the child.
+void test_spawn_resets_reserved_signals() {
+    const int sig = eco::platform::kSampleSignal;
+    TEST_ASSERT(eco_signal_reserve(sig) == 0);
+    struct sigaction ign {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    TEST_ASSERT(::sigaction(sig, &ign, nullptr) == 0);
+    TEST_ASSERT(::sigaction(SIGUSR2, &ign, nullptr) == 0);
+    SpawnSpec spec = shell("grep '^SigIgn:' /proc/self/status");
+    spec.outputPath = tempPath("s10.txt");
+    TEST_ASSERT(exitOf(spec, StdioMode::ToFile) == 0);
+    const std::string out = slurp(spec.outputPath);
+    std::remove(spec.outputPath.c_str());
+    const auto at = out.find("SigIgn:");
+    if (at == std::string::npos) TEST_FAIL("no SigIgn line: " + out);
+    const unsigned long long ignored = std::stoull(out.substr(at + 7), nullptr, 16);
+    if ((ignored & (1ULL << (SIGUSR2 - 1))) == 0) TEST_FAIL("control: SIGUSR2 is not ignored in the child: " + out);
+    if ((ignored & (1ULL << (sig - 1))) != 0) TEST_FAIL("the reserved signal is ignored in the child: " + out);
+}
+#endif
+
 #endif  // !_WIN32
 
 #if defined(_WIN32)
@@ -221,6 +248,10 @@ void registerSpawnTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
     suite.add(Testing::TestCase("spawn/S7 working directory", test_spawn_cwd));
     suite.add(Testing::TestCase("spawn/S8 argv round trip", test_spawn_argv_round_trip));
     suite.add(Testing::TestCase("spawn/S9 poll and kill", test_spawn_poll_and_kill));
+#if defined(__linux__)
+    suite.add(Testing::TestCase("spawn/S10 a child does not inherit an ignored reserved signal",
+                                test_spawn_resets_reserved_signals));
+#endif
 #else
     suite.add(Testing::TestCase("spawn/W1 the default shell runs a quoted line as written", test_spawn_shell_line_quotes));
 #endif

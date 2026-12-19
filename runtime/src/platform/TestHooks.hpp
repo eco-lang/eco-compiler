@@ -14,6 +14,11 @@
 // No hook changes behaviour until a test arms it: an unarmed hook is a load and a branch on the
 // path it sits on.
 //
+// Most hooks are armed by a call from the test. Two are armed from the environment, because the
+// process they act on is started by a harness: `ECO_IOR_FAIL_INIT_FOR_TEST` (Core/IoReactor.cpp)
+// and the signal storm, `ECO_TEST_SIGNAL_STORM_HZ` with `ECO_TEST_SIGNAL_STORM_REPORT`
+// (ProgramStart.hpp, Linux only), which signals the program thread of every run at the given rate.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef ECO_PLATFORM_TEST_HOOKS_HPP

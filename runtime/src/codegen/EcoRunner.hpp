@@ -29,6 +29,7 @@
 #define ECO_RUNNER_HPP
 
 #include "../jit/EcoJITTypes.h"
+#include "../jit/EcoTiering.h"
 
 #include <cstdint>
 #include <functional>
@@ -79,6 +80,8 @@ struct RunResult {
     int exitCode = 0;                  // The exit code the program recorded, or 0; 0 unless `success`.
     std::string output;                // What this thread printed in `main` if `Options::captureOutput`; else empty.
     std::string errorMessage;          // Empty when `success`.
+    bool tierOn = false;               // Tiering (eco-run's tier-up, HEAP_106) was running when `main` started.
+    uint64_t tierPublished = 0;        // Units whose tier-1 object was published during the run.
 
     // Returns `success`.
     explicit operator bool() const { return success; }
@@ -123,6 +126,9 @@ public:
         // Which units idle compile threads lower ahead of their first call: Default is ECO_RUN_SPECULATE, else
         // `plan` (plans/eco-run-jit-06-speculative-lowering.md); off in eager mode and with one compile thread.
         eco::jit::SpeculatePolicy speculate = eco::jit::SpeculatePolicy::Default;
+        // Whether hot units are lowered again at -O2 while the program runs (plans/eco-run-tiering.md): Default is
+        // ECO_RUN_TIER, else off.
+        eco::jit::TierPolicy tier = eco::jit::TierPolicy::Default;
         bool captureOutput = true;     // Collects what `main` prints into `RunResult::output`.
 
         // Runs `main` on a new thread of `eco::kProgramStackSize` bytes, as a native executable does, instead of on

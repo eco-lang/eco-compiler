@@ -160,7 +160,8 @@ bool symrefValidate() {
 
 } // namespace
 
-Graph build(ModuleOp module, bool keepUnusedAddressOf) {
+Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
+            const std::atomic<bool> *cancel) {
     Graph g;
     std::vector<Operation *> nonSymbol;
     for (Operation &op : *module.getBody()) {
@@ -192,10 +193,17 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf) {
     std::vector<EdgeList> lists(g.nodes.size());
     eco::forEachChunk(module.getContext(), g.nodes.size(),
                       [&](size_t lo, size_t hi) {
-                          for (size_t i = lo; i < hi; ++i)
+                          for (size_t i = lo; i < hi; ++i) {
+                              if (cancel &&
+                                  cancel->load(std::memory_order_relaxed))
+                                  return;
                               collect(g.nodes[i].op, g, lists[i],
                                       keepUnusedAddressOf);
-                      });
+                          }
+                      },
+                      16, serial);
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return g;
     if (symrefValidate()) {
         // Twin: the dictionary walk must find exactly the same edges.
         for (size_t i = 0; i < g.nodes.size(); ++i) {

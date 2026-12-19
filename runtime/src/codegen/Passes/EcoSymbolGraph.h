@@ -42,6 +42,7 @@
 #ifndef ECO_SYMBOL_GRAPH_H
 #define ECO_SYMBOL_GRAPH_H
 
+#include <atomic>
 #include "mlir/IR/BuiltinOps.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -133,7 +134,12 @@ struct Graph {
 // empty and does not start with `0`, each node's edges are collected a second
 // time through `getAttrDictionary()`, and the process prints the first node
 // whose edges differ and aborts. The variable is read once per process.
-Graph build(mlir::ModuleOp module, bool keepUnusedAddressOf = false);
+//
+// With `serial` the edges are collected on the calling thread only. `cancel`,
+// when given, is read once per symbol: once it is set the collection stops
+// and the returned graph is incomplete and must be dropped.
+Graph build(mlir::ModuleOp module, bool keepUnusedAddressOf = false,
+            bool serial = false, const std::atomic<bool> *cancel = nullptr);
 
 // Calls `fn(ref, isCallee)` for every symbol reference held in `op`'s own
 // attributes, inherent and discardable, but not in the operations nested

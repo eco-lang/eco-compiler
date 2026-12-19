@@ -65,4 +65,45 @@ inline std::unique_ptr<llvm::MemoryBuffer> objectBuffer(const std::string &bytes
     return llvm::MemoryBuffer::getMemBufferCopy(bytes, name);
 }
 
+// A program of `n` functions in the LLVM dialect: f<i> calls f<i+1> and f<2i> when they exist,
+// `step$cap` (a `$cap` body, import-copied at -O1 and above) in a loop, and reads global g<i mod 7>,
+// whose initializer takes the address of f<i>. main calls f0.
+inline std::string syntheticProgram(int n) {
+    std::string s = "module {\n";
+    s += "  llvm.func @step$cap(%x: i64) -> i64 {\n"
+         "    %one = llvm.mlir.constant(1 : i64) : i64\n"
+         "    %r = llvm.add %x, %one : i64\n"
+         "    llvm.return %r : i64\n  }\n";
+    for (int i = 0; i < 7 && i < n; ++i)
+        s += "  llvm.mlir.global internal @g" + std::to_string(i) + "() : !llvm.ptr {\n"
+             "    %a = llvm.mlir.addressof @f" + std::to_string(i) + " : !llvm.ptr\n"
+             "    llvm.return %a : !llvm.ptr\n  }\n";
+    for (int i = 0; i < n; ++i) {
+        std::string f = "f" + std::to_string(i);
+        s += "  llvm.func @" + f + "(%x: i64) -> i64 {\n";
+        s += "    %p = llvm.mlir.addressof @g" + std::to_string(i % 7) + " : !llvm.ptr\n";
+        s += "    %q = llvm.load %p : !llvm.ptr -> !llvm.ptr\n";
+        s += "    %qi = llvm.ptrtoint %q : !llvm.ptr to i64\n";
+        s += "    %v0 = llvm.call @step$cap(%x) : (i64) -> i64\n";
+        s += "    %v1 = llvm.add %v0, %qi : i64\n";
+        std::string last = "%v1";
+        if (i + 1 < n) {
+            s += "    %c1 = llvm.call @f" + std::to_string(i + 1) + "(%x) : (i64) -> i64\n";
+            s += "    %v2 = llvm.add " + last + ", %c1 : i64\n";
+            last = "%v2";
+        }
+        if (i > 0 && 2 * i < n) {
+            s += "    %c2 = llvm.call @f" + std::to_string(2 * i) + "(%x) : (i64) -> i64\n";
+            s += "    %v3 = llvm.add " + last + ", %c2 : i64\n";
+            last = "%v3";
+        }
+        s += "    llvm.return " + last + " : i64\n  }\n";
+    }
+    s += "  llvm.func @main() -> i64 {\n"
+         "    %z = llvm.mlir.constant(0 : i64) : i64\n"
+         "    %r = llvm.call @f0(%z) : (i64) -> i64\n"
+         "    llvm.return %r : i64\n  }\n}\n";
+    return s;
+}
+
 }  // namespace JitTestSupport

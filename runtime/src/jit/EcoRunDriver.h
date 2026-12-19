@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,9 @@ struct Options {
     bool eagerFromEnvironment = false;  // ECO_JIT_EAGER=1
     std::string speculate;              // --speculate: "off", "plan" or "refs"; empty: sub-plan
                                         // 06's resolution (ECO_RUN_SPECULATE, then its default)
+    std::string tier;                   // --tier: "off" or "on"; empty: ECO_RUN_TIER, then
+                                        // eco::jit::kDefaultTierPolicy
+    std::optional<uint64_t> tierHotMs;  // ECO_RUN_TIER_HOT_MS when set: theta in milliseconds
     std::string programName;            // the guest's argv[0]; filled in when not given
     std::string cacheDir;               // object cache directory (sub-plan 13); empty: no cache
     bool noCache = false;               // --no-cache: no object cache even with --cache-dir
@@ -65,7 +69,8 @@ enum class Command { Run, Help, Version };
 
 // Parses argv[1..argc) by the rules of plans/eco-run-jit-07-host-binary.md, "Command line".
 // Returns false and sets `error` (without the "eco-run: " prefix) on a usage error. Reads
-// ECO_RUN_REPORT_LOWERING and ECO_JIT_EAGER, and checks the value of ECO_RUN_SPECULATE.
+// ECO_RUN_REPORT_LOWERING, ECO_JIT_EAGER and ECO_RUN_TIER_HOT_MS, and checks the values of
+// ECO_RUN_SPECULATE and ECO_RUN_TIER.
 bool parseCommandLine(int argc, const char *const *argv, Options &options, Command &command,
                       std::string &error);
 

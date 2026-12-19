@@ -3,6 +3,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Spawn.hpp"
+#include "SignalReserve.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -657,12 +658,15 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
 #endif
     // Reset to the default disposition: exec resets a caught signal, but an
     // ignored one, such as an ignored SIGPIPE, would stay ignored in the child.
+    // The reserved signals are among them (SYS_013): the process `eco run`
+    // execs starts with them ignored (replaceProcess).
     sigset_t defaults;
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGPIPE);
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGWINCH);
+    eco::platform::addReservedSignals(defaults);
     if (int e = posix_spawnattr_setsigdefault(&so.attr, &defaults)) return fail(e);
     flags |= POSIX_SPAWN_SETSIGDEF;
     // The child does not inherit the calling thread's signal mask either.

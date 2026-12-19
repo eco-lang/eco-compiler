@@ -370,9 +370,17 @@ struct SplitFacts {
 namespace {
 
 // Builds the `SplitFacts` of `src` (see `buildSplitFacts` in EcoSplit.h).
+// With `serial` nothing runs on the context's pool. `cancel`, when given, is
+// read once per function walked and between the phases; once it is set the
+// build stops and null is returned.
 std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                                               unsigned leafMaxOps,
-                                              unsigned soloThreshold) {
+                                              unsigned soloThreshold,
+                                              const std::atomic<bool> *cancel = nullptr,
+                                              bool serial = false) {
+    auto cancelled = [cancel] {
+        return cancel && cancel->load(std::memory_order_relaxed);
+    };
     auto F = std::make_unique<SplitFacts>();
     F->started = Clock::now();
     F->src = src;
@@ -381,7 +389,9 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     F->leafMaxOps = leafMaxOps;
     F->soloThreshold = soloThreshold;
     MLIRContext *ctx = src.getContext();
-    F->g = symgraph::build(src, /*keepUnusedAddressOf=*/true);
+    F->g = symgraph::build(src, /*keepUnusedAddressOf=*/true, serial, cancel);
+    if (cancelled())
+        return nullptr;
     symgraph::Graph &g = F->g;
     const size_t n = F->n = g.nodes.size();
 
@@ -394,12 +404,16 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     cost.assign(n, 0);
     eco::forEachChunk(ctx, defFns.size(), [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k) {
+            if (cancelled())
+                return;
             uint32_t i = defFns[k];
             uint64_t c = 1;
             g.nodes[i].op->walk([&](Operation *) { ++c; });
             cost[i] = c;
         }
-    });
+    }, 16, serial);
+    if (cancelled())
+        return nullptr;
 
     // Solo callees (plan 08 §2d): GC-free functions other than `main` with
     // exactly one direct call site in the module, no address taken and no
@@ -433,6 +447,8 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
         // One call site, not just one calling function.
         eco::forEachChunk(ctx, cand.size(), [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
+                if (cancelled())
+                    return;
                 uint32_t t = cand[k];
                 unsigned sites = 0;
                 g.nodes[caller[t]].op->walk([&](LLVM::CallOp c) {
@@ -442,7 +458,9 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                 });
                 solo[t] = sites == 1;
             }
-        });
+        }, 16, serial);
+        if (cancelled())
+            return nullptr;
     }
 
     // `$cap` bodies too big for the worker's inline prepass (more than
@@ -461,6 +479,8 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                 caps.push_back(i);
         eco::forEachChunk(ctx, caps.size(), [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
+                if (cancelled())
+                    return;
                 uint32_t i = caps[k];
                 llvm::DenseMap<Operation *, bool> folds;
                 std::function<bool(Operation *)> foldable =
@@ -497,7 +517,9 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                 });
                 capTooBig[i] = insts > limit;
             }
-        });
+        }, 16, serial);
+        if (cancelled())
+            return nullptr;
     }
 
     // A `$cap` with no address-taking in-edge is exported late (file comment).
@@ -966,8 +988,13 @@ void prepareSplitSource(ModuleOp module) {
 
 llvm::Expected<std::unique_ptr<SplitFacts>>
 buildSplitFacts(ModuleOp module, bool imports, unsigned leafMaxOps,
-                unsigned soloThreshold) {
-    return computeSplitFacts(module, imports, leafMaxOps, soloThreshold);
+                unsigned soloThreshold, const std::atomic<bool> *cancel,
+                bool serial) {
+    std::unique_ptr<SplitFacts> facts = computeSplitFacts(
+        module, imports, leafMaxOps, soloThreshold, cancel, serial);
+    if (!facts)
+        return llvm::make_error<LoweringCancelled>();
+    return std::move(facts);
 }
 
 std::vector<uint32_t> splitFactsNodes(const SplitFacts &facts,

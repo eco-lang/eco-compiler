@@ -74,6 +74,45 @@ if(ECO_STATIC AND NOT ECO_STATIC_MUSL)
 endif()
 eco_link_musl_memfuncs_and_allocator(eco-run)
 
+# eco-run-tiertest: eco-run with the test host's tiering switches
+# (plans/eco-run-tiering-06-tier-scheduler.md, Design 10; EcoTierTesting.h). The driver is compiled
+# again with ECO_RUN_TIER_TESTING, which adds the ECO_RUN_TIER_TEST_* variables, the per-program
+# check that tier-1 code ran and the check at exit that no tier work is in flight. The eco-run that
+# is installed has none of them. Not built by ALL, not installed, never shipped.
+add_library(EcoRunDriverTierTest STATIC EXCLUDE_FROM_ALL ${_eco_run_dir}/EcoRunDriver.cpp
+    ${_eco_run_dir}/EcoRunBuildId.cpp ${_eco_run_dir}/JitTooling.cpp
+    $<$<PLATFORM_ID:Linux>:${_eco_run_dir}/JitDebugRegistration.cpp>)
+target_include_directories(EcoRunDriverTierTest PUBLIC ${_eco_run_dir})
+target_include_directories(EcoRunDriverTierTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_BINARY_DIR}/include
+)
+target_link_libraries(EcoRunDriverTierTest PUBLIC EcoProgramLoader EcoJitSymbols EcoRunCrashReport
+    LLVMOrcDebugging LLVMOrcTargetProcess)
+target_link_libraries(EcoRunDriverTierTest PRIVATE EcoRunCache)
+target_compile_features(EcoRunDriverTierTest PRIVATE cxx_std_20)
+target_compile_options(EcoRunDriverTierTest PRIVATE -Wno-ambiguous-reversed-operator
+    $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+eco_drop_no_exceptions_define(EcoRunDriverTierTest)
+target_compile_definitions(EcoRunDriverTierTest PRIVATE ECO_RUN_VERSION="${_eco_run_version}"
+    ECO_RUN_TIER_TESTING=1)
+
+add_executable(eco-run-tiertest EXCLUDE_FROM_ALL ${_eco_run_dir}/eco_run_main.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(eco-run-tiertest PRIVATE "LINKER:--build-id=sha1")
+endif()
+target_compile_features(eco-run-tiertest PRIVATE cxx_std_20)
+target_link_libraries(eco-run-tiertest PRIVATE EcoRunDriverTierTest EcoRuntimeStatic)
+target_link_libraries(eco-run-tiertest PRIVATE eco::private_unwind)
+target_sources(eco-run-tiertest PRIVATE
+    $<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_SOURCE_DIR}/runtime/src/codegen/eco_native_stub.cpp>)
+if(ECO_STATIC AND NOT ECO_STATIC_MUSL)
+    target_link_options(eco-run-tiertest PRIVATE -static-libstdc++ -static-libgcc
+        -Wl,--allow-multiple-definition)
+endif()
+eco_link_musl_memfuncs_and_allocator(eco-run-tiertest)
+
 # Release eco-run is stripped except the two symbols gdb uses to find JIT code
 # (plans/eco-run-jit-15-tooling-and-release.md D5, D10; SYS_012). It is installed with
 # install(PROGRAMS) (compiler/CMakeLists.txt), so CPack's strip (CPACK_STRIP_FILES) does not
@@ -114,7 +153,8 @@ endif()
 if(NOT WIN32)
     add_executable(eco-run-cache-test EXCLUDE_FROM_ALL
         ${CMAKE_SOURCE_DIR}/test/jit/EcoRunCacheTest.cpp ${_eco_run_dir}/EcoRunCache.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../platform/Spawn.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../platform/Spawn.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../platform/SignalReserve.cpp)
     target_compile_definitions(eco-run-cache-test PRIVATE ECO_RUN_CACHE_TESTING=1)
     target_include_directories(eco-run-cache-test PRIVATE ${_eco_run_dir}
         ${CMAKE_CURRENT_SOURCE_DIR}/../platform ${CMAKE_CURRENT_SOURCE_DIR}/..)

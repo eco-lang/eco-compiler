@@ -104,6 +104,7 @@ const char *whyName(LowerReason why) {
     case LowerReason::Eager: return "eager";
     case LowerReason::Demand: return "demand";
     case LowerReason::Speculative: return "speculative";
+    case LowerReason::TierUp: return "tier";
     }
     return "-";
 }
@@ -441,7 +442,7 @@ Config resolveConfig(llvm::StringRef cliCacheDir, bool cliNoCache) {
 
 namespace {
 
-// Writes `line` to the report file `fd` with one write (errors ignored). The
+// Writes `line` to the report file `fd` (errors other than EINTR ignored). The
 // write never raises SIGXFSZ in the calling thread (a compile thread, or the
 // mutator at exit): under RLIMIT_FSIZE the report just stops growing, and the
 // guest's own writes keep the default action (Design 6).
@@ -453,7 +454,21 @@ void writeLine(int fd, const std::string &line) {
     sigemptyset(&xfsz);
     sigaddset(&xfsz, SIGXFSZ);
     pthread_sigmask(SIG_BLOCK, &xfsz, &old);
-    ssize_t w = ::write(fd, line.data(), line.size());
+    // The whole line: a write a signal interrupted is made again and a short one continued
+    // (the mutator writes here at exit and takes the sample signal, SYS_013). The descriptor is
+    // opened for appending, so the line stays in one piece unless a write was cut short.
+    const char *p = line.data();
+    size_t left = line.size();
+    ssize_t w = 0;
+    while (left > 0) {
+        w = ::write(fd, p, left);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            break;
+        p += w;
+        left -= (size_t)w;
+    }
     if (w < 0 && errno == EFBIG && !sigismember(&old, SIGXFSZ)) {
         // Take the SIGXFSZ this write raised before it can be delivered.
         const timespec zero{0, 0};

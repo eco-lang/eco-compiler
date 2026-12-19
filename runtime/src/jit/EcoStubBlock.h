@@ -7,7 +7,9 @@
 // entry, which loads the function's index into a scratch register and jumps
 // to the resolver (`__eco_jit_resolver`, EcoJitResolver.cpp); once the
 // function's unit is published the slot holds its body, `__eco_body.n`, and
-// every call through the stub costs one indirect jump.
+// every call through the stub costs one indirect jump. A unit that is tiered
+// up has its slots redirected once more, to its tier-1 bodies `__eco_hot.n`
+// (`redirect`, HEAP_105); both bodies stay valid for ever.
 //
 // The block is four parts in one slab allocation, each starting on a page:
 //
@@ -82,6 +84,14 @@ public:
     // Points function `i`'s slot at `body`, with one release store (Design 9
     // step 8). Thread-safe against concurrent calls through the stub.
     void publish(uint32_t i, uint64_t body);
+    // Points the slot of the already published function `i` at another body
+    // of it, `body`, with one release store, while the mutator may be calling
+    // through the slot (HEAP_105). Both the old and the new body must stay
+    // valid for ever: a reader sees one or the other. Aborts with a message
+    // naming HEAP_105 if the slot still holds its lazy entry (redirecting an
+    // unpublished function would bypass the resolver's protocol) or if
+    // `body` lies outside the code slab.
+    void redirect(uint32_t i, uint64_t body);
 
     // Returns [start, end) of the code, unwind and slots parts.
     std::pair<uint64_t, uint64_t> codeRange() const { return code_; }
@@ -117,6 +127,7 @@ private:
     uint32_t first_ = 0, count_ = 0;
     std::pair<uint64_t, uint64_t> code_, unwind_, slots_;
     uint64_t lazy_ = 0;          // the first lazy entry
+    std::pair<uint64_t, uint64_t> slab_;   // [start, end) of the code slab
     void *fde_ = nullptr;        // the registered FDE, or null
 };
 

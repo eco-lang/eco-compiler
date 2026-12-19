@@ -1984,6 +1984,9 @@ add_custom_target(check
 if(TARGET check-private-unwind)
     add_dependencies(check check-private-unwind)
 endif()
+if(TARGET check-public-unwind)
+    add_dependencies(check check-public-unwind)   # HEAP_105
+endif()
 
 # Usage: cmake --build build --target run-tests
 # Usage with filter: TEST_FILTER=elm cmake --build build --target run-tests
@@ -2050,16 +2053,69 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     else()
         set(_eco_run_stats 0)
     endif()
+    # ECO_RUN_TIERTEST: the test host of tiering (eco-run-tiertest, EcoRun.cmake), for the cases
+    # that need its sync mode, its latch and its exit checker.
     add_custom_target(run-eco-run-tests
+        COMMAND ${CMAKE_COMMAND} -E env ECO_RUN_TIERTEST=$<TARGET_FILE:eco-run-tiertest>
+            sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run>
+            $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
+            $<TARGET_FILE:eco-run-cache-tool>
+        DEPENDS eco-run eco-run-tiertest eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the eco-run host tests"
+        USES_TERMINAL
+    )
+
+    # The forced tiering legs (plans/eco-run-tiering-06-tier-scheduler.md, 06.5, HEAP_106): the
+    # same script with eco-run-tiertest at -O0 and every eligible unit forced hot.
+    # run-eco-run-tests-tier is sync mode (each unit is at tier 1 before its first call returns,
+    # and a program whose tier-1 code did not run fails); run-eco-run-tests-tier-drain lets the
+    # tier threads work beside the program and waits for them before the exit. Not in ALL, `check`
+    # or `full`.
+    add_custom_target(run-eco-run-tests-tier
         COMMAND sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run-tiertest>
+            $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
+            $<TARGET_FILE:eco-run-cache-tool> tier
+        DEPENDS eco-run-tiertest eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the eco-run host tests with every unit forced to tier 1 (sync)"
+        USES_TERMINAL
+    )
+    add_custom_target(run-eco-run-tests-tier-drain
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run-tiertest>
+            $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
+            $<TARGET_FILE:eco-run-cache-tool> tier drain
+        DEPENDS eco-run-tiertest eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the eco-run host tests with every unit forced hot and the exit drained"
+        USES_TERMINAL
+    )
+    set(_full_eco_run COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-tests)
+
+    # run-eco-run-tests-sampling: the same script with every eco-run sampling its mutator
+    # (ECO_RUN_TIER=on, SYS_014, plans/eco-run-tiering-05-hot-sampler.md): each case must pass as it
+    # does without. Not in ALL, `check` or `full`.
+    add_custom_target(run-eco-run-tests-sampling
+        COMMAND ${CMAKE_COMMAND} -E env ECO_RUN_TESTS_TIER=on
+            sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
             ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run>
             $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
             $<TARGET_FILE:eco-run-cache-tool>
         DEPENDS eco-run eco-boot-native ecoc guida eco-run-cache-tool
-        COMMENT "Running the eco-run host tests"
+        COMMENT "Running the eco-run host tests with sampling on"
         USES_TERMINAL
     )
-    set(_full_eco_run COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-tests)
+
+    # run-signal-storm: the I/O families of the JIT E2E suite and run-eco-run-tests with the program
+    # thread signalled 10,000 times a second (SYS_013, test/scripts/run-signal-storm.sh). Needs a
+    # build with test hooks. Not in ALL, `check` or `full`; its report is in test/signal-storm/.
+    add_custom_target(run-signal-storm
+        COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-signal-storm.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/test/signal-storm
+        DEPENDS test eco-run eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the signal storm leg"
+        USES_TERMINAL
+    )
 endif()
 # The eco-run gate (plans/eco-run-jit-10-parity-gate.md): the quick leg in `full` (Stage 1 MLIR of
 # the JIT suite, a checked-in list), and Gate B2 (the whole AOT corpus, parity, Stage 3).

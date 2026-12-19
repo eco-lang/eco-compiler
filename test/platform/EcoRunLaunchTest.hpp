@@ -16,7 +16,8 @@ void registerEcoRunLaunchTests(Testing::TestSuite &suite);
 
 // The body of the isolated-child kind `eco-run-exec <mode>` (test/main.cpp): `ok` replaces this
 // process with a shell that prints its signal state; `fail` tries a program that does not exist
-// and prints what `replaceProcess` returned and the signal state it left. Returns the exit status.
+// and prints what `replaceProcess` returned and the signal state it left; `reserved` and
+// `reserved-fail` are those two with the sampler's signal reserved and handled. Returns the exit status.
 int runEcoRunExecChild(const std::string &mode);
 
 #endif // ECO_RUN_LAUNCH_TEST_HPP

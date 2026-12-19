@@ -91,6 +91,9 @@
 #include "RuntimeSymbols.h"
 #include "EcoJIT.h"
 #include "EcoProgramLoader.h"
+#ifdef ECO_RUN_TIER_TESTING
+#include "EcoTierTesting.h"
+#endif
 #include "../allocator/RuntimeExports.h"
 #include "EcoSplit.h"
 #include "EcoUnitPlan.h"
@@ -400,8 +403,8 @@ static cl::opt<bool> jitLoadOnly(
 // the AOT backend. Then starts the runtime with `eco::runProgram` on the
 // calling thread and calls `main`; every other unit is lowered on its first
 // call. The level is -O0, or -O2 with `-opt`; `ECO_RUNNER_FLAGS` (-O0..-O3,
-// --eager, --jit-threads=<n>, --speculate=off|plan) applies on top. `-jit-arg` gives the guest's
-// arguments.
+// --eager, --jit-threads=<n>, --speculate=off|plan|refs, --tier=off|on)
+// applies on top. `-jit-arg` gives the guest's arguments.
 //
 // Prints `main() returned: ` and the 64-bit result, the number of stack map
 // sections when there are any, and a completion line, all to standard
@@ -422,6 +425,18 @@ static int runJIT(const std::string &path) {
             return 1;
         }
     }
+#ifdef ECO_RUN_TIER_TESTING
+    // ecoc is a test host of tiering (plans/eco-run-tiering-06-tier-scheduler.md): the test
+    // variables, and the check at exit that no tier work is in flight. Registered before the load.
+    {
+        std::string error;
+        if (!eco::jit::applyTierTestEnvironment(lo, error)) {
+            llvm::errs() << error << "\n";
+            return 1;
+        }
+        eco::jit::installTierExitChecker("eco-run: ");
+    }
+#endif
     auto file = llvm::MemoryBuffer::getFile(path);
     if (!file) {
         llvm::errs() << "Error: cannot read " << path << "\n";
@@ -434,6 +449,22 @@ static int runJIT(const std::string &path) {
         return 1;
     }
     eco::jit::LinkedProgram linked = std::move(*loaded);
+#ifdef ECO_RUN_TIER_TESTING
+    // The per-program check, also on the `System.exit` path: it reads the engine's process-wide
+    // record, never `linked`, which is gone by then.
+    std::atexit([] {
+        bool exempt = false;
+        const std::string failed = eco::jit::tierTestCheck(&exempt);
+        if (exempt)
+            std::fprintf(stderr, "eco-run: tier test: no eligible unit\n");
+        if (failed.empty())
+            return;
+        std::fflush(nullptr);
+        std::fprintf(stderr, "eco-run: %s\n", failed.c_str());
+        std::fflush(nullptr);
+        std::_Exit(125);
+    });
+#endif
     if (jitLoadOnly) {
         eco::jit::LazyTotals t = linked.lazyTotals();
         llvm::outs() << "units: " << t.units << " lowered: " << t.unitsLowered

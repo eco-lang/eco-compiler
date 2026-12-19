@@ -26,7 +26,12 @@ consteval std::size_t fieldCount() {
 // raise the count.
 constexpr std::size_t kObjectLoweringOptionsFields = 7;
 // optLevel, flavour, unitMaxOps, verbose, functionSections, dataSliceGlobals, jitInlineTls
-constexpr std::size_t kUnitRequestFields = 3;      // moduleName, owned, lowering
+constexpr std::size_t kUnitRequestFields = 5;      // moduleName, owned, bodyPrefix, lowering, counting
+// bodyPrefix: keyed, by a line only when it is not kLazyBodyPrefix, so the lines of a tier-0
+// request are the ones written before the field existed (CGEN_107).
+// counting: keyed, by a line only when it is not UnitCounting::None, so the lines of an
+// uncounted request are unchanged and a counted object never shares an entry with an uncounted
+// one (CGEN_108).
 constexpr std::size_t kCodegenOptionsFields = 3;   // dwarfUnwindAlways, useInitArray, functionSections
 constexpr std::size_t kBackendJobFields = 18;
 // kind, tm, optLevel, needsFramePointerAttr, preRS4GCDumpPath, postRS4GCDumpPath, objectFilePath,
@@ -56,8 +61,9 @@ constexpr std::size_t kPartitionWorkerInfoFields = 6;
 // index: 0 in every unit (a constant of lowerUnitModule, covered by the build ID); exports:
 // UnitRequest::owned (keyed in the request lines); exportsLate: empty in every unit (a
 // constant); deletedLate, markedSurvivors, gcReport: outputs (gcReport reaches the facts).
-constexpr std::size_t kLazyUnitNamesFields = 3;
-// owned: UnitRequest::owned (keyed); bodies, externalNames: outputs (in the facts).
+constexpr std::size_t kLazyUnitNamesFields = 5;
+// bodyPrefix: UnitRequest::bodyPrefix (keyed); owned: UnitRequest::owned (keyed); counting:
+// UnitRequest::counting (keyed); bodies, externalNames: outputs (in the facts).
 static_assert(fieldCount<eco::PartitionWorkerInfo>() == kPartitionWorkerInfoFields,
               "PartitionWorkerInfo: classify the new field for the eco-run cache key");
 static_assert(fieldCount<eco::LazyUnitNames>() == kLazyUnitNamesFields,
@@ -146,6 +152,14 @@ void appendUnitRequestKey(const eco::UnitRequest &request, std::string &out) {
         owned += escapeValue(request.owned[k]);
     }
     line(out, "", "owned", owned);
+    // Absent for the default: no other line starts with `bodyPrefix=`, so the
+    // lines stay injective and a tier-0 request's lines do not change.
+    if (request.bodyPrefix != eco::kLazyBodyPrefix)
+        line(out, "", "bodyPrefix", escapeValue(request.bodyPrefix));
+    // The same rule for the counting form (CGEN_108): `counting=entries` or
+    // `counting=entries+loops`, absent for `None`.
+    if (request.counting != eco::UnitCounting::None)
+        line(out, "", "counting", eco::unitCountingName(request.counting));
     objectLoweringLines(request.lowering, "lowering.", out);
 }
 

@@ -24,6 +24,10 @@
 #include "EcoObjectLowering.h"   // eco::LoweringError, eco::LoweringStage (05)
 #include "EcoProgramLoader.h"    // eco::jit::loadProgram, LoadOptions, LinkedProgram (05)
 #include "EcoSpeculation.h"      // eco::jit::kDefaultSpeculatePolicy (06)
+#include "EcoTiering.h"          // eco::jit::TierPolicy, resolveTierHotNs (tiering 05)
+#ifdef ECO_RUN_TIER_TESTING
+#include "EcoTierTesting.h"      // the test host's switches and checks (tiering 06)
+#endif
 #include "EcoUnitLowering.h"     // eco::unitCodegenOptions (05)
 #include "EcoUnitScheduler.h"    // eco::jit::LazyTotals, kDefaultJitThreadsCap (05)
 #include "JitCrashReport.h"      // eco::run::installCrashReporter, ... (15)
@@ -32,8 +36,10 @@
 #include "allocator/Allocator.hpp"
 #include "allocator/RuntimeExports.h"
 #include "platform/ProgramStart.hpp"
+#include "platform/SignalReserve.hpp"   // eco_signal_reserve (SYS_013)
 
 #include "llvm/Config/llvm-config.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -95,6 +101,8 @@ struct HostState {
     std::atomic<bool> mainEntered{false};    // callMain called the guest's main
     std::atomic<bool> finished{false};       // finishRun ran
     std::atomic<bool> failing{false};        // a failure is being reported (one reporter)
+    bool tierRan = false;                    // finishRun: tiering was running at main
+    bool skipFinish = false;                 // test host only: leave the engine running at exit
     jit::LazyTotals atMain{};                // the engine's totals when main was reached
     std::string error;                       // the reason a hook failed
 };
@@ -255,8 +263,19 @@ bool beforeMain(void *) {
         }
         h.readyWritten.store(true);
     }
-    // Last: 05's split of the totals at main; 06 starts speculation here.
+    // Last: 05's split of the totals at main; 06 starts speculation here, and the engine starts
+    // its hot source on this thread (SYS_014).
     p.linked->engine->markMainStarted();
+    // The load resolved tiering on, and the hot source could not start after all: the run goes
+    // on without it.
+    if (h.verbose && p.linked->tier == jit::TierPolicy::On &&
+        p.linked->engine->tierPolicy() != jit::TierPolicy::On) {
+        llvm::errs() << "eco-run: tier: off (" << jit::tierOffName(p.linked->engine->tierOff())
+                     << ")\n";
+        if (!p.linked->engine->tierOffDetail().empty())
+            llvm::errs() << "eco-run: tier: " << p.linked->engine->hotSource()->name()
+                         << " source: " << p.linked->engine->tierOffDetail() << "\n";
+    }
     return true;
 }
 
@@ -316,7 +335,27 @@ void finishRun() {
     if (!h.program || h.finished.exchange(true))
         return;
     jit::LinkedProgram &linked = *h.program->linked;
-    linked.finishForExit();   // 05 (N5): nothing in flight, speculation stopped (06), no recording
+#ifdef ECO_RUN_TIER_TESTING
+    // ECO_RUN_TIER_TEST_HOLD=lower-no-finish: the control of the exit tests. The engine is not
+    // quieted, so the held tier job is in flight when the exit checker runs.
+    if (h.skipFinish)
+        return;
+#endif
+    linked.finishForExit();   // 05 (N5): nothing in flight, speculation and tier work stopped
+    h.tierRan = linked.lazyTotals().tierPolicy != 0;   // tiering was running at main
+#ifdef ECO_RUN_TIER_TESTING
+    // The per-program check of the forced legs: tier-1 code really ran.
+    if (h.mainEntered.load()) {
+        bool exempt = false;
+        const std::string failed = jit::tierTestCheck(&exempt);
+        if (exempt)
+            llvm::errs() << "eco-run: tier test: no eligible unit\n";
+        if (!failed.empty()) {
+            llvm::errs() << "eco-run: " << failed << "\n";
+            exitHostFailure();
+        }
+    }
+#endif
     if (h.verbose) {   // sub-plan 15 (index 3.2): how much of the code slab the run used
         EcoJIT &j = linked.engine->jit();
         const auto [lo, hi] = j.codeSlabRange();
@@ -364,6 +403,13 @@ void finishRun() {
         s.recordTotal("eco-run: speculative units unused", ns(t.specUnusedNs),
                       t.specLowered - t.specUsed);
         s.recordTotal("eco-run: speculation exit wait", ns(t.exitWaitNs), t.exitWaitNs ? 1 : 0);
+        // Tiering 05: whether hot detection ran, and what it sampled.
+        s.recordTotal("eco-run: tiering", zero, h.tierRan ? 1 : 0);
+        s.recordTotal("eco-run: tier samples", ns(t.tierSampledNs), t.tierSamples);
+        // Tiering 06: the units lowered again and published, those left at tier 0, the exit.
+        s.recordTotal("eco-run: tier-up units", ns(t.tierNs), t.tierPublished);
+        s.recordTotal("eco-run: tier-up units abandoned", zero, t.tierAbandoned);
+        s.recordTotal("eco-run: tier exit wait", ns(t.tierExitWaitNs), t.tierExitWaitNs ? 1 : 0);
         if (unitCache)
             unitCache->recordInto(s);
         s.print(llvm::errs(), "eco-run lowering stats");
@@ -375,6 +421,36 @@ void finishRun() {
         if (const uint64_t k = uint64_t(t.specFailed) + t.specFatal; k > 0)   // sub-plan 06
             llvm::errs() << "eco-run: speculative lowering failed for " << k
                          << " units (lowered on first call)\n";
+        if (h.tierRan) {   // tiering 05 and 06
+            if (const jit::EitherSource *either = linked.engine->eitherSource())   // CGEN_108
+                llvm::errs() << "eco-run: tier: " << jit::tierDetectName(linked.engine->tierDetect())
+                             << ": " << linked.engine->tierUnitsOver() << " units over ("
+                             << either->verdictsBy(jit::EitherSource::By::Sample) << " by "
+                             << llvm::format("%g", (double)linked.engine->tierHotNs() / 1e6)
+                             << " ms sampled, "
+                             << either->verdictsBy(jit::EitherSource::By::Count) << " by "
+                             << linked.engine->tierHotCalls() << " calls), " << t.tierSamples
+                             << " samples, "
+                             << llvm::format("%.3f", (double)t.tierSampledNs / 1e9)
+                             << " s sampled CPU, " << t.tierSamplesDropped << " dropped\n";
+            else if (linked.engine->tierDetect() != jit::TierDetect::Sample)
+                llvm::errs() << "eco-run: tier: " << jit::tierDetectName(linked.engine->tierDetect())
+                             << ": " << linked.engine->tierUnitsOver() << " units over "
+                             << linked.engine->tierHotCalls() << " calls\n";
+            else
+                llvm::errs() << "eco-run: tier: " << t.tierSamples << " samples, "
+                             << llvm::format("%.3f", (double)t.tierSampledNs / 1e9)
+                             << " s sampled CPU, " << linked.engine->tierUnitsOver()
+                             << " units over "
+                             << llvm::format("%g", (double)linked.engine->tierHotNs() / 1e6)
+                             << " ms, " << t.tierSamplesDropped << " dropped\n";
+            llvm::errs() << "eco-run: tier: " << t.tierPublished << " units tiered up of "
+                         << t.tierQueued << " queued (" << t.tierAbandoned << " abandoned, "
+                         << t.tierCancelled << " cancelled), "
+                         << llvm::format("%.3f", (double)t.tierNs / 1e9) << " s lowering and linking, "
+                         << llvm::format("%.3f", (double)t.tierFactsNs / 1e9) << " s facts, "
+                         << t.tierEntries << " first calls into tier-1 code\n";
+        }
         if (unitCache) {   // sub-plan 13, Design 11
             const cache::Counters c = unitCache->counters();
             llvm::errs() << "eco-run: cache: " << c.hits << " hits (" << c.speculativeHits
@@ -452,6 +528,32 @@ void printSpeculateLine(EagerReason eager, const PreparedProgram &p) {
         llvm::errs() << "eco-run: speculate: " << jit::speculatePolicyName(p.linked->speculate)
                      << "\n";
 }
+
+// Prints the --verbose line of tiering as the load resolved it: hot units are lowered again at
+// kTierUpLevel on <k> threads (HEAP_106), or the reason tiering is off.
+void printTierLine(const PreparedProgram &p) {
+    if (p.linked->tier == jit::TierPolicy::On && p.linked->engine->eitherSource())
+        // A test host's either detector (CGEN_108).
+        llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
+                     << p.linked->tierThreads << " threads, "
+                     << jit::tierDetectName(p.linked->engine->tierDetect()) << ", hot "
+                     << llvm::format("%g", (double)p.linked->engine->tierHotNs() / 1e6)
+                     << " ms or " << p.linked->engine->tierHotCalls() << " calls)\n";
+    else if (p.linked->tier == jit::TierPolicy::On &&
+             p.linked->engine->tierDetect() != jit::TierDetect::Sample)
+        // A test host's counting detector (CGEN_108).
+        llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
+                     << p.linked->tierThreads << " threads, "
+                     << jit::tierDetectName(p.linked->engine->tierDetect()) << ", hot "
+                     << p.linked->engine->tierHotCalls() << " calls)\n";
+    else if (p.linked->tier == jit::TierPolicy::On)
+        llvm::errs() << "eco-run: tier: on (to -O" << jit::kTierUpLevel << ", "
+                     << p.linked->tierThreads << " threads, hot "
+                     << llvm::format("%g", (double)p.linked->engine->tierHotNs() / 1e6)
+                     << " ms)\n";
+    else
+        llvm::errs() << "eco-run: tier: off (" << jit::tierOffName(p.linked->tierOff) << ")\n";
+}
 } // namespace
 
 PreparedProgram::PreparedProgram() = default;
@@ -528,7 +630,7 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             const size_t eq = a.find('=');
             const std::string name = a.substr(0, eq);
             if (name != "--jit-threads" && name != "--program-name" && name != "--cache-dir" &&
-                name != "--ready-file" && name != "--speculate") {
+                name != "--ready-file" && name != "--speculate" && name != "--tier") {
                 error = "unknown option '" + a + "'";
                 return false;
             }
@@ -552,6 +654,15 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
                     return false;
                 }
                 o.speculate = v;
+                continue;
+            }
+            if (name == "--tier") {   // tiering 05; the later occurrence wins
+                jit::TierPolicy p;
+                if (!jit::parseTierPolicy(v, p)) {
+                    error = "--tier expects off or on, not '" + v + "'";
+                    return false;
+                }
+                o.tier = v;
                 continue;
             }
             if (v.empty()) {
@@ -601,6 +712,21 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
             return false;
         }
     }
+    // Tiering 05: the same for ECO_RUN_TIER and ECO_RUN_TIER_HOT_MS, through the functions the
+    // loader resolves them with.
+    if (const char *v = std::getenv("ECO_RUN_TIER")) {
+        jit::TierPolicy p;
+        if (!jit::parseTierPolicy(v, p)) {
+            error = std::string("ECO_RUN_TIER: expected off or on, got '") + v + "'";
+            return false;
+        }
+    }
+    if (std::getenv("ECO_RUN_TIER_HOT_MS")) {
+        const uint64_t hotNs = jit::resolveTierHotNs(std::nullopt, error);
+        if (!error.empty())
+            return false;
+        o.tierHotMs = hotNs / 1'000'000;
+    }
     return true;
 }
 
@@ -622,6 +748,11 @@ std::string usageText() {
     s += "  --eager                   lower and link every unit before main\n";
     s += "  --speculate=off|plan|refs lower likely units ahead on idle compile threads (default " +
          std::string(jit::speculatePolicyName(jit::kDefaultSpeculatePolicy)) + ")\n";
+    s += "  --tier=off|on             lower hot units again at -O" + std::to_string(jit::kTierUpLevel) +
+         " while the program runs (default " +
+         std::string(jit::tierPolicyName(jit::kDefaultTierPolicy)) + ";\n";
+    s += "                            only below -O" + std::to_string(jit::kTierUpLevel) +
+         ", lazy, with two or more compile threads)\n";
     s += "  --program-name=<s>        the guest's argv[0] (default: the input path's stem)\n";
     s += "  --cache-dir=<dir>         reuse and store lowered units in <dir> (private to the user)\n";
     s += "  --no-cache                do not use the object cache (the later of the two wins)\n";
@@ -636,11 +767,17 @@ std::string usageText() {
     s += "  ECO_RUN_REPORT_LOWERING=1   same as --report-lowering\n";
     s += "  ECO_JIT_EAGER=1             same as --eager\n";
     s += "  ECO_RUN_SPECULATE=<p>       off|plan|refs, when --speculate is not given\n";
+    s += "  ECO_RUN_TIER=<p>            off|on, when --tier is not given\n";
+    s += "  ECO_RUN_TIER_HOT_MS=<n>     sampled CPU, in ms, that makes a unit hot (default " +
+         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(jit::kTierHotCpu)
+                            .count()) +
+         ")\n";
     s += "  ECO_JIT_UNIT_MAX_OPS=<n>    unit size cap in ops; 0 = one function per unit\n";
     s += "  ECO_JIT_LINKER=<l>          jitlink|rtdyld (JITLink is the Linux x86-64 default)\n";
     s += "  ECO_JIT_TLS=0               JIT units call for the TLS words instead of inlining\n";
     s += "  ECO_RUN_CODE_SLAB_MB=<n>    size of the JIT code slab, default 1536, at most 2048\n";
-    s += "  ECO_RUN_UNIT_LOG=<prefix>   write the unit plan and timeline to <prefix>.*.csv\n";
+    s += "  ECO_RUN_UNIT_LOG=<prefix>   write the unit plan and timeline to <prefix>.*.csv (with\n";
+    s += "                              tiering on also <prefix>.hot.csv, the sampled CPU per unit)\n";
     s += "  ECO_RUN_CACHE=0             same as --no-cache\n";
     s += "  ECO_RUN_CACHE_MAX_SIZE=<n>  cache cap per directory, <n>[K|M|G], default 1G\n";
     s += "  ECO_RUN_CACHE_REPORT=<file> append one line per cache decision to <file>\n";
@@ -787,6 +924,29 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
             .count());
     if (!o.speculate.empty())
         (void)jit::parseSpeculatePolicy(o.speculate, lo.speculate);   // validated by the parser
+    // Tiering 05. --tier decides; without it ECO_RUN_TIER does, in the loader; with neither,
+    // this host's default (the loader alone would leave such a run off). The default Off is
+    // left to the loader too, so that it reports the reason as "default".
+    if (!o.tier.empty())
+        (void)jit::parseTierPolicy(o.tier, lo.tier);   // validated by the parser
+    else if (!std::getenv("ECO_RUN_TIER") && jit::kDefaultTierPolicy == jit::TierPolicy::On)
+        lo.tier = jit::TierPolicy::On;
+    if (o.tierHotMs)
+        lo.tierHotNs = *o.tierHotMs * 1'000'000ull;
+#ifdef ECO_RUN_TIER_TESTING
+    // This driver is the test host's (eco-run-tiertest): the test variables, and the check at
+    // exit that no tier work is in flight, registered before the program is loaded.
+    {
+        std::string error;
+        jit::TierTestEnvironment env;
+        if (!jit::applyTierTestEnvironment(lo, error, &env)) {
+            llvm::errs() << "eco-run: " << error << "\n";
+            return nullptr;
+        }
+        host().skipFinish = env.skipFinish;
+        jit::installTierExitChecker("eco-run: ");
+    }
+#endif
     std::unique_ptr<cache::Cache> unitCache = openUnitCache(o, lo);
     lo.unitCache = unitCache.get();
     // Sub-plan 15: every object of the run passes the code map (D2), before the stub block and
@@ -875,6 +1035,10 @@ int runPreparedProgram(PreparedProgram &program, const Options &o, LoweringStats
 
 int runTool(int argc, char **argv) {
     eco::initProgramProcess();   // first, before any output (02 item 1)
+    // SYS_013, SYS_014: eco-run keeps the sample signal for itself whether this run tiers or
+    // not, so what a guest can subscribe never depends on a switch. A failure (somebody handles
+    // the signal already) shows when tiering is resolved: off, reason timer.
+    (void)eco_signal_reserve(jit::kTierSampleSignal);
     Options o;
     Command cmd = Command::Run;
     std::string error;
@@ -936,6 +1100,7 @@ int runTool(int argc, char **argv) {
         llvm::errs() << "eco-run: prepared " << o.inputPath << " in " << millis(Clock::now() - t0)
                      << " ms, " << program->compileThreads << " compile threads\n";
         printSpeculateLine(eager, *program);
+        printTierLine(*program);
         // Sub-plan 11: the linker the engine links with (ECO_JIT_LINKER, or the default).
         llvm::errs() << "eco-run: JIT linker: "
                      << jit::jitLinkerName(program->linked->engine->jit().linker()) << "\n";

@@ -123,6 +123,8 @@
 #include "platform/ComposeTaggersTest.hpp"
 #include "platform/PlatformServicesTest.hpp"
 #include "platform/ProgramStartTest.hpp"
+#include "platform/SignalReserveTest.hpp"
+#include "platform/EintrAuditTest.hpp"
 #include "platform/PortBytesTest.hpp"
 #include "platform/PortDirectTest.hpp"
 #include "platform/SpawnTest.hpp"
@@ -679,6 +681,7 @@ struct IsolatedSuites {
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> largeBodyChurn;
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> gcPressure;
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> kernelIsolated;
+    std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> jitTierRun;
 };
 
 static IsolatedSuites buildIsolatedSuites() {
@@ -699,6 +702,8 @@ static IsolatedSuites buildIsolatedSuites() {
     registerPortBytesTests(*s.platformServices);
     registerPortDirectTests(*s.platformServices);
     registerProgramStartTests(*s.platformServices);
+    registerSignalReserveTests(*s.platformServices);
+    registerEintrAuditTests(*s.platformServices);
 
     // Crash-risk representation tests (byte-slice GC under F1; elm_bytebuffer_len
     // / Bytes.width on a slice under F3). Spawned per case so each abort is
@@ -725,6 +730,12 @@ static IsolatedSuites buildIsolatedSuites() {
     registerDebugKernelTests(*s.kernelIsolated);
     registerUtilsCompareTests(*s.kernelIsolated);
     registerResolveConstantTests(*s.kernelIsolated);
+
+    // A program with a heap whose units are redirected to tier-1 bodies while it runs
+    // (plans/eco-run-tiering-03-concurrent-publication.md, HEAP_105). Spawned per case: one JIT
+    // engine and one program run per process.
+    s.jitTierRun = std::make_unique<IsolatedTestRunner::IsolatedTestCaseSuite>("JitTierRun");
+    registerJitTierRunTests(*s.jitTierRun);
 
     // Sustained-pressure GC tests (multi-MB nursery + old gen, real eco_alloc_*).
     // Run each case in a spawned child so a SEGV/abort in one test only fails
@@ -828,7 +839,7 @@ static IsolatedSuites buildIsolatedSuites() {
 // `<self> --isolated-child <result> <kind> <args…>`: one test in this freshly
 // spawned process (SpawnedChildren.hpp). Kinds: `case <suite> <test>`,
 // `codegen <path>`, `span-codegen <path>`, `elm <test|process> <mlir> <elm> <flags>`,
-// `eco-run-exec <ok|fail>` (the `eco run` exec tests, platform/EcoRunLaunchTest.cpp) and
+// `eco-run-exec <ok|fail|reserved|reserved-fail>` (the `eco run` exec tests, platform/EcoRunLaunchTest.cpp) and
 // `walk-floor-death` (allocator/StackUnwindFpTest.cpp); for these two the result argument is unused,
 // the parent passes `-`.
 static int runIsolatedChild(int argc, char* argv[]) {
@@ -842,7 +853,7 @@ static int runIsolatedChild(int argc, char* argv[]) {
     if (kind == "case" && args.size() == 3) {
         IsolatedSuites s = buildIsolatedSuites();
         for (auto* suite : {s.platformServices.get(), s.sliceCrashers.get(), s.largeBodyChurn.get(),
-                            s.gcPressure.get(), s.kernelIsolated.get()}) {
+                            s.gcPressure.get(), s.kernelIsolated.get(), s.jitTierRun.get()}) {
             if (suite->getName() == args[1]) return suite->runCaseInChild(result, args[2]);
         }
         std::cerr << "isolated child: no isolated suite named '" << args[1] << "'\n";
@@ -1328,6 +1339,9 @@ int main(int argc, char* argv[]) {
     registerJitStubTests(jitStubTests);
     Testing::TestSuite jitLazyTests("JitLazy");
     registerJitLazyTests(jitLazyTests);
+    // Tier-1 unit objects (plans/eco-run-tiering-02-hot-objects.md)
+    Testing::TestSuite jitHotUnitsTests("JitHot");
+    registerJitHotUnitsTests(jitHotUnitsTests);
     // Speculative lowering (plans/eco-run-jit-06-speculative-lowering.md)
     Testing::TestSuite beforeExitHookTests("BeforeExitHook");
     registerBeforeExitHookTests(beforeExitHookTests);
@@ -1341,6 +1355,15 @@ int main(int argc, char* argv[]) {
     registerJitToolingTests(jitToolingTests);
     Testing::TestSuite jitLinkTests("JitLink");
     registerJitLinkTests(jitLinkTests);
+    // Publication while the mutator runs (plans/eco-run-tiering-03-concurrent-publication.md)
+    Testing::TestSuite jitTierTests("JitTier");
+    registerJitTierTests(jitTierTests);
+    registerJitTierUpTests(jitTierTests);
+    registerJitTierTestEnvTests(jitTierTests);
+    registerJitCountTests(jitTierTests);
+    // Hot detection by sampling (plans/eco-run-tiering-05-hot-sampler.md)
+    Testing::TestSuite jitTieringTests("JitTiering");
+    registerJitTieringTests(jitTieringTests);
     // Inline TLS for JIT code (plans/eco-run-jit-12-tls-fast-paths.md)
     Testing::TestSuite tlsOffsetsTests("TlsOffsets");
     registerTlsOffsetsTests(tlsOffsetsTests);
@@ -1591,6 +1614,7 @@ int main(int argc, char* argv[]) {
     auto largeBodyChurnTests = std::move(isolated.largeBodyChurn);
     auto gcPressureTests = std::move(isolated.gcPressure);
     auto kernelIsolatedTests = std::move(isolated.kernelIsolated);
+    auto jitTierRunTests = std::move(isolated.jitTierRun);
 
     // Codegen tests (MLIR lowering and JIT execution) - parallel isolated execution
     //
@@ -1683,11 +1707,15 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(unitSchedulerTests));
     suite.add(std::move(jitStubTests));
     suite.add(std::move(jitLazyTests));
+    suite.add(std::move(jitHotUnitsTests));
     suite.add(std::move(beforeExitHookTests));
     suite.add(std::move(jitSpeculationTests));
     suite.add(std::move(jitObjectEventsTests));
     suite.add(std::move(jitToolingTests));
     suite.add(std::move(jitLinkTests));
+    suite.add(std::move(jitTierTests));
+    suite.add(std::move(jitTierRunTests));
+    suite.add(std::move(jitTieringTests));
     suite.add(std::move(tlsOffsetsTests));
     suite.add(std::move(tlsRelocRewriteTests));
     suite.add(std::move(tlsJitLinkTests));

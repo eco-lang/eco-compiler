@@ -18,14 +18,24 @@
 // - `allocateData` packs every data section (read-only and read-write) from
 //   the top.
 //
-// Code pages are writable only while an object is linked (`allocateCode`
-// makes the pages of the new section read-write, `sealCode` makes them
-// read-execute again). A page may hold code of a unit that is already
-// published, so while a link runs no thread may execute JIT code; the engine
-// links only before `main` or while the mutator, the one thread that runs
-// JIT code, waits in the resolver (HEAP_102). Nothing is freed until the slab
-// is destroyed: published units are never freed (M33f). Allocation is
-// thread-safe.
+// Code pages are writable only while an object is linked (`prepareLink`
+// makes the pages the link can take read-write, `sealCode` and `endLink` make
+// them read-execute again). Where the link's code starts is its
+// `LinkPlacement`:
+//
+// - `Packed`: right after the code handed out before. The window's first
+//   page may then hold code of a unit that is already published, so while
+//   such a link runs no thread may execute JIT code; the engine links packed
+//   only before `main` or while the mutator, the one thread that runs JIT
+//   code, waits in the resolver (HEAP_102).
+// - `FreshPages`: the code end first moves up to a page boundary, so every
+//   page whose protection the link changes holds no code that anything can
+//   reach yet. Such a link may run while JIT code runs (a tier-up's,
+//   HEAP_105). It costs the rest of the page the code end was on.
+//
+// Data pages become writable once and are never re-protected, under either
+// placement. Nothing is freed until the slab is destroyed: published units
+// are never freed (M33f). Allocation is thread-safe.
 //
 //===----------------------------------------------------------------------===//
 
@@ -40,6 +50,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace eco::jit {
 
@@ -52,6 +63,11 @@ constexpr uint64_t kMaxCodeSlabBytes = 2048ull << 20;
 // number of MiB from 1 to 2048 sets the size; anything else is an error
 // naming the variable.
 llvm::Expected<uint64_t> codeSlabBytesFromEnvironment();
+
+// Where a link's code starts (see the file comment). `Packed` needs every
+// thread that runs JIT code to be stopped for the length of the link;
+// `FreshPages` does not.
+enum class LinkPlacement { Packed, FreshPages };
 
 /**
  * One reserved region of `size()` bytes from which all JIT memory comes.
@@ -89,13 +105,16 @@ public:
     uint8_t *allocateData(uint64_t bytes, unsigned align);
 
     // Before a link of an object needing at most `bytes` (a bound that fits
-    // `freeBytes()`): makes the pages that its code and data can take
-    // readable and writable now, so that `allocateCode` and `allocateData`
-    // do not change protections (and cannot fail) during the link. Returns
-    // an error text if the protection cannot be changed, empty on success.
-    // Every `prepareLink` is followed by `endLink`, after the link succeeded
-    // or failed.
-    std::string prepareLink(uint64_t bytes);
+    // `freeBytes()`, less one page under `FreshPages`): makes the pages that
+    // its code and data can take readable and writable now, so that
+    // `allocateCode` and `allocateData` do not change protections (and
+    // cannot fail) during the link. Under `FreshPages` the code end first
+    // moves up to a page boundary, so the window's first page holds no code
+    // handed out before, and neither `prepareLink` nor `endLink` nor a seal
+    // in between touches a page that does. Returns an error text if the
+    // protection cannot be changed, empty on success. Every `prepareLink` is
+    // followed by `endLink`, after the link succeeded or failed.
+    std::string prepareLink(uint64_t bytes, LinkPlacement placement = LinkPlacement::Packed);
     // Ends the window of `prepareLink`: every page that holds code (from the
     // page that held the code end at `prepareLink` to the code end now) is
     // made readable and executable again, also when the link allocated no
@@ -113,6 +132,24 @@ public:
     // Returns whether [address, address + bytes) lies inside the slab.
     bool contains(uint64_t address, uint64_t bytes = 1) const;
 
+    /**
+     * What happened to one page of the slab since `trackPages` (tests only).
+     */
+    struct PageState {
+        enum Protection : uint8_t { None, ReadWrite, ReadExecute };
+        Protection protection = None;     // the last protection the slab gave it
+        bool code = false;                // code of a link that has ended lies on it
+        bool data = false;                // data lies on it
+        bool codeMadeWritable = false;    // it became writable while `code` was set
+        bool dataMadeExecutable = false;  // it became read-execute while `data` was set
+    };
+    // Tests only (`jit-tier-tsan`): from this call on the slab records every
+    // page's `PageState`. Call it before anything is handed out.
+    void trackPages();
+    // A copy of every page's state, taken under the slab's lock, in address
+    // order; empty without `trackPages`. Thread-safe.
+    std::vector<PageState> pageStates() const;
+
     // Returns the error text of a full slab: an object needing `need` bytes.
     // It starts with `kExhaustedPrefix`, by which a failed link is told to be
     // the slab's and not an object's (the object cache, 13 review K6).
@@ -123,6 +160,11 @@ private:
     CodeSlab() = default;
     // Makes the pages of [lo, hi) readable and writable. Caller holds mutex_.
     bool makeWritable(uint8_t *lo, uint8_t *hi);
+    // Makes the pages of [lo, hi) read-execute. Caller holds mutex_.
+    bool makeExecutable(uint8_t *lo, uint8_t *hi);
+    // With `trackPages`: sets `flag` (a member of PageState) on the pages of
+    // the offsets [lo, hi). Caller holds mutex_.
+    void markPages(uint64_t lo, uint64_t hi, bool PageState::*flag);
 
     uint8_t *base_ = nullptr;
     uint64_t size_ = 0;
@@ -133,6 +175,8 @@ private:
     // [codeWritableLo_, codeWritableHi_): offsets of code `prepareLink` made
     // writable for the link in progress; empty after `endLink`.
     uint64_t codeWritableLo_ = 0, codeWritableHi_ = 0;
+    // One entry per page after `trackPages` (tests), else empty. Guarded by mutex_.
+    std::vector<PageState> pages_;
 };
 
 } // namespace eco::jit

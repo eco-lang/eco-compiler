@@ -2,10 +2,14 @@
 
 #include "EcoStubBlock.h"
 
+#include "EcoSlot.h"
+
 #include "llvm/Support/Memory.h"
 #include "llvm/Support/Process.h"
 
-#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if !defined(_WIN32)
@@ -219,6 +223,7 @@ StubBlock::create(CodeSlab &slab, llvm::ArrayRef<IndexedFunction> functions, uin
     std::unique_ptr<StubBlock> b(new StubBlock());
     b->first_ = first;
     b->count_ = count;
+    b->slab_ = slab.range();
     uint8_t *base = static_cast<uint8_t *>(all.base());
     const uint64_t baseAddr = reinterpret_cast<uint64_t>(base);
     b->code_ = {baseAddr, baseAddr + l.codeBytes};
@@ -274,13 +279,27 @@ uint64_t StubBlock::lazyEntryAddress(uint32_t i) const {
 }
 
 uint64_t StubBlock::slotValue(uint32_t i) const {
-    auto *slot = reinterpret_cast<uint64_t *>(slotAddress(i));
-    return std::atomic_ref<uint64_t>(*slot).load(std::memory_order_acquire);
+    return slotLoad(reinterpret_cast<const uint64_t *>(slotAddress(i)));
 }
 
 void StubBlock::publish(uint32_t i, uint64_t body) {
-    auto *slot = reinterpret_cast<uint64_t *>(slotAddress(i));
-    std::atomic_ref<uint64_t>(*slot).store(body, std::memory_order_release);
+    slotStore(reinterpret_cast<uint64_t *>(slotAddress(i)), body);
+}
+
+void StubBlock::redirect(uint32_t i, uint64_t body) {
+    const char *why = nullptr;
+    if (i < first_ || i - first_ >= count_)
+        why = "which this stub block does not cover";
+    else if (slotValue(i) == lazyEntryAddress(i))
+        why = "whose slot holds its lazy entry";
+    else if (body < slab_.first || body >= slab_.second)
+        why = "to a body outside the code slab";
+    if (why) {
+        std::fprintf(stderr, "[jit] FATAL: redirect of function %" PRIu32 " %s (HEAP_105)\n", i, why);
+        std::fflush(nullptr);
+        std::abort();
+    }
+    slotStore(reinterpret_cast<uint64_t *>(slotAddress(i)), body);
 }
 
 JitObject StubBlock::describe(llvm::ArrayRef<IndexedFunction> functions) const {

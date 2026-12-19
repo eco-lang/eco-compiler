@@ -7,7 +7,15 @@
 # crash report).
 #
 #   usage: run-eco-run-tests.sh <repo-root> <build-dir> <eco-run> <eco-boot-native> <node> <stats>
-#                               <cache-tool>
+#                               <cache-tool> [tier [drain]]
+#
+# With an 8th argument `tier` this is a forced tiering leg
+# (plans/eco-run-tiering-06-tier-scheduler.md, 06.5): <eco-run> must be eco-run-tiertest, every run
+# is at -O0 with ECO_RUN_TIER=on ECO_RUN_TIER_HOT_MS=0 and ECO_RUN_TIER_TEST_SYNC=1 (each unit is at
+# tier 1 before its first call returns, and a program whose tier-1 code did not run fails), or with
+# a 9th argument `drain` ECO_RUN_TIER_TEST_DRAIN=1 instead (every queued tier-up lands before the
+# exit). ECO_RUN_TIERTEST=<eco-run-tiertest> in the environment enables the cases of the default
+# leg that need the test host.
 #
 # <stats> is 1 when the build has ECO_GC_STATS. The Elm programs of test/eco-run/src are compiled
 # by the Stage 1 compiler (compiler/bin/index.js) with the E2E harness's mode flags
@@ -21,11 +29,16 @@ ROOT=${1:?$USAGE}
 BUILD=${2:?$USAGE}
 R=${3:?$USAGE}
 # eco-run's default level is -O0 (2026-12-18); the cases were written against -O2, the old
-# default, so every run of a program names its level ("$R" -O2 unless the case is about another).
+# default, so every run of a program names its level ("$R" $LV unless the case is about another).
 BOOT=${4:?$USAGE}
 NODE=${5:?$USAGE}
 STATS=${6:?$USAGE}
 CACHE_TOOL=${7:?$USAGE}
+TIERMODE=${8:-}
+TIERDRAIN=${9:-}
+case "$TIERMODE" in ''|tier) ;; *) echo "$USAGE [tier [drain]]"; exit 2 ;; esac
+case "$TIERDRAIN" in ''|drain) ;; *) echo "$USAGE [tier [drain]]"; exit 2 ;; esac
+TIERTEST=${ECO_RUN_TIERTEST:-}
 WORK="$BUILD/test/eco-run"
 M="$ROOT/test/eco-run/mlir"
 L="$ROOT/test/codegen/jit_lazy_late_failure.mlir"
@@ -40,6 +53,53 @@ unset ECO_RUN_CACHE ECO_RUN_CACHE_MAX_SIZE ECO_RUN_CACHE_REPORT ECO_RUN_CACHE_SE
     ECO_RUN_CACHE_PRELOAD 2>/dev/null || true
 unset ECO_RUN_PERF_MAP ECO_RUN_JITDUMP ECO_RUN_DEBUGGER ECO_RUN_CRASH_REPORT ECO_FP_LEAF \
     JITDUMPDIR 2>/dev/null || true
+# Tiering (plans/eco-run-tiering-05-hot-sampler.md): off unless a case turns it on, whatever the
+# caller's environment says. The sampling leg runs the whole script with ECO_RUN_TESTS_TIER=on:
+# every eco-run then samples its mutator (ECO_RUN_TIER=on), and every case must pass as it does
+# without; the tiering cases below set or clear the variables themselves.
+unset ECO_RUN_TIER ECO_RUN_TIER_HOT_MS 2>/dev/null || true
+unset ECO_RUN_TIER_TEST_SELECT ECO_RUN_TIER_TEST_SYNC ECO_RUN_TIER_TEST_DRAIN \
+    ECO_RUN_TIER_TEST_HOLD ECO_CALL_CENSUS 2>/dev/null || true
+# The detector experiment (plans/eco-run-tiering-06x5-counting-detector.md, CGEN_108): the test
+# host's detector variables are off too. A count leg names its detector for the whole script with
+# ECO_RUN_TESTS_TIER_DETECT=count|count-loops|both|both-loops, and its threshold with ECO_RUN_TESTS_TIER_HOT_CALLS;
+# only eco-run-tiertest reads what they set (ECO_RUN_TIER_TEST_DETECT, ECO_RUN_TIER_TEST_HOT_CALLS).
+unset ECO_RUN_TIER_TEST_DETECT ECO_RUN_TIER_TEST_HOT_CALLS ECO_RUN_TIER_TEST_COUNT_SCAN_MS 2>/dev/null || true
+# The level of every run that is not about a level: -O2 (the cases were written against it), but
+# -O0 in the legs that tier, because a run at -O2 has nothing to tier up to (tier: off (level)).
+LV=-O2
+if [ "${ECO_RUN_TESTS_TIER:-}" = on ]; then
+    ECO_RUN_TIER=on
+    export ECO_RUN_TIER
+    LV=-O0
+    echo "eco-run: sampling leg (ECO_RUN_TIER=on, -O0)"
+fi
+if [ "$TIERMODE" = tier ]; then
+    ECO_RUN_TIER=on
+    ECO_RUN_TIER_HOT_MS=0
+    export ECO_RUN_TIER ECO_RUN_TIER_HOT_MS
+    if [ "$TIERDRAIN" = drain ]; then
+        ECO_RUN_TIER_TEST_DRAIN=1
+        export ECO_RUN_TIER_TEST_DRAIN
+        echo "eco-run: forced tiering leg, drain (ECO_RUN_TIER=on ECO_RUN_TIER_HOT_MS=0 ECO_RUN_TIER_TEST_DRAIN=1, -O0)"
+    else
+        ECO_RUN_TIER_TEST_SYNC=1
+        export ECO_RUN_TIER_TEST_SYNC
+        echo "eco-run: forced tiering leg, sync (ECO_RUN_TIER=on ECO_RUN_TIER_HOT_MS=0 ECO_RUN_TIER_TEST_SYNC=1, -O0)"
+    fi
+    LV=-O0
+fi
+if [ -n "${ECO_RUN_TESTS_TIER_DETECT:-}" ]; then
+    ECO_RUN_TIER_TEST_DETECT=$ECO_RUN_TESTS_TIER_DETECT
+    export ECO_RUN_TIER_TEST_DETECT
+    if [ -n "${ECO_RUN_TESTS_TIER_HOT_CALLS:-}" ]; then
+        ECO_RUN_TIER_TEST_HOT_CALLS=$ECO_RUN_TESTS_TIER_HOT_CALLS
+        export ECO_RUN_TIER_TEST_HOT_CALLS
+        # A drain leg with a threshold tiers by count, not by force.
+        if [ "$TIERDRAIN" = drain ]; then unset ECO_RUN_TIER_HOT_MS; fi
+    fi
+    echo "eco-run: detector leg (ECO_RUN_TIER_TEST_DETECT=$ECO_RUN_TIER_TEST_DETECT, hot calls ${ECO_RUN_TIER_TEST_HOT_CALLS:-default}${ECO_RUN_TIER_HOT_MS:+, forced})"
+fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
@@ -58,11 +118,31 @@ result() {
     fi
 }
 
+skip() { echo "SKIP eco-run/$1: $2"; }
+# t0 <command>: in a forced tiering leg, runs the command without the tiering variables (untiered);
+# otherwise as it is. For the cases that assert what only a tier-0 run shows:
+#   speculate-verbose, exit-now-speculate   sync mode turns speculation off, and they assert its lines
+#   perf-map-lazy, crash-null, crash-null-all-fp, crash-null-stubs, crash-long-name, crash-null-cached
+#                                           they assert the tier-0 symbol names (__eco_body.<f>) of the
+#                                           frames of a crash and of the perf map; in tier-1 code the
+#                                           names are __eco_hot.<f>, and which units have tiered when
+#                                           the crash comes is a matter of timing in the drain leg
+t0() { if [ "$TIERMODE" = tier ]; then
+           env -u ECO_RUN_TIER -u ECO_RUN_TIER_HOT_MS -u ECO_RUN_TIER_TEST_SYNC -u ECO_RUN_TIER_TEST_DRAIN -u ECO_RUN_TIER_TEST_DETECT -u ECO_RUN_TIER_TEST_HOT_CALLS "$@"
+       else "$@"; fi; }
+# The same as a command prefix, for run_pid: `env` execs the program, so $pid stays its pid.
+if [ "$TIERMODE" = tier ]; then
+    T0="env -u ECO_RUN_TIER -u ECO_RUN_TIER_HOT_MS -u ECO_RUN_TIER_TEST_SYNC -u ECO_RUN_TIER_TEST_DRAIN -u ECO_RUN_TIER_TEST_DETECT -u ECO_RUN_TIER_TEST_HOT_CALLS"
+else
+    T0=
+fi
 # stdout without the GC statistics block and the blank lines before it
 filt_out() { awk '/^=== GC Statistics ===$/ { exit } { buf[n++] = $0 }
   END { while (n > 0 && buf[n-1] == "") n--; for (i = 0; i < n; i++) print buf[i] }' "$1"; }
 # stderr without the [gc-stats] lines and blank lines
-filt_err() { grep -v '^\[gc-stats\]' "$1" | grep -v '^$' || true; }
+# and, in a forced tiering leg, without eco-run's own "tier" lines
+filt_err() { if [ "$TIERMODE" = tier ]; then grep -v '^\[gc-stats\]' "$1" | grep -v '^$' | grep -v '^eco-run: tier' || true
+             else grep -v '^\[gc-stats\]' "$1" | grep -v '^$' || true; fi; }
 # every "-- CHECK: x" line of an Elm source appears in the output file, in order
 check_lines() { sed -n 's/^-- CHECK: //p' "$1" > "$WORK/check.exp"
   awk 'NR == FNR { want[n++] = $0; next } i < n && index($0, want[i]) { i++ }
@@ -112,7 +192,7 @@ native() {
     "$BOOT" "$WORK/$1.mlir" -o "$WORK/$1.exe" > "$WORK/$1.lower.log" 2>&1 \
         || { tail -20 "$WORK/$1.lower.log"; echo "eco-run: FAILED to lower $1"; rm -f "$WORK/$1.exe"; return 1; }
 }
-for P in HelloRun ArgsRun ExitRun DeepRecursionRun GcChurnRun PipeRun ArgsTest HttpServerMethodsTest CacheEdit SleepRun; do
+for P in HelloRun ArgsRun ExitRun DeepRecursionRun GcChurnRun PipeRun ArgsTest HttpServerMethodsTest CacheEdit SleepRun TierExitRun; do
     echo "eco-run: compiling $P"
     compile "$P" || true
 done
@@ -142,6 +222,7 @@ DEEP="$WORK/DeepRecursionRun.mlir"
 CHURN="$WORK/GcChurnRun.mlir"
 PIPE="$WORK/PipeRun.mlir"
 SLEEP="$WORK/SleepRun.mlir"
+TIEREXIT="$WORK/TierExitRun.mlir"
 
 # ========== Command line ==========
 
@@ -184,7 +265,7 @@ result bad-jit-threads $ok "statuses$seen"
 
 ok=1; seen=
 for v in 0 256; do
-    run jit-threads-bounds "$R" -O2 --jit-threads=$v "$M/exit_code.mlir"
+    run jit-threads-bounds "$R" $LV --jit-threads=$v "$M/exit_code.mlir"
     seen="$seen $(st jit-threads-bounds)"
     [ "$(st jit-threads-bounds)" = 37 ] || ok=0
 done
@@ -195,10 +276,10 @@ result value-needs-equals "$([ "$(st value-needs-equals)" = 125 ] && grep -q 'ne
     "status $(st value-needs-equals)"
 
 # cache-switches: --cache-dir and --no-cache, the later wins (sub-plan 13, Design 6)
-run cs1 "$R" -O2 --cache-dir="$WORK/c1" "$M/exit_code.mlir"
-run cs2 "$R" -O2 --no-cache "$M/exit_code.mlir"
-run cs3 "$R" -O2 --verbose --no-cache --cache-dir="$WORK/c2" "$M/exit_code.mlir"
-run cs4 "$R" -O2 --verbose --cache-dir="$WORK/c3" --no-cache "$M/exit_code.mlir"
+run cs1 "$R" $LV --cache-dir="$WORK/c1" "$M/exit_code.mlir"
+run cs2 "$R" $LV --no-cache "$M/exit_code.mlir"
+run cs3 "$R" $LV --verbose --no-cache --cache-dir="$WORK/c2" "$M/exit_code.mlir"
+run cs4 "$R" $LV --verbose --cache-dir="$WORK/c3" --no-cache "$M/exit_code.mlir"
 ok=1; seen=""
 for t in cs1 cs2 cs3 cs4; do
     [ "$(cat "$WORK/$t.rc")" = 37 ] || { ok=0; seen="$seen $t:rc=$(cat "$WORK/$t.rc")"; }
@@ -243,37 +324,37 @@ result stdin-path "$([ "$(st stdin-path)" = 125 ] && echo 1 || echo 0)" "status 
 # ========== Failures before main: 125, one "eco-run: " line, no ready file ==========
 
 F=$(ready missing-file)
-run missing-file "$R" -O2 --ready-file="$F" "$WORK/none.mlir"
+run missing-file "$R" $LV --ready-file="$F" "$WORK/none.mlir"
 result missing-file "$([ "$(st missing-file)" = 125 ] && grep -q '^eco-run: cannot read' "$WORK/missing-file.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st missing-file)"
 
 F=$(ready invalid-mlir)
-run invalid-mlir "$R" -O2 --ready-file="$F" "$M/invalid_syntax.mlir"
+run invalid-mlir "$R" $LV --ready-file="$F" "$M/invalid_syntax.mlir"
 result invalid-mlir "$([ "$(st invalid-mlir)" = 125 ] && grep -q '^eco-run: cannot load' "$WORK/invalid-mlir.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st invalid-mlir)"
 
 F=$(ready lowering-failure)
-run lowering-failure "$R" -O2 --ready-file="$F" "$M/unlowerable_op.mlir"
+run lowering-failure "$R" $LV --ready-file="$F" "$M/unlowerable_op.mlir"
 result lowering-failure "$([ "$(st lowering-failure)" = 125 ] && grep -q 'failed to legalize' "$WORK/lowering-failure.err" \
     && grep -q '^eco-run: lowering failed' "$WORK/lowering-failure.err" && ! is_ready "$F" && echo 1 || echo 0)" \
     "status $(st lowering-failure)"
 
 F=$(ready link-failure)
-run link-failure "$R" -O2 --ready-file="$F" "$M/undefined_symbol.mlir"
+run link-failure "$R" $LV --ready-file="$F" "$M/undefined_symbol.mlir"
 result link-failure "$([ "$(st link-failure)" = 125 ] && grep '^eco-run: ' "$WORK/link-failure.err" | grep -q eco_run_test_no_such_function \
     && ! is_ready "$F" && echo 1 || echo 0)" "status $(st link-failure)"
 
 # ========== Modes ==========
 
-run mode-lazy "$R" -O2 --verbose "$M/exit_code.mlir"
+run mode-lazy "$R" $LV --verbose "$M/exit_code.mlir"
 result mode-lazy "$([ "$(st mode-lazy)" = 37 ] && has_line mode-lazy "$(mode_line on)" && echo 1 || echo 0)" "status $(st mode-lazy)"
 
-run mode-eager-flag "$R" -O2 --verbose --eager "$M/exit_code.mlir"
+run mode-eager-flag "$R" $LV --verbose --eager "$M/exit_code.mlir"
 result mode-eager-flag "$([ "$(st mode-eager-flag)" = 37 ] && has_line mode-eager-flag "$(mode_line 'off (--eager)')" && echo 1 || echo 0)" \
     "status $(st mode-eager-flag)"
 
-run mode-eager-env1 env ECO_JIT_EAGER=1 "$R" -O2 --verbose "$M/exit_code.mlir"
-run mode-eager-env0 env ECO_JIT_EAGER=0 "$R" -O2 --verbose "$M/exit_code.mlir"
+run mode-eager-env1 env ECO_JIT_EAGER=1 "$R" $LV --verbose "$M/exit_code.mlir"
+run mode-eager-env0 env ECO_JIT_EAGER=0 "$R" $LV --verbose "$M/exit_code.mlir"
 result mode-eager-env "$([ "$(st mode-eager-env1)" = 37 ] && [ "$(st mode-eager-env0)" = 37 ] \
     && has_line mode-eager-env1 "$(mode_line 'off (ECO_JIT_EAGER=1)')" && has_line mode-eager-env0 "$(mode_line on)" && echo 1 || echo 0)" \
     "statuses $(st mode-eager-env1) $(st mode-eager-env0)"
@@ -281,22 +362,22 @@ result mode-eager-env "$([ "$(st mode-eager-env1)" = 37 ] && [ "$(st mode-eager-
 # ========== Exit statuses and the ready file ==========
 
 F=$(ready exit-code)
-run exit-code "$R" -O2 --ready-file="$F" "$M/exit_code.mlir"
+run exit-code "$R" $LV --ready-file="$F" "$M/exit_code.mlir"
 result exit-code "$([ "$(st exit-code)" = 37 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-code)"
 
 F=$(ready exit-code-eager)
-run exit-code-eager "$R" -O2 --ready-file="$F" --eager "$M/exit_code.mlir"
+run exit-code-eager "$R" $LV --ready-file="$F" --eager "$M/exit_code.mlir"
 result exit-code-eager "$([ "$(st exit-code-eager)" = 37 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-code-eager)"
 
 F=$(ready exit-125-is-guest)
-run exit-125-is-guest "$R" -O2 --ready-file="$F" "$WORK/exit_125.mlir"
+run exit-125-is-guest "$R" $LV --ready-file="$F" "$WORK/exit_125.mlir"
 result exit-125-is-guest "$([ "$(st exit-125-is-guest)" = 125 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-125-is-guest)"
 
 F=$(ready exit-255)
-run exit-255 "$R" -O2 --ready-file="$F" "$WORK/exit_255.mlir"
+run exit-255 "$R" $LV --ready-file="$F" "$WORK/exit_255.mlir"
 result exit-255 "$([ "$(st exit-255)" = 255 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-255)"
 
-run ready-file-unwritable "$R" -O2 --ready-file="$WORK/no/such/dir/r" "$M/exit_code.mlir"
+run ready-file-unwritable "$R" $LV --ready-file="$WORK/no/such/dir/r" "$M/exit_code.mlir"
 result ready-file-unwritable "$([ "$(st ready-file-unwritable)" = 125 ] && grep -q '^eco-run: cannot write' "$WORK/ready-file-unwritable.err" && echo 1 || echo 0)" \
     "status $(st ready-file-unwritable)"
 
@@ -320,7 +401,7 @@ late_lazy() {
     [ "$(st $1)" = 125 ] && [ "$(grep -c '^eco-run: cannot lower or link ' "$WORK/$1.err")" = 1 ] && is_failed "$2"
 }
 F=$(ready late-lowering-failure)
-run late-lowering-failure "$R" -O2 --ready-file="$F" --verbose "$L"
+run late-lowering-failure "$R" $LV --ready-file="$F" --verbose "$L"
 if [ $LAZY = 1 ]; then
     order=$(awk '/^eco-run: guest main after/ { m = NR } /^eco-run: cannot lower or link / { f = NR }
                  END { print (m > 0 && f > m) ? 1 : 0 }' "$WORK/late-lowering-failure.err")
@@ -331,12 +412,12 @@ else
 fi
 
 F=$(ready late-lowering-failure-eager)
-run late-lowering-failure-eager "$R" -O2 --ready-file="$F" --verbose --eager "$L"
+run late-lowering-failure-eager "$R" $LV --ready-file="$F" --verbose --eager "$L"
 result late-lowering-failure-eager "$(late_eager late-lowering-failure-eager "$F" && echo 1 || echo 0)" \
     "status $(st late-lowering-failure-eager), $(filt_err "$WORK/late-lowering-failure-eager.err" | tail -1)"
 
 F=$(ready late-lowering-failure-speculate)
-run late-lowering-failure-speculate "$R" -O2 --ready-file="$F" --speculate=plan --jit-threads=4 "$L"
+run late-lowering-failure-speculate "$R" $LV --ready-file="$F" --speculate=plan --jit-threads=4 "$L"
 if [ $LAZY = 1 ]; then
     result late-lowering-failure-speculate "$(late_lazy late-lowering-failure-speculate "$F" && echo 1 || echo 0)" \
         "status $(st late-lowering-failure-speculate)"
@@ -349,7 +430,7 @@ if [ $LAZY = 1 ]; then
     # 06's fixture: @bad is reachable, never called; its speculative failure changes nothing. The
     # verbose exit line appears only if a speculative job reached @bad before exit (timing).
     F=$(ready spec-failure-uncalled)
-    run spec-failure-uncalled "$R" -O2 --ready-file="$F" --verbose --speculate=plan --jit-threads=4 \
+    run spec-failure-uncalled "$R" $LV --ready-file="$F" --verbose --speculate=plan --jit-threads=4 \
         "$ROOT/test/codegen/jit_spec_failure_uncalled.mlir"
     ok=0
     if [ "$(st spec-failure-uncalled)" = 0 ] && is_ready "$F" \
@@ -367,27 +448,27 @@ fi
 
 ok=1; seen=
 for v in --speculate=off --speculate=plan --speculate=refs; do
-    run speculate-option "$R" -O2 "$v" "$M/exit_code.mlir"
+    run speculate-option "$R" $LV "$v" "$M/exit_code.mlir"
     seen="$seen $(st speculate-option)"; [ "$(st speculate-option)" = 37 ] || ok=0
 done
-run speculate-option "$R" -O2 --speculate=off --speculate=plan "$M/exit_code.mlir"
+run speculate-option "$R" $LV --speculate=off --speculate=plan "$M/exit_code.mlir"
 seen="$seen $(st speculate-option)"; [ "$(st speculate-option)" = 37 ] || ok=0
 result speculate-option $ok "statuses$seen"
 
-run bad-spec1 "$R" -O2 --speculate=fast "$M/exit_code.mlir"
-run bad-spec2 "$R" -O2 --speculate "$M/exit_code.mlir"
-run bad-spec3 env ECO_RUN_SPECULATE=fast "$R" -O2 "$M/exit_code.mlir"
-run bad-spec4 env ECO_RUN_SPECULATE= "$R" -O2 "$M/exit_code.mlir"
+run bad-spec1 "$R" $LV --speculate=fast "$M/exit_code.mlir"
+run bad-spec2 "$R" $LV --speculate "$M/exit_code.mlir"
+run bad-spec3 env ECO_RUN_SPECULATE=fast "$R" $LV "$M/exit_code.mlir"
+run bad-spec4 env ECO_RUN_SPECULATE= "$R" $LV "$M/exit_code.mlir"
 ok=1
 for t in bad-spec1 bad-spec2 bad-spec3 bad-spec4; do [ "$(st $t)" = 125 ] || ok=0; done
 grep -qF "eco-run: ECO_RUN_SPECULATE: expected off, plan or refs, got 'fast'" "$WORK/bad-spec3.err" || ok=0
 result bad-speculate $ok "statuses $(st bad-spec1) $(st bad-spec2) $(st bad-spec3) $(st bad-spec4)"
 
 if [ $LAZY = 1 ]; then
-    run sv1 "$R" -O2 --verbose --speculate=plan --jit-threads=2 "$M/exit_code.mlir"
-    run sv2 "$R" -O2 --verbose --eager --speculate=plan "$M/exit_code.mlir"
-    run sv3 "$R" -O2 --verbose --speculate=plan --jit-threads=1 "$M/exit_code.mlir"
-    run sv4 env ECO_RUN_SPECULATE=off "$R" -O2 --verbose --jit-threads=2 "$M/exit_code.mlir"
+    run sv1 t0 "$R" $LV --verbose --speculate=plan --jit-threads=2 "$M/exit_code.mlir"
+    run sv2 t0 "$R" $LV --verbose --eager --speculate=plan "$M/exit_code.mlir"
+    run sv3 t0 "$R" $LV --verbose --speculate=plan --jit-threads=1 "$M/exit_code.mlir"
+    run sv4 t0 env ECO_RUN_SPECULATE=off "$R" $LV --verbose --jit-threads=2 "$M/exit_code.mlir"
     ok=1
     for t in sv1 sv2 sv3 sv4; do [ "$(st $t)" = 37 ] || ok=0; done
     has_line sv1 'eco-run: speculate: plan' || ok=0
@@ -396,9 +477,319 @@ if [ $LAZY = 1 ]; then
     has_line sv4 'eco-run: speculate: off' || ok=0
     result speculate-verbose $ok "statuses $(st sv1) $(st sv2) $(st sv3) $(st sv4)"
 else
-    run sv1 "$R" -O2 --verbose "$M/exit_code.mlir"
+    run sv1 "$R" $LV --verbose "$M/exit_code.mlir"
     result speculate-verbose "$([ "$(st sv1)" = 37 ] && has_line sv1 'eco-run: speculate: off (platform)' && echo 1 || echo 0)" "status $(st sv1)"
 fi
+
+# ========== Tiering: hot detection (tiering 05) and tier-up (tiering 06) ==========
+
+# Without the tiering variables, whatever leg this is.
+notier() { env -u ECO_RUN_TIER -u ECO_RUN_TIER_HOT_MS -u ECO_RUN_TIER_TEST_SYNC -u ECO_RUN_TIER_TEST_DRAIN -u ECO_RUN_TIER_TEST_DETECT -u ECO_RUN_TIER_TEST_HOT_CALLS "$@"; }
+# In the signal storm leg (test/scripts/run-signal-storm.sh) the storm hook owns signal 61 for the
+# whole run, and the sampler never shares the signal: it refuses to start, and a run asked to
+# tier goes on untiered with reason `timer` (SYS_014). The cases below expect exactly that there.
+if [ -n "${ECO_TEST_SIGNAL_STORM_HZ:-}" ]; then STORM=1; else STORM=0; fi
+# the "tier:" lines of a run's stderr
+tier_lines() { grep '^eco-run: tier: ' "$WORK/$1.err" || true; }
+# has_tier_on <tag> <theta>: the load's line, "tier: on (to -O2, <k> threads, hot <theta> ms)"
+has_tier_on() { grep -Eqx "eco-run: tier: on \(to -O2, [12] threads, hot $2 ms\)" "$WORK/$1.err"; }
+
+if [ "$TIERMODE" = tier ]; then
+    skip tiering-cases "a forced tiering leg: the tiering cases set their own variables and run in the default leg"
+else
+
+run tv-default notier "$R" -O0 --verbose "$M/exit_code.mlir"
+run tv-flag-off notier "$R" -O0 --verbose --tier=on --tier=off "$M/exit_code.mlir"
+run tv-env-off notier env ECO_RUN_TIER=off "$R" -O0 --verbose "$M/exit_code.mlir"
+run tv-flag-beats-env notier env ECO_RUN_TIER=on "$R" -O0 --verbose --tier=off "$M/exit_code.mlir"
+ok=1
+for t in tv-default tv-flag-off tv-env-off tv-flag-beats-env; do [ "$(st $t)" = 37 ] || ok=0; done
+has_line tv-default 'eco-run: tier: off (default)' || ok=0
+has_line tv-flag-off 'eco-run: tier: off (--tier=off)' || ok=0
+has_line tv-env-off 'eco-run: tier: off (ECO_RUN_TIER=off)' || ok=0
+has_line tv-flag-beats-env 'eco-run: tier: off (--tier=off)' || ok=0
+for t in tv-default tv-flag-off tv-env-off tv-flag-beats-env; do [ "$(tier_lines $t | wc -l)" = 1 ] || ok=0; done
+result tier-off-verbose $ok "'$(tier_lines tv-default)' '$(tier_lines tv-flag-off)' '$(tier_lines tv-env-off)' '$(tier_lines tv-flag-beats-env)'"
+
+if [ $LAZY = 1 ]; then
+    run tv-on notier "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    run tv-off-on notier "$R" -O0 --verbose --tier=off --tier=on "$M/exit_code.mlir"
+    run tv-env-on notier env ECO_RUN_TIER=on "$R" -O0 --verbose "$M/exit_code.mlir"
+    run tv-flag-on-env-off notier env ECO_RUN_TIER=off "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    run tv-hot notier env ECO_RUN_TIER_HOT_MS=25 "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    run tv-forced notier env ECO_RUN_TIER_HOT_MS=0 "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    ok=1
+    for t in tv-on tv-off-on tv-env-on tv-flag-on-env-off tv-hot tv-forced; do [ "$(st $t)" = 37 ] || ok=0; done
+    for t in tv-on tv-off-on tv-env-on tv-flag-on-env-off; do
+        has_tier_on $t 10 || ok=0
+        if [ $STORM = 1 ]; then
+            has_line $t 'eco-run: tier: off (timer)' || ok=0
+            has_line $t 'eco-run: tier: sample source: signal 61 has another handler' || ok=0
+            grep -q '^eco-run: tier: [0-9]* samples' "$WORK/$t.err" && ok=0
+        else
+            # the exit lines: counts, never a time asserted
+            grep -Eq '^eco-run: tier: [0-9]+ samples, [0-9]+\.[0-9]+ s sampled CPU, [0-9]+ units over 10 ms, [0-9]+ dropped$' \
+                "$WORK/$t.err" || ok=0
+            grep -Eq '^eco-run: tier: [0-9]+ units tiered up of [0-9]+ queued \([0-9]+ abandoned, [0-9]+ cancelled\), ' \
+                "$WORK/$t.err" || ok=0
+            grep -q '^eco-run: tier: off' "$WORK/$t.err" && ok=0
+        fi
+    done
+    has_tier_on tv-hot 25 || ok=0
+    has_tier_on tv-forced 0 || ok=0
+    result tier-verbose-on $ok "'$(tier_lines tv-on | head -1)' '$(tier_lines tv-hot | head -1)' '$(tier_lines tv-forced | head -1)'"
+
+    # Each reason tiering is resolved off at the load (HEAP_106), one line each.
+    run tvo-level notier "$R" -O2 --verbose --tier=on "$M/exit_code.mlir"
+    run tvo-level3 notier "$R" -O3 --verbose --tier=on "$M/exit_code.mlir"
+    run tvo-eager notier "$R" -O0 --verbose --eager --tier=on "$M/exit_code.mlir"
+    run tvo-one notier "$R" -O0 --verbose --jit-threads=1 --tier=on "$M/exit_code.mlir"
+    run tvo-census notier env ECO_CALL_CENSUS=1 "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    ok=1
+    for t in tvo-level tvo-level3 tvo-eager tvo-one tvo-census; do
+        [ "$(st $t)" = 37 ] || ok=0
+        [ "$(tier_lines $t | wc -l)" = 1 ] || ok=0
+    done
+    has_line tvo-level 'eco-run: tier: off (level)' || ok=0
+    has_line tvo-level3 'eco-run: tier: off (level)' || ok=0
+    has_line tvo-eager 'eco-run: tier: off (eager)' || ok=0
+    has_line tvo-one 'eco-run: tier: off (one compile thread)' || ok=0
+    has_line tvo-census 'eco-run: tier: off (census)' || ok=0
+    result tier-verbose-off $ok "'$(tier_lines tvo-level)' '$(tier_lines tvo-eager)' '$(tier_lines tvo-one)' '$(tier_lines tvo-census)'"
+else
+    run tv-on notier "$R" -O0 --verbose --tier=on "$M/exit_code.mlir"
+    result tier-verbose-on "$([ "$(st tv-on)" = 37 ] && has_line tv-on 'eco-run: tier: off (platform)' && echo 1 || echo 0)" "status $(st tv-on)"
+fi
+
+run bad-tier1 notier "$R" -O0 --tier=maybe "$M/exit_code.mlir"
+run bad-tier2 notier "$R" -O0 --tier "$M/exit_code.mlir"
+run bad-tier3 notier env ECO_RUN_TIER=maybe "$R" -O0 "$M/exit_code.mlir"
+run bad-tier4 notier env ECO_RUN_TIER= "$R" -O0 "$M/exit_code.mlir"
+run bad-tier5 notier env ECO_RUN_TIER_HOT_MS=x "$R" -O0 "$M/exit_code.mlir"
+run bad-tier6 notier env ECO_RUN_TIER_HOT_MS=3600001 "$R" -O0 --tier=on "$M/exit_code.mlir"
+ok=1
+for t in bad-tier1 bad-tier2 bad-tier3 bad-tier4 bad-tier5 bad-tier6; do
+    [ "$(st $t)" = 125 ] || ok=0
+    [ "$(filt_err "$WORK/$t.err" | grep -c '^eco-run: ')" -le 2 ] || ok=0
+done
+grep -qxF "eco-run: --tier expects off or on, not 'maybe'" "$WORK/bad-tier1.err" || ok=0
+grep -qxF "eco-run: ECO_RUN_TIER: expected off or on, got 'maybe'" "$WORK/bad-tier3.err" || ok=0
+grep -qxF "eco-run: ECO_RUN_TIER_HOT_MS: expected a whole number of milliseconds, got 'x'" "$WORK/bad-tier5.err" || ok=0
+grep -qxF "eco-run: ECO_RUN_TIER_HOT_MS: expected a whole number of milliseconds, got '3600001'" "$WORK/bad-tier6.err" || ok=0
+# a good value is accepted with tiering off, too
+run tier-hot-off notier env ECO_RUN_TIER_HOT_MS=0 "$R" -O0 "$M/exit_code.mlir"
+[ "$(st tier-hot-off)" = 37 ] || ok=0
+# the shipped host does not read the test host's variables (a detector leg runs the test host,
+# which reads them and refuses the bad values)
+run tier-test-var-ignored notier env ECO_RUN_TIER_TEST_HOLD=bogus ECO_RUN_TIER_TEST_SYNC=bogus "$R" -O0 --tier=on "$M/exit_code.mlir"
+if [ -n "${ECO_RUN_TESTS_TIER_DETECT:-}" ] && [ "$TIERMODE" != tier ]; then
+    [ "$(st tier-test-var-ignored)" = 125 ] || ok=0
+else
+    [ "$(st tier-test-var-ignored)" = 37 ] || ok=0
+fi
+result bad-tier $ok "statuses $(st bad-tier1) $(st bad-tier2) $(st bad-tier3) $(st bad-tier4) $(st bad-tier5) $(st bad-tier6) $(st tier-hot-off) $(st tier-test-var-ignored)"
+
+if [ $LAZY = 1 ] && have "$CHURN" "$HELLO"; then
+    # The report rows: tiering 1 and the samples with it on, 0 and 0 with it off (also by
+    # default, R-J), and the three tier-up rows either way.
+    run tier-report-on notier env ECO_LOWERING_STATS_CSV="$WORK/tr-on.csv" "$R" -O0 --report-lowering --tier=on "$CHURN"
+    run tier-report-off notier env ECO_LOWERING_STATS_CSV="$WORK/tr-off.csv" "$R" -O0 --report-lowering "$CHURN"
+    run tier-report-forced notier env ECO_RUN_TIER_HOT_MS=0 ECO_LOWERING_STATS_CSV="$WORK/tr-forced.csv" "$R" -O0 --report-lowering --tier=on "$CHURN"
+    ok=1; why=
+    [ "$(st tier-report-on)" = 0 ] && [ "$(st tier-report-off)" = 0 ] && [ "$(st tier-report-forced)" = 0 ] || { ok=0; why="$why status"; }
+    [ "$(csv_calls "$WORK/tr-on.csv" 'eco-run: tiering')" = $((1 - STORM)) ] || { ok=0; why="$why tiering-on"; }
+    [ -n "$(csv_calls "$WORK/tr-on.csv" 'eco-run: tier samples')" ] || { ok=0; why="$why samples-row"; }
+    [ "$(csv_calls "$WORK/tr-off.csv" 'eco-run: tiering')" = 0 ] || { ok=0; why="$why tiering-off"; }
+    [ "$(csv_calls "$WORK/tr-off.csv" 'eco-run: tier samples')" = 0 ] || { ok=0; why="$why samples-off"; }
+    [ "$(csv_calls "$WORK/tr-off.csv" 'eco-run: tier-up units')" = 0 ] || { ok=0; why="$why tier-up-off"; }
+    [ "$(csv_calls "$WORK/tr-off.csv" 'eco-run: tier-up units abandoned')" = 0 ] || { ok=0; why="$why abandoned-off"; }
+    [ "$(csv_calls "$WORK/tr-off.csv" 'eco-run: tier exit wait')" = 0 ] || { ok=0; why="$why exit-wait-off"; }
+    for row in 'eco-run: tier-up units' 'eco-run: tier-up units abandoned' 'eco-run: tier exit wait'; do
+        [ -n "$(csv_calls "$WORK/tr-on.csv" "$row")" ] || { ok=0; why="$why on:$row"; }
+        [ -n "$(csv_calls "$WORK/tr-forced.csv" "$row")" ] || { ok=0; why="$why forced:$row"; }
+    done
+    # forced mode needs no sample timer: tiering runs under the storm too
+    [ "$(csv_calls "$WORK/tr-forced.csv" 'eco-run: tiering')" = 1 ] || { ok=0; why="$why tiering-forced"; }
+    grep -qF 'eco-run: tiering' "$WORK/tier-report-on.err" || { ok=0; why="$why row-in-report"; }
+    grep -qF 'eco-run: tier-up units' "$WORK/tier-report-on.err" || { ok=0; why="$why tier-up-row-in-report"; }
+    [ "$(filt_out "$WORK/tier-report-on.out")" = "$(filt_out "$WORK/tier-report-off.out")" ] || { ok=0; why="$why stdout"; }
+    [ "$(filt_out "$WORK/tier-report-forced.out")" = "$(filt_out "$WORK/tier-report-off.out")" ] || { ok=0; why="$why stdout-forced"; }
+    result tier-report $ok "failed:$why"
+
+    # The unit log: hot.csv with tiering on, none (and a stale one removed) with it off, and the
+    # first-line keys of events.csv either way.
+    rm -rf "$WORK/tlog"; mkdir -p "$WORK/tlog"
+    echo stale > "$WORK/tlog/off.hot.csv"
+    run tier-log-on notier env ECO_RUN_UNIT_LOG="$WORK/tlog/on" "$R" -O0 --tier=on "$CHURN"
+    run tier-log-off notier env ECO_RUN_UNIT_LOG="$WORK/tlog/off" "$R" -O0 "$CHURN"
+    ok=1; why=
+    [ "$(st tier-log-on)" = 0 ] && [ "$(st tier-log-off)" = 0 ] || { ok=0; why="$why status"; }
+    if [ $STORM = 1 ]; then
+        # the source never started: no file
+        [ ! -e "$WORK/tlog/on.hot.csv" ] || { ok=0; why="$why hot-csv-under-storm"; }
+    else
+        first=$(head -1 "$WORK/tlog/on.hot.csv" 2>/dev/null || true)
+        echo "$first" | grep -Eq \
+            '^# eco-run hot samples v1 period_ns=[0-9]+ samples=[0-9]+ weight=[0-9]+ dropped=0 stray=0 overlaps=0 log_full=0 host_s=[0-9.]+ engine_s=[0-9.]+ theta_ms=10 tier1_s=[0-9.]+$' \
+            || { ok=0; why="$why first-line '$first'"; }
+        [ "$(sed -n 2p "$WORK/tlog/on.hot.csv" 2>/dev/null || true)" = 'unit,samples,cpu_s,state,over_s' ] || { ok=0; why="$why header"; }
+        # every row: a unit, a count, seconds, a tier state, and a time or nothing; a cold unit
+        # was never found hot
+        awk -F, 'NR > 2 && !($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+\.[0-9]+$/ &&
+                             $4 ~ /^(ineligible|cold|queued|lowering|linking|hot|abandoned|cancelled)$/ &&
+                             ($5 ~ /^[0-9]+\.[0-9]+$/ || $5 == "") && !($4 == "cold" && $5 != "")) { bad = 1 }
+                 END { exit bad }' "$WORK/tlog/on.hot.csv" 2>/dev/null || { ok=0; why="$why rows"; }
+    fi
+    [ ! -e "$WORK/tlog/off.hot.csv" ] || { ok=0; why="$why stale-hot-csv"; }
+    head -1 "$WORK/tlog/on.events.csv" | grep -Eq ' spec_threads=[0-9]+ tier=on tier_hot_ms=10 tier_level=2 tier_threads=[12] tier_eligible=[0-9]+$' || { ok=0; why="$why events-on"; }
+    head -1 "$WORK/tlog/off.events.csv" | grep -Eq ' spec_threads=[0-9]+ tier=off tier_hot_ms=10 tier_level=2 tier_threads=0 tier_eligible=[0-9]+$' || { ok=0; why="$why events-off"; }
+    for f in functions plan code objects; do
+        [ -f "$WORK/tlog/on.$f.csv" ] && [ -f "$WORK/tlog/off.$f.csv" ] || { ok=0; why="$why $f.csv"; }
+    done
+    # Tiering changes no plan: the two runs cut the same units.
+    cmp -s "$WORK/tlog/on.plan.csv" "$WORK/tlog/off.plan.csv" || { ok=0; why="$why plan"; }
+    cmp -s "$WORK/tlog/on.functions.csv" "$WORK/tlog/off.functions.csv" || { ok=0; why="$why functions"; }
+    # code.csv has the tier column, 0 on every row of an untiered run; no tier row, no hot object
+    [ "$(head -1 "$WORK/tlog/off.code.csv")" = 'function,start,size,tier' ] || { ok=0; why="$why code-header"; }
+    awk -F, 'NR > 1 && $4 != "0" { bad = 1 } END { exit bad }' "$WORK/tlog/off.code.csv" || { ok=0; why="$why code-off-tier"; }
+    grep -q ',tier,' "$WORK/tlog/off.events.csv" && { ok=0; why="$why tier-row-off"; }
+    grep -q '^hot,' "$WORK/tlog/off.objects.csv" && { ok=0; why="$why hot-object-off"; }
+    grep -q 'tier-check' "$WORK/tlog/off.events.csv" && { ok=0; why="$why tier-check-off"; }
+    result tier-unit-log-sampling $ok "failed:$why"
+
+    # The same output and status untiered, tiered by the sampler, and with every eligible unit
+    # forced hot and no drain (the tier-ups land, or are cancelled, wherever the exit finds them).
+    ok=1; why=
+    tier_same() { name=$1; shift
+        run "ts-$name-off" notier "$R" -O0 "$@"
+        run "ts-$name-on" notier "$R" -O0 --tier=on "$@"
+        run "ts-$name-forced" notier env ECO_RUN_TIER_HOT_MS=0 "$R" -O0 --tier=on "$@"
+        for v in on forced; do
+            [ "$(st "ts-$name-off")" = "$(st "ts-$name-$v")" ] || { ok=0; why="$why $name-$v-status"; }
+            [ "$(filt_out "$WORK/ts-$name-off.out")" = "$(filt_out "$WORK/ts-$name-$v.out")" ] || { ok=0; why="$why $name-$v-stdout"; }
+            [ "$(filt_err "$WORK/ts-$name-off.err")" = "$(filt_err "$WORK/ts-$name-$v.err")" ] || { ok=0; why="$why $name-$v-stderr"; }
+        done
+    }
+    tier_same hello "$HELLO"
+    tier_same churn "$CHURN"
+    if have "$ARGS"; then tier_same args "$ARGS" -- a 'b c' ''; else ok=0; why="$why no-ArgsRun"; fi
+    if have "$EXITP"; then tier_same exit "$EXITP" -- now 4; else ok=0; why="$why no-ExitRun"; fi
+    if have "$DEEP"; then tier_same deep "$DEEP" -- 1000; else ok=0; why="$why no-DeepRecursionRun"; fi
+    if have "$TIEREXIT"; then tier_same tierexit "$TIEREXIT" -- 20000 set 3; else ok=0; why="$why no-TierExitRun"; fi
+    result tier-forced-no-drain $ok "failed:$why"
+elif [ $LAZY = 1 ]; then
+    for c in tier-report tier-unit-log-sampling tier-forced-no-drain; do result $c 0 "GcChurnRun or HelloRun did not compile"; done
+fi
+
+# The cases that need the test host (eco-run-tiertest, ECO_RUN_TIERTEST): sync mode, the unit
+# log's tier rows, and the exit with a tier job in flight.
+if [ $LAZY = 1 ] && [ -n "$TIERTEST" ] && have "$CHURN" "$TIEREXIT"; then
+    TT="$TIERTEST"
+    tt() { notier env ECO_RUN_TIER_HOT_MS=0 "$@"; }
+    # Sync mode: every eligible unit runs its tier-1 code from its first call (the host's check
+    # passes), and the output is the untiered run's.
+    run tts-off notier "$R" -O0 "$CHURN"
+    run tts-sync tt env ECO_RUN_TIER_TEST_SYNC=1 ECO_RUN_UNIT_LOG="$WORK/tlog/sync" "$TT" -O0 --tier=on --verbose "$CHURN"
+    ok=1; why=
+    [ "$(st tts-sync)" = 0 ] && [ "$(st tts-off)" = 0 ] || { ok=0; why="$why status $(st tts-sync)"; }
+    [ "$(filt_out "$WORK/tts-off.out")" = "$(filt_out "$WORK/tts-sync.out")" ] || { ok=0; why="$why stdout"; }
+    grep -q '^eco-run: tier test:' "$WORK/tts-sync.err" && { ok=0; why="$why check-line"; }
+    grep -Eq '^-5,tier-check,,[0-9.]+,,,,,,,none,entries=[1-9][0-9]* first_calls_tier0=0 published=[1-9][0-9]*$' \
+        "$WORK/tlog/sync.events.csv" || { ok=0; why="$why tier-check-row"; }
+    result tier-sync-ran $ok "failed:$why; $(grep tier-check "$WORK/tlog/sync.events.csv" 2>/dev/null || true)"
+
+    # The unit log of that run: a `tier` row per tier job with its times in order, tier-1 code
+    # rows that repeat a tier-0 function, `hot` objects, and hot.csv's state.
+    ok=1; why=
+    L="$WORK/tlog/sync"
+    hotrows=$(awk -F, '$2 == "tier" && $12 == "hot"' "$L.events.csv" | wc -l)
+    [ "$hotrows" -ge 1 ] || { ok=0; why="$why no-hot-row"; }
+    awk -F, '$2 == "tier" { if ($12 !~ /^(hot|abandoned|cancelled|fatal)$/ || $3 != "" || $11 != "none") bad = 1
+                            if ($12 == "hot" && !($4 != "" && $5 != "" && $6 != "" && $7 != "" &&
+                                                  $4 + 0 <= $5 + 0 && $5 + 0 <= $6 + 0 && $6 + 0 <= $7 + 0 && $10 + 0 > 0)) bad = 1 }
+             END { exit bad }' "$L.events.csv" || { ok=0; why="$why tier-rows"; }
+    [ "$(grep -c '^hot,' "$L.objects.csv")" = "$hotrows" ] || { ok=0; why="$why hot-objects"; }
+    # every tier-1 code row repeats the function of a tier-0 row
+    awk -F, 'NR > 1 && $4 == "0" { t0[$1] = 1 } NR > 1 && $4 == "1" { n++; if (!($1 in t0)) bad = 1 }
+             NR > 1 && $4 != "0" && $4 != "1" { bad = 1 } END { exit (bad || n == 0) }' "$L.code.csv" || { ok=0; why="$why code-rows"; }
+    # one tier row per unit at most, and each hot unit published once
+    [ -z "$(awk -F, '$2 == "tier" { print $1 }' "$L.events.csv" | sort | uniq -d)" ] || { ok=0; why="$why duplicate-tier-row"; }
+    pub=$(sed -n 's/.* published=\([0-9]*\)$/\1/p' "$L.events.csv")
+    [ "$pub" = "$hotrows" ] || { ok=0; why="$why published $pub rows $hotrows"; }
+    head -1 "$L.events.csv" | grep -Eq ' tier=on tier_hot_ms=0 tier_level=2 tier_threads=[12] tier_eligible=[0-9]+$' || { ok=0; why="$why header"; }
+    result tier-unit-log $ok "failed:$why"
+
+    # The exit with a tier job in flight (HEAP_106): each way a program ends. The job is held at
+    # the start of its lowering until the exit cancels it; the host's atexit check finds no tier
+    # work in flight, the status and output are the untiered run's.
+    for site in "return:20000" "set:20000 set 3" "now:20000 now 4" "crash:20000 crash"; do
+        name=${site%%:*}; sargs=${site#*:}
+        # shellcheck disable=SC2086
+        run "te-$name-off" notier "$R" -O0 "$TIEREXIT" -- $sargs
+        # shellcheck disable=SC2086
+        run "te-$name" tt env ECO_RUN_TIER_TEST_HOLD=lower ECO_RUN_UNIT_LOG="$WORK/tlog/te-$name" "$TT" -O0 --tier=on "$TIEREXIT" -- $sargs
+        ok=1; why=
+        [ "$(st "te-$name")" = "$(st "te-$name-off")" ] || { ok=0; why="$why status $(st "te-$name") vs $(st "te-$name-off")"; }
+        [ "$(filt_out "$WORK/te-$name.out")" = "$(filt_out "$WORK/te-$name-off.out")" ] || { ok=0; why="$why stdout"; }
+        grep -q 'tier test:' "$WORK/te-$name.err" && { ok=0; why="$why $(grep 'tier test:' "$WORK/te-$name.err" | head -1)"; }
+        if [ "$name" != crash ]; then
+            # the held jobs were cancelled, none was published
+            grep -q ',tier,.*,cancelled$' "$WORK/tlog/te-$name.events.csv" || { ok=0; why="$why no-cancelled-row"; }
+            grep -q ',tier,.*,hot$' "$WORK/tlog/te-$name.events.csv" && { ok=0; why="$why hot-row"; }
+        fi
+        result "tier-exit-$name" $ok "failed:$why"
+    done
+    # The control: with the engine's exit skipped, the checker does find the held job.
+    run te-control tt env ECO_RUN_TIER_TEST_HOLD=lower-no-finish "$TT" -O0 --tier=on "$TIEREXIT" -- 20000
+    ok=1
+    [ "$(st te-control)" = 125 ] || ok=0
+    has_line te-control 'eco-run: tier test: tier work in flight at exit' || ok=0
+    result tier-exit-control $ok "status $(st te-control), $(filt_err "$WORK/te-control.err" | tail -1)"
+    # A bad test variable is an error of the test host.
+    run te-bad notier env ECO_RUN_TIER_TEST_SYNC=1 "$TT" -O0 --tier=on "$M/exit_code.mlir"
+    ok=1
+    [ "$(st te-bad)" = 125 ] || ok=0
+    has_line te-bad 'eco-run: ECO_RUN_TIER_TEST_SYNC needs forced mode (ECO_RUN_TIER_HOT_MS=0)' || ok=0
+    result tier-test-env $ok "status $(st te-bad), $(filt_err "$WORK/te-bad.err" | head -1)"
+    # Either detector (CGEN_108, `both`): the sampler and the counters together. With threshold
+    # 1 and a drain every entered unit that may tier has a verdict by its count at the latest in
+    # the final round, the unit log's hot.csv has both sources' columns and says which source
+    # gave each verdict, and the output is the untiered run's. In the storm leg the sampler
+    # cannot start and the run goes on with counting alone.
+    run ttb-both notier env ECO_RUN_TIER_TEST_DETECT=both ECO_RUN_TIER_TEST_HOT_CALLS=1 ECO_RUN_TIER_TEST_DRAIN=1 \
+        ECO_RUN_UNIT_LOG="$WORK/tlog/both" "$TT" -O0 --tier=on --verbose "$CHURN"
+    ok=1; why=
+    [ "$(st ttb-both)" = 0 ] || { ok=0; why="$why status $(st ttb-both)"; }
+    [ "$(filt_out "$WORK/tts-off.out")" = "$(filt_out "$WORK/ttb-both.out")" ] || { ok=0; why="$why stdout"; }
+    grep -Eqx 'eco-run: tier: on \(to -O2, [12] threads, both, hot 10 ms or 1 calls\)' "$WORK/ttb-both.err" || { ok=0; why="$why on-line"; }
+    grep -Eq '^eco-run: tier: both: [1-9][0-9]* units over \([0-9]+ by 10 ms sampled, [1-9][0-9]* by 1 calls\), [0-9]+ samples, ' \
+        "$WORK/ttb-both.err" || { ok=0; why="$why exit-line"; }
+    grep -q '^eco-run: tier test:' "$WORK/ttb-both.err" && { ok=0; why="$why check-line"; }
+    head -1 "$WORK/tlog/both.events.csv" 2>/dev/null | grep -q ' tier_detect=both tier_hot_calls=1$' || { ok=0; why="$why events-head"; }
+    head -1 "$WORK/tlog/both.hot.csv" 2>/dev/null | grep -Eq ' detect=both hot_calls=1 counted=[1-9][0-9]* scans=[1-9][0-9]* sampling=(on|off) by_sample=[0-9]+ by_count=[1-9][0-9]*$' \
+        || { ok=0; why="$why hot-head"; }
+    [ "$(sed -n 2p "$WORK/tlog/both.hot.csv" 2>/dev/null)" = 'unit,samples,cpu_s,state,over_s,calls,by' ] || { ok=0; why="$why hot-columns"; }
+    # every row has seven cells, and a row has a source exactly when it has a verdict time
+    awk -F, 'NR > 2 && (NF != 7 || ($5 == "") != ($7 == "") || ($7 != "" && $7 != "sample" && $7 != "count")) { bad = 1 } END { exit bad }' \
+        "$WORK/tlog/both.hot.csv" 2>/dev/null || { ok=0; why="$why hot-rows"; }
+    grep -q ',count$' "$WORK/tlog/both.hot.csv" 2>/dev/null || { ok=0; why="$why no-count-verdict"; }
+    if [ $STORM = 1 ]; then
+        has_line ttb-both 'eco-run: tier: sampling off (signal 61 has another handler), counting alone' || { ok=0; why="$why storm-line"; }
+        head -1 "$WORK/tlog/both.hot.csv" 2>/dev/null | grep -q ' sampling=off ' || { ok=0; why="$why storm-pair"; }
+    else
+        grep -q '^eco-run: tier: sampling off' "$WORK/ttb-both.err" && { ok=0; why="$why sampling-off"; }
+        head -1 "$WORK/tlog/both.hot.csv" 2>/dev/null | grep -q ' sampling=on ' || { ok=0; why="$why sampling-pair"; }
+    fi
+    result tier-detect-both $ok "failed:$why; $(tier_lines ttb-both | tr '\n' ';')"
+elif [ $LAZY = 1 ] && [ -n "$TIERTEST" ]; then
+    for c in tier-sync-ran tier-unit-log tier-exit-return tier-exit-set tier-exit-now tier-exit-crash tier-exit-control tier-test-env tier-detect-both; do
+        result $c 0 "GcChurnRun or TierExitRun did not compile"
+    done
+else
+    skip tier-test-host-cases "no eco-run-tiertest (ECO_RUN_TIERTEST) or not lazy"
+fi
+
+fi   # not a forced tiering leg
 
 # ========== Elm programs ==========
 
@@ -409,20 +800,20 @@ hello_ok() {
 if have "$HELLO"; then
     run hello-O0 "$R" -O0 "$HELLO"
     result hello-O0 "$(hello_ok hello-O0 && echo 1 || echo 0)" "status $(st hello-O0), $(filt_err "$WORK/hello-O0.err" | head -1)"
-    run hello-O2 "$R" -O2 "$HELLO"
+    run hello-O2 "$R" $LV "$HELLO"
     result hello-O2 "$(hello_ok hello-O2 && echo 1 || echo 0)" "status $(st hello-O2), $(filt_err "$WORK/hello-O2.err" | head -1)"
-    run hello-eager "$R" -O2 --eager "$HELLO"
+    run hello-eager "$R" $LV --eager "$HELLO"
     result hello-eager "$(hello_ok hello-eager && echo 1 || echo 0)" "status $(st hello-eager)"
-    run hello-one-thread "$R" -O2 --jit-threads=1 "$HELLO"
+    run hello-one-thread "$R" $LV --jit-threads=1 "$HELLO"
     result hello-one-thread "$(hello_ok hello-one-thread && echo 1 || echo 0)" "status $(st hello-one-thread)"
-    run hs1 "$R" -O2 --speculate=plan --jit-threads=4 "$HELLO"
-    run hs2 "$R" -O2 --speculate=off --jit-threads=4 "$HELLO"
-    run hs3 env ECO_JIT_UNIT_MAX_OPS=0 "$R" -O2 --speculate=plan --jit-threads=4 "$HELLO"
+    run hs1 "$R" $LV --speculate=plan --jit-threads=4 "$HELLO"
+    run hs2 "$R" $LV --speculate=off --jit-threads=4 "$HELLO"
+    run hs3 env ECO_JIT_UNIT_MAX_OPS=0 "$R" $LV --speculate=plan --jit-threads=4 "$HELLO"
     result hello-speculate "$(hello_ok hs1 && hello_ok hs2 && hello_ok hs3 && echo 1 || echo 0)" \
         "statuses $(st hs1) $(st hs2) $(st hs3)"
     if have "$WORK/HelloRun.exe"; then
         run hello-native "$WORK/HelloRun.exe"
-        run hello-jit "$R" -O2 "$HELLO"
+        run hello-jit "$R" $LV "$HELLO"
         ok=0
         if [ "$(st hello-native)" = "$(st hello-jit)" ] \
             && [ "$(filt_out "$WORK/hello-native.out")" = "$(filt_out "$WORK/hello-jit.out")" ] \
@@ -443,11 +834,11 @@ if have "$ARGS"; then
     filt_out "$WORK/args.out" > "$WORK/args.got"
     result args "$([ "$(st args)" = 0 ] && cmp -s "$WORK/args.exp" "$WORK/args.got" && echo 1 || echo 0)" \
         "status $(st args), got $(tr '\n' ' ' < "$WORK/args.got")"
-    run args-default-name "$R" -O2 "$ARGS" -- x
+    run args-default-name "$R" $LV "$ARGS" -- x
     result args-default-name "$([ "$(filt_out "$WORK/args-default-name.out" | head -1)" = '[ArgsRun]' ] && echo 1 || echo 0)" \
         "first line '$(filt_out "$WORK/args-default-name.out" | head -1)'"
     if have "$WORK/ArgsRun.exe"; then
-        run args-jit "$R" -O2 --program-name="$WORK/ArgsRun.exe" "$ARGS" -- a b
+        run args-jit "$R" $LV --program-name="$WORK/ArgsRun.exe" "$ARGS" -- a b
         run args-native "$WORK/ArgsRun.exe" a b
         result args-parity "$([ "$(filt_out "$WORK/args-jit.out")" = "$(filt_out "$WORK/args-native.out")" ] && echo 1 || echo 0)" \
             "eco-run '$(filt_out "$WORK/args-jit.out" | tr '\n' ' ')' native '$(filt_out "$WORK/args-native.out" | tr '\n' ' ')'"
@@ -459,7 +850,7 @@ else
 fi
 
 if have "$WORK/ArgsTest.mlir"; then
-    run args-test "$R" -O2 "$WORK/ArgsTest.mlir" -- a b
+    run args-test "$R" $LV "$WORK/ArgsTest.mlir" -- a b
     cat "$WORK/args-test.out" "$WORK/args-test.err" > "$WORK/args-test.all"
     result args-test "$([ "$(st args-test)" = 0 ] && check_lines "$WORK/proj/src/ArgsTest.elm" "$WORK/args-test.all" && echo 1 || echo 0)" \
         "status $(st args-test)"
@@ -468,14 +859,14 @@ else
 fi
 
 if have "$EXITP"; then
-    run exit-set "$R" -O2 "$EXITP" -- set 3
+    run exit-set "$R" $LV "$EXITP" -- set 3
     result exit-set "$([ "$(st exit-set)" = 3 ] && [ "$(filt_out "$WORK/exit-set.out")" = exiting ] && echo 1 || echo 0)" "status $(st exit-set)"
-    run exit-now "$R" -O2 "$EXITP" -- now 4
+    run exit-now "$R" $LV "$EXITP" -- now 4
     result exit-now "$([ "$(st exit-now)" = 4 ] && [ "$(filt_out "$WORK/exit-now.out")" = exiting ] && echo 1 || echo 0)" "status $(st exit-now)"
     F=$(ready exit-now-125)
-    run exit-now-125 "$R" -O2 --ready-file="$F" "$EXITP" -- now 125
+    run exit-now-125 "$R" $LV --ready-file="$F" "$EXITP" -- now 125
     result exit-now-125 "$([ "$(st exit-now-125)" = 125 ] && is_ready "$F" && echo 1 || echo 0)" "status $(st exit-now-125)"
-    run exit-now-speculate env ECO_LOWERING_STATS_CSV="$WORK/x.csv" "$R" -O2 --report-lowering --speculate=plan --jit-threads=4 "$EXITP" -- now 4
+    run exit-now-speculate t0 env ECO_LOWERING_STATS_CSV="$WORK/x.csv" "$R" $LV --report-lowering --speculate=plan --jit-threads=4 "$EXITP" -- now 4
     ok=0
     if [ "$(st exit-now-speculate)" = 4 ] && [ "$(filt_out "$WORK/exit-now-speculate.out")" = exiting ] \
         && [ "$(grep -c '=== eco-run lowering stats ===' "$WORK/exit-now-speculate.err")" = 1 ]; then
@@ -515,13 +906,13 @@ if have "$DEEP" "$WORK/DeepRecursionRun.exe"; then
     echo "deep-recursion: native overflow depth $D, about $((67108864 / D)) bytes per frame"
     half=$((D / 2))
     run deep-native "$WORK/DeepRecursionRun.exe" $half
-    run deep-lazy "$R" -O2 "$DEEP" -- $half
-    run deep-eager "$R" -O2 --eager "$DEEP" -- $half
+    run deep-lazy "$R" $LV "$DEEP" -- $half
+    run deep-eager "$R" $LV --eager "$DEEP" -- $half
     if [ $ok = 1 ] && [ "$(st deep-lazy)" = 0 ] && [ "$(st deep-eager)" = 0 ] \
         && [ "$(filt_out "$WORK/deep-lazy.out")" = "$(filt_out "$WORK/deep-native.out")" ] \
         && [ "$(filt_out "$WORK/deep-eager.out")" = "$(filt_out "$WORK/deep-native.out")" ]; then ok=1; else ok=0; fi
     result deep-recursion $ok "D $D, statuses native $(st deep-native) lazy $(st deep-lazy) eager $(st deep-eager)"
-    run over-jit "$R" -O2 "$DEEP" -- $((2 * D))
+    run over-jit "$R" $LV "$DEEP" -- $((2 * D))
     run over-native "$WORK/DeepRecursionRun.exe" $((2 * D))
     result stack-overflow-parity "$([ "$(st over-jit)" -gt 128 ] && [ "$(st over-jit)" = "$(st over-native)" ] && echo 1 || echo 0)" \
         "statuses eco-run $(st over-jit) native $(st over-native)"
@@ -536,9 +927,9 @@ if have "$CHURN"; then
     ok=1; seen=
     for t in gc1 gc2 gc3; do
         case $t in
-            gc1) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 "$CHURN" ;;
-            gc2) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --eager "$CHURN" ;;
-            gc3) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --jit-threads=1 "$CHURN" ;;
+            gc1) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" $LV "$CHURN" ;;
+            gc2) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" $LV --eager "$CHURN" ;;
+            gc3) run $t env ECO_HEAP_CONFIG="$NURSERY" "$R" $LV --jit-threads=1 "$CHURN" ;;
         esac
         seen="$seen $(st $t)"
         [ "$(st $t)" = 0 ] || ok=0
@@ -553,7 +944,7 @@ if have "$CHURN"; then
         run gc-native env ECO_HEAP_CONFIG="$NURSERY" "$WORK/GcChurnRun.exe"
         result gc-small-nursery-parity "$([ "$(st gc-native)" = "$(st gc1)" ] && [ "$(filt_out "$WORK/gc-native.out")" = "$(filt_out "$WORK/gc1.out")" ] && echo 1 || echo 0)" \
             "statuses native $(st gc-native) eco-run $(st gc1)"
-        run gc-spec env ECO_HEAP_CONFIG="$NURSERY" "$R" -O2 --speculate=plan --jit-threads=4 "$CHURN"
+        run gc-spec env ECO_HEAP_CONFIG="$NURSERY" "$R" $LV --speculate=plan --jit-threads=4 "$CHURN"
         result gc-small-nursery-speculate "$([ "$(st gc-spec)" = 0 ] && [ "$(filt_out "$WORK/gc-native.out")" = "$(filt_out "$WORK/gc-spec.out")" ] && echo 1 || echo 0)" \
             "status $(st gc-spec)"
     else
@@ -567,7 +958,7 @@ fi
 # A closed pipe: SIGPIPE is ignored (initProgramProcess), so a write fails with EPIPE, as in the
 # native executable.
 if have "$PIPE" "$WORK/PipeRun.exe"; then
-    { rc=0; "$R" -O2 "$PIPE" 2> /dev/null || rc=$?; echo $rc > "$WORK/pj.rc"; } | head -c 0
+    { rc=0; "$R" $LV "$PIPE" 2> /dev/null || rc=$?; echo $rc > "$WORK/pj.rc"; } | head -c 0
     { rc=0; "$WORK/PipeRun.exe" 2> /dev/null || rc=$?; echo $rc > "$WORK/pn.rc"; } | head -c 0
     pj=$(cat "$WORK/pj.rc"); pn=$(cat "$WORK/pn.rc")
     result pipe-closed "$([ "$pj" = "$pn" ] && [ "$pj" != 141 ] && echo 1 || echo 0)" "statuses eco-run $pj native $pn"
@@ -579,12 +970,12 @@ fi
 
 if have "$HELLO"; then
     F=$(ready bad-heap-config)
-    run bad-heap-config env ECO_GC_THREAD=9 "$R" -O2 --ready-file="$F" "$HELLO"
+    run bad-heap-config env ECO_GC_THREAD=9 "$R" $LV --ready-file="$F" "$HELLO"
     result bad-heap-config "$([ "$(st bad-heap-config)" = 125 ] && grep -q '^eco-run: invalid heap configuration' "$WORK/bad-heap-config.err" \
         && ! is_ready "$F" && [ ! -s "$WORK/bad-heap-config.out" ] && echo 1 || echo 0)" "status $(st bad-heap-config)"
 
     cp "$HELLO" "$WORK/del.mlir"
-    run delete-input env ECO_LOWERING_STATS_CSV="$WORK/del.csv" "$R" -O2 --report-lowering --delete-input "$WORK/del.mlir"
+    run delete-input env ECO_LOWERING_STATS_CSV="$WORK/del.csv" "$R" $LV --report-lowering --delete-input "$WORK/del.mlir"
     ok=0
     if [ "$(st delete-input)" = 0 ] && [ "$(filt_out "$WORK/delete-input.out")" = 'Hello from eco-run' ] && [ ! -e "$WORK/del.mlir" ]; then
         ok=1
@@ -599,14 +990,18 @@ else
     result delete-input 0 "HelloRun did not compile"
 fi
 cp "$M/invalid_syntax.mlir" "$WORK/bad.mlir"
-run delete-input-after-read "$R" -O2 --delete-input "$WORK/bad.mlir"
+run delete-input-after-read "$R" $LV --delete-input "$WORK/bad.mlir"
 result delete-input-after-read "$([ "$(st delete-input-after-read)" = 125 ] && [ ! -e "$WORK/bad.mlir" ] && echo 1 || echo 0)" \
     "status $(st delete-input-after-read)"
 
 # ========== The lowering report at exit ==========
 
-# The 21 "eco-run: " rows (01's sixteen, 06's five), no more and no fewer.
+# The 26 "eco-run: " rows (01's sixteen, 06's five, tiering 05's two, tiering 06's three), no more
+# and no fewer.
 cat > "$WORK/report-rows.exp" <<'EOF'
+eco-run: tier-up units
+eco-run: tier-up units abandoned
+eco-run: tier exit wait
 eco-run: compile threads
 eco-run: functions
 eco-run: functions lowered after main
@@ -625,13 +1020,15 @@ eco-run: speculation exit wait
 eco-run: speculative units lowered
 eco-run: speculative units unused
 eco-run: speculative units used
+eco-run: tier samples
+eco-run: tiering
 eco-run: units
 eco-run: units lowered after main
 eco-run: units lowered before main
 EOF
 title_count() { grep -c '=== eco-run lowering stats ===' "$WORK/$1.err" || true; }
 if have "$HELLO"; then
-    run report-lowering env ECO_LOWERING_STATS_CSV="$WORK/r.csv" "$R" -O2 --report-lowering "$HELLO"
+    run report-lowering env ECO_LOWERING_STATS_CSV="$WORK/r.csv" "$R" $LV --report-lowering "$HELLO"
     ok=1; why=
     [ "$(st report-lowering)" = 0 ] || { ok=0; why="$why status"; }
     [ "$(title_count report-lowering)" = 1 ] || { ok=0; why="$why title"; }
@@ -651,7 +1048,7 @@ if have "$HELLO"; then
     fi
     result report-lowering $ok "failed:$why"
 
-    run report-lowering-eager env ECO_LOWERING_STATS_CSV="$WORK/e.csv" "$R" -O2 --eager --report-lowering "$HELLO"
+    run report-lowering-eager env ECO_LOWERING_STATS_CSV="$WORK/e.csv" "$R" $LV --eager --report-lowering "$HELLO"
     ok=1; why=
     [ "$(st report-lowering-eager)" = 0 ] || { ok=0; why="$why status"; }
     for row in 'eco-run: units lowered after main' 'eco-run: lazy pauses' 'eco-run: lazy' 'eco-run: speculation' \
@@ -662,27 +1059,27 @@ if have "$HELLO"; then
         || { ok=0; why="$why before!=units"; }
     result report-lowering-eager $ok "failed:$why"
 
-    run report-lowering-env env ECO_RUN_REPORT_LOWERING=1 "$R" -O2 "$HELLO"
+    run report-lowering-env env ECO_RUN_REPORT_LOWERING=1 "$R" $LV "$HELLO"
     result report-lowering-env "$([ "$(st report-lowering-env)" = 0 ] && [ "$(title_count report-lowering-env)" = 1 ] && echo 1 || echo 0)" \
         "status $(st report-lowering-env), titles $(title_count report-lowering-env)"
 else
     for c in report-lowering report-lowering-eager report-lowering-env; do result $c 0 "HelloRun did not compile"; done
 fi
 if have "$EXITP"; then
-    run report-lowering-exit "$R" -O2 --report-lowering "$EXITP" -- now 4
+    run report-lowering-exit "$R" $LV --report-lowering "$EXITP" -- now 4
     result report-lowering-exit "$([ "$(st report-lowering-exit)" = 4 ] && [ "$(title_count report-lowering-exit)" = 1 ] && echo 1 || echo 0)" \
         "status $(st report-lowering-exit), titles $(title_count report-lowering-exit)"
 else
     result report-lowering-exit 0 "ExitRun did not compile"
 fi
-run report-lowering-early-failure "$R" -O2 --report-lowering "$M/invalid_syntax.mlir"
+run report-lowering-early-failure "$R" $LV --report-lowering "$M/invalid_syntax.mlir"
 result report-lowering-early-failure "$([ "$(st report-lowering-early-failure)" = 125 ] && [ "$(title_count report-lowering-early-failure)" = 0 ] && echo 1 || echo 0)" \
     "status $(st report-lowering-early-failure)"
 
 # ========== Verbose and quiet ==========
 
 if have "$HELLO"; then
-    run verbose "$R" -O2 --verbose "$HELLO"
+    run verbose "$R" $LV --verbose "$HELLO"
     ok=1; why=
     [ "$(st verbose)" = 0 ] || { ok=0; why="$why status"; }
     for p in 'eco-run: preparing' 'eco-run: lazy: ' 'eco-run: prepared' 'eco-run: speculate: ' \
@@ -691,7 +1088,7 @@ if have "$HELLO"; then
     done
     grep -q '^eco-run: JIT session error' "$WORK/verbose.err" && { ok=0; why="$why session-error"; }
     result verbose $ok "failed:$why"
-    run quiet "$R" -O2 "$HELLO"
+    run quiet "$R" $LV "$HELLO"
     result quiet "$([ "$(st quiet)" = 0 ] && [ -z "$(filt_err "$WORK/quiet.err")" ] && echo 1 || echo 0)" \
         "status $(st quiet), stderr '$(filt_err "$WORK/quiet.err" | head -1)'"
 else
@@ -703,7 +1100,7 @@ fi
 
 if have "$WORK/HttpServerMethodsTest.mlir"; then
     PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    run http-server-kernel env ECO_TEST_PORT="$PORT" "$R" -O2 "$WORK/HttpServerMethodsTest.mlir"
+    run http-server-kernel env ECO_TEST_PORT="$PORT" "$R" $LV "$WORK/HttpServerMethodsTest.mlir"
     cat "$WORK/http-server-kernel.out" "$WORK/http-server-kernel.err" > "$WORK/http-server-kernel.all"
     result http-server-kernel "$([ "$(st http-server-kernel)" = 0 ] \
         && check_lines "$WORK/proj/src/HttpServerMethodsTest.elm" "$WORK/http-server-kernel.all" && echo 1 || echo 0)" \
@@ -717,7 +1114,7 @@ fi
 OS=$(uname -s)
 # the status a SIGSEGV ends a process with here
 segv_ok() { if [ "$OS" = Linux ]; then [ "$1" = 139 ]; else [ "$1" -gt 128 ]; fi; }
-run linker-probe "$R" -O2 --verbose "$M/exit_code.mlir"
+run linker-probe "$R" $LV --verbose "$M/exit_code.mlir"
 if grep -q '^eco-run: JIT linker: jitlink' "$WORK/linker-probe.err"; then JITLINK=1; else JITLINK=0; fi
 if command -v gdb > /dev/null 2>&1; then GDB=1; else GDB=0; fi
 UMIN=0
@@ -730,28 +1127,31 @@ SPEC_COND="(int)'eco::jit::(anonymous namespace)::tlLoweringReason' == 3"
 run_pid() { tag=$1; shift; "$@" > "$WORK/$tag.out" 2> "$WORK/$tag.err" & pid=$!
     rc=0; wait $pid || rc=$?; echo $rc > "$WORK/$tag.rc"; }
 # skip <name> <why>
-skip() { echo "SKIP eco-run/$1: $2"; }
 # first_err <tag>: the first stderr line that is not a [gc-stats] line
 first_err() { filt_err "$WORK/$1.err" | head -1; }
 # in_order <file> <pattern>...: each pattern matches a line after the previous one's
 in_order() { f=$1; shift; awk -v pats="$(printf '%s\n' "$@")" 'BEGIN { n = split(pats, p, "\n") }
     i < n && $0 ~ p[i + 1] { i++ } END { exit !(i == n) }' "$f"; }
+# gdb stops at a real-time signal unless told otherwise. The tiering sampler signals the program
+# thread with signal 61 (SYS_013), and so does the signal storm test hook, so every gdb run below
+# passes that signal on without stopping.
+GDB_SAMPLE='handle SIG61 nostop noprint pass'
 # gdb_crash <tag> <gdb commands...> -- <command>: runs the command under gdb, which delivers
 # SIGSEGV when it stops and passes on the signal the report re-raises (it must not stop at it)
-gdb_crash() { tag=$1; shift; set -- -q -batch "$@"; rc=0
+gdb_crash() { tag=$1; shift; set -- -q -batch -ex "$GDB_SAMPLE" "$@"; rc=0
     timeout 300 gdb "$@" > "$WORK/$tag.out" 2>&1 < /dev/null || rc=$?; echo $rc > "$WORK/$tag.rc"; }
 gdb_terminated() { grep -q 'Program terminated with signal SIGSEGV' "$WORK/$1.out"; }
 CN="$M/crash_null.mlir"
 
 if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
-    run_pid perf-map env ECO_RUN_PERF_MAP=1 "$R" -O2 "$M/exit_code.mlir"
+    run_pid perf-map env ECO_RUN_PERF_MAP=1 "$R" $LV "$M/exit_code.mlir"
     PM="/tmp/perf-$pid.map"
     ok=0
     if [ "$(st perf-map)" = 37 ] && [ -f "$PM" ] && grep -qE '^[0-9a-f]+ [0-9a-f]+ eco_main$' "$PM" \
         && grep -qE ' __eco_body\.eco_main$' "$PM" && ! grep -qvE '^[0-9a-f]+ [0-9a-f]+ .+$' "$PM"; then ok=1; fi
     result perf-map $ok "status $(st perf-map), map $( [ -f "$PM" ] && wc -l < "$PM" || echo missing)"
     rm -f "$PM"
-    run_pid perf-map-off "$R" -O2 "$M/exit_code.mlir"
+    run_pid perf-map-off "$R" $LV "$M/exit_code.mlir"
     result perf-map-off "$([ "$(st perf-map-off)" = 37 ] && [ ! -e "/tmp/perf-$pid.map" ] && echo 1 || echo 0)" \
         "status $(st perf-map-off)"
     rm -f "/tmp/perf-$pid.map"
@@ -777,7 +1177,7 @@ else
     for c in perf-map perf-map-off perf-map-symlink perf-map-fsize; do skip $c "not Linux"; done
 fi
 if [ "$OS" = Linux ] && [ $LAZY = 1 ]; then
-    run_pid perf-map-lazy env ECO_RUN_CRASH_REPORT=0 ECO_RUN_PERF_MAP=1 ECO_JIT_UNIT_MAX_OPS=$UMIN "$R" -O0 "$CN"
+    run_pid perf-map-lazy $T0 env ECO_RUN_CRASH_REPORT=0 ECO_RUN_PERF_MAP=1 ECO_JIT_UNIT_MAX_OPS=$UMIN "$R" -O0 "$CN"
     PM="/tmp/perf-$pid.map"
     result perf-map-lazy "$(segv_ok "$(st perf-map-lazy)" && grep -qE ' __eco_body\.Crash_outer$' "$PM" \
         && grep -qE ' __eco_body\.Crash_null$' "$PM" && echo 1 || echo 0)" "status $(st perf-map-lazy)"
@@ -787,7 +1187,7 @@ else
 fi
 if [ "$OS" = Linux ] && [ $JITLINK = 1 ]; then
     rm -rf "$WORK/jd"
-    run_pid jitdump env ECO_RUN_JITDUMP=1 JITDUMPDIR="$WORK/jd" "$R" -O2 "$M/exit_code.mlir"
+    run_pid jitdump env ECO_RUN_JITDUMP=1 JITDUMPDIR="$WORK/jd" "$R" $LV "$M/exit_code.mlir"
     magic=$(od -A n -t x1 -N 4 "$WORK"/jd/.debug/jit/*/jit-$pid.dump 2>/dev/null | tr -s ' ' || true)
     # the dump holds code-load records, not only a header: main's body is named in one
     result jitdump "$([ "$(st jitdump)" = 37 ] && [ "$magic" = ' 44 54 69 4a' ] \
@@ -805,10 +1205,10 @@ if [ "$OS" = Linux ] && [ $JITLINK = 1 ]; then
         "status $(st jitdump-fsize), $(first_err jitdump-fsize)"
     # JITLink is the default here; RuntimeDyld is still selectable (11), so the warning is checked
     # with it.
-    run jitdump-rtdyld-warns env ECO_JIT_LINKER=rtdyld ECO_RUN_JITDUMP=1 "$R" -O2 "$M/exit_code.mlir"
+    run jitdump-rtdyld-warns env ECO_JIT_LINKER=rtdyld ECO_RUN_JITDUMP=1 "$R" $LV "$M/exit_code.mlir"
 elif [ "$OS" = Linux ]; then
     skip jitdump "RuntimeDyld"; skip jitdump-fsize "RuntimeDyld"
-    run jitdump-rtdyld-warns env ECO_RUN_JITDUMP=1 "$R" -O2 "$M/exit_code.mlir"
+    run jitdump-rtdyld-warns env ECO_RUN_JITDUMP=1 "$R" $LV "$M/exit_code.mlir"
 fi
 if [ "$OS" = Linux ]; then
     result jitdump-rtdyld-warns "$([ "$(st jitdump-rtdyld-warns)" = 37 ] \
@@ -819,7 +1219,7 @@ else
 fi
 
 if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
-    run crash-null "$R" -O0 "$CN"
+    run crash-null t0 "$R" -O0 "$CN"
     ok=1; why=
     segv_ok "$(st crash-null)" || { ok=0; why="$why status $(st crash-null)"; }
     first_err crash-null | grep -q '^eco-run: crash_null: fatal signal' || { ok=0; why="$why first '$(first_err crash-null)'"; }
@@ -832,12 +1232,12 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
             && in_order "$WORK/$1.err" '#0 0x[0-9a-f]+ __eco_body\.Crash_null\+0x[0-9a-f]+ \[jit\]$' \
                 ' __eco_body\.Crash_outer\+0x[0-9a-f]+ \[jit\]$' ' __eco_body\.eco_main\+0x[0-9a-f]+ \[jit\]$'
     }
-    run crash-null-all-fp env ECO_FP_LEAF=0 "$R" -O0 "$CN"
+    run crash-null-all-fp t0 env ECO_FP_LEAF=0 "$R" -O0 "$CN"
     result crash-null-all-fp "$(all_fp crash-null-all-fp && echo 1 || echo 0)" "status $(st crash-null-all-fp), $(first_err crash-null-all-fp)"
     run crash-null-eager env ECO_FP_LEAF=0 "$R" --eager -O0 "$CN"
     result crash-null-eager "$(all_fp crash-null-eager && echo 1 || echo 0)" "status $(st crash-null-eager), $(first_err crash-null-eager)"
     if [ $LAZY = 1 ]; then
-        run crash-null-stubs env ECO_FP_LEAF=0 ECO_JIT_UNIT_MAX_OPS=$UMIN "$R" -O0 "$CN"
+        run crash-null-stubs t0 env ECO_FP_LEAF=0 ECO_JIT_UNIT_MAX_OPS=$UMIN "$R" -O0 "$CN"
         result crash-null-stubs "$(all_fp crash-null-stubs && ! grep -q '\[jit stub\]' "$WORK/crash-null-stubs.err" && echo 1 || echo 0)" \
             "status $(st crash-null-stubs)"
     else
@@ -858,7 +1258,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
         "an LLVM stack dump in crash-null's stderr"
     if have "$SLEEP"; then
         F=$(ready crash-sent-signal)
-        "$R" -O2 --ready-file="$F" "$SLEEP" > "$WORK/crash-sent-signal.out" 2> "$WORK/crash-sent-signal.err" & pid=$!
+        "$R" $LV --ready-file="$F" "$SLEEP" > "$WORK/crash-sent-signal.out" 2> "$WORK/crash-sent-signal.err" & pid=$!
         i=0; while ! is_ready "$F" && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
         kill -SEGV $pid 2>/dev/null || true
         rc=0; wait $pid || rc=$?; echo $rc > "$WORK/crash-sent-signal.rc"
@@ -873,7 +1273,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
         result crash-sent-signal 0 "SleepRun did not compile"
     fi
     if have "$DEEP" && [ -f "$WORK/over-native.rc" ] && [ -n "${D:-}" ]; then
-        run crash-overflow "$R" -O2 "$DEEP" -- $((2 * D))
+        run crash-overflow "$R" $LV "$DEEP" -- $((2 * D))
         result crash-overflow "$([ "$(st crash-overflow)" = "$(st over-native)" ] && grep -q 'stack overflow' "$WORK/crash-overflow.err" \
             && grep -q ' \[jit\]$' "$WORK/crash-overflow.err" && echo 1 || echo 0)" \
             "status $(st crash-overflow) native $(st over-native), $(first_err crash-overflow)"
@@ -903,7 +1303,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
     # line holds two "eco-run:" (dash itself adds a "Segmentation fault" line to the file).
     LONG=Crash_$(awk 'BEGIN { while (n++ < 600) printf "x" }')
     sed "s/Crash_null/$LONG/g" "$CN" > "$WORK/crash_long.mlir"
-    run crash-long-name env ECO_FP_LEAF=0 "$R" -O0 "$WORK/crash_long.mlir"
+    run crash-long-name t0 env ECO_FP_LEAF=0 "$R" -O0 "$WORK/crash_long.mlir"
     result crash-long-name "$(segv_ok "$(st crash-long-name)" \
         && filt_err "$WORK/crash-long-name.err" | awk '/eco-run:/ && (!/^eco-run:/ || gsub(/eco-run:/, "&") != 1) { bad = 1 } END { exit bad }' \
         && grep -q '^eco-run:   #0 0x[0-9a-f]* __eco_body\.Crash_xxx' "$WORK/crash-long-name.err" \
@@ -917,7 +1317,7 @@ if [ "$OS" = Linux ] || [ "$OS" = Darwin ]; then
         i=0; settled=0
         while [ $i -lt 5 ] && [ $settled = 0 ]; do
             i=$((i + 1)); rm -f "$WORK/cc.tsv"
-            run_pid crash-null-cached env ECO_FP_LEAF=0 ECO_JIT_UNIT_MAX_OPS=$UMIN ECO_RUN_PERF_MAP=1 \
+            run_pid crash-null-cached $T0 env ECO_FP_LEAF=0 ECO_JIT_UNIT_MAX_OPS=$UMIN ECO_RUN_PERF_MAP=1 \
                 ECO_RUN_CACHE_REPORT="$WORK/cc.tsv" "$R" -O0 --speculate=off --cache-dir="$WORK/cc" "$CN"
             awk '{ print $3 }' "/tmp/perf-$pid.map" 2>/dev/null | sort > "$WORK/cc-perf.$i" || true
             rm -f "/tmp/perf-$pid.map"
@@ -967,7 +1367,7 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
 
     if have "$SLEEP"; then
         gdb_crash crash-compile-thread-speculative -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete -ex "$PASSSEGV" \
-            -ex 'signal SIGSEGV' --args "$R" -O2 --speculate=plan --jit-threads=2 "$SLEEP"
+            -ex 'signal SIGSEGV' --args "$R" $LV --speculate=plan --jit-threads=2 "$SLEEP"
         l=$(grep '^eco-run: ' "$WORK/crash-compile-thread-speculative.out" | head -1)
         result crash-compile-thread-speculative "$(echo "$l" | grep -q '^eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering .* (speculative)$' \
             && gdb_terminated crash-compile-thread-speculative && echo 1 || echo 0)" "first '$l'"
@@ -976,7 +1376,7 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
         gdb_crash crash-parked-listed -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete \
             -ex 'set scheduler-locking on' -ex 'call (void)eco::run::noteCrashReporterParked("injected")' \
             -ex 'set scheduler-locking off' -ex "$PASSSEGV" -ex 'signal SIGSEGV' \
-            --args "$R" -O2 --speculate=plan --jit-threads=2 "$SLEEP"
+            --args "$R" $LV --speculate=plan --jit-threads=2 "$SLEEP"
         result crash-parked-listed "$(in_order "$WORK/crash-parked-listed.out" ' on a JIT compile thread while lowering .* \(speculative\)$' \
             '^eco-run: compile thread [0-9]+: parked after LLVM error: injected \(while lowering .*, speculative\)$' \
             && gdb_terminated crash-parked-listed && echo 1 || echo 0)" \
@@ -992,10 +1392,10 @@ else
 fi
 
 if [ "$OS" = Linux ] && [ $JITLINK = 1 ] && [ $GDB = 1 ]; then
-    timeout 300 gdb -q -batch -ex run -ex bt --args "$R" -O0 "$CN" > "$WORK/gdb-names.out" 2>&1 < /dev/null || true
+    timeout 300 gdb -q -batch -ex "$GDB_SAMPLE" -ex run -ex bt --args "$R" -O0 "$CN" > "$WORK/gdb-names.out" 2>&1 < /dev/null || true
     l=$(grep -m1 '^#0' "$WORK/gdb-names.out" || true)
     result gdb-names "$(echo "$l" | grep -q Crash_null && echo 1 || echo 0)" "'$l'"
-    timeout 300 gdb -q -batch -ex 'set environment ECO_RUN_DEBUGGER=0' -ex run -ex bt --args "$R" -O0 "$CN" \
+    timeout 300 gdb -q -batch -ex "$GDB_SAMPLE" -ex 'set environment ECO_RUN_DEBUGGER=0' -ex run -ex bt --args "$R" -O0 "$CN" \
         > "$WORK/gdb-names-off.out" 2>&1 < /dev/null || true
     l=$(grep -m1 '^#0' "$WORK/gdb-names-off.out" || true)
     result gdb-names-off "$(echo "$l" | grep -qF '??' && ! echo "$l" | grep -q Crash_null && echo 1 || echo 0)" "'$l'"
@@ -1011,7 +1411,7 @@ result version-matches-eco "$([ -n "$want" ] && [ "$(head -1 "$WORK/version.out"
 ok=1; why=
 for w in ECO_RUN_PERF_MAP ECO_RUN_JITDUMP ECO_RUN_DEBUGGER ECO_RUN_CRASH_REPORT ECO_RUN_CODE_SLAB_MB \
          ECO_RUN_UNIT_LOG ECO_RUN_SPECULATE ECO_JIT_UNIT_MAX_OPS ECO_JIT_EAGER --eager --jit-threads \
-         --speculate ECO_JIT_LINKER docs/eco-run.md; do
+         --speculate ECO_JIT_LINKER --tier=off\|on ECO_RUN_TIER= ECO_RUN_TIER_HOT_MS docs/eco-run.md; do
     grep -qF -- "$w" "$WORK/help.out" || { ok=0; why="$why $w"; }
 done
 result help-env $ok "missing:$why"
@@ -1040,5 +1440,10 @@ cache_cases=$(grep -cE '^(PASS|FAIL) eco-run/cache-' "$WORK/cache-tests.log" || 
 cases=$((cases + cache_cases))
 failed=$((failed + cache_rc))
 
+if [ "$TIERMODE" = tier ]; then
+    # Programs with no eligible unit are exempt from the forced leg's check; say which runs.
+    exempt=$(grep -l 'tier test: no eligible unit' "$WORK"/*.err 2>/dev/null | sed 's|.*/||; s|\.err$||' | tr '\n' ' ' || true)
+    echo "eco-run: runs exempt from the tier check (no eligible unit): ${exempt:-none}"
+fi
 echo "eco-run: $cases cases, $failed failed"
 [ $failed = 0 ]

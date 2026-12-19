@@ -174,11 +174,17 @@ add_executable(test
         jit/UnitSchedulerTest.cpp
         jit/JitStubTest.cpp
         jit/JitLazyTest.cpp
+        jit/JitHotUnitsTest.cpp
         jit/BeforeExitHookTest.cpp
         jit/JitSpeculationTest.cpp
         jit/JitObjectEventsTest.cpp
         jit/JitToolingTest.cpp
         jit/JitLinkTest.cpp
+        jit/JitTierTest.cpp
+        jit/JitTieringTest.cpp
+        jit/JitTierUpTest.cpp
+        jit/JitTierTestEnvTest.cpp
+        jit/JitCountTest.cpp
         jit/TlsOffsetsTest.cpp
         jit/TlsRelocRewriteTest.cpp
         jit/TlsJitLinkTest.cpp
@@ -262,6 +268,8 @@ add_executable(test
         platform/ProgramStartTest.cpp
         platform/SpawnTest.cpp
         platform/EcoRunLaunchTest.cpp
+        platform/SignalReserveTest.cpp
+        platform/EintrAuditTest.cpp
         platform/SchedulerPidTest.cpp
         platform/HeapResetKernelStateTest.cpp
         platform/ComposeTaggersTest.cpp
@@ -274,6 +282,17 @@ add_executable(test
 
 target_compile_features(test PRIVATE cxx_std_20)
 target_compile_options(test PRIVATE $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
+# JitTier/CoreSync compares `CoreSync::publicUnwinderLocked()` with the configure-time result
+# (cmake/LLVMLibunwind.cmake, HEAP_105).
+if(DEFINED ECO_PUBLIC_UNWIND_LOCKED)
+    set_source_files_properties(jit/JitTierTest.cpp PROPERTIES
+        COMPILE_DEFINITIONS "ECO_PUBLIC_UNWIND_LOCKED=${ECO_PUBLIC_UNWIND_LOCKED}")
+endif()
+# JitTier/TestEnv tests the test hosts' header (runtime/src/jit/EcoTierTesting.h), which only
+# compiles with this macro; it is the one `test` source that includes it
+# (plans/eco-run-tiering-06-tier-scheduler.md, 06.5).
+set_property(SOURCE jit/JitTierTestEnvTest.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS ECO_RUN_TIER_TESTING=1)
 # The embedding headers, as a host includes them: <eco/eco_embed.h>, <eco/eco_embed.hpp>.
 target_include_directories(test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
 # KernelExportsTest and BytesKernelTest catch Elm::BytesDecodeFailure thrown from the extern "C"
@@ -429,6 +448,7 @@ endif()
 add_executable(mlir-equivalence
         mlir_equivalence_main.cpp
         ${CMAKE_SOURCE_DIR}/runtime/src/platform/Spawn.cpp
+        ${CMAKE_SOURCE_DIR}/runtime/src/platform/SignalReserve.cpp
 )
 target_compile_features(mlir-equivalence PRIVATE cxx_std_20)
 target_include_directories(mlir-equivalence PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)  # <eco/eco_embed.hpp>, via ElmE2ETestBase.hpp
@@ -478,6 +498,7 @@ add_custom_target(run-mlir-equivalence
 add_executable(aot-e2e-runner
         aot_e2e_main.cpp
         ${CMAKE_SOURCE_DIR}/runtime/src/platform/Spawn.cpp
+        ${CMAKE_SOURCE_DIR}/runtime/src/platform/SignalReserve.cpp
 )
 target_compile_features(aot-e2e-runner PRIVATE cxx_std_20)
 target_include_directories(aot-e2e-runner PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)  # <eco/eco_embed.hpp>, via ElmE2ETestBase.hpp
@@ -690,4 +711,16 @@ add_custom_target(jit-codemap-tsan
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -G ${CMAKE_GENERATOR}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-codemap-tsan
     COMMENT "Building jit-codemap-tsan with g++ and ThreadSanitizer"
+    VERBATIM)
+
+# Tier publication under ThreadSanitizer (plans/eco-run-tiering-03-concurrent-publication.md,
+# Step 10, HEAP_105): slots, the code slab's page protocol under FreshPages, the cross-core
+# barrier's state and stack map adds beside lookups. Standalone, as jit-scheduler-tsan, with this
+# build's LLVM for CodeSlab's LLVMSupport uses; not in ALL.
+add_custom_target(jit-tier-tsan
+    COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/jit-tier-tsan
+            -B ${CMAKE_CURRENT_BINARY_DIR}/jit-tier-tsan -DCMAKE_CXX_COMPILER=g++
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLLVM_DIR=${LLVM_DIR} -G ${CMAKE_GENERATOR}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-tier-tsan
+    COMMENT "Building jit-tier-tsan with g++ and ThreadSanitizer"
     VERBATIM)

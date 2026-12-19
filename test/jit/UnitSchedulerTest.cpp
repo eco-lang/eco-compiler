@@ -761,6 +761,647 @@ void testSpeculativeRoleFirst() {
     TEST_ASSERT(roles[2] <= 1);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tier-up (plans/eco-run-tiering-06-tier-scheduler.md, HEAP_106)
+
+using eco::jit::TierLowerResult;
+using eco::jit::TierOptions;
+using eco::jit::TierPolicy;
+using eco::jit::TierState;
+
+/**
+ * A fake engine for the tier rows: counts tier lowerings and publications per unit, records the
+ * compile thread each ran on and the order of the lowerings, and can hold, fail or throw.
+ */
+struct TierFake {
+    explicit TierFake(uint32_t units)
+        : tierLowered(units), tierPublished(units), demandLowered(units), units(units) {}
+    std::vector<std::atomic<int>> tierLowered, tierPublished, demandLowered;
+    uint32_t units;
+    std::mutex m;
+    std::vector<uint32_t> order;              // tier lowerings in order
+    std::vector<int> lowerThreads, publishThreads, roleThreads;
+    std::atomic<int> prepares{0}, dropped{0};
+    std::atomic<bool> prepareBeforeLower{true};
+    std::atomic<int> lowerSleepMs{0};
+    std::atomic<int> holdUnit{-1};            // this unit's tier lowering waits for `release` or its cancel
+    std::atomic<bool> holdBegun{false}, release{false};
+    std::atomic<int> failUnit{-1}, throwUnit{-1}, absorbUnit{-1}, publishFailUnit{-1};
+    std::atomic<int> publishHoldUnit{-1};     // this unit's publish waits for `publishRelease`
+    std::atomic<bool> publishBegun{false}, publishRelease{false};
+    std::atomic<int> running{0}, maxRunning{0};
+    std::atomic<UnitScheduler *> scheduler{nullptr};
+    std::atomic<bool> afterExit{false}, ranAfterExit{false};
+
+    TierLowerResult lower(uint32_t u, const std::atomic<bool> *cancel) {
+        if (afterExit) ranAfterExit = true;
+        if (prepares == 0) prepareBeforeLower = false;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            order.push_back(u);
+            lowerThreads.push_back(UnitScheduler::currentThreadNumber());
+        }
+        const int now = ++running;
+        int seen = maxRunning.load();
+        while (now > seen && !maxRunning.compare_exchange_weak(seen, now)) {}
+        struct Leave { std::atomic<int> &r; ~Leave() { --r; } } leave{running};
+        if ((int)u == holdUnit) {
+            holdBegun = true;
+            auto stop = [&] { return cancel && cancel->load(); };
+            while (!release && !stop()) std::this_thread::sleep_for(1ms);
+            if (stop()) return TierLowerResult::Cancelled;
+        } else if (lowerSleepMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(lowerSleepMs.load()));
+        }
+        if ((int)u == throwUnit) throw std::bad_alloc();
+        if ((int)u == absorbUnit) scheduler.load()->absorbFatalOnThisThread();   // parks
+        if ((int)u == failUnit) return TierLowerResult::Abandoned;
+        ++tierLowered[u];
+        return TierLowerResult::Lowered;
+    }
+    bool publish(uint32_t u) {
+        if (afterExit) ranAfterExit = true;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            publishThreads.push_back(UnitScheduler::currentThreadNumber());
+        }
+        if ((int)u == publishHoldUnit) {
+            publishBegun = true;
+            while (!publishRelease) std::this_thread::sleep_for(1ms);
+        }
+        if ((int)u == publishFailUnit) return false;
+        ++tierPublished[u];
+        return true;
+    }
+    TierOptions options(unsigned k, bool fallback = false) {
+        TierOptions t;
+        t.policy = TierPolicy::On;
+        t.threads = k;
+        t.fallback = fallback;
+        t.eligible.assign(units, 1);
+        t.enterTierRole = [this] {
+            std::lock_guard<std::mutex> lock(m);
+            roleThreads.push_back(UnitScheduler::currentThreadNumber());
+        };
+        t.prepare = [this](const std::atomic<bool> &) {
+            ++prepares;
+            return true;
+        };
+        t.lower = [this](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *c) {
+            return lower(u, c);
+        };
+        t.publish = [this](uint32_t u) { return publish(u); };
+        t.dropped = [this](uint32_t, TierState) { ++dropped; };
+        return t;
+    }
+};
+
+// A scheduler with `threads` compile threads, S speculative ones (policy Plan when S > 0) and the
+// tier options given. Demand lowerings count in `f.demandLowered`.
+std::unique_ptr<UnitScheduler> tierScheduler(TierFake &f, unsigned threads, unsigned S, TierOptions tier,
+                                             std::function<bool(unsigned)> specAdmit = nullptr,
+                                             std::atomic<int> *specLowered = nullptr) {
+    eco::jit::SpeculationOptions spec;
+    spec.policy = S ? eco::jit::SpeculatePolicy::Plan : eco::jit::SpeculatePolicy::Off;
+    spec.speculativeThreads = S;
+    spec.admit = std::move(specAdmit);
+    auto s = std::make_unique<UnitScheduler>(
+        f.units, threads, eco::jit::kCompileThreadStackBytes, eco::jit::CompileThreadHooks{},
+        [&f, specLowered](uint32_t u, uint32_t, LowerReason why, const std::atomic<bool> *) {
+            if (why == LowerReason::Speculative && specLowered) ++*specLowered;
+            ++f.demandLowered[u];
+            return LowerOutcome{LowerResult::Lowered, 1};
+        },
+        [](uint32_t, uint32_t) { return true; }, std::move(spec), std::move(tier));
+    f.scheduler = s.get();
+    return s;
+}
+
+// Publishes units [0, n) by demand.
+void publishAll(UnitScheduler &s, uint32_t n) {
+    for (uint32_t u = 0; u < n; ++u) s.demand(u, u);
+}
+
+// Without TierOptions nothing tiers.
+void testTierOffByDefault() {
+    auto s = makeScheduler(4, 3, {}, [](uint32_t, uint32_t) { return true; });
+    s->markMainStarted();
+    s->demand(1, 1);
+    TEST_ASSERT(!s->requestTierUp(1));
+    TEST_ASSERT(!s->tieringRunning());
+    TEST_ASSERT(s->tierState(1) == TierState::Ineligible);
+    TEST_ASSERT(s->waitTierIdle(120s));   // at once
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierPolicy == 0 && t.tierQueued == 0 && t.tierThreads == 0);
+}
+
+// Only a published cold unit is queued, once; no unit is tiered twice.
+void testTierRequestOnlyPublishedCold() {
+    TierFake f(6);
+    TierOptions o = f.options(1);
+    o.eligible[5] = 0;
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->demand(5, 5);
+    s->demand(1, 1);
+    TEST_ASSERT(!s->requestTierUp(1));   // before main
+    s->markMainStarted();
+    TEST_ASSERT(s->tierState(5) == TierState::Ineligible && s->tierState(0) == TierState::Cold);
+    TEST_ASSERT(!s->requestTierUp(0));   // NotStarted
+    TEST_ASSERT(!s->requestTierUp(5));   // Ineligible
+    TEST_ASSERT(!s->requestTierUp(99));  // no such unit
+    TEST_ASSERT(s->requestTierUp(1));
+    TEST_ASSERT(!s->requestTierUp(1));   // queued or beyond
+    TEST_ASSERT(waitFor([&] { return s->tierState(1) == TierState::Hot; }));
+    TEST_ASSERT(!s->requestTierUp(1));   // Hot
+    f.failUnit = 2;
+    s->demand(2, 2);
+    TEST_ASSERT(s->requestTierUp(2));
+    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Abandoned; }));
+    TEST_ASSERT(!s->requestTierUp(2));   // Abandoned
+    s->demand(3, 3);
+    TEST_ASSERT(s->abandonTier(3) && !s->abandonTier(3));
+    TEST_ASSERT(!s->requestTierUp(3));
+    TEST_ASSERT(f.tierLowered[1] == 1 && f.tierPublished[1] == 1 && f.tierPublished[2] == 0);
+    TEST_ASSERT(f.prepares == 1 && f.prepareBeforeLower);
+}
+
+// T = 8, S = 3, k = 2: tier jobs are lowered on threads 4 and 5 only, which enter the tier role
+// once each first; every tier object is linked on thread 0.
+void testTierThreadsAreTheIdleOnes() {
+    constexpr uint32_t n = 60;
+    TierFake f(n);
+    f.lowerSleepMs = 1;
+    // speculation is admitted nothing, so every unit is published by its demand
+    auto s = tierScheduler(f, 8, 3, f.options(2), [](unsigned) { return false; });
+    s->markMainStarted();
+    publishAll(*s, n);
+    for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(s->waitTierIdle(60s));
+    std::lock_guard<std::mutex> lock(f.m);
+    TEST_ASSERT(f.lowerThreads.size() == n && f.publishThreads.size() == n);
+    for (int t : f.lowerThreads) TEST_ASSERT(t == 4 || t == 5);
+    for (int t : f.publishThreads) TEST_ASSERT(t == 0);
+    TEST_ASSERT(!f.roleThreads.empty() && f.roleThreads.size() <= 2);
+    for (int t : f.roleThreads) TEST_ASSERT(t == 4 || t == 5);
+    TEST_ASSERT(f.roleThreads.size() < 2 || f.roleThreads[0] != f.roleThreads[1]);
+    TEST_ASSERT(f.maxRunning <= 2);
+    for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(s->tierState(u) == TierState::Hot);
+    TEST_ASSERT(s->totals().tierThreads == 2);
+}
+
+// With no speculative thread (S = 0) the tier threads also serve first calls and never lower
+// their priority; under the fallback (T = 2, S = 1, k = 0) the speculative thread lowers tier
+// jobs one at a time. Either way only thread 0 links.
+void testTierLinkOnlyOnThreadZero() {
+    {
+        TierFake f(30);
+        auto s = tierScheduler(f, 4, 0, f.options(2));
+        s->markMainStarted();
+        publishAll(*s, 30);
+        for (uint32_t u = 0; u < 30; ++u) TEST_ASSERT(s->requestTierUp(u));
+        TEST_ASSERT(s->waitTierIdle(60s));
+        std::lock_guard<std::mutex> lock(f.m);
+        TEST_ASSERT(f.roleThreads.empty());   // these threads serve first calls: never niced
+        for (int t : f.lowerThreads) TEST_ASSERT(t == 1 || t == 2);
+        for (int t : f.publishThreads) TEST_ASSERT(t == 0);
+        TEST_ASSERT(f.publishThreads.size() == 30);
+    }
+    {
+        TierFake f(30);
+        f.lowerSleepMs = 1;
+        auto s = tierScheduler(f, 2, 1, f.options(0, /*fallback=*/true), [](unsigned) { return false; });
+        TEST_ASSERT(s->totals().tierThreads == 1);
+        s->markMainStarted();
+        publishAll(*s, 30);
+        for (uint32_t u = 0; u < 30; ++u) TEST_ASSERT(s->requestTierUp(u));
+        TEST_ASSERT(s->waitTierIdle(60s));
+        std::lock_guard<std::mutex> lock(f.m);
+        TEST_ASSERT(f.roleThreads.empty());   // it entered the speculative role, not the tier one
+        for (int t : f.lowerThreads) TEST_ASSERT(t == 1);
+        for (int t : f.publishThreads) TEST_ASSERT(t == 0);
+        TEST_ASSERT(f.lowerThreads.size() == 30 && f.publishThreads.size() == 30);
+        TEST_ASSERT(f.maxRunning == 1);
+    }
+}
+
+// Under the fallback no tier job starts while speculation has a job to take.
+void testTierFallbackAfterSpeculation() {
+    constexpr uint32_t n = 40;
+    TierFake f(n);
+    std::atomic<int> specLowered{0};
+    std::atomic<int> specAtTier{-1};
+    TierOptions o = f.options(0, /*fallback=*/true);
+    o.lower = [&](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *c) {
+        int none = -1;
+        specAtTier.compare_exchange_strong(none, specLowered.load());
+        return f.lower(u, c);
+    };
+    auto s = tierScheduler(f, 2, 1, std::move(o), nullptr, &specLowered);
+    s->demand(0, 0);
+    s->markMainStarted();
+    TEST_ASSERT(s->requestTierUp(0));
+    TEST_ASSERT(waitFor([&] { return s->tierState(0) == TierState::Hot; }));
+    // Every other unit was lowered ahead before the tier job started.
+    TEST_ASSERT(specAtTier == (int)n - 1 && specLowered == (int)n - 1);
+    TEST_ASSERT(f.maxRunning == 1);
+    // Speculation held back by a budget does not hold the fallback back: a run whose held
+    // budget is full for good still tiers.
+    TierFake g(n);
+    auto s2 = tierScheduler(g, 2, 1, g.options(0, /*fallback=*/true), [](unsigned) { return false; });
+    s2->markMainStarted();
+    s2->demand(0, 0);
+    TEST_ASSERT(s2->requestTierUp(0));
+    TEST_ASSERT(waitFor([&] { return s2->tierState(0) == TierState::Hot; }));
+}
+
+// Sync mode: the thread that serves a first call lowers and links the unit's tier-1 object
+// before the unit is Published, and markMainStarted waits for the units published before main.
+void testTierSync() {
+    TierFake f(8);
+    TierOptions o = f.options(1);
+    o.forced = true;
+    o.sync = true;
+    o.eligible[6] = 0;
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->demand(0, 0);
+    s->demand(1, 1);
+    TEST_ASSERT(s->tierState(0) == TierState::Cold);
+    s->markMainStarted();
+    // returned only once both were terminal
+    TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(1) == TierState::Hot);
+    for (uint32_t u = 2; u < 8; ++u) {
+        s->demand(u, u);
+        // the demand returned: the unit is already at its final tier
+        TEST_ASSERT(s->tierState(u) == (u == 6 ? TierState::Ineligible : TierState::Hot));
+        TEST_ASSERT(f.tierPublished[u] == (u == 6 ? 0 : 1));
+    }
+    TEST_ASSERT(!s->requestTierUp(6) && !s->requestTierUp(3));
+    f.failUnit = 7;   // already published: nothing more happens
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierPublished == 7 && t.tierQueued == 7 && t.tierAbandoned == 0);
+    TEST_ASSERT(f.prepares == 1 && f.prepareBeforeLower);
+    TEST_ASSERT(s->waitTierIdle(1s));
+}
+
+// stopTiering abandons what is queued and what is lowered but not linked; later requests are
+// refused; waitTierIdle returns at once; first calls still work.
+void testTierStopAbandonsQueued() {
+    TierFake f(10);
+    f.holdUnit = 0;
+    f.publishHoldUnit = 1;
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, 8);
+    TEST_ASSERT(s->requestTierUp(1));
+    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));   // thread 0 is linking unit 1
+    TEST_ASSERT(s->requestTierUp(2));
+    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // lowered, waits for thread 0
+    TEST_ASSERT(s->requestTierUp(0));
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
+    for (uint32_t u = 3; u < 6; ++u) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(!s->waitTierIdle(20ms));
+    s->stopTiering();
+    TEST_ASSERT(!s->tieringRunning());
+    TEST_ASSERT(s->tierState(2) == TierState::Abandoned && f.dropped == 1);
+    for (uint32_t u = 3; u < 6; ++u) TEST_ASSERT(s->tierState(u) == TierState::Abandoned);
+    TEST_ASSERT(!s->requestTierUp(6));
+    f.release = true;          // the job in flight finishes: lowered, but nobody links it
+    f.publishRelease = true;   // thread 0's link finishes
+    TEST_ASSERT(s->waitTierIdle(120s));
+    TEST_ASSERT(s->tierState(0) == TierState::Abandoned && s->tierState(1) == TierState::Hot);
+    TEST_ASSERT(f.dropped == 2);
+    s->demand(9, 9);
+    TEST_ASSERT(s->state(9) == UnitState::Published && s->tierState(9) == TierState::Cold);
+    s->stopTiering();   // idempotent
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierPublished == 1 && t.tierAbandoned == 5 && t.tierCancelled == 0);
+}
+
+// Memory admission: a refusing admit keeps units Queued (the facts build first, then the jobs);
+// both admissions count the other's running jobs.
+void testTierAdmission() {
+    TierFake f(8);   // units 6 and 7 stay unpublished: speculation always has a candidate
+    std::atomic<uint64_t> allowBytes{0};
+    std::atomic<unsigned> tierSawRunning{0}, specSawRunning{0};
+    std::atomic<uint64_t> maxBytesAsked{0};
+    TierOptions o = f.options(2);
+    o.admit = [&](unsigned running, uint64_t bytes) {
+        if (running > tierSawRunning) tierSawRunning = running;
+        if (bytes > maxBytesAsked) maxBytesAsked = bytes;
+        return bytes <= allowBytes.load();
+    };
+    f.holdUnit = 0;
+    auto s = tierScheduler(f, 4, 1, std::move(o), [&](unsigned running) {
+        if (running > specSawRunning) specSawRunning = running;
+        return false;
+    });
+    s->markMainStarted();
+    publishAll(*s, 6);
+    TEST_ASSERT(s->requestTierUp(0) && s->requestTierUp(1));
+    std::this_thread::sleep_for(120ms);
+    TEST_ASSERT(f.prepares == 0 && s->tierState(0) == TierState::Queued);
+    TEST_ASSERT(maxBytesAsked == eco::jit::kTierFactsBytes);
+    allowBytes = eco::jit::kTierFactsBytes;   // the 50 ms retry finds it
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
+    TEST_ASSERT(waitFor([&] { return s->tierState(1) == TierState::Hot; }));
+    // while unit 0's job runs, speculation's admission is asked with one background job running
+    TEST_ASSERT(waitFor([&] { return specSawRunning >= 1; }));
+    f.release = true;
+    TEST_ASSERT(s->waitTierIdle(60s));
+    TEST_ASSERT(f.prepares == 1 && s->tierState(0) == TierState::Hot);
+}
+
+// `prepare` runs once, after the first request and before any job; when it fails (false, or
+// bad_alloc) tiering stops for the run and first calls go on.
+void testTierPrepare() {
+    for (int mode = 0; mode < 3; ++mode) {
+        TierFake f(6);
+        std::atomic<int> prepares{0};
+        TierOptions o = f.options(1);
+        o.prepare = [&, mode](const std::atomic<bool> &) {
+            ++prepares;
+            ++f.prepares;
+            if (mode == 2) throw std::bad_alloc();
+            return mode == 0;
+        };
+        auto s = tierScheduler(f, 3, 0, std::move(o));
+        s->markMainStarted();
+        publishAll(*s, 4);
+        std::this_thread::sleep_for(30ms);
+        TEST_ASSERT(prepares == 0);   // nothing queued yet
+        TEST_ASSERT(s->requestTierUp(0) && s->requestTierUp(1));
+        TEST_ASSERT(s->waitTierIdle(60s));
+        TEST_ASSERT(prepares == 1);
+        if (mode == 0) {
+            TEST_ASSERT(s->requestTierUp(2));
+            TEST_ASSERT(s->waitTierIdle(60s));
+            TEST_ASSERT(prepares == 1 && f.prepareBeforeLower);
+            TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(2) == TierState::Hot);
+        } else {
+            TEST_ASSERT(!s->tieringRunning());
+            TEST_ASSERT(s->tierState(0) == TierState::Abandoned && s->tierState(1) == TierState::Abandoned);
+            TEST_ASSERT(!s->requestTierUp(2));
+            TEST_ASSERT(f.order.empty());
+            s->demand(5, 5);
+            TEST_ASSERT(s->state(5) == UnitState::Published);
+            TEST_ASSERT(s->totals().tierAbandoned == 2);
+        }
+    }
+}
+
+// finishForExit cancels a `prepare` in flight and waits for it; tiering is not "stopped" by it.
+void testTierPrepareCancelled() {
+    TierFake f(4);
+    std::atomic<bool> begun{false}, returned{false};
+    TierOptions o = f.options(1);
+    o.prepare = [&](const std::atomic<bool> &cancel) {
+        begun = true;
+        while (!cancel.load()) std::this_thread::sleep_for(1ms);
+        returned = true;
+        return false;
+    };
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->markMainStarted();
+    publishAll(*s, 2);
+    TEST_ASSERT(s->requestTierUp(0));
+    TEST_ASSERT(waitFor([&] { return begun.load(); }));
+    TEST_ASSERT(UnitScheduler::tierWorkInFlightForTest() >= 1);
+    const eco::jit::ExitWait w = s->finishForExit();
+    TEST_ASSERT(w.first && returned);
+    TEST_ASSERT(UnitScheduler::tierWorkInFlightForTest() == 0);
+    TEST_ASSERT(s->tierState(0) == TierState::Queued);   // dropped with the queue, not abandoned
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierExitWaitNs > 0 && t.tierAbandoned == 0 && t.tierFactsNs > 0);
+    TEST_ASSERT(f.order.empty());
+}
+
+// The queue is FIFO by the time a unit became hot.
+void testTierFifo() {
+    TierFake f(12);
+    f.holdUnit = 7;
+    auto s = tierScheduler(f, 2, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, 12);
+    TEST_ASSERT(s->requestTierUp(7));
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
+    const std::vector<uint32_t> want{7, 3, 11, 0, 5, 9, 1};
+    for (size_t k = 1; k < want.size(); ++k) TEST_ASSERT(s->requestTierUp(want[k]));
+    f.release = true;
+    TEST_ASSERT(s->waitTierIdle(60s));
+    std::lock_guard<std::mutex> lock(f.m);
+    TEST_ASSERT(f.order == want);
+}
+
+// Forced mode: every eligible unit is queued at its publication after main, and at
+// markMainStarted for those published before; with a selection only the selected ones, and
+// requests are refused.
+void testTierForcedAndSelect() {
+    {
+        TierFake f(8);
+        TierOptions o = f.options(1);
+        o.forced = true;
+        o.eligible[2] = 0;
+        auto s = tierScheduler(f, 3, 0, std::move(o));
+        s->demand(0, 0);
+        s->demand(2, 2);
+        std::this_thread::sleep_for(20ms);
+        TEST_ASSERT(s->tierState(0) == TierState::Cold && f.order.empty());   // nothing before main
+        s->markMainStarted();
+        s->demand(4, 4);
+        TEST_ASSERT(s->waitTierIdle(60s));
+        TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(4) == TierState::Hot);
+        TEST_ASSERT(s->tierState(2) == TierState::Ineligible && s->tierState(1) == TierState::Cold);
+        TEST_ASSERT(s->totals().tierQueued == 2 && s->totals().tierPublished == 2);
+    }
+    {
+        TierFake f(8);
+        TierOptions o = f.options(1);
+        o.forced = true;
+        o.select.assign(8, 0);
+        o.select[1] = o.select[4] = 1;
+        auto s = tierScheduler(f, 3, 0, std::move(o));
+        s->demand(1, 1);
+        s->markMainStarted();
+        for (uint32_t u = 2; u < 6; ++u) s->demand(u, u);
+        TEST_ASSERT(s->waitTierIdle(60s));
+        TEST_ASSERT(s->tierState(1) == TierState::Hot && s->tierState(4) == TierState::Hot);
+        TEST_ASSERT(s->tierState(2) == TierState::Cold && s->tierState(5) == TierState::Cold);
+        TEST_ASSERT(!s->requestTierUp(2));
+        TEST_ASSERT(s->totals().tierQueued == 2);
+    }
+}
+
+// finishForExit: queued units stay Queued, a lowering job is cancelled, a lowered object thread 0
+// has not taken is Cancelled, thread 0's link in progress finishes, and nothing runs afterwards.
+void testTierExit() {
+    TierFake f(10);
+    f.publishHoldUnit = 1;
+    f.holdUnit = 3;
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, 8);
+    TEST_ASSERT(s->requestTierUp(1));
+    TEST_ASSERT(waitFor([&] { return f.publishBegun.load(); }));          // thread 0 links unit 1
+    TEST_ASSERT(s->requestTierUp(2));
+    TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Linking; }));   // untaken link
+    TEST_ASSERT(s->requestTierUp(3));
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));             // a job in flight
+    TEST_ASSERT(s->requestTierUp(4) && s->requestTierUp(5));               // queued
+    std::atomic<bool> exited{false};
+    eco::jit::ExitWait w;
+    std::thread exiter([&] {
+        w = s->finishForExit();
+        exited = true;
+    });
+    // the held job is cancelled, but the exit waits for thread 0's link
+    TEST_ASSERT(waitFor([&] { return s->tierState(3) == TierState::Cancelled; }));
+    std::this_thread::sleep_for(30ms);
+    TEST_ASSERT(!exited);
+    f.publishRelease = true;
+    exiter.join();
+    f.afterExit = true;
+    TEST_ASSERT(w.first && w.tierJobsWaited >= 1);
+    TEST_ASSERT(s->tierState(1) == TierState::Hot);
+    TEST_ASSERT(s->tierState(2) == TierState::Cancelled && f.dropped == 1);
+    TEST_ASSERT(s->tierState(4) == TierState::Queued && s->tierState(5) == TierState::Queued);
+    TEST_ASSERT(!s->requestTierUp(6));
+    TEST_ASSERT(UnitScheduler::tierWorkInFlightForTest() == 0);
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierPublished == 1 && t.tierCancelled == 2 && t.tierAbandoned == 0);
+    TEST_ASSERT(t.tierExitWaitNs > 0);
+    std::this_thread::sleep_for(100ms);
+    TEST_ASSERT(!f.ranAfterExit);
+    TEST_ASSERT(s->totals().tierPublished == 1 && s->totals().tierCancelled == 2);
+    TEST_ASSERT(s->waitTierIdle(1s));
+}
+
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+// A tier job whose thread absorbs a fatal error: the unit is Abandoned, the thread parks, the
+// next idle thread takes the tier role and later units still tier.
+void testTierAbsorbedFatal() {
+    expectChildOk(inChild([] {
+        TierFake f(6);
+        f.absorbUnit = 1;
+        auto s = tierScheduler(f, 4, 0, f.options(1));
+        s->markMainStarted();
+        publishAll(*s, 6);
+        CHILD_CHECK(s->requestTierUp(1));
+        CHILD_CHECK(waitFor([&] { return s->tierState(1) == TierState::Abandoned; }));
+        CHILD_CHECK(s->requestTierUp(2) && s->requestTierUp(3));
+        CHILD_CHECK(s->waitTierIdle(60s));
+        CHILD_CHECK(s->tierState(2) == TierState::Hot && s->tierState(3) == TierState::Hot);
+        CHILD_CHECK(s->totals().tierAbandoned == 1 && s->totals().tierPublished == 2);
+        {
+            std::lock_guard<std::mutex> lock(f.m);
+            CHILD_CHECK(f.lowerThreads.size() == 3 && f.lowerThreads[0] == 1);
+            CHILD_CHECK(f.lowerThreads[1] == 2 && f.lowerThreads[2] == 2);   // thread 1 is parked
+        }
+        s->demand(5, 5);   // first calls still work
+        std::_Exit(0);     // a parked thread stays; do not destroy the scheduler under it
+    }));
+}
+
+// absorbFatalOnThisThread from inside a tier link (thread 0) does not park: a fatal error there
+// ends the run instead.
+void testTierAbsorbNotWhileLinking() {
+    expectChildOk(inChild([] {
+        TierFake f(4);
+        std::atomic<bool> returned{false};
+        TierOptions o = f.options(1);
+        o.publish = [&](uint32_t) {
+            f.scheduler.load()->absorbFatalOnThisThread();
+            returned = true;
+            return true;
+        };
+        auto s = tierScheduler(f, 3, 0, std::move(o));
+        s->markMainStarted();
+        publishAll(*s, 2);
+        CHILD_CHECK(s->requestTierUp(0));
+        CHILD_CHECK(s->waitTierIdle(60s));
+        CHILD_CHECK(returned && s->tierState(0) == TierState::Hot);
+        s->demand(3, 3);   // thread 0 still serves
+        CHILD_CHECK(s->state(3) == UnitState::Published);
+        return 0;
+    }));
+}
+#endif
+
+// A bad_alloc thrown by a tier lowering, and a publish that refuses: the unit is Abandoned and
+// stays at tier 0; nothing terminates.
+void testTierBadAlloc() {
+    TierFake f(6);
+    f.throwUnit = 1;
+    f.publishFailUnit = 2;
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, 6);
+    for (uint32_t u = 0; u < 4; ++u) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(s->waitTierIdle(60s));
+    TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(3) == TierState::Hot);
+    TEST_ASSERT(s->tierState(1) == TierState::Abandoned && s->tierState(2) == TierState::Abandoned);
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierQueued == 4 && t.tierLowered == 3 && t.tierPublished == 2 && t.tierAbandoned == 2);
+    TEST_ASSERT(t.tierPolicy == 1 && t.tierNs > 0);
+}
+
+// waitTierIdle: false on its limit while a job runs, true once nothing is queued or running.
+void testTierWaitIdle() {
+    TierFake f(4);
+    f.holdUnit = 0;
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    TEST_ASSERT(s->waitTierIdle(1ms));   // nothing queued
+    s->markMainStarted();
+    publishAll(*s, 2);
+    TEST_ASSERT(s->requestTierUp(0) && s->requestTierUp(1));
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
+    TEST_ASSERT(!s->waitTierIdle(30ms));
+    f.release = true;
+    TEST_ASSERT(s->waitTierIdle(60s));
+    TEST_ASSERT(s->tierState(0) == TierState::Hot && s->tierState(1) == TierState::Hot);
+}
+
+// A tier publication is not a first call: it changes no pause, no count of units lowered and no
+// speculation total.
+void testTierIndependentOfDemandTotals() {
+    TierFake f(10);
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, 10);
+    s->recordPause(2ms);
+    s->recordUnit(3, 40, 1ms);
+    const eco::jit::LazyTotals before = s->totals();
+    for (uint32_t u = 0; u < 10; ++u) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(s->waitTierIdle(60s));
+    const eco::jit::LazyTotals after = s->totals();
+    TEST_ASSERT(after.tierPublished == 10 && after.tierQueued == 10 && after.tierLowered == 10);
+    TEST_ASSERT(after.pauses == before.pauses && after.pauseTotal == before.pauseTotal);
+    TEST_ASSERT(after.pauseMax == before.pauseMax);
+    TEST_ASSERT(after.unitsLowered == before.unitsLowered);
+    TEST_ASSERT(after.functionsLowered == before.functionsLowered);
+    TEST_ASSERT(after.opsLoweredAfterMain == before.opsLoweredAfterMain);
+    TEST_ASSERT(after.specLowered == before.specLowered && after.specUsed == before.specUsed);
+    for (uint32_t u = 0; u < 10; ++u) TEST_ASSERT(f.demandLowered[u] == 1 && f.tierLowered[u] == 1);
+    TEST_ASSERT(after.tierCancelled == 0 && after.tierAbandoned == 0 && after.tierExitWaitNs == 0);
+}
+
+// With no speculative thread, a tier thread takes a queued first call before a tier job.
+void testTierDemandFirst() {
+    TierFake f(40);
+    f.lowerSleepMs = 5;
+    auto s = tierScheduler(f, 2, 0, f.options(1));   // thread 1 is the tier thread and serves demand too
+    s->markMainStarted();
+    publishAll(*s, 20);
+    for (uint32_t u = 0; u < 20; ++u) TEST_ASSERT(s->requestTierUp(u));
+    // First calls of the other 20 units are served while 20 tier jobs are queued: each demand
+    // waits for at most the work in flight, never for the tier queue.
+    for (uint32_t u = 20; u < 40; ++u) s->demand(u, u);
+    TEST_ASSERT(s->totals().tierPublished < 20);   // the queue had not drained
+    TEST_ASSERT(s->waitTierIdle(60s));
+    std::lock_guard<std::mutex> lock(f.m);
+    for (int t : f.lowerThreads) TEST_ASSERT(t == 1);   // thread 0 never lowers a tier job
+    for (int t : f.publishThreads) TEST_ASSERT(t == 0);
+}
+
 }  // namespace
 
 void registerUnitSchedulerTests(Testing::TestSuite& suite) {
@@ -813,4 +1454,40 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("UnitScheduler: bad_alloc in a speculative job is absorbed",
                                 testSpeculativeBadAllocIsAbsorbed));
 #endif
+    suite.add(Testing::TestCase("UnitScheduler: tier: off by default", testTierOffByDefault));
+    suite.add(Testing::TestCase("UnitScheduler: tier: only a published cold unit is queued, once",
+                                testTierRequestOnlyPublishedCold));
+    suite.add(Testing::TestCase("UnitScheduler: tier: jobs lower on the idle threads, links on thread 0",
+                                testTierThreadsAreTheIdleOnes));
+    suite.add(Testing::TestCase("UnitScheduler: tier: only thread 0 links (no speculation, fallback)",
+                                testTierLinkOnlyOnThreadZero));
+    suite.add(Testing::TestCase("UnitScheduler: tier: the fallback runs after speculation's jobs",
+                                testTierFallbackAfterSpeculation));
+    suite.add(Testing::TestCase("UnitScheduler: tier: sync mode tiers before Published", testTierSync));
+    suite.add(Testing::TestCase("UnitScheduler: tier: stopTiering abandons queued and unlinked units",
+                                testTierStopAbandonsQueued));
+    suite.add(Testing::TestCase("UnitScheduler: tier: memory admission, shared with speculation",
+                                testTierAdmission));
+    suite.add(Testing::TestCase("UnitScheduler: tier: prepare runs once; its failure stops tiering",
+                                testTierPrepare));
+    suite.add(Testing::TestCase("UnitScheduler: tier: finishForExit cancels prepare",
+                                testTierPrepareCancelled));
+    suite.add(Testing::TestCase("UnitScheduler: tier: the queue is FIFO", testTierFifo));
+    suite.add(Testing::TestCase("UnitScheduler: tier: forced mode and a selection",
+                                testTierForcedAndSelect));
+    suite.add(Testing::TestCase("UnitScheduler: tier: finishForExit cancels, waits for the link, then nothing runs",
+                                testTierExit));
+#if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+    suite.add(Testing::TestCase("UnitScheduler: tier: an absorbed fatal abandons the unit; another thread tiers",
+                                testTierAbsorbedFatal));
+    suite.add(Testing::TestCase("UnitScheduler: tier: no absorption while linking",
+                                testTierAbsorbNotWhileLinking));
+#endif
+    suite.add(Testing::TestCase("UnitScheduler: tier: bad_alloc and a refused link abandon the unit",
+                                testTierBadAlloc));
+    suite.add(Testing::TestCase("UnitScheduler: tier: waitTierIdle", testTierWaitIdle));
+    suite.add(Testing::TestCase("UnitScheduler: tier: a tier publication changes no demand total",
+                                testTierIndependentOfDemandTotals));
+    suite.add(Testing::TestCase("UnitScheduler: tier: first calls come before tier jobs",
+                                testTierDemandFirst));
 }

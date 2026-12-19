@@ -55,7 +55,8 @@ public:
 
     /// Takes one subscription to `signo`, installing the handler if it is the first, and returns whether the
     /// subscription is held. Returns false, changing nothing, in embed mode, on Windows, for SIGKILL, SIGSTOP, a
-    /// number outside 1..127 or not below `NSIG`, or when the pipe or reader thread cannot be set up.
+    /// number outside 1..127 or not below `NSIG`, for a signal the runtime reserved with `eco_signal_reserve`
+    /// (SYS_013: the tiering sampler's signal under `eco-run`), or when the pipe or reader thread cannot be set up.
     /// Also returns false when `sigaction` fails; a pipe and reader thread that were set up then stay set up.
     bool subscribe(int signo);
     /// Gives back one subscription to `signo`, and when none are left restores the disposition the first

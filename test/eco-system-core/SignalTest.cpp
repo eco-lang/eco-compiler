@@ -13,6 +13,9 @@
 //   The in-process check makes the previous handler re-raise once (pending while it runs, so
 //   delivered on return): before the fix it ran twice and nothing was queued. Fixed: a previous
 //   handler is called directly with ours left installed, so the second instance is queued.
+// SIG-05: `subscribe` refuses a signal reserved with `eco_signal_reserve` (SYS_013): child scenario
+//   "signal/reserved-refused" reserves the sampler's signal and checks that no subscription, listener
+//   or handler results, and that other signals are still accepted.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -20,6 +23,7 @@
 #include "eco-system/ChildProcess/ChildProcessManager.hpp"
 #include "eco-system/Core/Core.hpp"
 #include "eco-system/Core/SignalService.hpp"
+#include "platform/SignalReserve.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -194,13 +198,53 @@ void testChainToPreviousSecondInstance() {
     CHECK_MSG(hits == 1 && queued, "SIG-04 " + how);
 }
 
+// ---------------------------------------------------------------------------
+// A reserved signal is refused (SYS_013, SYS_003)
+// ---------------------------------------------------------------------------
+
+// In a child, because a reservation lasts for the life of the process.
+int scenarioReservedRefused() {
+    initCoreRuntime();
+    auto& svc = SignalService::instance();
+    const int sig = eco::platform::kSampleSignal;
+    const int rc = eco_signal_reserve(sig);
+    const bool subscribed = svc.subscribe(sig);
+    const int subs = svc.subscribers(sig);
+    const auto lid = svc.addListener(sig, &noopListener, nullptr);
+    const bool stillDefault = currentHandler(sig) == SIG_DFL;
+    // An ordinary signal is still accepted, and one that is not reserved in the same range too.
+    const bool usr1 = svc.subscribe(SIGUSR1);
+    if (usr1) svc.unsubscribe(SIGUSR1);
+    const bool other = svc.subscribe(sig - 1);
+    if (other) svc.unsubscribe(sig - 1);
+    std::printf("SIG-05 reserve=%d subscribed=%d subscribers=%d listener=%llu default=%d usr1=%d other=%d\n", rc,
+                subscribed ? 1 : 0, subs, static_cast<unsigned long long>(lid), stillDefault ? 1 : 0,
+                usr1 ? 1 : 0, other ? 1 : 0);
+    std::fflush(stdout);
+    return 0;
+}
+
+void testReservedRefused() {
+    std::printf("signal/reserved-refused\n");
+#if defined(__linux__)
+    auto r = ChildScenario::runChildScenario("signal/reserved-refused", {}, 60000);
+    CHECK_MSG(r.ok(), "scenario: " + r.describe() + " " + r.err);
+    CHECK_MSG(contains(r.out, "SIG-05 reserve=0 subscribed=0 subscribers=0 listener=0 default=1 usr1=1 other=1\n"),
+              "SIG-05 " + r.out);
+#else
+    std::printf("  (skipped: no real-time signals on this platform)\n");
+#endif
+}
+
 }  // namespace
 
 void runSignalTests() {
     testAddListenerPushBackOom();
     testChainToPreviousSecondInstance();
+    testReservedRefused();
 }
 
 void registerSignalScenarios() {
     ChildScenario::add("signal/add-listener-push-back-oom", scenarioAddListenerPushBackOom);
+    ChildScenario::add("signal/reserved-refused", scenarioReservedRefused);
 }
