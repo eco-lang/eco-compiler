@@ -1117,6 +1117,44 @@ start-up sequence: generator, slices, program cache), this plan's "As built", fr
 
 ---
 
+## Testing cadence (user ruling U14, 2026-12-20; wins over any per-sub-step test list below or above)
+
+The user asked that testing for each stage be kept short. Every stage follows this loop, and
+nothing heavier runs until the end:
+
+1. **Build only what changed:** `cmake --build build --target eco-run eco-run-tiertest test`
+   (plus `eco-native-lower-check` where S1/S3 need it). Step 12 is C++ only: never `full` during the
+   stages.
+2. **The stage's own new tests only:** `build/test/test --filter <the stage's new cases>`.
+3. **Targeted extras only where the stage touches them:** cache stages (S2-S5, S9):
+   `run-eco-run-cache-test` and `check-run-cache-env.py` (with its fixture test); stages that add
+   concurrency (S1 parallel slices, S6 symbol generator, S7 background load, S10 background check):
+   `jit-scheduler-tsan` (build + run).
+4. **Correctness on the benchmark itself:** one untimed Hello run with the unit log on, whose
+   object SHA-256s (`objects.csv`) equal S0's baseline run's on every object both lowered (gate 1
+   restricted to the Hello build, cold; and warm for cache stages); and every timed row's
+   `hello.mlir` equals the reference (gate 6). This replaces corpus and parity runs per stage.
+5. **Measure** the stage's Hello arms (quiet gate before each, one run per arm), then the
+   per-technique report.
+
+Budget: about 10-12 minutes of build and run time per stage. No `full`, bootstrap, stress, eco-run
+script legs, parity legs or corpus runs during the stages, except:
+
+- **One mid-way checkpoint after S5** (the warm path and the manifest change what every warm run
+  does): the four eco-run script legs (`run-eco-run-tests`, `-tiered`, `-tier`, `-tier-drain`),
+  once.
+- **Once, at the end, before the final round (S11):** `full`; `bootstrap`; `stress`;
+  `jit-scheduler-tsan` and `jit-tier-tsan`; the four script legs; gate 1 on Bench, Hello and the
+  self-compile (tiering on; Bench `--list` also under `ECO_JIT_LINKER=rtdyld`); gate 2
+  (prepared-set equivalence); gate 4 reduced to two passes of the JIT E2E corpus on one fresh cache
+  directory (cold, then warm), whose failure sets equal today's. **No tier parity legs**
+  (`run-jit-run-e2e-tier`) unless the user asks.
+
+Known residual risk, accepted by the user: a fault that only some corpus programs trigger and that
+the Hello build and the unit tests miss is found only in the final pass. Step 12 changes how the
+program is loaded and linked, not code generation, and the per-stage object identity over the
+~11,000 units the Hello build lowers covers most of that risk.
+
 ## Correctness gates (all must pass before the step is done)
 
 These are correctness checks, not benchmarks: their runs are not timed and no figure is taken from
