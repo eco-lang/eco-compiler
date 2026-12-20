@@ -170,6 +170,7 @@ add_executable(test
         codegen/RuntimeSymbolMapTest.cpp
         codegen/StatepointFramePointerTest.cpp
         jit/EcoSplitUnitModuleTest.cpp
+        jit/JitStartupTest.cpp
         jit/JitObjectsTest.cpp
         jit/UnitSchedulerTest.cpp
         jit/JitStubTest.cpp

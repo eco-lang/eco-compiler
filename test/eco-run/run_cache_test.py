@@ -24,7 +24,7 @@ grow past a size bound (cold-then-warm, the warm-cache and corrupt-entry cases, 
 retired on 2026-12-18. The cache's own behaviour on hits, corrupt entries and eviction is covered by
 test/jit/EcoRunCacheTest.cpp, which waits for its writer (waitIdleForTest).
 """
-import argparse, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, glob, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 A = None
 FAILURES = 0
@@ -215,14 +215,15 @@ def speculation_store_after_link(case_dir_cache=None):
     for e in r.events:
         if e["event"] == "linked" and e["reason"] == "miss":
             seen_linked_miss.add(e["key"])
-        if e["event"] == "store":
+        # Program items (tiering 12, A3) are stored by the serialiser, not after a link.
+        if e["event"] == "store" and not e["kind"].startswith("program-"):
             c.check(e["key"] in seen_linked_miss, f"store of {e['head']} without an earlier linked miss")
     rows, head = unit_log_rows(ul)
     ran = {head(int(x[0])) for x in rows if len(x) > 1 and (x[1] == "start" or x[1].startswith("call:"))}
     spec_only = {head(int(x[0])) for x in rows if len(x) > 1 and x[1] == "spec"} - ran
     linked = {e["head"] for e in r.ev("linked") if e["kind"] == "code"}
     c.check(linked == ran, f"linked heads differ from called units: {sorted(linked ^ ran)[:5]}")
-    stored = {e["head"] for e in r.ev("store")}
+    stored = {e["head"] for e in r.ev("store") if not e["kind"].startswith("program-")}
     c.check(not (stored & spec_only), "a never-called unit was stored")
     print(f"  speculation-store-after-link: {len(spec_only)} units lowered by speculation only, none stored")
     c.finish()
@@ -480,9 +481,577 @@ def off_switch():
     c.finish()
 
 
+# ========== The program cache (plans/eco-run-tiering-12-lazy-cached-startup.md, S4) ==========
+#
+# A shipped run never waits for its stores at exit (JITC_003), so every run below whose stores a
+# later run needs runs on the test host with ECO_RUN_TIER_TEST_CACHE_SETTLE=1 (it waits for the
+# program-item serialiser and the writer before it exits). Without the test host they are skipped.
+
+PROG_LINE = re.compile(r"^eco-run: cache: program ([0-9a-f]{12}): (.*)$", re.M)
+NOT_STORED = re.compile(r"^eco-run: cache: program: (\d+) of (\d+) items not stored at exit( \(serialiser parked\))?$", re.M)
+ALL_HIT = "hit (module plan facts externs)"
+
+
+def all_hit(line):
+    """Every item of the set loaded (the manifest's part of the line varies)."""
+    return bool(line) and line.startswith(ALL_HIT) and "missed" not in line
+
+
+def prog_line(run):
+    m = PROG_LINE.search(run.err)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def prog_files(cache):
+    """{key hex: {item: path}} of every program set under `cache`."""
+    out = {}
+    v1 = os.path.join(cache, "v1")
+    if not os.path.isdir(v1):
+        return out
+    for bid in os.listdir(v1):
+        pd = os.path.join(v1, bid, "prog")
+        if not os.path.isdir(pd):
+            continue
+        for key in os.listdir(pd):
+            items = {}
+            for f in os.listdir(os.path.join(pd, key)):
+                if f.endswith(".p"):
+                    items[f[:-2]] = os.path.join(pd, key, f)
+            out[key] = items
+    return out
+
+
+def settled(c, m, cache, env=None, flags=(), args=()):
+    return c.run(m, cache=cache, exe=A.tier_eco_run, flags=["--verbose"] + list(flags), args=args,
+                 env=dict(env or {}, ECO_RUN_TIER_TEST_CACHE_SETTLE="1"))
+
+
+def warm(c, m, cache, flags=(), env=None):
+    """A later run on the test host: the cache is keyed by the build ID (the engine key), so only a
+    run of the same binary finds what a settled run stored."""
+    return c.run(m, cache=cache, exe=A.tier_eco_run, flags=["--verbose"] + list(flags), env=env)
+
+
+def needs_test_host(name):
+    if A.tier_eco_run:
+        return False
+    print(f"SKIP eco-run/cache-{name}: no eco-run-tiertest (--tier-eco-run)")
+    return True
+
+
+def program_cold_warm():
+    if needs_test_host("program-cold-warm"):
+        return
+    c = Case("program-cold-warm")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    a = settled(c, m, cache)
+    ka, la = prog_line(a)
+    c.check(a.rc == 0 and filt_out(a.out) == filt_out(ref.out), f"fill: rc {a.rc}")
+    c.check(la == "miss (stored after start)", f"fill line {la!r}")
+    sets = prog_files(cache)
+    c.check(len(sets) == 1 and set(next(iter(sets.values()))) == {"module", "plan", "facts", "externs", "manifest"},
+            f"stored sets {sets}")
+    b = warm(c, m, cache)
+    kb, lb = prog_line(b)
+    c.check(b.rc == 0 and filt_out(b.out) == filt_out(ref.out), f"warm: rc {b.rc} out {filt_out(b.out)[:80]!r}")
+    c.check(kb == ka and all_hit(lb), f"warm line {kb} {lb!r}")
+    c.finish()
+
+
+def program_corrupt(item):
+    name = f"program-corrupt-{item}"
+    if needs_test_host(name):
+        return
+    c = Case(name)
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+    sets = prog_files(cache)
+    if not c.check(len(sets) == 1 and item in next(iter(sets.values())), f"not stored: {sets}"):
+        return c.finish()
+    path = next(iter(sets.values()))[item]
+    with open(path, "r+b") as f:   # one payload byte: the payload digest no longer matches
+        f.seek(-1, os.SEEK_END)
+        b = f.read(1)
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([b[0] ^ 0xFF]))
+    r = settled(c, m, cache)   # settled: it stores the item again
+    _, line = prog_line(r)
+    c.check(r.rc == 0 and filt_out(r.out) == filt_out(ref.out), f"corrupt run: rc {r.rc}")
+    if item == "module":
+        ok = line == "miss (stored after start)"
+    else:
+        head = "hit (module" + "".join(" " + i for i in ("plan", "facts", "externs") if i != item) + ")"
+        ok = bool(line) and line.startswith(head) and line.endswith(f"; missed: {item} (stored after start)")
+    c.check(ok, f"corrupt run line {line!r}")
+    c.check(any(e["kind"] == f"program-{item}" for e in r.ev("miss", "load-failed")),
+            f"no miss or load-failed event for program-{item}")
+    w = warm(c, m, cache)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out) and all_hit(prog_line(w)[1]),
+            f"after the re-store: rc {w.rc} line {prog_line(w)[1]!r}")
+    c.finish()
+
+
+def program_corrupt_module():
+    program_corrupt("module")
+
+
+def program_corrupt_plan():
+    program_corrupt("plan")
+
+
+def program_corrupt_facts():
+    program_corrupt("facts")
+
+
+def program_key_components():
+    """Keys only: nothing here needs a run to have stored."""
+    c = Case("program-key-components")
+    cache, m = c.path("c"), os.path.join(A.mlir, "exit_code.mlir")
+    base = prog_line(c.run(m, cache=cache, flags=["--verbose"]))[0]
+    again = prog_line(c.run(m, cache=cache, flags=["--verbose"]))[0]
+    fold = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_MLIR_FOLD": "0"}))[0]
+    cap = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_JIT_UNIT_MAX_OPS": "0"}))[0]
+    log = prog_line(c.run(m, cache=cache, flags=["--verbose"], env={"ECO_RUN_UNIT_LOG": c.path("ul")}))[0]
+    lvl = prog_line(c.run(m, cache=cache, flags=["--verbose", "-O0"]))[0]
+    c.check(base and base == again == log, f"keys {base} {again} {log}")
+    c.check(fold and fold != base, f"ECO_MLIR_FOLD=0 kept the key {fold}")
+    c.check(cap and cap != base, f"ECO_JIT_UNIT_MAX_OPS=0 kept the key {cap}")
+    c.check(lvl and lvl != base, f"-O0 kept the key {lvl}")
+    c.finish()
+
+
+def program_input_deleted():
+    if needs_test_host("program-input-deleted"):
+        return
+    c = Case("program-input-deleted")
+    cache = c.path("c")
+    ref = c.run(W("HelloRun.mlir"))
+    settled(c, W("HelloRun.mlir"), cache)
+    copy = c.path("in.mlir")
+    shutil.copy(W("HelloRun.mlir"), copy)
+    r = warm(c, copy, cache, flags=["--delete-input"])
+    c.check(r.rc == 0 and filt_out(r.out) == filt_out(ref.out), f"rc {r.rc}")
+    c.check(all_hit(prog_line(r)[1]), f"line {prog_line(r)[1]!r}")
+    c.check(not os.path.exists(copy), "the input was not deleted")
+    c.finish()
+
+
+def program_off_switch():
+    """Absence holds whatever the timing."""
+    c = Case("program-off-switch")
+    cache = c.path("c")
+    r = c.run(W("HelloRun.mlir"), cache=cache, flags=["--verbose"], env={"ECO_RUN_CACHE_PROGRAM": "0"})
+    c.check(r.rc == 0 and prog_line(r) == (None, None), f"rc {r.rc} line {prog_line(r)}")
+    c.check(r.lookups(), "no unit was looked up: the unit level is off too")
+    c.check(not any(e["kind"].startswith("program-") for e in r.events), "a program item event")
+    c.check(not prog_files(cache), f"program files {prog_files(cache)}")
+    c.finish()
+
+
+def program_short_run():
+    if needs_test_host("program-short-run"):
+        return
+    c = Case("program-short-run")
+    cache, m = c.path("c"), os.path.join(A.mlir, "exit_code.mlir")
+    r = c.run(m, cache=cache, flags=["--verbose"])   # the shipped host: never waits
+    n = NOT_STORED.search(r.err)
+    c.check(r.rc == 37 and n and n.group(2) == "4" and not n.group(3), f"rc {r.rc} line {n and n.group(0)}")
+    s = settled(c, m, cache)
+    w = warm(c, m, cache)
+    c.check(s.rc == 37 and w.rc == 37 and all_hit(prog_line(w)[1]), f"after a settled run: {prog_line(w)[1]!r}")
+    c.finish()
+
+
+def program_concurrent():
+    if needs_test_host("program-concurrent"):
+        return
+    c = Case("program-concurrent")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    res = [None, None]
+    def one(i):
+        res[i] = settled(c, m, cache)
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    for i, r in enumerate(res):
+        c.check(r.rc == 0 and filt_out(r.out) == filt_out(ref.out), f"run {i}: rc {r.rc}")
+    w = warm(c, m, cache)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"third run rc {w.rc}")
+    c.check(all_hit(prog_line(w)[1]), f"third run line {prog_line(w)[1]!r}")
+    c.check(len(prog_files(cache)) == 1, f"sets {list(prog_files(cache))}")
+    c.finish()
+
+
+def program_exit(hold, runs=20):
+    """06's exit tests for the serialiser (U15): held inside the module item's write (exit waits
+    for the write, then stores nothing), or after the module item (exit waits for nothing)."""
+    name = f"program-exit-{hold}"
+    if needs_test_host(name):
+        return
+    c = Case(name)
+    m = W("HelloRun.mlir")
+    ref = c.run(m)
+    want = {"serialise": "4", "serialise-between": "3"}[hold]
+    for k in range(runs):
+        r = c.run(m, cache=c.path(f"c{k}"), exe=A.tier_eco_run, flags=["--verbose"],
+                  env={"ECO_RUN_TIER_TEST_HOLD": hold})
+        n = NOT_STORED.search(r.err)
+        if not c.check(r.rc == 0 and filt_out(r.out) == filt_out(ref.out) and n and n.group(1) == want,
+                       f"run {k}: rc {r.rc} line {n and n.group(0)}"):
+            break
+    c.finish()
+
+
+def program_exit_serialise():
+    program_exit("serialise")
+
+
+def program_exit_serialise_between():
+    program_exit("serialise-between")
+
+
+def program_serialiser_fatal():
+    """A3 (1): an LLVM bad-alloc report on the serialiser parks it; the run is unharmed and stores
+    no program item."""
+    if needs_test_host("program-serialiser-fatal"):
+        return
+    c = Case("program-serialiser-fatal")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    r = c.run(m, cache=cache, exe=A.tier_eco_run, flags=["--verbose"],
+              env={"ECO_RUN_TIER_TEST_HOLD": "serialise-fatal", "ECO_RUN_TIER_TEST_CACHE_SETTLE": "1"})
+    n = NOT_STORED.search(r.err)
+    c.check(r.rc == 0 and filt_out(r.out) == filt_out(ref.out), f"rc {r.rc} err {r.err[-300:]!r}")
+    c.check(n and n.group(1) == "4" and n.group(3), f"line {n and n.group(0)}")
+    c.check(not any(prog_files(cache).values()), f"program files {prog_files(cache)}")
+    c.finish()
+
+
+# ========== The manifest (plans/eco-run-tiering-12-lazy-cached-startup.md, S5) ==========
+
+MANIFEST = re.compile(r"^eco-run: cache: manifest: (\d+) hits, (\d+) misses \((\d+) keys reused, "
+                      r"(\d+) checked, (\d+) differ\), (\d+) entries$", re.M)
+UNIT_COUNTS = re.compile(r"^eco-run: cache: (\d+) hits .*?, (\d+) misses,", re.M)
+
+
+def manifest_counts(run):
+    m = MANIFEST.search(run.err)
+    # (hits, misses, entries, keys reused, keys checked, keys that differ)
+    return tuple(int(m.group(i)) for i in (1, 2, 6, 3, 4, 5)) if m else None
+
+
+def stats_rows(path):
+    rows = {}
+    if os.path.exists(path):
+        for line in open(path):
+            p = line.rstrip("\n").split(",")
+            if len(p) >= 4 and p[0] == "phase":
+                rows[p[1]] = (float(p[2]), int(p[3]))
+    return rows
+
+
+def manifest_warm():
+    if needs_test_host("manifest-warm"):
+        return
+    c = Case("manifest-warm")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    key = prog_line(settled(c, m, cache))[0]
+    # The last-run record names the set, so prefetch reads its files too (A4).
+    recs = glob.glob(os.path.join(cache, "v1", "last", "*.run"))
+    named = [r for r in recs if any(l.startswith("program " + (key or "-")) for l in open(r))]
+    c.check(key and named, f"no record names program {key}: {recs}")
+    st = c.path("stats.csv")
+    w = warm(c, m, cache, flags=["--report-lowering"], env={"ECO_LOWERING_STATS_CSV": st})
+    pf = w.ev("prefetch")
+    c.check(pf and int(pf[0]["reason"]) >= 5, f"prefetch {pf}")
+    mc, u = manifest_counts(w), UNIT_COUNTS.search(w.err)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check(mc and mc[0] > 0 and mc[1] == 0, f"manifest {mc}")
+    c.check(u and int(u.group(1)) > 0 and int(u.group(2)) == 0, f"unit counts {u and u.group(0)}")
+    rows = stats_rows(st)
+    digest = [r for r in rows if r.strip().startswith("cache digest")]
+    c.check(rows and not digest, f"digest rows on a warm manifest run: {digest}")
+    c.finish()
+
+
+def manifest_request_differs():
+    if needs_test_host("manifest-request-differs"):
+        return
+    c = Case("manifest-request-differs")
+    cache, m = c.path("c"), W("TierCacheRun.mlir")
+    ref = c.run(m, flags=["-O0"])
+    # Sync mode: every eligible unit runs tier-1 code from its first call (the tier legs' check).
+    sync = dict(TIER_ENV, ECO_RUN_TIER_TEST_SYNC="1")
+    s = settled(c, m, cache, flags=["-O0"], env=dict(sync, ECO_RUN_TIER_TEST_DETECT="sample"))
+    w = warm(c, m, cache, flags=["-O0"], env=dict(sync, ECO_RUN_TIER_TEST_DETECT="count-loops"))
+    mc = manifest_counts(w)
+    e = re.search(r"(\d+) first calls into tier-1 code", w.err)
+    c.check(s.rc == 0 and w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {s.rc} {w.rc}")
+    c.check(mc and mc[1] >= 1, f"manifest {mc}: no counted unit missed its entry")
+    c.check(e and int(e.group(1)) >= 1, f"tier entries {e and e.group(0)}")
+    c.finish()
+
+
+def manifest_stale_entry():
+    if needs_test_host("manifest-stale-entry"):
+        return
+    c = Case("manifest-stale-entry")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+
+    def drop():
+        gone = entries(cache)
+        for f in gone.values():
+            os.remove(f)
+        return len(gone)
+
+    # R-B37's check: each manifest key whose entry is gone is recomputed, and equals the digest.
+    n = drop()
+    v = settled(c, m, cache, env={"ECO_RUN_TIER_TEST_MANIFEST_VERIFY": "1"})
+    mv = manifest_counts(v)
+    c.check(n and v.rc == 0 and filt_out(v.out) == filt_out(ref.out), f"verify run rc {v.rc}, {n} entries")
+    c.check(mv and mv[0] == 0 and mv[1] > 0 and mv[4] == mv[1] and mv[5] == 0 and mv[3] == 0,
+            f"verify run manifest {mv}")
+    # The reuse: no key computed, the objects stored under the manifest's keys.
+    n = drop()
+    st = c.path("stats.csv")
+    w = settled(c, m, cache, flags=["--report-lowering"], env={"ECO_LOWERING_STATS_CSV": st})
+    mc = manifest_counts(w)
+    c.check(n and w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}, {n} entries")
+    c.check(mc and mc[0] == 0 and mc[1] > 0 and mc[3] == mc[1] and mc[4] == 0, f"manifest {mc}")
+    digest = [r for r in stats_rows(st) if r.strip().startswith("cache digest")]
+    c.check(not digest, f"keys computed: {digest}")
+    a = warm(c, m, cache)
+    ma, u = manifest_counts(a), UNIT_COUNTS.search(a.err)
+    c.check(a.rc == 0 and ma and ma[1] == 0 and u and int(u.group(2)) == 0,
+            f"after the reuse: manifest {ma}, {u and u.group(0)}")
+    c.finish()
+
+
+def manifest_wrong_set():
+    if needs_test_host("manifest-wrong-set"):
+        return
+    c = Case("manifest-wrong-set")
+    cache, a, b = c.path("c"), W("HelloRun.mlir"), W("ArgsRun.mlir")
+    ref = c.run(a)
+    ka = prog_line(settled(c, a, cache))[0]
+    kb = prog_line(settled(c, b, cache))[0]
+    sets = prog_files(cache)
+    fa = [v for k, v in sets.items() if k.startswith(ka)]
+    fb = [v for k, v in sets.items() if k.startswith(kb)]
+    if not c.check(ka != kb and fa and fb and "manifest" in fa[0] and "manifest" in fb[0], f"sets {sets}"):
+        return c.finish()
+    shutil.copy(fb[0]["manifest"], fa[0]["manifest"])
+    w = warm(c, a, cache)
+    _, line = prog_line(w)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check(line and line.startswith(ALL_HIT) and ", no manifest" in line, f"line {line!r}")
+    c.check(any(e["kind"] == "program-manifest" for e in w.ev("miss", "load-failed")), "no manifest miss event")
+    settled(c, a, cache)
+    w2 = warm(c, a, cache)
+    c.check("manifest of" in (prog_line(w2)[1] or ""), f"after a settled run: {prog_line(w2)[1]!r}")
+    c.finish()
+
+
+# ========== The module loaded in the background (plan S7, A5) ==========
+
+MODULE_LOAD = re.compile(r"^eco-run: cache: program module: (.+?) in the background \(([0-9.]+) s\), "
+                         r"(\d+) waits, ([0-9.]+) s waiting$", re.M)
+
+
+def module_load(run):
+    """(state, waits) of the background module load's exit line, or None."""
+    m = MODULE_LOAD.search(run.err)
+    return (m.group(1), int(m.group(3))) if m else None
+
+
+def module_load_miss_waits():
+    """A warm run whose units all miss (entries deleted) waits on the module's latch and is
+    right; the set and its manifest came from the cache, so the module loads in the background."""
+    if needs_test_host("module-load-miss-waits"):
+        return
+    c = Case("module-load-miss-waits")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+    for f in entries(cache).values():
+        os.remove(f)
+    w = warm(c, m, cache)
+    ml, line = module_load(w), prog_line(w)[1] or ""
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check("module loaded in the background" in line, f"line {line!r}")
+    c.check(ml and ml[0] == "loaded" and ml[1] >= 1, f"module load {ml}")
+    c.finish()
+
+
+def module_load_held_until_main():
+    """The load held until main has started (ECO_RUN_TIER_TEST_HOLD=module-load), every start-up
+    unit a manifest hit: the run reaches main and ends right, so nothing before main waited on the
+    module (a wait before main would never end: the case would time out)."""
+    if needs_test_host("module-load-held-until-main"):
+        return
+    c = Case("module-load-held-until-main")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+    w = warm(c, m, cache, env={"ECO_RUN_TIER_TEST_HOLD": "module-load"})
+    ml, mc = module_load(w), manifest_counts(w)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check(ml and ml[0] == "loaded" and ml[1] == 0, f"module load {ml}")
+    c.check(mc and mc[0] > 0 and mc[1] == 0, f"manifest {mc}")
+    c.finish()
+
+
+def module_load_exit_held():
+    """An exit while the load is held (ECO_RUN_TIER_TEST_HOLD=module-load-exit): the load never
+    runs, and the status and output are right."""
+    if needs_test_host("module-load-exit-held"):
+        return
+    c = Case("module-load-exit-held")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+    w = warm(c, m, cache, env={"ECO_RUN_TIER_TEST_HOLD": "module-load-exit"})
+    ml = module_load(w)
+    c.check(w.rc == ref.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check(ml and ml[0] == "not loaded (exit)" and ml[1] == 0, f"module load {ml}")
+    c.finish()
+
+
+def module_load_fallback():
+    """R-B38: the background parse fails (ECO_RUN_TIER_TEST_MODULE_LOAD=fail-parse) on a warm run
+    whose units all miss: the loader takes the cold path on the kept input, binds the cached facts
+    to its module, and the misses succeed with the output unchanged; the module item is reported
+    and removed, so the next run takes the cold path."""
+    if needs_test_host("module-load-fallback"):
+        return
+    c = Case("module-load-fallback")
+    cache, m = c.path("c"), W("HelloRun.mlir")
+    ref = c.run(m)
+    settled(c, m, cache)
+    for f in entries(cache).values():
+        os.remove(f)
+    w = warm(c, m, cache, env={"ECO_RUN_TIER_TEST_MODULE_LOAD": "fail-parse"})
+    ml = module_load(w)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out), f"rc {w.rc}")
+    c.check(ml and ml[0] == "loaded (fallback)" and ml[1] >= 1, f"module load {ml}")
+    c.check(any(e["kind"] == "program-module" for e in w.ev("load-failed")), "the module item was not reported")
+    n = warm(c, m, cache)
+    c.check(n.rc == 0 and filt_out(n.out) == filt_out(ref.out) and prog_line(n)[1] == "miss (stored after start)",
+            f"next run rc {n.rc} line {prog_line(n)[1]!r}")
+    c.finish()
+
+
+# ========== The external-name check, warm (plan S10, B4) ==========
+
+EXTERN_MSG = ("eco-run: Failed to register runtime symbols: Symbols not found in the JIT symbol table: "
+              "[ eco_run_test_missing_a eco_run_test_missing_b eco_run_test_missing_c eco_run_test_missing_d ]")
+
+
+def extern_warm():
+    """B4 with the program cache. A program naming missing symbols fails start the same way on
+    every run (the message of before, byte for byte) and never stores a set, since a set is stored
+    only after a working start; a program with none runs from its set, where the check job reads
+    the `externs` item instead of walking the module, also with the job held until every other
+    start-up stage ended (ECO_RUN_TIER_TEST_HOLD=extern-check)."""
+    if needs_test_host("extern-warm"):
+        return
+    c = Case("extern-warm")
+    cache = c.path("c")
+    bad, good = os.path.join(A.mlir, "undefined_symbols_many.mlir"), os.path.join(A.mlir, "exit_code.mlir")
+    for k in range(2):
+        r = settled(c, bad, cache)
+        # --verbose adds its own lines; the failure is the one line of the message of before.
+        lines = [l for l in r.err.splitlines() if "Symbols not found" in l or "Failed to" in l]
+        c.check(r.rc == 125 and lines == [EXTERN_MSG] and not r.out.strip(), f"run {k}: rc {r.rc} lines {lines}")
+    c.check(not prog_files(cache), f"a set was stored for a program that failed start: {prog_files(cache)}")
+    s = settled(c, good, cache)
+    for env in ({}, {"ECO_RUN_TIER_TEST_HOLD": "extern-check"}):
+        w = warm(c, good, cache, env=env)
+        c.check(s.rc == 37 and w.rc == 37 and all_hit(prog_line(w)[1]), f"{env}: rc {s.rc} {w.rc} line {prog_line(w)[1]!r}")
+    c.finish()
+
+
+# ========== Cached tier facts (plan S9, A5) ==========
+
+TIER_FACTS = re.compile(r"^eco-run: tier: .* s facts \((\w+) in [0-9.]+ s\), ", re.M)
+
+
+def object_hashes(prefix, kind):
+    """{unit: sha256} of the unit log's objects of `kind` (the last of each unit)."""
+    out = {}
+    for i, l in enumerate(open(prefix + ".objects.csv")):
+        f = l.rstrip("\n").split(",")
+        if i and len(f) > 7 and f[0] == kind and f[7]:
+            out[f[1]] = f[7]
+    return out
+
+
+def tier_facts_cached():
+    """The tier split facts a settled run built are stored as the set's `tierfacts` item; a later
+    run's first tier-up decodes them instead of building (the tier line says `loaded`), and the
+    tier-1 objects lowered with them are the built facts' objects, byte for byte (the unit entries
+    are removed in between, so the warm run lowers them again). A bad item is reported, removed
+    and the facts are built."""
+    if needs_test_host("tier-facts-cached"):
+        return
+    c = Case("tier-facts-cached")
+    cache, m = c.path("c"), W("TierCacheRun.mlir")
+    ref = c.run(m, flags=["-O0"])
+    sync = dict(TIER_ENV, ECO_RUN_TIER_TEST_SYNC="1")
+    ul1, ul2, ul3 = c.path("ul1"), c.path("ul2"), c.path("ul3")
+    s = settled(c, m, cache, flags=["-O0"], env=dict(sync, ECO_RUN_UNIT_LOG=ul1))
+    src = TIER_FACTS.search(s.err)
+    sets = prog_files(cache)
+    c.check(s.rc == 0 and src and src.group(1) == "built", f"fill: rc {s.rc} facts {src and src.group(1)}")
+    c.check(len(sets) == 1 and all("tierfacts" in v for v in sets.values()), f"no tierfacts item: {sets}")
+    for f in entries(cache).values():
+        os.remove(f)
+    w = warm(c, m, cache, flags=["-O0"], env=dict(sync, ECO_RUN_UNIT_LOG=ul2))
+    wsrc = TIER_FACTS.search(w.err)
+    c.check(w.rc == 0 and filt_out(w.out) == filt_out(ref.out) and wsrc and wsrc.group(1) == "loaded",
+            f"warm: rc {w.rc} facts {wsrc and wsrc.group(1)}")
+    a, b = object_hashes(ul1, "hot"), object_hashes(ul2, "hot")
+    common = set(a) & set(b)
+    differ = sorted(u for u in common if a[u] != b[u])
+    c.check(common and not differ, f"tier-1 objects: {len(common)} common, differ {differ[:5]}")
+    # A bad item: replaced by bytes that decode as no facts.
+    for v in prog_files(cache).values():
+        with open(v["tierfacts"], "r+b") as f:
+            f.seek(0, 2)
+            n = f.tell()
+            f.seek(max(0, n - 64))
+            f.write(b"\xff" * min(64, n))
+    for f in entries(cache).values():
+        os.remove(f)
+    x = warm(c, m, cache, flags=["-O0"], env=dict(sync, ECO_RUN_UNIT_LOG=ul3))
+    xsrc = TIER_FACTS.search(x.err)
+    c.check(x.rc == 0 and filt_out(x.out) == filt_out(ref.out) and xsrc and xsrc.group(1) == "built",
+            f"bad item: rc {x.rc} facts {xsrc and xsrc.group(1)}")
+    cc = object_hashes(ul3, "hot")
+    differ = sorted(u for u in set(a) & set(cc) if a[u] != cc[u])
+    c.check(not differ, f"bad item: tier-1 objects differ {differ[:5]}")
+    print(f"  tier-facts-cached: {len(common)} tier-1 objects compared")
+    c.finish()
+
+
 CASES = [deterministic_keys, bypass, build_id, speculation_store_after_link, racing_processes,
          input_rewritten_during_runs, evict_while_running, file_size_limit, no_cache_dir, off_switch,
-         tier_store_after_publish, tier_warm, count_keys_apart]
+         tier_store_after_publish, tier_warm, count_keys_apart,
+         program_cold_warm, program_corrupt_module, program_corrupt_plan, program_corrupt_facts,
+         program_key_components, program_input_deleted, program_off_switch, program_short_run,
+         program_concurrent, program_exit_serialise, program_exit_serialise_between,
+         program_serialiser_fatal, manifest_warm, manifest_request_differs, manifest_stale_entry,
+         manifest_wrong_set, module_load_miss_waits, module_load_held_until_main,
+         module_load_exit_held, module_load_fallback, extern_warm,
+         tier_facts_cached]
 
 
 def main():

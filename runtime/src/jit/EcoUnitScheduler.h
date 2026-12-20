@@ -445,6 +445,17 @@ public:
     // return into the scheduler's caller: it is called without the mutex.
     void setAfterExitHandler(std::function<void(const char *what)> handler);
 
+    // Runs `part(k)` once for every k in [0, count) on the compile threads,
+    // before main (plans/eco-run-tiering-12-lazy-cached-startup.md, B1): the
+    // calling thread takes parts itself until none is left, idle compile
+    // threads take the others, and the call returns once every part ran.
+    // Must be called on a compile thread (a unit's work), so that with one
+    // compile thread every part runs on the caller. Returns false, running
+    // nothing, after `markMainStarted` or once `finishForExit` began, or while
+    // another call is running. `part` must not throw; parts on other threads
+    // run with no unit state of their own (the callee sets what it needs).
+    bool runPartsBeforeMain(uint32_t count, const std::function<void(uint32_t)> &part);
+
     // Returns `unit`'s state.
     UnitState state(uint32_t unit) const;
 
@@ -640,6 +651,15 @@ private:
     // Whether tier work is in flight.
     bool tierBusy() const { return tierRunning_ > 0 || tierPreparing_ || tierLinking_ > 0; }
 
+    // runPartsBeforeMain's job while one runs, under mutex_.
+    struct Parts {
+        const std::function<void(uint32_t)> *part = nullptr;
+        uint32_t count = 0, next = 0, done = 0;
+    };
+    Parts *parts_ = nullptr;
+    // Under mutex_: takes the next part of `parts_` and runs it without the
+    // mutex; returns false when none is left to take.
+    bool runOnePart(std::unique_lock<std::mutex> &lock);
     mutable std::mutex mutex_;
     std::condition_variable queueCv_;   // a worker may take an item, or must stop
     std::condition_variable stateCv_;   // a unit changed state, or inFlight_ dropped

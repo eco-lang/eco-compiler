@@ -31,6 +31,26 @@ done
 # An #include line is not a read.
 cp -R "$W/src" "$W/src-include"
 printf '#include <fstream>\n' >> "$W/src-include/runtime/src/codegen/EcoBackend.cpp"
+# Tiering 12 (plans/eco-run-tiering-12-lazy-cached-startup.md S2): a file read in a program-item
+# serialiser is unclassified (rule 4); the program key's text holds only its five lines and reads
+# no environment (rule 6).
+cp -R "$W/src" "$W/src-items"
+printf 'std::ifstream x("y");\n' > "$W/src-items/runtime/src/jit/EcoProgramItems.cpp"
+cp -R "$W/src" "$W/src-key"
+cp "$ROOT/runtime/src/jit/EcoRunCache.cpp" "$W/src-key/runtime/src/jit/EcoRunCache.cpp"
+cp -R "$W/src-key" "$W/src-key-line"
+cp -R "$W/src-key" "$W/src-key-env"
+python3 - "$W" <<'PY'
+import sys
+w = sys.argv[1]
+for tree, extra in (("src-key-line", '    t += "path=" + std::string("x") + "\\n";\n'),
+                    ("src-key-env", '    if (getenv("ECO_X")) t += "x";\n')):
+    p = f"{w}/{tree}/runtime/src/jit/EcoRunCache.cpp"
+    s = open(p).read()
+    anchor = '    t += "input-bytes="'
+    assert anchor in s
+    open(p, "w").write(s.replace(anchor, extra + anchor, 1))
+PY
 failures=0
 # check <case> <expected status> <role> <NAME> [sources]
 check() {
@@ -65,6 +85,11 @@ while [ "$k" -le "$n" ]; do
     k=$((k + 1))
 done
 check include-is-not-a-read 0 lowering ECO_INLINE_ALLOC "$W/src-include"
+check serialiser-unclassified 1 loader ECO_PROGRAM_ITEMS_THING
+check serialiser-file-read 1 lowering ECO_INLINE_ALLOC "$W/src-items"
+check program-key-clean 0 lowering ECO_INLINE_ALLOC "$W/src-key"
+check program-key-extra-line 1 lowering ECO_INLINE_ALLOC "$W/src-key-line"
+check program-key-reads-env 1 lowering ECO_INLINE_ALLOC "$W/src-key-env"
 # A keyed name that starts with a run-only prefix (ECO_RUN_TIER_SWAP, user ruling U13): accepted in
 # a loader archive; rule 5 refuses a def that lists such a name after the prefix.
 check loader-keyed-run-prefix 0 loader ECO_RUN_TIER_SWAP

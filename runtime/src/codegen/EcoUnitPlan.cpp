@@ -2,6 +2,7 @@
 
 #include "EcoUnitPlan.h"
 #include "EcoSplit.h"
+#include "EcoByteCodec.h"
 #include "Passes.h"
 
 #include "Passes/EcoParallel.h"
@@ -449,6 +450,101 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
         plan.units.push_back(std::move(unit));
     }
     return plan;
+}
+
+namespace {
+constexpr llvm::StringLiteral kPlanMagic("eco-unit-plan=1\n");
+} // namespace
+
+std::string encodeUnitPlan(const UnitPlan &plan) {
+    bytes::Writer w;
+    w.raw(kPlanMagic);
+    w.u32(plan.maxOps);
+    w.u32((uint32_t)plan.index.functions.size());
+    for (const IndexedFunction &f : plan.index.functions) {
+        w.str(f.name);
+        w.str(f.mlirName);
+        w.u32(f.unit);
+        w.u32(f.ops);
+        w.u8(f.lazyCallable ? 1 : 0);
+        w.str(f.abiReason);
+    }
+    w.u32((uint32_t)plan.units.size());
+    for (const Unit &u : plan.units) {
+        w.u32s(u.members);
+        w.u64(u.ops);
+        w.u8(u.pinned ? 1 : 0);
+    }
+    return w.take();
+}
+
+llvm::Expected<UnitPlan> decodeUnitPlan(llvm::StringRef in) {
+    auto bad = [](const llvm::Twine &why) {
+        return llvm::createStringError(llvm::Twine("unit plan: ") + why);
+    };
+    bytes::Reader r(in);
+    r.expect(kPlanMagic);
+    UnitPlan plan;
+    plan.maxOps = r.u32();
+    // Each function takes at least 4 + 4 + 4 + 4 + 1 + 4 bytes.
+    const uint32_t n = r.count(21);
+    plan.index.functions.resize(n);
+    for (IndexedFunction &f : plan.index.functions) {
+        f.name = r.str();
+        f.mlirName = r.str();
+        f.unit = r.u32();
+        f.ops = r.u32();
+        f.lazyCallable = r.flag();
+        f.abiReason = r.str();
+        if (!r.ok())
+            return bad("truncated function");
+    }
+    const uint32_t units = r.count(13);
+    plan.units.resize(units);
+    for (Unit &u : plan.units) {
+        u.members = r.u32s();
+        u.ops = r.u64();
+        u.pinned = r.flag();
+        if (!r.ok())
+            return bad("truncated unit");
+    }
+    if (!r.atEnd())
+        return bad("malformed or trailing bytes");
+    for (uint32_t i = 0; i < n; ++i) {
+        const IndexedFunction &f = plan.index.functions[i];
+        if (f.name != (f.mlirName == "main" ? "eco_main" : f.mlirName))
+            return bad("function " + llvm::Twine(i) + ": name and MLIR name disagree");
+        if (!plan.index.byName.try_emplace(f.name, i).second)
+            return bad("function name " + f.name + " twice");
+        if (f.unit >= units)
+            return bad("function " + f.name + ": unit out of range");
+    }
+    std::vector<char> seen(n, 0);
+    for (uint32_t u = 0; u < units; ++u) {
+        const Unit &unit = plan.units[u];
+        if (unit.members.empty())
+            return bad("unit " + llvm::Twine(u) + " is empty");
+        uint64_t ops = 0;
+        bool pinned = false;
+        for (uint32_t m : unit.members) {
+            if (m >= n || seen[m])
+                return bad("unit " + llvm::Twine(u) + ": member out of range or in two units");
+            seen[m] = 1;
+            if (plan.index.functions[m].unit != u)
+                return bad("unit " + llvm::Twine(u) + ": a member names another unit");
+            ops += plan.index.functions[m].ops;
+            pinned |= !plan.index.functions[m].lazyCallable;
+        }
+        if (ops != unit.ops || pinned != unit.pinned)
+            return bad("unit " + llvm::Twine(u) + ": ops or pinned disagree with its members");
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        if (!seen[i])
+            return bad("function " + plan.index.functions[i].name + " is in no unit");
+    if (auto it = plan.index.byName.find("__eco_init_globals");
+        it != plan.index.byName.end() && plan.index.functions[it->second].unit != 0)
+        return bad("__eco_init_globals is not in unit 0");
+    return std::move(plan);
 }
 
 std::vector<std::vector<uint32_t>> buildUnitRefs(const SplitFacts &facts, const UnitPlan &plan,

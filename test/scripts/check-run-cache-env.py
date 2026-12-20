@@ -16,7 +16,12 @@ script reads every NUL-terminated ECO_[A-Z0-9_]+ string in each archive and chec
   4. in the sources under runtime/src/codegen and runtime/src/jit (but the host-only files), the
      number of uses of a file-reading API per file (READS: streams, open/openat/read/pread, the
      MemoryBuffer readers, fopen/popen, mmap, std::filesystem; #include lines not counted) equals
-     READ_SITES, so a new file-valued input is classified.
+     READ_SITES, so a new file-valued input is classified;
+  6. the program key (plans/eco-run-tiering-12-lazy-cached-startup.md A1): the body of
+     `computeProgramKey` in runtime/src/jit/EcoRunCache.cpp builds its text from the engine key,
+     the input's digest and length and the item versions only: its key lines are exactly
+     PROGRAM_KEY_LINES and it reads no environment or file (checked when the file exists under
+     the sources root; a missing function is an error).
 
 Prints one line per error, "check-run-cache-env: <archive or file>: <NAME or count>: <rule>",
 and exits 1 on any. Standard library only.
@@ -70,6 +75,10 @@ READ_SITES = {"runtime/src/codegen/EcoBackend.cpp": 1,                 # ECO_CAP
               "runtime/src/jit/JitTooling.cpp": 4,
               # 15's crash reporter: anonymous alternate signal stacks, no file.
               "runtime/src/jit/JitCrashReport.cpp": 2}
+# Rule 6: the lines of the program key's text, in order, and what the function may not call.
+PROGRAM_KEY_LINES = ["eco-run-program-key=1", "engine=", "input=", "input-bytes=", "items="]
+PROGRAM_KEY_FORBIDDEN = re.compile(r'\b(?:getenv|environ|processEnvironment|keyedEnvironment|'
+                                   r'current_path|getcwd|stat|lstat|fstat|realpath)\b')
 # Base names of files compiled into no scanned archive, or whose reads are not lowering inputs.
 # Each entry names its target.
 HOST_ONLY = {"ecoc.cpp", "eco-boot.cpp", "EcoRunner.cpp", "eco_entry.cpp",   # hosts
@@ -87,6 +96,41 @@ HOST_NAMES = {"ECO_RUN": "EcoRunLaunch.cpp (09: eco finds eco-run), in EcoNative
 
 def fail(errors, where, what, rule):
     errors.append(f"check-run-cache-env: {where}: {what}: {rule}")
+
+
+def function_body(text, name):
+    """The body (between its braces) of the definition of `name` in `text`, or None."""
+    m = re.search(r'^[^\n;]*\b' + re.escape(name) + r'\s*\([^;{]*\)\s*\{', text, re.M)
+    if not m:
+        return None
+    depth, i = 1, m.end()
+    while i < len(text) and depth:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return text[m.end():i - 1]
+
+
+def check_program_key(sources, errors):
+    rel = "runtime/src/jit/EcoRunCache.cpp"
+    path = os.path.join(sources, rel)
+    if not os.path.exists(path):
+        return
+    with open(path, errors="replace") as f:
+        text = f.read()
+    body = function_body(text, "computeProgramKey")
+    if body is None:
+        fail(errors, rel, "computeProgramKey", "rule 6: the program key's definition is missing")
+        return
+    code = re.sub(r'//[^\n]*', "", body)
+    lines = [l for l in re.findall(r'"((?:[^"\\]|\\.)*)"', code) if "=" in l]
+    lines = [l.replace("\\n", "") for l in lines]
+    if lines != PROGRAM_KEY_LINES:
+        fail(errors, rel, "computeProgramKey: " + " ".join(lines),
+             "rule 6: the program key holds other lines than " + " ".join(PROGRAM_KEY_LINES))
+    bad = sorted(set(PROGRAM_KEY_FORBIDDEN.findall(code)))
+    if bad:
+        fail(errors, rel, "computeProgramKey: " + " ".join(bad),
+             "rule 6: the program key reads the environment or a file")
 
 
 def main(argv):
@@ -181,6 +225,7 @@ def main(argv):
                 if count != want:
                     fail(errors, rel, f"{count} file reads, {want} classified",
                          "rule 4: classify the new file read (a keyed input or an output)")
+    check_program_key(sources, errors)
     for e in errors:
         print(e)
     return 1 if errors else 0

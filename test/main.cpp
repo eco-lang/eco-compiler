@@ -1335,6 +1335,8 @@ int main(int argc, char* argv[]) {
     registerJitObjectsTests(jitObjectsTests);
     Testing::TestSuite unitSchedulerTests("UnitScheduler");
     registerUnitSchedulerTests(unitSchedulerTests);
+    Testing::TestSuite jitStartupTests("JitStartup");
+    registerJitStartupTests(jitStartupTests);
     Testing::TestSuite jitStubTests("JitStub");
     registerJitStubTests(jitStubTests);
     Testing::TestSuite jitLazyTests("JitLazy");
@@ -1712,6 +1714,7 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(ecoSplitUnitModuleTests));
     suite.add(std::move(jitObjectsTests));
     suite.add(std::move(unitSchedulerTests));
+    suite.add(std::move(jitStartupTests));
     suite.add(std::move(jitStubTests));
     suite.add(std::move(jitLazyTests));
     suite.add(std::move(jitHotUnitsTests));

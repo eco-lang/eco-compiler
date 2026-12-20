@@ -22,6 +22,8 @@
 #include "../../runtime/src/jit/EcoUnitCache.h"
 #include "../../runtime/src/jit/EcoUnitDigest.h"
 #include "../../runtime/src/jit/EcoUnitScheduler.h"
+#include "../../runtime/src/jit/EcoProgramCache.h"
+#include "llvm/Support/BLAKE3.h"
 
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -214,6 +216,71 @@ struct RecordingCache : eco::jit::UnitObjectCache {
     std::vector<std::string> lastRunHeads(CachedKind) override { return {}; }
 };
 
+/**
+ * A program cache in memory (tiering 12, A3/A4): item bytes by item; the set id is BLAKE3 of the
+ * module's. Enough for the manifest's tests.
+ */
+struct MemoryProgramCache : eco::jit::ProgramCache {
+    std::mutex m;
+    std::map<eco::jit::ProgramItem, std::string> items;
+    eco::jit::Digest setId{};
+    unsigned manifestStores = 0;
+
+    static eco::jit::Digest digestOf(llvm::StringRef b) {
+        return llvm::BLAKE3::hash(
+            llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(b.data()), b.size()));
+    }
+    std::optional<eco::jit::LoadedProgramModule> loadModule(const eco::jit::ProgramKey &) override {
+        std::lock_guard<std::mutex> lock(m);
+        auto it = items.find(eco::jit::ProgramItem::Module);
+        if (it == items.end())
+            return std::nullopt;
+        eco::jit::LoadedProgramModule out;
+        out.bytes = llvm::MemoryBuffer::getMemBufferCopy(it->second, "module");
+        out.setId = digestOf(it->second);
+        return out;
+    }
+    std::unique_ptr<llvm::MemoryBuffer> load(const eco::jit::ProgramKey &, eco::jit::ProgramItem item,
+                                             const eco::jit::Digest &set) override {
+        std::lock_guard<std::mutex> lock(m);
+        auto it = items.find(item);
+        if (it == items.end() || set != setId)
+            return nullptr;
+        return llvm::MemoryBuffer::getMemBufferCopy(it->second, "item");
+    }
+    void store(const eco::jit::ProgramKey &, eco::jit::ProgramItem item, const eco::jit::Digest &set,
+               std::string bytes) override {
+        std::lock_guard<std::mutex> lock(m);
+        if (set != setId)
+            return;
+        items[item] = std::move(bytes);
+        if (item == eco::jit::ProgramItem::Manifest)
+            ++manifestStores;
+    }
+    struct Sink : eco::jit::ProgramItemSink {
+        MemoryProgramCache &c;
+        std::string bytes;
+        explicit Sink(MemoryProgramCache &c) : c(c) {}
+        bool write(const char *d, size_t n) override {
+            bytes.append(d, n);
+            return true;
+        }
+        std::optional<eco::jit::Digest> commit() override {
+            std::lock_guard<std::mutex> lock(c.m);
+            c.setId = digestOf(bytes);
+            c.items[eco::jit::ProgramItem::Module] = bytes;
+            return c.setId;
+        }
+    };
+    std::unique_ptr<eco::jit::ProgramItemSink> streamModule(const eco::jit::ProgramKey &) override {
+        return std::make_unique<Sink>(*this);
+    }
+    void loadFailed(const eco::jit::ProgramKey &, eco::jit::ProgramItem item, llvm::StringRef) override {
+        std::lock_guard<std::mutex> lock(m);
+        items.erase(item);
+    }
+};
+
 // Base -O0, no speculation, one function per unit, the environment's tiering variables cleared;
 // with `tier`, tiering on and forced with a drain at exit.
 LoadOptions options(RecordingCache *cache, bool tier = true) {
@@ -266,6 +333,10 @@ bool run(const LoadOptions &o, RecordingCache *cache, Ran &out,
     if (p->entry() != kManyUnitsResult) {
         std::fprintf(stderr, "wrong result\n");
         return false;
+    }
+    if (p->programStore) {   // the program cache's tests: drain the tier jobs, then every store
+        p->engine->finishForExit();
+        p->programStore->settle();
     }
     p->finishForExit();
     if (p->entry() != kManyUnitsResult) {   // again, through whatever was switched
@@ -450,6 +521,41 @@ void testWarmHits() {
             else
                 CHILD_CHECK(codeHits < 50);
         }
+        return 0;
+    });
+}
+
+// manifestHotAfterMain (tiering 12, A4): with the program cache, a warm run finds every code unit
+// and every tier-1 unit through the manifest: no key is computed (no unit module was built), the
+// tier-1 lookups are made only after main by the tier jobs (JITC_001's hot rule), each hits and
+// links for `tier`, and nothing is stored again.
+void testManifestHotAfterMain() {
+    inChild([] {
+        static RecordingCache cache;
+        static MemoryProgramCache prog;
+        eco::jit::ProgramKey key;
+        key.digest[0] = 1;
+        LoadOptions o = options(&cache);
+        o.programCache = &prog;
+        o.programKey = key;
+        Ran cold;
+        CHILD_CHECK(run(o, &cache, cold));
+        CHILD_CHECK(cold.totals.tierPublished >= 50);
+        CHILD_CHECK(prog.items.count(eco::jit::ProgramItem::Manifest) == 1);
+        cache.forget();
+        Ran warm;
+        CHILD_CHECK(run(o, &cache, warm));
+        CHILD_CHECK(warm.totals.tierPublished == cold.totals.tierPublished);
+        CHILD_CHECK(cache.of(RecordingCache::Key, CachedKind::HotUnit).empty());
+        CHILD_CHECK(cache.of(RecordingCache::Key, CachedKind::CodeUnit).empty());
+        const auto lookups = cache.of(RecordingCache::Lookup, CachedKind::HotUnit);
+        const auto hits = cache.of(RecordingCache::Hit, CachedKind::HotUnit);
+        CHILD_CHECK(hits.size() == lookups.size() && hits.size() == warm.totals.tierPublished);
+        for (const auto &e : lookups)
+            CHILD_CHECK(e.afterMain && e.why == LowerReason::TierUp && e.thread >= 0);
+        for (const auto &e : cache.of(RecordingCache::Linked, CachedKind::HotUnit))
+            CHILD_CHECK(!e.store && e.why == LowerReason::TierUp);
+        CHILD_CHECK(cache.of(RecordingCache::Hit, CachedKind::CodeUnit).size() >= 50);
         return 0;
     });
 }
@@ -732,6 +838,7 @@ void registerJitTierCacheTests(Testing::TestSuite &suite) {
     suite.add(Testing::TestCase("JitTierCache/abandonedNotStored", testAbandonedNotStored));
     suite.add(Testing::TestCase("JitTierCache/warmHits", testWarmHits));
     suite.add(Testing::TestCase("JitTierCache/lookupsOnlyAfterHot", testLookupsOnlyAfterHot));
+    suite.add(Testing::TestCase("JitTierCache/manifestHotAfterMain", testManifestHotAfterMain));
     suite.add(Testing::TestCase("JitTierCache/preLinkPrefixRefusesTier0", testPreLinkPrefixRefusesTier0));
     suite.add(Testing::TestCase("JitTierCache/hitRunsHotObjectRefusal", testHitRunsHotObjectRefusal));
     suite.add(Testing::TestCase("JitTierCache/linkFailureDeletesAndAbandons", testLinkFailureDeletesAndAbandons));

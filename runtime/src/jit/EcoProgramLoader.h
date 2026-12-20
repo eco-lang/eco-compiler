@@ -20,6 +20,9 @@
 #include "EcoJIT.h"
 #include "EcoJITTypes.h"
 #include "EcoLazyEngine.h"
+#include "EcoProgramCache.h"
+#include "EcoProgramStore.h"
+#include "EcoProgramModuleLoad.h"
 #include "EcoTiering.h"
 #include "EcoObjectLowering.h"
 #include "EcoUnitScheduler.h"
@@ -98,6 +101,28 @@ struct LoadOptions {
     // `Off` in every shipped host; a test host may choose another
     // (`ECO_RUN_TIER_TEST_SWAP`). With tiering off it changes nothing.
     TierSwap tierSwap = TierSwap::Off;
+    // `LazyEngineOptions::startupEager` (tiering 12; ECO_RUN_TIER_TEST_STARTUP).
+    bool startupEager = false;
+    // Tiering 12, B4 (test hosts, ECO_RUN_TIER_TEST_HOLD=extern-check): the background
+    // external-name check waits until the loader joins it, after every other start-up stage
+    // finished or failed, so the error precedence is shown, not hoped for.
+    bool externCheckHold = false;
+    // Tiering 12, Part A: the program cache and this input's program key (the
+    // driver computes it when the cache is open and its program level on).
+    // With both set the load tries the prepared set first and stores what it
+    // computed after `start` (EcoProgramStore.h). `programStoreHold`: test
+    // hosts only (ECO_RUN_TIER_TEST_HOLD=serialise...).
+    ProgramCache *programCache = nullptr;
+    std::optional<ProgramKey> programKey;
+    ProgramStoreHold programStoreHold = ProgramStoreHold::None;
+    // Test hosts only (ECO_RUN_TIER_TEST_HOLD=module-load, module-load-exit): the background
+    // module load's hold (EcoProgramModuleLoad.h).
+    ModuleLoadHold moduleLoadHold = ModuleLoadHold::None;
+    // Test hosts only (ECO_RUN_TIER_TEST_MODULE_LOAD=fail-parse): the background load's parse
+    // fails, so its fallback (R-B38) runs.
+    bool moduleLoadFailParse = false;
+    // R-B37, test hosts only (ECO_RUN_TIER_TEST_MANIFEST_VERIFY=1): LazyEngineOptions'.
+    bool manifestVerifyKeys = false;
     // Under the lazy swap modes (HEAP_108), the back edges a wanted loop
     // word counts down before its site requests an entry; 0 is the mode's
     // default (`kTierLoopRequestAfter`, 1 under `LazyOnly`), at most
@@ -138,9 +163,23 @@ struct LinkedProgram {
     TierOff tierOff = TierOff::Default;
     unsigned tierThreads = 0;              // k: tier jobs lowered at once (0 when off)
 
+    // Tiering 12: the program-item serialiser, or null. Declared after
+    // `engine`, so it is destroyed first (it reads the engine's module).
+    std::shared_ptr<ProgramStore> programStore;   // shared: the tier facts sink holds a weak one
+    // The run's unit manifest (tiering 12, A4), or null without the program cache.
+    std::shared_ptr<ProgramManifest> manifest;
+    // Program items not handed to the cache when `finishForExit` stopped the serialiser.
+    unsigned programItemsNotStored = 0;
+
     LazyTotals lazyTotals() const { return engine->totals(); }
     bool stackMapsComplete() const { return engine->stackMapsComplete(); }
-    void finishForExit() { engine->finishForExit(); }
+    // The serialiser stops (waiting only while it writes the module item,
+    // JITC_003 as amended by U15), then the engine's work in flight.
+    void finishForExit() {
+        if (programStore)
+            programItemsNotStored = programStore->stopForExit();
+        engine->finishForExit();
+    }
 };
 
 /**
@@ -164,6 +203,13 @@ struct PreparedLowering {
 // (plans/eco-run-jit-11-jitlink.md, step 0).
 llvm::Expected<PreparedLowering> prepareLoweringModule(std::unique_ptr<llvm::MemoryBuffer> mlir,
                                                        const LoadOptions &options);
+
+// Steps 1-3 of `loadProgram` on `mlir` in `context` (set up as `prepareLoweringModule` sets up its
+// own): parse and verify, the closed-world pipeline and `prepareSplitSource`, timed in `stats`
+// when given. Also the background module load's fallback (tiering 12, R-B38).
+llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
+parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContext &context,
+                      const LoadOptions &options, LoweringStats *stats);
 
 // Loads the whole-program eco MLIR (text or bytecode) in `mlir` as the file
 // comment says. Every failure is a `LoweringError` naming its stage. The

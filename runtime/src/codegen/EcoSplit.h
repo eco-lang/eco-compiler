@@ -82,6 +82,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -173,6 +174,44 @@ SplitFactsParams splitFactsParamsForLevel(unsigned optLevel);
 // module must not change while units are cloned from it.
 void prepareSplitSource(mlir::ModuleOp module);
 
+// The first half of `prepareSplitSource`: registers the LLVM translations (with the compact-call
+// one) on `ctx`. A module loaded from eco-run's program cache, stored after compact calls, needs
+// only this (plans/eco-run-tiering-12-lazy-cached-startup.md A2).
+void registerSplitTranslations(mlir::MLIRContext &ctx);
+
+// The split facts as bytes, for eco-run's program cache (A2, items `facts` and `tierfacts`): the
+// parameters, the graph's nodes (names and kind bits, in module order), its edge arrays, extra
+// roots and takes, the defined functions, costs, solo, too-big and address-taken flags, the
+// list-chunks flag and the number of non-symbol operations. Deterministic.
+std::string encodeSplitFacts(const SplitFacts &facts);
+
+// Decodes `encodeSplitFacts`'s bytes against `module`, the module they were computed from (or
+// one loaded from its bytecode): every node is bound to the module's top-level symbol operation
+// at its position, which must have its name and kind (function or global, definition or
+// declaration, interposable). Fails, changing nothing, on any short, malformed or out-of-range
+// field or a binding that does not match.
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(mlir::ModuleOp module,
+                                                             llvm::StringRef bytes);
+
+// Tiering 12, A5: the same, in two steps, for a module loaded in the background. The facts
+// decoded without a module name their nodes in `ctx` and have the graph, the flags and the
+// node bits, but no operations: they serve only readers of the graph (`referencedUnits`,
+// `dataSliceCount`, `dataSliceExportedNames`) until `bindSplitFacts` binds them to `module`
+// (once; it fails, changing nothing, on a binding that does not match). Binding writes only
+// each node's operation and the facts' source fields, which no graph reader reads.
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(mlir::MLIRContext *ctx,
+                                                                    llvm::StringRef bytes);
+llvm::Error bindSplitFacts(SplitFacts &facts, mlir::ModuleOp module);
+// Whether the facts are bound to a module (built from one, or `bindSplitFacts`).
+bool splitFactsBound(const SplitFacts &facts);
+// Calls `f` with the name of every global of the facts' module (declarations included), in node
+// order; bound or not.
+void forEachSplitFactsGlobal(const SplitFacts &facts, llvm::function_ref<void(llvm::StringRef)> f);
+
+// Whether two fact sets hold the same facts (every field `encodeSplitFacts` writes, nodes by
+// name); `why` names the first difference.
+bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why);
+
 // Computes the split facts of `module` (see `SplitFacts`): `$cap` import
 // copies only when `imports` is set, leaf import copies of at most
 // `leafMaxOps` ops only when it is above 0, and solo-callee stamps with
@@ -234,6 +273,54 @@ struct UnitModuleSpec {
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> cloneUnitModule(
     mlir::ModuleOp module, const SplitFacts &facts, const UnitModuleSpec &spec,
     PartitionWorkerInfo &info);
+
+// The number of global definitions (a value or an initializer) of the facts'
+// module: the definitions the data unit's slices share out.
+uint64_t splitFactsGlobalDefinitions(const SplitFacts &facts);
+
+/**
+ * The data unit's slices (plans/eco-run-tiering-12-lazy-cached-startup.md,
+ * B1), computed once from the facts: the role set of the whole data unit as
+ * `cloneUnitModule` builds it (every global definition owned), the global
+ * definitions in node order, and the symbol uses that do not depend on the
+ * slice. Read-only once built; shared by threads.
+ */
+struct DataSlicePlan {
+    unsigned maxGlobals = 0;
+    std::vector<uint32_t> defs;                          // global definitions, node order
+    std::vector<std::pair<uint32_t, uint8_t>> members;   // the data unit's roles, ascending
+    std::vector<char> baseUsed;                          // per node: named whatever the slice
+    std::vector<uint32_t> demotedBegin, demotedUses;     // per definition, what it names demoted
+    std::vector<uint32_t> demotedCount;                  // per node: definitions naming it demoted
+    // The number of slices (at least 1).
+    unsigned slices() const {
+        return (unsigned)std::max<uint64_t>(1, (defs.size() + maxGlobals - 1) / maxGlobals);
+    }
+};
+
+// The names slice `part`'s object must define (tiering 12, A4: a manifest hit's pre-link check,
+// with no slice module built): its global definitions in node order, without private, internal
+// and available-externally ones, as the slice module defines them.
+std::vector<std::string> dataSliceExportedNames(const SplitFacts &facts, unsigned maxGlobals,
+                                                unsigned part);
+// The number of data slices of at most `maxGlobals` global definitions (`DataSlicePlan::slices`),
+// from the facts alone (tiering 12, A5).
+unsigned dataSliceCount(const SplitFacts &facts, unsigned maxGlobals);
+
+// Plans the data unit's slices of at most `maxGlobals` (at least 1) global
+// definitions each. Reads `module` and `facts` only.
+llvm::Expected<DataSlicePlan> planDataSlices(mlir::ModuleOp module, const SplitFacts &facts,
+                                             unsigned maxGlobals);
+
+// Builds slice `part` of the data unit directly: the module equals, printed,
+// the one `cloneUnitModule` with `withGlobals` gives once every definition
+// outside the slice is demoted (no value or initializer, external, hidden, no
+// comdat) and every declaration nothing in it names is dropped, without
+// cloning the other slices' definitions. Reads `module`, `facts` and `plan`
+// only, so several threads may call it at once.
+llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
+cloneDataSliceModule(mlir::ModuleOp module, const SplitFacts &facts, const DataSlicePlan &plan,
+                     unsigned part);
 
 } // namespace eco
 

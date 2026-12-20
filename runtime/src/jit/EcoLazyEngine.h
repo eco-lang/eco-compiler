@@ -60,6 +60,8 @@
 #include "EcoTiering.h"
 #include "EcoUnitCache.h"
 #include "EcoUnitCounters.h"
+#include "EcoProgramManifest.h"
+#include "EcoProgramModuleLoad.h"
 #include "EcoUnitScheduler.h"
 
 #include "EcoObjectLowering.h"
@@ -71,6 +73,8 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Error.h"
+
+#include "llvm/Support/MemoryBuffer.h"
 
 #include <atomic>
 #include <functional>
@@ -219,6 +223,36 @@ struct LazyEngineOptions {
     // The lazy modes' countdown `N` (HEAP_108): 0 is `kTierLoopRequestAfter`
     // (1 under `LazyOnly`); otherwise at most `kTierLoopRequestAfterMax`.
     uint64_t tierLoopRequestAfter = 0;
+    // Today's start-up before tiering 12 (`ECO_RUN_TIER_TEST_STARTUP=eager`,
+    // test hosts only): the data unit's slices cloned from the whole data
+    // unit and lowered one after another, the engine's symbols defined at
+    // start. The objects are the same either way (the object-identity gate).
+    bool startupEager = false;
+    // Tiering 12, B4: called once, before `create` returns an error and so
+    // before the module and the JIT it was given are destroyed; the loader
+    // joins its background external-name check there (that job reads both).
+    std::function<void()> beforeCreateFails;
+    // Tiering 12, A2/A3: the base split facts loaded from the program cache
+    // (decoded against the frozen module); null: `create` builds them.
+    std::unique_ptr<SplitFacts> prebuiltFacts;
+    // Tiering 12, A4: the unit manifest of the run's program set, or null.
+    // Read by every lookup with a cache; filled by every key computed.
+    std::shared_ptr<ProgramManifest> manifest;
+    // R-B37, test hosts only (ECO_RUN_TIER_TEST_MANIFEST_VERIFY=1): a reused manifest key is
+    // recomputed and compared (the manifest's keysChecked and keysDiffer), and the computed key
+    // is the one used.
+    bool manifestVerifyKeys = false;
+    // Tiering 12, A5: the module loaded in the background (EcoProgramModuleLoad.h), when
+    // `create` is given no module; the base facts (`prebuiltFacts`) are then decoded unbound and
+    // the loader binds them. Every reader of the module waits on its latch (`sourceModule`).
+    std::shared_ptr<ProgramModuleLoad> moduleLoad;
+    // Tiering 12, A5 (S9): the program set's `tierfacts` item, decoded and bound by `prepareTier`
+    // (after the module latch) instead of a build; a bad item is reported with `tierFactsBad` and
+    // the facts are built as without it. `storeTierFacts`: facts that `prepareTier` builds are
+    // encoded and handed to the sink (`setTierFactsSink`).
+    std::unique_ptr<llvm::MemoryBuffer> cachedTierFacts;
+    std::function<void(const std::string &why)> tierFactsBad;
+    bool storeTierFacts = false;
 };
 
 /**
@@ -260,6 +294,13 @@ LowerReason currentLoweringReason();
 // then not called (sub-plan 15's crash report lists only parked threads).
 void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason) = nullptr);
 
+// Tiering 12, A3 (1): a thread that is no compile thread and whose LLVM fatal
+// error must not end the run (the program-item serialiser, EcoProgramStore.h)
+// sets `park` for itself; `absorbSpeculativeFatal` then calls it on that thread
+// first, and it never returns. Null clears it.
+using ThreadFatalPark = void (*)(const char *reason, void (*beforePark)(const char *reason));
+void setThreadFatalPark(ThreadFatalPark park);
+
 // Whether an LLVM fatal error of a job made for `reason` may be absorbed
 // (inside the backend stage): a speculative job and a tier job, which hold no
 // link, slab or stack map lock while they lower. Never a first call's.
@@ -280,6 +321,15 @@ void installDefaultFatalHandlers(llvm::StringRef prefix);
 // units); empty otherwise. For the host's LLVM fatal-error handler (07); the
 // engine installs no such handler itself.
 llvm::StringRef currentLoweringFunction();
+
+// Tiering 12, A5 (S9): where the tier split facts came from.
+enum class TierFactsSource : uint8_t {
+    None,     // not prepared (tiering off, or not yet hot)
+    Base,     // the base facts (same parameters)
+    Built,    // built on the tier thread
+    Loaded,   // the program set's `tierfacts` item
+};
+const char *tierFactsSourceName(TierFactsSource s);
 
 /**
  * One lazily lowered program. Created by `create`, started by `start`; at most
@@ -533,6 +583,24 @@ public:
     bool lazy() const { return !options_.eager; }
     // The object engine.
     EcoJIT &jit() { return *jit_; }
+    // The frozen module and the base split facts (read-only, for the
+    // program-item serialiser, EcoProgramStore.h).
+    // Null while the module is loaded in the background (A5); the serialiser reads it only to
+    // store a module this run parsed itself.
+    mlir::ModuleOp frozenModule() const { return module_ ? *module_ : mlir::ModuleOp(); }
+    // The program's module (A5): at once, or after the background load's latch opened (the
+    // caller holding no lock); an error when that load failed or the run is exiting.
+    llvm::Expected<mlir::ModuleOp> sourceModule();
+    // The background load, or null.
+    ProgramModuleLoad *moduleLoad() const { return options_.moduleLoad.get(); }
+    // A5 (S9): how the tier facts came; and where built ones go (the program-item serialiser).
+    // Facts built before the sink is set are handed to it when it is. Any thread.
+    TierFactsSource tierFactsSource() const { return tierFactsSource_.load(std::memory_order_acquire); }
+    // The time of the decode or build itself (the scheduler's `tierFactsNs` includes the wait on
+    // the module latch).
+    uint64_t tierFactsWorkNs() const { return tierFactsWorkNs_.load(std::memory_order_relaxed); }
+    void setTierFactsSink(std::function<void(std::string)> sink);
+    const SplitFacts &baseFacts() const { return *facts_; }
     // The unit plan.
     const UnitPlan &plan() const { return plan_; }
     // The stub block (null before `start`).
@@ -563,6 +631,9 @@ private:
     llvm::Expected<HeldUnit> produce(uint32_t unit, const std::atomic<bool> *cancel, CacheUse use);
     // Stages 1-2 of the data unit in slices (ObjectLoweringOptions::dataSliceGlobals).
     llvm::Expected<HeldUnit> produceDataSlices(const std::atomic<bool> *cancel, CacheUse use);
+    // The same as before tiering 12 (`startupEager`): each slice cloned from
+    // the whole data unit, one after another on the calling thread.
+    llvm::Expected<HeldUnit> produceDataSlicesSerial(const std::atomic<bool> *cancel, CacheUse use);
     // The key of `module` lowered by `request` as an object of `unit`; with
     // `lookup`, a verified entry that passes the pre-link check goes into
     // `out` and true is returned (13 Design 1, 8).
@@ -570,9 +641,24 @@ private:
     // `HotUnit` for a tier-1 one, whose pre-link check also runs
     // `hotObjectRefusal` (JITC_001). With `recordStats` false nothing goes
     // into the lowering statistics (a tier job records none).
+    // `manifestId` (tiering 12, A4): the id the key is recorded under in the
+    // program manifest (the unit, or the data slice), or UINT32_MAX for none.
+    // `known` (R-B37): the manifest's key for this request, whose entry was absent; used as
+    // the key with no digest (and no second lookup), or, with `manifestVerifyKeys`, checked
+    // against the digest computed as before.
     bool cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp module,
                      const UnitRequest &request, bool lookup, bool recordStats,
-                     HeldCacheEntry &entry, LoweredUnit &out);
+                     HeldCacheEntry &entry, LoweredUnit &out, uint32_t manifestId,
+                     const UnitCacheKey *known = nullptr);
+    // Tiering 12, A4: the lookup through the program manifest, with no unit
+    // module built: true with `entry` and `out` on a verified hit. A data
+    // slice's pre-link check takes `dataNames`. On anything else (no manifest,
+    // no entry, another request, a miss, a failed check: the entry is then
+    // reported and deleted) false, and the caller takes the usual path.
+    bool manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind kind,
+                        const UnitRequest &request, const std::vector<std::string> *dataNames,
+                        HeldCacheEntry &entry, LoweredUnit &out,
+                        std::optional<UnitCacheKey> *absent = nullptr);
     // The scheduler's `Publish` for `unit`: stage 3 of `held_[unit]`, the
     // totals, the unit log's `call:` or start row, the hooks. Returns false
     // after reporting a failure.
@@ -620,6 +706,13 @@ private:
     // afterwards: ordered through the scheduler's mutex).
     std::unique_ptr<SplitFacts> tierFacts_;
     const SplitFacts *tierFactsUsed_ = nullptr;
+    // A5 (S9): how the tier facts came (set by `prepareTier` before it returns true).
+    std::atomic<TierFactsSource> tierFactsSource_{TierFactsSource::None};
+    std::atomic<uint64_t> tierFactsWorkNs_{0};   // the decode or build, after the module latch
+    // The sink of built tier facts, and facts built before it was set.
+    std::mutex tierFactsSinkMutex_;
+    std::function<void(std::string)> tierFactsSink_;
+    std::string tierFactsPending_;
     UnitPlan plan_;
     ObjectLoweringOptions lowering_;
     LazyEngineOptions options_;

@@ -91,6 +91,11 @@ most 8.
 tuning and testing knob: `0` makes every function a unit of its own. It changes the machine code,
 so cached objects are keyed by it.
 
+Most of the start before `main` runs on several threads: the program's data is compiled in
+parallel parts, the check that every runtime name the program calls exists runs beside it (a
+missing name still stops the program before `main` with the same message), and the stub, slot and
+counter names are given addresses only when compiled code first refers to them.
+
 `ECO_RUN_UNIT_LOG=<prefix>` writes the unit plan and a timeline of every unit compiled to five CSV
 files, `<prefix>.{functions,plan,events,code,objects}.csv`. It is for studying pauses. With
 tiering on a sixth, `<prefix>.hot.csv`, is written when the program ends (see "Tiering").
@@ -342,6 +347,23 @@ the preparation for `-O2` and its own `-O0` start; it saves the `-O2` compilatio
 `eco-run: cache: <n> hits (<s> speculative, <t> tier), <m> misses, ...`. The `-O0` code of a run
 with tiering on counts (see "Hot detection") and has entries apart from those of a run with
 tiering off.
+
+### The program cache
+
+The same directory also keeps, per input file, the **prepared program**: the module after
+optimisation, its unit plan, the facts the unit cloner needs, the names the program calls in the
+runtime, and a list of which cache entry each unit used last time. They are stored in the
+background after a run started its program, and they are only kept for the exact bytes of the
+input and the same `eco-run` binary. A later run of the same input then skips parsing and
+optimising the module before `main`: it starts from the plan and the facts, reads the module in the
+background, and finds each unit's entry without rebuilding the unit first. On the compiler running
+a small build this brings the time to `main` from about 9.5 s to about 0.6 s.
+
+A prepared program that is damaged or of another build is deleted and the program is prepared
+again; it never changes what the program does. At most four prepared programs are kept per cache
+directory. `ECO_RUN_CACHE_PROGRAM=0` turns this level off and keeps the unit objects cached.
+`--verbose` prints `eco-run: cache: program <key>: hit (...)` or `miss`, the list's counts, and
+whether the module was read in the background.
 
 ## Crash reports
 

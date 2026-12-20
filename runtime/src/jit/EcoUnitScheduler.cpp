@@ -372,6 +372,9 @@ void UnitScheduler::threadMain(int number) {
             runItem(lock, item);
             continue;
         }
+        // Parts of a start-up job (runPartsBeforeMain), before main only.
+        if (!mainStarted_ && runOnePart(lock))
+            continue;
         // Compile thread 0 alone links tier objects, one at a time and only
         // when no demand or publish item is queued, at its normal priority
         // (HEAP_106): a first call waits for at most one tier link.
@@ -607,6 +610,35 @@ namespace {
     std::_Exit(125);
 }
 } // namespace
+
+bool UnitScheduler::runOnePart(std::unique_lock<std::mutex> &lock) {
+    if (!parts_ || parts_->next >= parts_->count)
+        return false;
+    Parts &job = *parts_;
+    const uint32_t k = job.next++;
+    lock.unlock();
+    (*job.part)(k);
+    lock.lock();
+    ++job.done;
+    stateCv_.notify_all();
+    return true;
+}
+
+bool UnitScheduler::runPartsBeforeMain(uint32_t count, const std::function<void(uint32_t)> &part) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (mainStarted_ || closing_ || parts_)
+        return false;
+    Parts job;
+    job.part = &part;
+    job.count = count;
+    parts_ = &job;
+    queueCv_.notify_all();
+    while (runOnePart(lock)) {
+    }
+    stateCv_.wait(lock, [&] { return job.done == job.count; });
+    parts_ = nullptr;
+    return true;
+}
 
 bool UnitScheduler::runAll(std::span<const uint32_t> units) {
     std::unique_lock<std::mutex> lock(mutex_);

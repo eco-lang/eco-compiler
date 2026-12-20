@@ -85,8 +85,10 @@ struct Node {
     // has an initial value or an initializer region; false for any other
     // symbol. `interposable`: whether a function has `weak`, `linkonce`,
     // `extern_weak` or `common` linkage; false for anything else.
+    // `localGlobal`: whether a global has `private`, `internal` or
+    // `available_externally` linkage (no object defines it for others).
     bool isFunc = false, isGlobal = false, isDef = false,
-         interposable = false;
+         interposable = false, localGlobal = false;
 };
 
 /**

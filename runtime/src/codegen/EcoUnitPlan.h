@@ -94,6 +94,17 @@ llvm::Expected<unsigned> unitMaxOpsFromEnvironment();
 // the module defines both `main` and `eco_main`.
 llvm::Expected<UnitPlan> buildUnitPlan(mlir::ModuleOp module, unsigned maxOps);
 
+// The unit plan as bytes, for eco-run's program cache (plans/eco-run-tiering-12-lazy-cached-
+// startup.md A2, item `plan`): every field of every function and unit, and the cap. Deterministic.
+std::string encodeUnitPlan(const UnitPlan &plan);
+
+// Decodes `encodeUnitPlan`'s bytes. Fails, returning nothing, on any short or out-of-range field
+// and on a plan that breaks CGEN_106's facts: every function in exactly one unit, its `unit` that
+// unit's id, each unit's ops the sum of its members' and pinned exactly when a member is not
+// lazy-callable, distinct names (`name` is `mlirName`, or `eco_main` for `main`), and
+// `__eco_init_globals` in unit 0 when present. Rebuilds `byName`.
+llvm::Expected<UnitPlan> decodeUnitPlan(llvm::StringRef bytes);
+
 struct SplitFacts;
 
 // Returns, per unit of `plan`, the ascending ids of the other units its

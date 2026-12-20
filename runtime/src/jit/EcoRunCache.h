@@ -53,6 +53,7 @@
 #ifndef ECO_RUN_CACHE_H
 #define ECO_RUN_CACHE_H
 
+#include "EcoProgramCache.h"
 #include "EcoUnitCache.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -147,6 +148,29 @@ eco::jit::Digest entryKey(const EngineKey &engine, eco::jit::CachedKind kind,
 // Lowercase hex of a digest.
 std::string toHex(const eco::jit::Digest &d);
 
+// The program key (plans/eco-run-tiering-12-lazy-cached-startup.md A1) of an input whose bytes
+// have the BLAKE3 digest `input` and number `inputBytes`, under `engine`, with the item format
+// versions `versions`. Built from these only (check-run-cache-env.py, rule 6).
+eco::jit::ProgramKey computeProgramKey(const EngineKey &engine, const eco::jit::Digest &input,
+                                       uint64_t inputBytes,
+                                       const eco::jit::ProgramItemVersions &versions =
+                                           eco::jit::kProgramItemVersions);
+
+// The key of item `item` of `program` (A3): for `Module` it ignores `setId`; for every other item
+// it names the set.
+eco::jit::Digest programItemKey(const eco::jit::ProgramKey &program, eco::jit::ProgramItem item,
+                                const eco::jit::Digest &setId,
+                                const eco::jit::ProgramItemVersions &versions =
+                                    eco::jit::kProgramItemVersions);
+
+// The set id of a module item's bytes.
+eco::jit::Digest programSetId(llvm::StringRef moduleBytes);
+
+// The trailer stored after an item's bytes (the entry's facts field): names the item, its
+// version and its set.
+std::string programItemTrailer(const eco::jit::ProgramKey &program, eco::jit::ProgramItem item,
+                               const eco::jit::Digest &setId);
+
 // The 128-byte header of an entry (Design 5.1).
 std::array<uint8_t, kHeaderBytes> encodeHeader(eco::jit::CachedKind kind,
                                                const eco::jit::Digest &key,
@@ -177,6 +201,9 @@ struct Config {
     std::string dir;                  // absolute
     uint64_t maxBytes = kDefaultMaxBytes;
     std::string offReason, warning;
+    // The program level (plans/eco-run-tiering-12-lazy-cached-startup.md): off with
+    // ECO_RUN_CACHE_PROGRAM=0, the unit level staying on.
+    bool programEnabled = true;
     bool verbose = false;             // "eco-run: cache: " lines on stderr (the driver sets it)
 };
 
@@ -194,6 +221,8 @@ struct Counters {
     uint64_t hits = 0, speculativeHits = 0, tierHits = 0, misses = 0, stored = 0, storeFailed = 0,
              storeSkipped = 0, dropped = 0, loadFailed = 0, evicted = 0, pending = 0;
     uint64_t storeMicros = 0, evictMicros = 0;
+    // The program level: items loaded, missed (absent or rejected), stored; sets evicted.
+    uint64_t programHits = 0, programMisses = 0, programStored = 0, programEvicted = 0;
 };
 
 struct WriterState;
@@ -202,7 +231,7 @@ struct WriterState;
  * The cache of one run. Created by `open`; the engine holds it as a
  * `UnitObjectCache` until the process ends.
  */
-class Cache final : public eco::jit::UnitObjectCache {
+class Cache final : public eco::jit::UnitObjectCache, public eco::jit::ProgramCache {
 public:
     // Checks the directory (it is created if missing; it must be owned by the
     // user, not writable by others, and not on a network file system),
@@ -222,6 +251,23 @@ public:
                 std::optional<eco::jit::CachedUnit> toStore) override;
     void loadFailed(const eco::jit::UnitCacheKey &key, llvm::StringRef reason) override;
     std::vector<std::string> lastRunHeads(eco::jit::CachedKind kind) override;
+
+    // The program level (EcoProgramCache.h).
+    std::optional<eco::jit::LoadedProgramModule> loadModule(const eco::jit::ProgramKey &key) override;
+    std::unique_ptr<llvm::MemoryBuffer> load(const eco::jit::ProgramKey &key, eco::jit::ProgramItem item,
+                                             const eco::jit::Digest &setId) override;
+    void store(const eco::jit::ProgramKey &key, eco::jit::ProgramItem item,
+               const eco::jit::Digest &setId, std::string bytes) override;
+    std::unique_ptr<eco::jit::ProgramItemSink> streamModule(const eco::jit::ProgramKey &key) override;
+    void loadFailed(const eco::jit::ProgramKey &key, eco::jit::ProgramItem item,
+                    llvm::StringRef reason) override;
+    // The path of item `item` of `key`.
+    std::string programItemPath(const eco::jit::ProgramKey &key, eco::jit::ProgramItem item) const;
+
+    // The engine key the cache was opened with, and whether its program level is on
+    // (`Config::programEnabled`; plans/eco-run-tiering-12-lazy-cached-startup.md A1).
+    const EngineKey &engineKey() const { return engine_; }
+    bool programEnabled() const { return programEnabled_; }
 
     // The counts so far.
     Counters counters() const;
@@ -248,15 +294,21 @@ public:
     // Test seams (EcoRunCacheTest.cpp only; the shipped library has none).
     void setTestHookBeforeUnlink(std::function<void()> hook);
     void setTestHookBeforeWrite(std::function<void()> hook);
-    // Runs Design 9's eviction now, on the calling thread.
+    // Runs Design 9's eviction now, on the calling thread, then the program sets' (A3).
     void evictNowForTest();
-    // Waits until the writer's queue is empty and it is idle, at most `ms`.
+#endif
+#if defined(ECO_RUN_CACHE_TESTING) || defined(ECO_RUN_CACHE_SETTLE)
+    // Waits until the writer's queue is empty and it is idle, at most `ms`. Also in the test
+    // host's copy of the library (ECO_RUN_CACHE_SETTLE: ECO_RUN_TIER_TEST_CACHE_SETTLE, tiering
+    // 12); never in the library eco-run links.
     bool waitIdleForTest(unsigned ms);
 #endif
 
 private:
     Cache() = default;
     WriterState *state_ = nullptr;   // leaked: the writer thread may outlive this object
+    EngineKey engine_;
+    bool programEnabled_ = false;
 };
 
 } // namespace eco::run::cache

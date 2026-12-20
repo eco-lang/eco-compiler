@@ -442,6 +442,37 @@ run link-failure "$R" $LV --ready-file="$F" "$M/undefined_symbol.mlir"
 result link-failure "$([ "$(st link-failure)" = 125 ] && grep '^eco-run: ' "$WORK/link-failure.err" | grep -q eco_run_test_no_such_function \
     && ! is_ready "$F" && echo 1 || echo 0)" "status $(st link-failure)"
 
+# Tiering 12, B4: the external-name check runs on its own thread and is joined before main. A
+# program whose functions and data globals name missing symbols fails before main with every
+# missing name in the message of before (taken from the build before B4), whichever start-up stage
+# failed first; on the test host the check is held until every other stage has finished or failed
+# (ECO_RUN_TIER_TEST_HOLD=extern-check), so the data unit's link fails first and the message is
+# still the check's.
+EXTERN_MSG='eco-run: Failed to register runtime symbols: Symbols not found in the JIT symbol table: [ eco_run_test_missing_a eco_run_test_missing_b eco_run_test_missing_c eco_run_test_missing_d ]'
+extern_ok() { [ "$(st $1)" = 125 ] && [ "$(grep '^eco-run: ' "$WORK/$1.err")" = "$EXTERN_MSG" ] && [ ! -s "$WORK/$1.out" ]; }
+run extern-missing "$R" $LV "$M/undefined_symbols_many.mlir"
+result extern-missing "$(extern_ok extern-missing && echo 1 || echo 0)" "status $(st extern-missing)"
+if [ -n "$TIERTEST" ]; then
+    run extern-missing-held env ECO_RUN_TIER_TEST_HOLD=extern-check "$TIERTEST" $LV "$M/undefined_symbols_many.mlir"
+    result extern-missing-held "$(extern_ok extern-missing-held && echo 1 || echo 0)" "status $(st extern-missing-held)"
+    run extern-none-held env ECO_RUN_TIER_TEST_HOLD=extern-check "$TIERTEST" $LV "$M/exit_code.mlir"
+    result extern-none-held "$([ "$(st extern-none-held)" = 37 ] && echo 1 || echo 0)" "status $(st extern-none-held)"
+else
+    skip extern-missing-held "no eco-run-tiertest (ECO_RUN_TIERTEST)"
+fi
+
+# Tiering 12, B2: the stub, slot and counter symbols are defined lazily by a generator; a program
+# name that collides with an eager one (a runtime symbol) or with a generated one (a function named
+# as another's slot) still fails start, before main, with the duplicate definition of before.
+for c in runtime slot; do
+    case $c in runtime) want=eco_alloc_int ;; slot) want=__eco_slot.eco_run_test_helper ;; esac
+    [ "$(uname -s)" = Darwin ] && want="_$want"
+    run symbol-collision-$c "$R" $LV "$M/symbol_collision_$c.mlir"
+    result symbol-collision-$c "$([ "$(st symbol-collision-$c)" = 125 ] \
+        && [ "$(grep '^eco-run: ' "$WORK/symbol-collision-$c.err")" = "eco-run: In <Absolute Symbols>, duplicate definition of symbol '$want'" ] \
+        && echo 1 || echo 0)" "status $(st symbol-collision-$c)"
+done
+
 # ========== Modes ==========
 
 run mode-lazy "$R" $LV --verbose "$M/exit_code.mlir"
@@ -1199,6 +1230,35 @@ if have "$HELLO"; then
         || { ok=0; why="$why before!=units"; }
     result report-lowering-eager $ok "failed:$why"
 
+    # The start-up rows (plans/eco-run-tiering-12-lazy-cached-startup.md, S0): names only. A run
+    # with every condition of the conditional rows on: tiered (--optimize: count-loops, lazy loop
+    # swapping), the unit log, a fresh cache directory, JITLink's data slices (the default). The
+    # cache rows are asked for only when the cache opened (the --verbose line says so).
+    rm -rf "$WORK/srows-cache"
+    run report-startup-rows env ECO_LOWERING_STATS_CSV="$WORK/srows.csv" ECO_RUN_UNIT_LOG="$WORK/srows-u" \
+        "$R" --optimize --verbose --report-lowering --cache-dir="$WORK/srows-cache" "$HELLO"
+    ok=1; why=
+    [ "$(st report-startup-rows)" = 0 ] || { ok=0; why="$why status"; }
+    srows='start: before parse|  start: read input|  start: parse|  start: verify|start: open cache|start: JIT create|start: runtime symbols|start: external-name check|start: engine create|  start: split facts (base)|  start: engine tables|start: stub block|start: stub symbols|start: stub announce|start: data unit|start: start-up units'
+    if [ $LAZY = 1 ]; then
+        srows="$srows|start: unit log tables|  data: slice modules|  data: lower slices|  data: link"
+        if grep -q '^eco-run: tier: on' "$WORK/report-startup-rows.err"; then
+            # The counter symbols are defined lazily since tiering 12 (B2): no row.
+            srows="$srows|start: counter page|start: swap page|  start: swap symbols"
+        fi
+        if grep -q '^eco-run: cache: dir ' "$WORK/report-startup-rows.err"; then
+            srows="$srows|  data: cache"
+        fi
+    fi
+    oldifs=$IFS; IFS='|'
+    for w in $srows; do
+        [ -n "$(csv_calls "$WORK/srows.csv" "$w")" ] || { ok=0; why="$why '$w'"; }
+    done
+    IFS=$oldifs
+    [ "$(filt_out "$WORK/report-startup-rows.out")" = 'Hello from eco-run' ] || { ok=0; why="$why stdout"; }
+    result report-startup-rows $ok "failed:$why"
+    rm -rf "$WORK/srows-cache"
+
     run report-lowering-env env ECO_RUN_REPORT_LOWERING=1 "$R" $LV "$HELLO"
     result report-lowering-env "$([ "$(st report-lowering-env)" = 0 ] && [ "$(title_count report-lowering-env)" = 1 ] && echo 1 || echo 0)" \
         "status $(st report-lowering-env), titles $(title_count report-lowering-env)"
@@ -1513,6 +1573,19 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
     result crash-compile-thread "$(echo "$l" | grep -q '^eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread while lowering' \
         && echo "$l" | grep -q Crash_outer && ! echo "$l" | grep -q ' (speculative)' && gdb_terminated crash-compile-thread && echo 1 || echo 0)" "first '$l'"
 
+    # Tiering 12, B4: a crash on the external-name check's own thread is reported with its stack,
+    # as a compile thread's (SYS_011), and ends the run by the signal. Run on the test host
+    # (ECO_RUN_TIERTEST, or the tier legs' own binary) with its hold (ECO_RUN_TIER_TEST_HOLD=
+    # extern-check): the job walks only once every other start-up stage ended. Without it start-up
+    # creates threads beside the crash, and gdb loses a process that dies by a signal while a
+    # thread is being created ("wait returned unexpected status", "No unwaited-for children").
+    gdb_crash crash-extern-check -ex "$NOTIER" -ex 'set environment ECO_RUN_TIER_TEST_HOLD=extern-check' \
+        -ex 'break eco::externalDeclarationNames' -ex run -ex delete \
+        -ex "$PASSSEGV" -ex 'signal SIGSEGV' --args "${TIERTEST:-$R}" $LV "$M/exit_code.mlir"
+    l=$(grep '^eco-run: ' "$WORK/crash-extern-check.out" | head -1)
+    result crash-extern-check "$([ "$l" = 'eco-run: internal error: fatal signal 11 (SIGSEGV) on a JIT compile thread' ] \
+        && grep -q '^eco-run: backtrace' "$WORK/crash-extern-check.out" && gdb_terminated crash-extern-check && echo 1 || echo 0)" "first '$l'"
+
     if have "$SLEEP"; then
         gdb_crash crash-compile-thread-speculative -ex "$NOTIER" -ex "break $LOWER_FN if $SPEC_COND" -ex run -ex delete -ex "$PASSSEGV" \
             -ex 'signal SIGSEGV' --args "$R" $LV --speculate=plan --jit-threads=2 "$SLEEP"
@@ -1534,7 +1607,7 @@ if [ "$OS" = Linux ] && [ $LAZY = 1 ] && [ $GDB = 1 ]; then
         result crash-parked-listed 0 "SleepRun did not compile"
     fi
 else
-    for c in crash-in-resolver crash-compile-thread crash-compile-thread-speculative crash-parked-listed; do
+    for c in crash-in-resolver crash-compile-thread crash-extern-check crash-compile-thread-speculative crash-parked-listed; do
         skip $c "not Linux, eager platform or no gdb"
     done
 fi

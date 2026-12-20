@@ -848,6 +848,11 @@ add_library(EcoProgramLoader STATIC
     ../jit/EcoJitTls.cpp
     ../jit/EcoUnitDigest.cpp
     ../jit/EcoUnitLoweringKey.cpp
+    ../jit/EcoProgramItems.cpp
+    ../jit/EcoProgramStore.cpp
+    ../jit/EcoProgramModuleLoad.cpp
+    ../jit/EcoLoadLatch.cpp
+    ../jit/EcoProgramManifest.cpp
     RuntimeSymbols.cpp
     ../jit/JitEngineSymbols.cpp
 )
@@ -872,6 +877,8 @@ target_link_libraries(EcoProgramLoader PUBLIC
     EcoNativeDriverStatic
     EcoJitSymbols
     MLIRExecutionEngine
+    MLIRBytecodeWriter
+    MLIRBytecodeReader
     LLVMOrcJIT
     LLVMJITLink
     Threads::Threads
@@ -1731,7 +1738,9 @@ target_include_directories(eco-native-lower-check PRIVATE
 )
 target_include_directories(eco-native-lower-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../jit)
 target_link_libraries(eco-native-lower-check PRIVATE EcoNativeDriverStatic)
-target_sources(eco-native-lower-check PRIVATE ../jit/EcoStubBlock.cpp ../jit/CodeSlab.cpp)
+target_sources(eco-native-lower-check PRIVATE ../jit/EcoStubBlock.cpp ../jit/CodeSlab.cpp
+    ../jit/EcoProgramItems.cpp)
+target_link_libraries(eco-native-lower-check PRIVATE MLIRBytecodeWriter MLIRBytecodeReader)
 target_compile_features(eco-native-lower-check PRIVATE cxx_std_20)
 
 # eco-boot-native's allocator (top-level ECO_BOOT_ALLOCATOR; benchmarks/lowering-mem-loop.md,

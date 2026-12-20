@@ -45,6 +45,8 @@ using eco::jit::CachedKind;
 using eco::jit::CachedUnit;
 using eco::jit::Digest;
 using eco::jit::LowerReason;
+using eco::jit::ProgramItem;
+using eco::jit::ProgramKey;
 using eco::jit::UnitCacheKey;
 
 namespace {
@@ -1166,6 +1168,289 @@ void reviewCases() {
     }
 }
 
+
+// ========== The program level (plans/eco-run-tiering-12-lazy-cached-startup.md, A1/A3) ==========
+
+ProgramKey programKeyOf(const cache::EngineKey &e, const std::string &input) {
+    return cache::computeProgramKey(e, contentOf(input), input.size());
+}
+
+// Stores `items` (module first) of `key` in `c` and waits until the writer is idle; returns the
+// set id.
+Digest storeSet(cache::Cache &c, const ProgramKey &key, const std::string &module,
+                const std::vector<std::pair<ProgramItem, std::string>> &items) {
+    c.store(key, ProgramItem::Module, Digest{}, module);
+    const Digest set = cache::programSetId(module);
+    for (const auto &[item, bytes] : items)
+        c.store(key, item, set, bytes);
+    c.waitIdleForTest(10000);
+    return set;
+}
+
+void programCases() {
+    {
+        // The program key changes with every engine key input, the input's digest and length and
+        // every item version, and not with a run-only variable (A1).
+        const cache::EngineKey e = keyOf(baseInputs());
+        const ProgramKey base = programKeyOf(e, "module {}");
+        bool ok = base.text.find("eco-run-program-key=1\nengine=" + e.hex() + "\ninput=") == 0 &&
+                  base.text.find("\ninput-bytes=9\nitems=module:1 plan:1 facts:2 tierfacts:2 externs:1 "
+                                 "manifest:1\n") != std::string::npos;
+        std::string why = ok ? "" : "text: " + base.text + "; ";
+        std::vector<std::pair<std::string, std::function<void(cache::EngineInputs &)>>> rows = {
+            {"eco-run-build", [](auto &i) { i.buildId += "0"; }},
+            {"shared library", [](auto &i) { i.sharedLibraryIds[0] += "0"; }},
+            {"llvm", [](auto &i) { i.llvmVersion = "25"; }},
+            {"triple", [](auto &i) { i.triple = "aarch64-apple-darwin"; }},
+            {"cpu", [](auto &i) { i.cpu = "x86-64-v4"; }},
+            {"features", [](auto &i) { i.features = "+avx512f"; }},
+            {"lowering lines", [](auto &i) { i.loweringLines.replace(9, 1, "0"); }},
+            {"codegen lines", [](auto &i) { i.codegenLines = "codegen.dwarfUnwindAlways=1\n"; }},
+            {"jit-linker", [](auto &i) { i.jitLinker = "rtdyld"; }},
+            {"inline-tls", [](auto &i) { i.inlineTls = false; }},
+            {"tls bump offset", [](auto &i) { i.tlsBumpState = -24; }},
+            {"tls root offset", [](auto &i) { i.tlsRootSp = -32; }},
+            {"keyed env", [](auto &i) { i.environment.push_back("ECO_MLIR_FOLD=0"); }},
+            {"ECO_JIT_UNIT_MAX_OPS", [](auto &i) { i.environment.push_back("ECO_JIT_UNIT_MAX_OPS=0"); }},
+        };
+        for (auto &[name, change] : rows) {
+            cache::EngineInputs in = baseInputs();
+            change(in);
+            if (programKeyOf(keyOf(in), "module {}").digest == base.digest) {
+                ok = false;
+                why += name + "; ";
+            }
+        }
+        if (programKeyOf(e, "module {} ").digest == base.digest ||
+            programKeyOf(e, "module {]").digest == base.digest ||
+            cache::computeProgramKey(e, contentOf("module {}"), 10).digest == base.digest) {
+            ok = false;
+            why += "input; ";
+        }
+        for (unsigned i = 0; i < eco::jit::kProgramItemCount; ++i) {
+            eco::jit::ProgramItemVersions v = eco::jit::kProgramItemVersions;
+            ++v[i];
+            if (cache::computeProgramKey(e, contentOf("module {}"), 9, v).digest == base.digest) {
+                ok = false;
+                why += std::string("version of ") + eco::jit::programItemName((ProgramItem)i) + "; ";
+            }
+        }
+        for (const char *v : {"ECO_RUN_UNIT_LOG=/x", "ECO_RUN_CACHE_PROGRAM=0", "ECO_GC_MINOR_THREADS=3"}) {
+            cache::EngineInputs in = baseInputs();
+            in.environment.push_back(v);
+            if (programKeyOf(keyOf(in), "module {}").digest != base.digest) {
+                ok = false;
+                why += std::string("run-only ") + v + "; ";
+            }
+        }
+        result("ProgramKeyComponents", ok, why);
+    }
+    {
+        // Every item round-trips: the module gives the set id, the others are found under it.
+        const std::string d = caseDir("ProgramItemRoundTrip");
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        auto c = openCache(d);
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        const ProgramKey key = programKeyOf(processEngine(), "input");
+        bool ok = !c->loadModule(key);
+        const std::string module = bytesOf(70000, 3);
+        std::vector<std::pair<ProgramItem, std::string>> items;
+        for (unsigned i = 1; i < eco::jit::kProgramItemCount; ++i)
+            items.push_back({(ProgramItem)i, bytesOf(100 + i, (char)i)});
+        const Digest set = storeSet(*c, key, module, items);
+        auto m = c->loadModule(key);
+        ok = ok && m && m->bytes->getBuffer() == module && m->setId == set;
+        for (const auto &[item, bytes] : items) {
+            auto b = c->load(key, item, set);
+            ok = ok && b && b->getBuffer() == bytes;
+        }
+        ok = ok && !c->load(key, ProgramItem::Module, set);
+        const cache::Counters n = c->counters();
+        ok = ok && n.programStored == 6 && n.programHits == 6 && n.programMisses == 1 && n.stored == 0 &&
+             entryFiles(d).empty() && exists(c->programItemPath(key, ProgramItem::Plan));
+        const std::string r = readAll(report);
+        ok = ok && r.find("hit\tprogram-plan\t") != std::string::npos &&
+             r.find("store\tprogram-module\t") != std::string::npos;
+        result("ProgramItemRoundTrip", ok, r);
+    }
+    {
+        // A flipped payload or header byte, a truncated file, another kind and another set id:
+        // each a miss that removes the file.
+        const std::string d = caseDir("ProgramItemCorrupt");
+        auto c = openCache(d);
+        const ProgramKey key = programKeyOf(processEngine(), "corrupt");
+        const std::string module = bytesOf(5000, 1);
+        const Digest set = storeSet(*c, key, module, {{ProgramItem::Plan, bytesOf(300, 2)}});
+        const std::string mp = c->programItemPath(key, ProgramItem::Module);
+        const std::string pp = c->programItemPath(key, ProgramItem::Plan);
+        const std::string goodModule = readAll(mp), goodPlan = readAll(pp);
+        bool ok = !goodModule.empty() && !goodPlan.empty();
+        std::string why;
+        auto check = [&](const std::string &name, const std::string &path, const std::string &bytes, bool isModule,
+                         const Digest &asSet) {
+            writeAllTo(path, bytes);
+            const bool hit = isModule ? c->loadModule(key).has_value() : (bool)c->load(key, ProgramItem::Plan, asSet);
+            if (hit || exists(path)) {
+                ok = false;
+                why += name + (hit ? " hit; " : " kept; ");
+            }
+        };
+        std::string flip = goodModule;
+        flip[200] ^= 1;
+        check("module payload", mp, flip, true, set);
+        flip = goodModule;
+        flip[20] ^= 1;
+        check("module header", mp, flip, true, set);
+        check("module truncated", mp, goodModule.substr(0, goodModule.size() - 1), true, set);
+        flip = goodPlan;
+        flip[goodPlan.size() - 2] ^= 1;   // in the trailer
+        check("plan trailer", pp, flip, false, set);
+        // The plan's file under the module's name: another kind.
+        check("module of another kind", mp, goodPlan, true, set);
+        check("plan of another set", pp, goodPlan, false, cache::programSetId("other"));
+        // Rewritten good files hit again.
+        writeAllTo(mp, goodModule);
+        writeAllTo(pp, goodPlan);
+        auto m = c->loadModule(key);
+        ok = ok && m && c->load(key, ProgramItem::Plan, m->setId);
+        // loadFailed removes the file the load checked.
+        c->loadFailed(key, ProgramItem::Plan, "decode");
+        ok = ok && !exists(pp) && exists(mp);
+        result("ProgramItemCorrupt", ok, why);
+    }
+    {
+        // A module of set X and a plan of set Y (two writers of one key): the plan is missed.
+        const std::string d = caseDir("ProgramSetMixed");
+        auto c = openCache(d);
+        const ProgramKey key = programKeyOf(processEngine(), "mixed");
+        storeSet(*c, key, bytesOf(1000, 1), {{ProgramItem::Plan, bytesOf(50, 1)}});
+        const std::string planX = readAll(c->programItemPath(key, ProgramItem::Plan));
+        storeSet(*c, key, bytesOf(1000, 2), {{ProgramItem::Plan, bytesOf(50, 2)}});
+        writeAllTo(c->programItemPath(key, ProgramItem::Plan), planX);   // plan of set X, module of Y
+        auto m = c->loadModule(key);
+        const bool planHit = m && c->load(key, ProgramItem::Plan, m->setId);
+        result("ProgramSetMixed",
+               m && m->bytes->getBuffer() == bytesOf(1000, 2) && !planHit &&
+                   !exists(c->programItemPath(key, ProgramItem::Plan)),
+               "the plan of another set was used or kept");
+    }
+    {
+        // As K1 and K11: a symlink, a FIFO and a file writable by others at an item's path are
+        // rejected misses at once (never followed, never blocking) and removed; the link's
+        // target stays.
+        const std::string d = caseDir("ProgramSymlinkFifoForeign");
+        auto c = openCache(d);
+        const ProgramKey key = programKeyOf(processEngine(), "links");
+        const Digest set = storeSet(*c, key, bytesOf(1000, 1), {{ProgramItem::Plan, bytesOf(50, 1)}});
+        const std::string mp = c->programItemPath(key, ProgramItem::Module);
+        const std::string pp = c->programItemPath(key, ProgramItem::Plan);
+        const std::string good = readAll(mp), goodPlan = readAll(pp);
+        bool ok = true;
+        std::string why;
+        const std::string target = d + "/target";
+        writeAllTo(target, good);
+        unlink(mp.c_str());
+        symlink(target.c_str(), mp.c_str());
+        if (c->loadModule(key) || exists(mp) || !exists(target)) {
+            ok = false;
+            why += "symlink; ";
+        }
+        unlink(pp.c_str());
+        mkfifo(pp.c_str(), 0600);
+        bool hit = true;
+        const bool quick = finishesWithin([&] { hit = (bool)c->load(key, ProgramItem::Plan, set); }, 2000,
+                                          [&] { unblockFifo(pp); });
+        if (!quick || hit || exists(pp)) {
+            ok = false;
+            why += "fifo; ";
+        }
+        writeAllTo(pp, goodPlan, 0622);
+        if (c->load(key, ProgramItem::Plan, set) || exists(pp)) {
+            ok = false;
+            why += "writable by others; ";
+        }
+        result("ProgramSymlinkFifoForeign", ok, why);
+    }
+    {
+        // Five sets: the least recently used directory goes, a set this run used never does, and
+        // unit entries are untouched.
+        const std::string d = caseDir("ProgramEviction");
+        std::vector<ProgramKey> keys;
+        std::string unitPath;
+        {
+            auto c = openCache(d);
+            for (int i = 0; i < 5; ++i) {
+                keys.push_back(programKeyOf(processEngine(), "set" + std::to_string(i)));
+                storeSet(*c, keys.back(), bytesOf(100, (char)i), {{ProgramItem::Plan, bytesOf(10, (char)i)}});
+            }
+            UnitCacheKey k = keyFor(*c, "unit");
+            putEntry(*c, k, bytesOf(100, 1), "eco-unit-facts=2\n");
+            unitPath = c->entryPath(k.digest);
+        }
+        auto age = [&](cache::Cache &c, int i, int64_t secondsAgo) {
+            for (ProgramItem item : {ProgramItem::Module, ProgramItem::Plan})
+                setMtime(c.programItemPath(keys[i], item), secondsAgo);
+            const std::string m = c.programItemPath(keys[i], ProgramItem::Module);
+            setMtime(m.substr(0, m.find_last_of('/')), secondsAgo);
+        };
+        auto setDir = [&](cache::Cache &c, int i) {
+            const std::string m = c.programItemPath(keys[i], ProgramItem::Module);
+            return m.substr(0, m.find_last_of('/'));
+        };
+        auto c = openCache(d);
+        // set0 is the oldest but used in this run; set1 the next oldest.
+        const bool loaded = c->loadModule(keys[0]).has_value();
+        for (int i = 0; i < 5; ++i)
+            age(*c, i, 5000 - i * 100);
+        c->evictNowForTest();
+        bool ok = loaded && exists(setDir(*c, 0)) && !exists(setDir(*c, 1)) && exists(setDir(*c, 2)) &&
+                  exists(setDir(*c, 3)) && exists(setDir(*c, 4)) && exists(unitPath) &&
+                  c->counters().programEvicted == 1;
+        // A stored set counts as used too, and a further run keeps four.
+        auto c2 = openCache(d);
+        const ProgramKey fresh = programKeyOf(processEngine(), "fresh");
+        storeSet(*c2, fresh, bytesOf(100, 9), {});
+        c2->evictNowForTest();
+        unsigned left = 0;
+        for (int i = 0; i < 5; ++i)
+            left += exists(setDir(*c2, i));
+        ok = ok && exists(c2->programItemPath(fresh, ProgramItem::Module)) && left == 3 && !exists(setDir(*c2, 0)) &&
+             exists(unitPath);
+        result("ProgramEviction", ok, "sets left " + std::to_string(left));
+    }
+    {
+        // K2: once the keyed environment differs from the engine key's, no item is stored.
+        const std::string d = caseDir("ProgramStoreAfterEnvChange");
+        unsetenv("ECO_INLINE_ALLOC");
+        auto c = openCache(d);
+        const ProgramKey key = programKeyOf(processEngine(), "env");
+        c->store(key, ProgramItem::Module, Digest{}, bytesOf(100, 1));
+        setenv("ECO_INLINE_ALLOC", "0", 1);
+        c->store(key, ProgramItem::Plan, cache::programSetId(bytesOf(100, 1)), bytesOf(10, 1));
+        unsetenv("ECO_INLINE_ALLOC");
+        c->store(key, ProgramItem::Facts, cache::programSetId(bytesOf(100, 1)), bytesOf(10, 2));
+        c->waitIdleForTest(5000);
+        result("ProgramStoreAfterEnvChange",
+               exists(c->programItemPath(key, ProgramItem::Module)) &&
+                   !exists(c->programItemPath(key, ProgramItem::Plan)) &&
+                   !exists(c->programItemPath(key, ProgramItem::Facts)) && c->counters().storeSkipped == 2,
+               "an item was stored after the environment changed");
+    }
+    {
+        // ECO_RUN_CACHE_PROGRAM=0 turns the program level off, the unit level staying on.
+        unsetenv("ECO_RUN_CACHE");
+        setenv("ECO_RUN_CACHE_PROGRAM", "0", 1);
+        cache::Config off = cache::resolveConfig("/tmp/x", false);
+        setenv("ECO_RUN_CACHE_PROGRAM", "1", 1);
+        cache::Config on = cache::resolveConfig("/tmp/x", false);
+        unsetenv("ECO_RUN_CACHE_PROGRAM");
+        cache::Config unset = cache::resolveConfig("/tmp/x", false);
+        result("ProgramOffSwitch", off.enabled && !off.programEnabled && on.programEnabled && unset.programEnabled,
+               "ECO_RUN_CACHE_PROGRAM");
+    }
+}
+
 void configCase() {
     bool ok = true;
     std::string why;
@@ -1373,6 +1658,7 @@ int main(int argc, char **argv) {
     reviewCases();
     configCase();
     hotCases();
+    programCases();
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

@@ -15,6 +15,17 @@ User ruling U12 (2026-12-20): "Yes, keep the check and add the background-thread
 up-front external-name check stays, and S10 moves its work to a background thread joined before
 `main` (C7, B4).
 
+User ruling U15 (2026-12-20), Open decision 7: option (a), "wait for the write": `finishForExit`
+waits only while the program-item serialiser writes the module item (at most one write); the plan,
+facts and externs items stay cancellable. JITC_003 is amended with S4.
+
+Coordinator ruling R-B36 (2026-12-20), the S4 fill-run budget: the module bytecode is written
+straight into the cache's temporary file (no second in-memory copy of the item), built in S5.
+Whatever overshoot of the fill run remains after that is **accepted** (one fill per program and
+build). Measured in S5: `H-fill` wall 25.05 s against S6's 25.27 s (within budget), peak RSS 3.74 GiB
+against 3.47 GiB (+7.7 %, over the 5 % budget, accepted): MLIR's bytecode writer holds its own
+section buffers until it emits, so streaming the output saved only about 20 MB.
+
 **Schedule (U11): implemented after step 11 lands.** Step 11 (lazy loop entries) is being built in
 the same tree now and edits `EcoLazyEngine.cpp` (`start`, `request`, the tier job), the swap page and
 other JIT files. The implementer of step 12 starts only after step 11's report
@@ -606,7 +617,7 @@ eco-run-program-key=1
 engine=<engine key hex>                 the unit cache's engine key, this run (C10)
 input=<BLAKE3 of the input bytes hex>   the bytes read before --delete-input removed the file
 input-bytes=<n>
-items=module:1 plan:1 facts:1 tierfacts:1 externs:1 manifest:1
+items=module:1 plan:1 facts:2 tierfacts:2 externs:1 manifest:1   (facts and tierfacts at 2 since S7)
 ```
 
 Program key = BLAKE3 of that text. Never the path or mtime: under `eco run` the path holds a pid and
@@ -696,7 +707,8 @@ manifest arrive later in the run; one file per item reuses the entry format and 
   because a normal exit runs `std::exit` and static destructors. The module's bytecode write cannot be
   cancelled part-way, so "nothing waits at exit" and "no MLIR code runs during exit" conflict for it.
   Whether MLIR's bytecode writer touches anything a static destructor frees is **UNVERIFIED**; the
-  choice is Open decision 7. Plan, facts and externs items are encoded by code of this step and can
+  choice was Open decision 7, closed by **U15** (2026-12-20): `finishForExit` waits while the module
+  write runs, and only then. Plan, facts and externs items are encoded by code of this step and can
   be made cancellable between chunks, as the facts build is.
 - Size limits: the writer's existing rules refuse an entry larger than a quarter of the cap and skip
   stores while 256 MiB are queued (Current state 8). Program items are outside the cap (Open decision
@@ -725,6 +737,13 @@ manifest arrive later in the run; one file per item reuses the entry format and 
   added to the manifest. The relink after a failed link of a hit (`publishHeldWith`, `produce(unit,
   nullptr, CacheUse::KeyOnly)`) never uses the manifest: it lowers afresh from the unit module, as
   today.
+- **Deviation (coordinator ruling R-B37, 2026-12-20):** on a manifest entry whose object is absent
+  from the unit cache (not on a failed check), the miss does not take today's path in full: the unit
+  module is built and lowered, but the manifest's key is used for the store, with no digest and no
+  second lookup. Keys are deterministic in the set and the request, so the key is the one the digest
+  would give; test hosts check it (`ECO_RUN_TIER_TEST_MANIFEST_VERIFY=1` recomputes each such key and
+  counts those that differ: `manifest-stale-entry`, and the Hello warm run, 2,804 checked, 0 differ).
+  Effect on `H-warm`: `cache digest` 0.66 s (2,764) to 0.11 s (371), pauses 2.37 to 2.22 s.
 - A manifest entry is used only by the lookup the engine would make anyway, at the same moment and
   for the same reason: demand, speculative, start, or a tier job after the unit became hot in this run
   (JITC_001's hot rule unchanged). Nothing is prefetched or preloaded from it. The last-run record
@@ -753,6 +772,34 @@ manifest arrive later in the run; one file per item reuses the entry format and 
   names instead (same names: the facts' nodes are the module's symbols). The loader thread parses
   MLIR, so it has the serialiser's two problems (A3): a fatal error on it must not end the run, and
   it must not run during exit (a run that exits before the latch opens).
+- **As built (S7, coordinator rulings of 2026-12-20).**
+  - The facts gained a `localGlobal` node bit (facts and tierfacts item versions 2), so the data
+    unit's slice count and exported names come from the facts alone. The full slice plan is built
+    after the latch, only when a slice misses.
+  - The latch is LLVM-free (`EcoLoadLatch`), so `jit-scheduler-tsan` covers it.
+  - At exit, a load that has not started never starts, and a parse in progress is waited for
+    (JITC_003).
+  - **R-B38: a bad set never fails a run.** The program's input is kept until the latch opens. If
+    the item's parse or the facts' binding fails, the loader reports the item, takes today's cold
+    path on the input (parse, pipeline, `prepareSplitSource`) in the same context, binds the cached
+    facts to that module and opens the latch. Only if that binding fails too does the run end, with
+    a fatal internal error naming the program cache.
+    - Tested with `ECO_RUN_TIER_TEST_MODULE_LOAD=fail-parse`: `module-load-fallback`, and the Hello
+      identity, 11,236/11,236.
+    - The kept input costs at most its size (15.6 MB for the compiler, file-mapped) until the latch
+      opens.
+  - The warm RSS rise of S7 (+350 MB on `H-warm`) is accepted for now.
+- **As built (S9).** The loader reads the `tierfacts` item's bytes with the set. `prepareTier`
+  decodes and binds them (`decodeSplitFacts`, after the module latch) only when a unit is hot in
+  this run.
+  - **A bad item** is reported to the cache and the facts are built.
+  - **Built facts** go to the serialiser through a sink the loader sets once the store starts. Facts
+    built earlier wait in the engine. The serialiser takes them in its manifest loop, never awaited at
+    exit.
+  - **The `--verbose` tier line** says `s facts (built|loaded|base in X s)`. X is the decode or the
+    build alone; the first figure, `tierFactsNs`, includes the wait on the module latch.
+  - **On `H-warm`,** loaded takes 0.08-0.11 s, against 1.4-1.5 s built. The scheduler's facts time
+    stays about 2.3 s, bounded by the module latch.
 - **Rejected:** per-function lazy materialisation of the cached bytecode (MLIR's lazy loading of
   isolated regions): it mutates the shared frozen module while compile threads read and clone other
   functions, the reader is single-threaded, and whether `llvm.func` and `llvm.mlir.global` bodies load
@@ -1403,7 +1450,10 @@ compile threads, whose stacks are registered), SYS_010.
    (`--speculate=plan`) shortens the cold Hello build's pauses clearly, whether to change the default
    (it changes CPU use and memory for every program; the cap of 8 threads and `refs` were chosen by
    earlier plans of the JIT series). Not changed by step 12.
-7. **The serialiser at exit** (A3, found by the adversarial review): every other thread that runs
+7. **The serialiser at exit**: **closed by U15 (2026-12-20): option (a), "wait for the write".**
+   `finishForExit` waits only while the module item's write runs (at most one write); the plan,
+   facts and externs items stay cancellable; JITC_003 amended (S4). The question as it was put:
+   (A3, found by the adversarial review): every other thread that runs
    MLIR code is stopped before a normal exit runs static destructors (`finishForExit` cancels and
    waits for compile-thread work and the tier facts build), but the module item's bytecode write
    cannot be cancelled part-way, and JITC_003 says nothing in the cache is awaited at exit. Options:

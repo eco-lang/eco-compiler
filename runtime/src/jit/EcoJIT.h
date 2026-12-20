@@ -63,6 +63,7 @@
 #include "EcoJitTls.h"
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/Support/Error.h"
@@ -178,6 +179,34 @@ public:
     // error if a name is already defined.
     llvm::Error defineAbsolute(llvm::ArrayRef<std::pair<std::string, uint64_t>> symbols,
                                bool callable = true);
+
+    // Where a lazily defined absolute symbol is (tiering 12, B2): given an
+    // unmangled name, returns true with its address, and whether it is
+    // callable, for a name it knows; false leaves the name alone (a missing
+    // symbol then fails the link as before). Must give the same answer for a
+    // name every time, read only what is fixed before the first link, and
+    // take no engine lock: ORC may call it on any thread that links or looks up.
+    using AbsoluteSymbolSource =
+        std::function<bool(llvm::StringRef name, uint64_t &address, bool &callable)>;
+
+    // Adds to the engine's library a definition generator that defines, on
+    // first request, the absolute symbols `source` knows, each exactly once
+    // (ORC serialises one generator's calls, but a lookup that filtered its
+    // names before another call defined them can still hand one over again:
+    // such names are skipped). Call once, before anything links.
+    void addAbsoluteGenerator(AbsoluteSymbolSource source);
+
+    // The target's global prefix ('_' on Darwin, 0 on ELF and COFF x86-64).
+    char globalPrefix() const;
+
+    // Calls `names` with a visitor; the visitor returns true, and stops the
+    // walk, at the first unmangled name that the library defines eagerly (the
+    // symbol table, the inline-TLS words, every `defineAbsolute` name). Returns
+    // that name with the target's global prefix, or an empty string. The
+    // check a generator's names need, since a generated name never collides
+    // (B2); interns nothing.
+    std::string firstEagerlyDefined(
+        llvm::function_ref<void(llvm::function_ref<bool(llvm::StringRef)>)> names) const;
 
     // Links one object into the code slab and makes its symbols resolvable.
     // Applies `EcoJITOptions::objectTransform` first (its error fails the
@@ -349,6 +378,11 @@ private:
     // checks. They point into the session's string pool, so `~EcoJIT` clears
     // them before it destroys `jit_`.
     llvm::DenseSet<llvm::orc::SymbolStringPtr> tableNames_;
+    // Every unmangled name defined eagerly in the library (`registerSymbols`
+    // and `defineAbsolute`), as plain strings for `firstEagerlyDefined`.
+    // Guarded by `eagerNamesMutex_`.
+    mutable std::mutex eagerNamesMutex_;
+    llvm::StringSet<> eagerNames_;
 };
 
 // The names the LLVM-dialect module `module` uses but does not define: each
@@ -359,7 +393,10 @@ private:
 // 12). Sorted, each name once. The JIT symbol table must define every one:
 // the lazy engine checks them before `main` with `expectExternalNames`,
 // although it lowers most code later (plans/eco-run-jit-03-symbol-table.md).
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module);
+// With `parallel` (tiering 12, coordinator ruling R-B39) the symbol uses of the
+// top-level operations are collected on the module context's thread pool, idle
+// before main, in parts that are merged; the result is the same list.
+std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel = false);
 
 } // namespace eco
 

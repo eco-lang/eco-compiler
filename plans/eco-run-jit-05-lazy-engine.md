@@ -657,6 +657,13 @@ addresses. `defineAbsolute` mangles every name with the target's global prefix
 (`MangleAndInterner`; `_` on Mach-O), as lookups are mangled. `__eco_lazy.n` is a tooling name.
 No unit references a slot. The engine addresses slot `i` as `slots + 8 + 8 * i`.
 
+> **Note (2026-12-20, tiering step 12, B2;
+> `plans/eco-run-tiering-12-lazy-cached-startup.md`).** The stub, slot, unit-counter and
+> loop-swap-word symbols are now defined on first reference instead of eagerly. A definition
+> generator (`EcoJIT::addAbsoluteGenerator`, class `AbsoluteGenerator` in `EcoJIT.cpp`) defines
+> each one the first time a link asks for it. The eager `defineAbsolute` form is kept only under
+> the test hosts' `ECO_RUN_TIER_TEST_STARTUP=eager`.
+
 **The stub object, as listeners see it.** The stub block is reported to the object listeners
 (Design 9) as one `JitObject` named `<eco stub object>`, with its code and data ranges and its
 symbols: every `n`, every `__eco_slot.n` and every `__eco_lazy.n`. It is the one object that

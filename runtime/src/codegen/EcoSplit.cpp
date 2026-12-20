@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
+#include "EcoByteCodec.h"
 #include "dialect/EcoDialect.h"
 #include "LoweringStats.h"
 
@@ -346,6 +347,9 @@ struct SplitFacts {
     bool listChunks = false;
     // The source's top-level operations that are not symbols.
     std::vector<Operation *> nonSymbol;
+    // Facts decoded without their module (tiering 12, A5): how many non-symbol operations
+    // `bindSplitFacts` must find. `src` is null and no node has an operation until then.
+    uint32_t unboundNonSymbol = 0;
     // When set, the operation building the facts took this long (stats).
     Clock::time_point started;
 
@@ -570,7 +574,8 @@ struct BuiltModule {
 
 // Builds one module from `members`, the node indices of `F.g` with their
 // roles (1 owned, 2 import copy, 3 declaration), ascending by index, as
-// `EcoSplit.h`'s file comment describes. Owned functions are recorded for a
+// `EcoSplit.h`'s file comment describes (role 4: a demoted global definition,
+// `cloneDataSliceModule`). Owned functions are recorded for a
 // later move or cloned (`owned`). `withNonSymbolOps` also clones the source's
 // non-symbol operations other than the module flags (partition 0, or the
 // data unit). `hiddenProgramDecls` gives declarations of symbols the source
@@ -650,6 +655,20 @@ void buildModuleFromRoles(const SplitFacts &F,
                 gv.setLinkage(LLVM::Linkage::External);
                 gv.setVisibility_(vis);
             }
+            m.getBody()->push_back(d);
+            last = d;
+            break;
+        }
+        case 4: {
+            // A global definition another data slice owns, as the data unit's
+            // slicing demotes it (tiering 12, B1): no value or initializer,
+            // external, hidden, no comdat, every other attribute kept.
+            Operation *d = op->cloneWithoutRegions();
+            auto gv = cast<LLVM::GlobalOp>(d);
+            gv.removeValueAttr();
+            gv.setLinkage(LLVM::Linkage::External);
+            gv.setVisibility_(LLVM::Visibility::Hidden);
+            gv.removeComdatAttr();
             m.getBody()->push_back(d);
             last = d;
             break;
@@ -974,16 +993,256 @@ SplitFactsParams splitFactsParamsForLevel(unsigned optLevel) {
     return p;
 }
 
-void prepareSplitSource(ModuleOp module) {
-    MLIRContext *ctx = module.getContext();
-    registerBuiltinDialectTranslation(*ctx);
-    registerLLVMDialectTranslation(*ctx);
+void registerSplitTranslations(MLIRContext &ctx) {
+    registerBuiltinDialectTranslation(ctx);
+    registerLLVMDialectTranslation(ctx);
     DialectRegistry reg;
     reg.addExtension(+[](MLIRContext *, eco::EcoDialect *d) {
         d->addInterfaces<CompactCallTranslation>();
     });
-    ctx->appendDialectRegistry(reg);
+    ctx.appendDialectRegistry(reg);
+}
+
+void prepareSplitSource(ModuleOp module) {
+    registerSplitTranslations(*module.getContext());
     compactCalls(module);
+}
+
+namespace {
+
+constexpr llvm::StringLiteral kFactsMagic("eco-split-facts=2\n");
+enum NodeBits : uint8_t { kFunc = 1, kGlobal = 2, kDef = 4, kInterposable = 8, kLocalGlobal = 16 };
+constexpr uint8_t kAllNodeBits = 31;
+
+uint8_t nodeBits(const symgraph::Node &n) {
+    return (n.isFunc ? kFunc : 0) | (n.isGlobal ? kGlobal : 0) | (n.isDef ? kDef : 0) |
+           (n.interposable ? kInterposable : 0) | (n.localGlobal ? kLocalGlobal : 0);
+}
+
+// A node with `bits` and no operation (the facts of a module not loaded yet, tiering 12, A5).
+symgraph::Node nodeFromBits(StringAttr name, uint8_t bits) {
+    symgraph::Node n;
+    n.name = name;
+    n.isFunc = bits & kFunc;
+    n.isGlobal = bits & kGlobal;
+    n.isDef = bits & kDef;
+    n.interposable = bits & kInterposable;
+    n.localGlobal = bits & kLocalGlobal;
+    return n;
+}
+
+// The node of top-level operation `op` as symgraph::build makes it (without edges); false for
+// an operation that is not a symbol.
+bool nodeOf(Operation &op, symgraph::Node &n) {
+    auto nameAttr = op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+    if (!nameAttr)
+        return false;
+    n = symgraph::Node();
+    n.op = &op;
+    n.name = nameAttr;
+    if (auto f = dyn_cast<LLVM::LLVMFuncOp>(op)) {
+        n.isFunc = true;
+        n.isDef = !f.isExternal();
+        auto l = f.getLinkage();
+        n.interposable = l == LLVM::Linkage::Weak || l == LLVM::Linkage::Linkonce ||
+                         l == LLVM::Linkage::ExternWeak || l == LLVM::Linkage::Common;
+    } else if (auto gv = dyn_cast<LLVM::GlobalOp>(op)) {
+        n.isGlobal = true;
+        n.isDef = gv.getValueAttr() || !gv.getInitializerRegion().empty();
+        auto l = gv.getLinkage();
+        n.localGlobal = l == LLVM::Linkage::Private || l == LLVM::Linkage::Internal ||
+                        l == LLVM::Linkage::AvailableExternally;
+    }
+    return true;
+}
+
+} // namespace
+
+std::string encodeSplitFacts(const SplitFacts &F) {
+    bytes::Writer w;
+    w.raw(kFactsMagic);
+    w.u8(F.imports ? 1 : 0);
+    w.u32(F.leafMaxOps);
+    w.u32(F.soloThreshold);
+    w.u8(F.listChunks ? 1 : 0);
+    w.u32((uint32_t)F.n);
+    for (const symgraph::Node &n : F.g.nodes) {
+        w.str(n.name.getValue());
+        w.u8(nodeBits(n));
+    }
+    w.u32s(F.g.outBegin);
+    w.u32s(F.g.outTarget);
+    w.u8s(F.g.outKind);
+    w.u32s(F.g.extraRoots);
+    w.u32s(F.g.extraTakes);
+    w.u32s(F.defFns);
+    w.u64s(F.cost);
+    w.u8s(F.solo);
+    w.u8s(F.capTooBig);
+    w.u8s(F.addressTaken);
+    w.u32((uint32_t)F.nonSymbol.size());
+    return w.take();
+}
+
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext *ctx,
+                                                                    llvm::StringRef in) {
+    auto bad = [](const llvm::Twine &why) {
+        return llvm::createStringError(llvm::Twine("split facts: ") + why);
+    };
+    bytes::Reader r(in);
+    r.expect(kFactsMagic);
+    auto F = std::make_unique<SplitFacts>();
+    F->started = Clock::now();
+    F->ctx = ctx;
+    F->imports = r.flag();
+    F->leafMaxOps = r.u32();
+    F->soloThreshold = r.u32();
+    F->listChunks = r.flag();
+    const uint32_t n = r.count(5);
+    std::vector<std::string> names(n);
+    std::vector<uint8_t> bits(n);
+    for (uint32_t i = 0; i < n && r.ok(); ++i) {
+        names[i] = r.str();
+        bits[i] = r.u8();
+    }
+    symgraph::Graph &g = F->g;
+    g.outBegin = r.u32s();
+    g.outTarget = r.u32s();
+    g.outKind = r.u8s();
+    g.extraRoots = r.u32s();
+    g.extraTakes = r.u32s();
+    F->defFns = r.u32s();
+    F->cost = r.u64s();
+    std::vector<uint8_t> solo = r.u8s(), capTooBig = r.u8s(), addressTaken = r.u8s();
+    const uint32_t nonSymbol = r.u32();
+    if (!r.atEnd())
+        return bad("truncated, malformed or trailing bytes");
+    // The arrays: sizes, ranges, the CSR form.
+    const size_t m = g.outTarget.size();
+    if (g.outBegin.size() != (size_t)n + 1 || g.outBegin.front() != 0 || g.outBegin.back() != m ||
+        g.outKind.size() != m)
+        return bad("edge arrays of the wrong size");
+    for (uint32_t i = 0; i < n; ++i)
+        if (g.outBegin[i] > g.outBegin[i + 1])
+            return bad("edge offsets decrease");
+    for (size_t e = 0; e < m; ++e)
+        if (g.outTarget[e] >= n || g.outKind[e] == 0 || (g.outKind[e] & ~symgraph::AllEdgeKinds))
+            return bad("edge " + llvm::Twine(e) + " out of range");
+    for (const std::vector<uint32_t> *v : {&g.extraRoots, &g.extraTakes, &F->defFns})
+        for (uint32_t x : *v)
+            if (x >= n)
+                return bad("node index out of range");
+    if (F->cost.size() != n || solo.size() != n || capTooBig.size() != n || addressTaken.size() != n)
+        return bad("per-node arrays of the wrong size");
+    for (const std::vector<uint8_t> *v : {&solo, &capTooBig, &addressTaken})
+        for (uint8_t x : *v)
+            if (x > 1)
+                return bad("a flag is not 0 or 1");
+    // The nodes, named in the context, with no operation until `bindSplitFacts`.
+    g.nodes.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (bits[i] & ~kAllNodeBits)
+            return bad("node " + llvm::Twine(i) + " has unknown bits");
+        StringAttr name = StringAttr::get(ctx, names[i]);
+        if (!g.index.try_emplace(name, i).second)
+            return bad("node name " + names[i] + " twice");
+        g.nodes.push_back(nodeFromBits(name, bits[i]));
+    }
+    // The defined functions, in graph order.
+    {
+        std::vector<uint32_t> defFns;
+        for (uint32_t i = 0; i < n; ++i)
+            if (g.nodes[i].isFunc && g.nodes[i].isDef)
+                defFns.push_back(i);
+        if (defFns != F->defFns)
+            return bad("the defined functions do not match the nodes");
+    }
+    F->n = n;
+    F->solo.assign(solo.begin(), solo.end());
+    F->capTooBig.assign(capTooBig.begin(), capTooBig.end());
+    F->addressTaken.assign(addressTaken.begin(), addressTaken.end());
+    F->unboundNonSymbol = nonSymbol;
+    return std::move(F);
+}
+
+llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
+    auto bad = [](const llvm::Twine &why) {
+        return llvm::createStringError(llvm::Twine("split facts: ") + why);
+    };
+    if (F.src)
+        return bad("already bound");
+    if (module.getContext() != F.ctx)
+        return bad("the module is in another context");
+    // The binding: node i is the i-th top-level symbol operation, with its name and kind.
+    std::vector<Operation *> ops, nonSymbol;
+    ops.reserve(F.n);
+    for (Operation &op : *module.getBody()) {
+        symgraph::Node node;
+        if (!nodeOf(op, node)) {
+            nonSymbol.push_back(&op);
+            continue;
+        }
+        const uint32_t i = (uint32_t)ops.size();
+        if (i >= F.n || node.name != F.g.nodes[i].name || nodeBits(node) != nodeBits(F.g.nodes[i]))
+            return bad("node " + llvm::Twine(i) + " (" +
+                       (i < F.n ? F.g.nodes[i].name.getValue().str() : std::string("?")) +
+                       ") does not match the module");
+        ops.push_back(&op);
+    }
+    if (ops.size() != F.n || nonSymbol.size() != F.unboundNonSymbol)
+        return bad("the module has other symbols or non-symbol operations");
+    for (uint32_t i = 0; i < F.n; ++i)
+        F.g.nodes[i].op = ops[i];
+    F.nonSymbol = std::move(nonSymbol);
+    F.src = module;
+    return llvm::Error::success();
+}
+
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(ModuleOp module, llvm::StringRef in) {
+    auto F = decodeSplitFactsUnbound(module.getContext(), in);
+    if (!F)
+        return F.takeError();
+    if (llvm::Error err = bindSplitFacts(**F, module))
+        return std::move(err);
+    return std::move(*F);
+}
+
+bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why) {
+    auto differ = [&](const char *what) {
+        why = what;
+        return false;
+    };
+    if (a.imports != b.imports || a.leafMaxOps != b.leafMaxOps || a.soloThreshold != b.soloThreshold)
+        return differ("parameters");
+    if (a.listChunks != b.listChunks)
+        return differ("listChunks");
+    if (a.n != b.n || a.g.nodes.size() != b.g.nodes.size())
+        return differ("node count");
+    for (size_t i = 0; i < a.g.nodes.size(); ++i)
+        if (a.g.nodes[i].name.getValue() != b.g.nodes[i].name.getValue() ||
+            nodeBits(a.g.nodes[i]) != nodeBits(b.g.nodes[i])) {
+            why = "node " + std::to_string(i) + " (" + a.g.nodes[i].name.getValue().str() + ")";
+            return false;
+        }
+    if (a.g.outBegin != b.g.outBegin || a.g.outTarget != b.g.outTarget || a.g.outKind != b.g.outKind)
+        return differ("edges");
+    if (a.g.extraRoots != b.g.extraRoots)
+        return differ("extraRoots");
+    if (a.g.extraTakes != b.g.extraTakes)
+        return differ("extraTakes");
+    if (a.defFns != b.defFns)
+        return differ("defFns");
+    if (a.cost != b.cost)
+        return differ("cost");
+    if (a.solo != b.solo)
+        return differ("solo");
+    if (a.capTooBig != b.capTooBig)
+        return differ("capTooBig");
+    if (a.addressTaken != b.addressTaken)
+        return differ("addressTaken");
+    if (a.nonSymbol.size() != b.nonSymbol.size())
+        return differ("non-symbol operations");
+    return true;
 }
 
 llvm::Expected<std::unique_ptr<SplitFacts>>
@@ -1057,12 +1316,11 @@ std::vector<std::vector<uint32_t>> referencedUnits(
     return out;
 }
 
-llvm::Expected<OwningOpRef<ModuleOp>>
-cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec,
-                PartitionWorkerInfo &info) {
-    if (module != F.src)
-        return llvm::createStringError(std::errc::invalid_argument,
-                                       "cloneUnitModule: the facts are of another module");
+namespace {
+
+// The roles of `cloneUnitModule`'s module for `spec`, ascending by node.
+llvm::Expected<std::vector<std::pair<uint32_t, uint8_t>>>
+unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
     const symgraph::Graph &g = F.g;
     // The unit's roles, sparse: owned, then the import closure of the owned
     // functions and their copies, then what any of them names.
@@ -1106,6 +1364,22 @@ cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec
 
     std::vector<std::pair<uint32_t, uint8_t>> members(role.begin(), role.end());
     std::sort(members.begin(), members.end());
+    return members;
+}
+
+} // namespace
+
+llvm::Expected<OwningOpRef<ModuleOp>>
+cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec,
+                PartitionWorkerInfo &info) {
+    if (module != F.src)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "cloneUnitModule: the facts are of another module");
+    const symgraph::Graph &g = F.g;
+    auto roles = unitModuleRoles(F, spec);
+    if (!roles)
+        return roles.takeError();
+    const std::vector<std::pair<uint32_t, uint8_t>> &members = *roles;
     BuiltModule built;
     buildModuleFromRoles(F, members, /*withNonSymbolOps=*/spec.withGlobals,
                          OwnedOps::Clone, spec.hiddenProgramDecls, built);
@@ -1121,6 +1395,178 @@ cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec
     info.exportsLate.clear();
     for (uint32_t i : spec.owned)
         info.exports.push_back(g.nodes[i].name.getValue().str());
+    return std::move(built.mod);
+}
+
+uint64_t splitFactsGlobalDefinitions(const SplitFacts &F) {
+    uint64_t n = 0;
+    for (const symgraph::Node &node : F.g.nodes)
+        n += node.isGlobal && node.isDef;
+    return n;
+}
+
+namespace {
+
+// Calls `fn` with the node of every symbol `op`'s own attributes name (no
+// nested operation), except the attributes named in `skip`: what
+// `SymbolTable::getSymbolUses` finds in a clone of `op` without regions and
+// without those attributes.
+void shallowSymbolUses(Operation *op, llvm::ArrayRef<StringRef> skip, const symgraph::Graph &g,
+                       llvm::function_ref<void(uint32_t)> fn) {
+    for (NamedAttribute na : op->getAttrDictionary()) {
+        if (llvm::is_contained(skip, na.getName().getValue()))
+            continue;
+        na.getValue().walk([&](SymbolRefAttr r) {
+            int t = g.lookup(r.getRootReference());
+            if (t >= 0)
+                fn((uint32_t)t);
+        });
+    }
+}
+
+} // namespace
+
+namespace {
+// The global definitions in node order: `DataSlicePlan::defs` (the data unit owns every one).
+std::vector<uint32_t> globalDefinitions(const SplitFacts &F) {
+    std::vector<uint32_t> out;
+    for (uint32_t i = 0; i < F.n; ++i)
+        if (F.g.nodes[i].isGlobal && F.g.nodes[i].isDef)
+            out.push_back(i);
+    return out;
+}
+} // namespace
+
+bool splitFactsBound(const SplitFacts &F) { return (bool)F.src; }
+
+void forEachSplitFactsGlobal(const SplitFacts &F, llvm::function_ref<void(llvm::StringRef)> f) {
+    for (const symgraph::Node &n : F.g.nodes)
+        if (n.isGlobal)
+            f(n.name.getValue());
+}
+
+unsigned dataSliceCount(const SplitFacts &F, unsigned maxGlobals) {
+    const uint64_t defs = globalDefinitions(F).size();
+    return (unsigned)std::max<uint64_t>(1, (defs + maxGlobals - 1) / std::max(1u, maxGlobals));
+}
+
+std::vector<std::string> dataSliceExportedNames(const SplitFacts &F, unsigned maxGlobals,
+                                                unsigned part) {
+    const std::vector<uint32_t> defs = globalDefinitions(F);
+    std::vector<std::string> out;
+    const size_t from = (size_t)part * maxGlobals;
+    const size_t to = std::min(defs.size(), from + maxGlobals);
+    for (size_t k = from; k < to; ++k)
+        if (!F.g.nodes[defs[k]].localGlobal)
+            out.push_back(F.g.nodes[defs[k]].name.getValue().str());
+    return out;
+}
+
+llvm::Expected<DataSlicePlan> planDataSlices(ModuleOp module, const SplitFacts &F,
+                                             unsigned maxGlobals) {
+    if (module != F.src)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "planDataSlices: the facts are of another module");
+    if (maxGlobals == 0)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "planDataSlices: at least one global per slice");
+    const symgraph::Graph &g = F.g;
+    DataSlicePlan p;
+    p.maxGlobals = maxGlobals;
+    UnitModuleSpec spec;
+    spec.withGlobals = true;
+    spec.hiddenProgramDecls = true;
+    auto roles = unitModuleRoles(F, spec);
+    if (!roles)
+        return roles.takeError();
+    p.members = std::move(*roles);
+    p.baseUsed.assign(F.n, 0);
+    p.demotedCount.assign(F.n, 0);
+    p.demotedBegin.push_back(0);
+    auto use = [&](uint32_t t) { p.baseUsed[t] = 1; };
+    for (auto [i, role] : p.members) {
+        Operation *op = g.nodes[i].op;
+        if (role == 1) {
+            // A global definition: what it names once demoted (its own
+            // attributes but the value and the comdat).
+            p.defs.push_back(i);
+            auto gv = cast<LLVM::GlobalOp>(op);
+            const StringRef skip[] = {gv.getValueAttrName().getValue(),
+                                      gv.getComdatAttrName().getValue()};
+            const size_t from = p.demotedUses.size();
+            shallowSymbolUses(op, skip, g, [&](uint32_t t) { p.demotedUses.push_back(t); });
+            std::sort(p.demotedUses.begin() + from, p.demotedUses.end());
+            p.demotedUses.erase(std::unique(p.demotedUses.begin() + from, p.demotedUses.end()),
+                                p.demotedUses.end());
+            for (size_t k = from; k < p.demotedUses.size(); ++k)
+                p.demotedCount[p.demotedUses[k]] += 1;
+            p.demotedBegin.push_back((uint32_t)p.demotedUses.size());
+        } else if (role == 2) {
+            for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
+                use(g.outTarget[e]);
+        } else if (role == 3) {
+            // A declaration: its attributes without regions (a global's value
+            // removed).
+            llvm::SmallVector<StringRef, 1> skip;
+            if (auto gv = dyn_cast<LLVM::GlobalOp>(op))
+                skip.push_back(gv.getValueAttrName().getValue());
+            shallowSymbolUses(op, skip, g, use);
+        }
+    }
+    for (uint32_t t : g.extraRoots)
+        use(t);
+    return std::move(p);
+}
+
+llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, const SplitFacts &F,
+                                                           const DataSlicePlan &p, unsigned part) {
+    if (module != F.src)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "cloneDataSliceModule: the facts are of another module");
+    const symgraph::Graph &g = F.g;
+    const uint64_t lo = (uint64_t)part * p.maxGlobals;
+    const uint64_t hi = std::min<uint64_t>(lo + p.maxGlobals, p.defs.size());
+    // What the module names before unused declarations go: every member's
+    // part that does not depend on the slice, the demoted definitions' own
+    // attributes, and the slice's definitions in full.
+    std::vector<char> used(p.baseUsed);
+    std::vector<uint32_t> demoted(p.demotedCount);
+    for (uint64_t k = lo; k < hi; ++k) {
+        const uint32_t i = p.defs[k];
+        for (uint32_t e = p.demotedBegin[k]; e < p.demotedBegin[k + 1]; ++e)
+            demoted[p.demotedUses[e]] -= 1;
+        for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
+            used[g.outTarget[e]] = 1;
+    }
+    for (uint32_t t = 0; t < F.n; ++t)
+        if (demoted[t])
+            used[t] = 1;
+    std::vector<std::pair<uint32_t, uint8_t>> members;
+    members.reserve(p.members.size());
+    uint64_t def = 0;
+    for (auto [i, role] : p.members) {
+        if (role == 1) {
+            const uint64_t k = def++;
+            if (k >= lo && k < hi)
+                members.push_back({i, 1});
+            else if (used[i])
+                members.push_back({i, 4});
+        } else if (role == 3 && (g.nodes[i].isFunc || g.nodes[i].isGlobal)) {
+            if (used[i])
+                members.push_back({i, 3});
+        } else {
+            members.push_back({i, role});
+        }
+    }
+    BuiltModule built;
+    buildModuleFromRoles(F, members, /*withNonSymbolOps=*/true, OwnedOps::Clone,
+                         /*hiddenProgramDecls=*/true, built);
+    if (!built.factFailure.empty())
+        return llvm::createStringError(
+            std::errc::invalid_argument,
+            "EcoSplit: a unit's declaration or copy of '%s' does not carry "
+            "its owner's eco-cap facts (01 S6)",
+            built.factFailure.c_str());
     return std::move(built.mod);
 }
 

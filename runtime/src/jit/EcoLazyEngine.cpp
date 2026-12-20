@@ -33,6 +33,7 @@
 #include <iostream>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 
 #if defined(_WIN32)
@@ -287,6 +288,15 @@ std::pair<uint64_t, uint64_t> bounds(const std::vector<std::pair<uint64_t, uint6
     return {lo, hi};
 }
 
+// The slot symbol of a function `f` is `__eco_slot.f` (HEAP_101).
+constexpr char kSlotPrefix[] = "__eco_slot.";
+
+// A start-up row of the lowering report (tiering 12, S0), or nothing without a report.
+std::unique_ptr<LoweringStats::Scope> startScope(LoweringStats *stats, const char *name) {
+    return stats ? std::make_unique<LoweringStats::Scope>(*stats, name)
+                 : std::unique_ptr<LoweringStats::Scope>();
+}
+
 } // namespace
 
 llvm::Expected<std::unique_ptr<LazyEngine>>
@@ -294,6 +304,22 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                    mlir::OwningOpRef<mlir::ModuleOp> frozen, UnitPlan plan,
                    ObjectLoweringOptions lowering, std::unique_ptr<EcoJIT> jit,
                    LazyEngineOptions options) {
+    // The engine; declared before `beforeFailure`, so that on a failure the
+    // engine (which owns the context, module and JIT once they are moved in)
+    // is destroyed only after `beforeFailure` ran.
+    std::unique_ptr<LazyEngine> e;
+    // Tiering 12, B4: runs on every failure, before the engine and the
+    // module, context and JIT it was given are destroyed: the loader's
+    // background external-name check reads all of them (and, R-B39, runs on
+    // the context's thread pool), so it is joined here.
+    struct BeforeFailure {
+        std::function<void()> fn;
+        bool succeeded = false;
+        ~BeforeFailure() {
+            if (!succeeded && fn)
+                fn();
+        }
+    } beforeFailure{options.beforeCreateFails};
     if (gRunning.load())
         return llvm::make_error<LoweringError>(LoweringStage::Symbols,
                                                "another JIT program is running in this process");
@@ -308,7 +334,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     if (!context->getLoadedDialect<mlir::LLVM::LLVMDialect>())
         return llvm::make_error<LoweringError>(LoweringStage::Symbols,
                                                "the JIT's MLIR context has no LLVM dialect");
-    std::unique_ptr<LazyEngine> e(new LazyEngine());
+    e.reset(new LazyEngine());
     e->context_ = std::move(context);
     e->module_ = std::move(frozen);
     e->plan_ = std::move(plan);
@@ -316,20 +342,31 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     e->options_ = std::move(options);
     e->jit_ = std::move(jit);
 
-    SplitFactsParams fp = splitFactsParamsForLevel(lowering.optLevel);
-    auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold);
-    if (!facts)
-        return llvm::make_error<LoweringError>(LoweringStage::Plan,
-                                               llvm::toString(facts.takeError()));
-    e->facts_ = std::move(*facts);
+    if (!e->module_ && !(e->options_.moduleLoad && e->options_.prebuiltFacts))
+        return llvm::make_error<LoweringError>(
+            LoweringStage::Plan, "the engine needs a module, or a background load and its facts");
+    if (e->options_.prebuiltFacts) {   // tiering 12: loaded from the program cache
+        e->facts_ = std::move(e->options_.prebuiltFacts);
+    } else {
+        auto factsScope = startScope(e->options_.stats, "  start: split facts (base)");
+        SplitFactsParams fp = splitFactsParamsForLevel(lowering.optLevel);
+        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        factsScope.reset();
+        if (!facts)
+            return llvm::make_error<LoweringError>(LoweringStage::Plan,
+                                                   llvm::toString(facts.takeError()));
+        e->facts_ = std::move(*facts);
+    }
+    auto tablesScope = startScope(e->options_.stats, "  start: engine tables");
     installUnitDiagnosticRouting(*e->context_);
 
     for (const IndexedFunction &f : e->plan_.index.functions) {
         e->programNames_.insert(f.name);
         e->programNames_.insert(f.mlirName);
     }
-    for (auto g : e->module_->getOps<mlir::LLVM::GlobalOp>())
-        e->programNames_.insert(g.getSymName());
+    // Every global's name, from the facts (the same names as the module's globals: the facts'
+    // nodes are its symbols), so no module is needed here (A5).
+    forEachSplitFactsGlobal(*e->facts_, [&](llvm::StringRef name) { e->programNames_.insert(name); });
     uint64_t ops = 0;
     for (const Unit &u : e->plan_.units) {
         ops += u.ops;
@@ -636,6 +673,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         e->hotMonitor_->setOverListener(
             [scheduler](uint32_t unit, uint64_t) { (void)scheduler->requestTierUp(unit); });
     }
+    beforeFailure.succeeded = true;
     return std::move(e);
 }
 
@@ -643,6 +681,9 @@ LazyEngine::~LazyEngine() {
     // A host that never called `finishForExit` (a failed run, a test): the
     // timer and the monitor end here, before the index they read is freed.
     stopHotDetection(/*writeLog=*/false);
+    // A5: no compile thread may still wait on a held module load when the scheduler joins them.
+    if (options_.moduleLoad)
+        options_.moduleLoad->stopForExit();
     if (scheduler_)
         scheduler_->finishForExit();
     {
@@ -673,14 +714,28 @@ LazyEngine::~LazyEngine() {
 
 LazyEngine *LazyEngine::running() { return gRunning.load(); }
 
+llvm::Expected<mlir::ModuleOp> LazyEngine::sourceModule() {
+    if (module_)
+        return *module_;
+    if (!options_.moduleLoad)
+        return llvm::createStringError("the engine has no module");
+    return options_.moduleLoad->wait();
+}
+
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> LazyEngine::buildUnitModule(uint32_t unit) {
-    return buildUnitModuleFor(*module_, *facts_, plan_, unit);
+    auto mod = sourceModule();
+    if (!mod)
+        return mod.takeError();
+    return buildUnitModuleFor(*mod, *facts_, plan_, unit);
 }
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
 LazyEngine::buildDataUnitModule(unsigned maxGlobalsPerObject, unsigned part,
                                 uint64_t *definitions) {
-    return buildDataUnitModuleFor(*module_, *facts_, maxGlobalsPerObject, part, definitions);
+    auto mod = sourceModule();
+    if (!mod)
+        return mod.takeError();
+    return buildDataUnitModuleFor(*mod, *facts_, maxGlobalsPerObject, part, definitions);
 }
 
 unsigned LazyEngine::speculativeThreads() const { return scheduler_->totals().specThreads; }
@@ -707,13 +762,17 @@ std::string objectSymbolName(llvm::StringRef name) {
 // every body, and for the data unit every non-local global its module defines. Catches an entry
 // that is a valid object of another unit, which only a key bug could produce.
 llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitRequest &request,
-                         mlir::ModuleOp module) {
+                         mlir::ModuleOp module, const std::vector<std::string> *dataNames = nullptr) {
     const bool isData = kind == CachedKind::DataUnit;
     auto bad = [](const llvm::Twine &why) {
         return llvm::createStringError(why);
     };
     std::vector<std::string> want;
-    if (isData) {
+    if (isData && dataNames) {   // a manifest hit (A4): the names from the facts
+        if (!l.bodies.empty())
+            return bad("the data unit's facts name bodies");
+        want = *dataNames;
+    } else if (isData) {
         if (!l.bodies.empty())
             return bad("the data unit's facts name bodies");
         for (auto g : module.getOps<mlir::LLVM::GlobalOp>()) {
@@ -768,13 +827,76 @@ llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitReques
 
 } // namespace
 
-bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp module,
-                             const UnitRequest &request, bool lookup, bool recordStats,
-                             HeldCacheEntry &entry, LoweredUnit &out) {
+bool LazyEngine::manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind kind,
+                                const UnitRequest &request,
+                                const std::vector<std::string> *dataNames, HeldCacheEntry &entry,
+                                LoweredUnit &out, std::optional<UnitCacheKey> *absent) {
+    ProgramManifest *manifest = options_.manifest.get();
+    if (!manifest || !options_.unitCache)
+        return false;
     UnitObjectCache &cache = *options_.unitCache;
     const bool isData = kind == CachedKind::DataUnit;
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
+    std::string lines;
+    appendUnitRequestKey(request, lines);
+    const std::optional<Digest> key = manifest->find(kind, manifestId, manifestRequestDigest(lines));
+    if (!key) {
+        manifest->noteMiss();
+        return false;
+    }
+    entry.key.digest = *key;
+    entry.key.kind = kind;
+    entry.key.head = isData ? request.moduleName : std::string(headName(unit));
+    entry.key.why = currentLoweringReason();
+    entry.key.objectName = request.moduleName;
+    std::optional<CachedUnit> hit = cache.lookup(entry.key);
+    const auto t1 = Clock::now();
+    bool ok = false;
+    if (hit) {
+        LoweredUnit l;
+        l.object = std::move(hit->object);
+        llvm::Error err = decodeUnitFacts(hit->facts, l);
+        if (!err)
+            err = preLinkCheck(l, kind, request, mlir::ModuleOp(), dataNames);
+        if (err) {
+            cache.loadFailed(entry.key, oneLine(llvm::toString(std::move(err))));
+        } else {
+            entry.hit = true;
+            out = std::move(l);
+            ok = true;
+        }
+    }
+    (ok ? manifest->noteHit() : manifest->noteMiss());
+    if (!hit && absent)   // R-B37: the key stands; only the object is missing
+        *absent = entry.key;
+    if (options_.stats && kind != CachedKind::HotUnit) {
+        const char *suffix = isData ? " (data)" : "";
+        options_.stats->record(std::string("  cache manifest lookup") + suffix, Clock::now() - t0);
+        options_.stats->record("JIT link + load", t1 - t0);
+    }
+    if (!ok)
+        entry = HeldCacheEntry();
+    return ok;
+}
+
+bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp module,
+                             const UnitRequest &request, bool lookup, bool recordStats,
+                             HeldCacheEntry &entry, LoweredUnit &out, uint32_t manifestId,
+                             const UnitCacheKey *known) {
+    UnitObjectCache &cache = *options_.unitCache;
+    const bool isData = kind == CachedKind::DataUnit;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    if (known && options_.manifest && !options_.manifestVerifyKeys) {
+        // R-B37: the manifest's key, whose entry manifestLookup found absent: no digest, no
+        // second lookup; the object lowered below is stored under it.
+        entry.key = *known;
+        options_.manifest->reused.fetch_add(1, std::memory_order_relaxed);
+        if (options_.stats && recordStats)
+            options_.stats->record("JIT link + load", Clock::now() - t0);
+        return false;
+    }
     const Digest content = unitContentDigest(module);
     std::string lines;
     appendUnitRequestKey(request, lines);
@@ -782,6 +904,13 @@ bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp modu
                           isData ? llvm::StringRef(request.moduleName) : llvm::StringRef(headName(unit)),
                           currentLoweringReason(), content, lines);
     entry.key.objectName = request.moduleName;
+    if (known && options_.manifest) {   // R-B37's check (test hosts)
+        options_.manifest->keysChecked.fetch_add(1, std::memory_order_relaxed);
+        if (known->digest != entry.key.digest)
+            options_.manifest->keysDiffer.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (options_.manifest && manifestId != UINT32_MAX)   // tiering 12, A4
+        options_.manifest->record(kind, manifestId, manifestRequestDigest(lines), entry.key.digest);
     const auto t1 = Clock::now();
     std::optional<CachedUnit> hit;
     if (lookup)
@@ -826,6 +955,23 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
         return llvm::make_error<LoweringCancelled>();
     if (unit == dataUnitId() && lowering_.dataSliceGlobals > 0)
         return produceDataSlices(cancel, use);
+    // Tiering 12, A4: a code unit's entry through the manifest, with no unit module built.
+    std::optional<UnitCacheKey> absentKey;   // R-B37
+    if (use == CacheUse::Lookup && unit != dataUnitId() && options_.manifest) {
+        HeldUnit held;
+        HeldCacheEntry entry;
+        if (manifestLookup(unit, unit, CachedKind::CodeUnit, request(unit), nullptr, entry,
+                           held.lowered, &absentKey)) {
+            held.cached.push_back(std::move(entry));
+            requests_[unit].cache.store(1, std::memory_order_relaxed);
+            held.bytes = held.lowered.object->getBufferSize() + held.lowered.diagnostics.size();
+            for (const std::string &n : held.lowered.bodies)
+                held.bytes += n.size();
+            for (const std::string &n : held.lowered.externalNames)
+                held.bytes += n.size();
+            return std::move(held);
+        }
+    }
     auto m = unit == dataUnitId() ? buildDataUnitModule() : buildUnitModule(unit);
     if (!m)
         return m.takeError();
@@ -840,7 +986,8 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
     const bool hit = use != CacheUse::None &&
                      cacheLookup(unit, unit == dataUnitId() ? CachedKind::DataUnit : CachedKind::CodeUnit,
                                  **m, req, use == CacheUse::Lookup, /*recordStats=*/true, entry,
-                                 held.lowered);
+                                 held.lowered, unit == dataUnitId() ? UINT32_MAX : unit,
+                                 absentKey ? &*absentKey : nullptr);
     if (!hit) {
         auto lowered = lowerUnitModule(**m, req, options_.stats, cancel);
         if (!lowered) {
@@ -863,6 +1010,166 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
 
 llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *cancel,
                                                        CacheUse use) {
+    // Tiering 12, B1: the slices built directly from their own globals
+    // (cloneDataSliceModule, the same modules as the serial path's) and built,
+    // looked up and lowered in parallel on the compile threads, which are all
+    // idle before main; then assembled in slice order exactly as the serial
+    // path assembles them. (EcoSplit's fault hook, ECO_SPLIT_FAULT_DROP_COVERED, acts in
+    // buildModuleFromRoles, which both paths use.)
+    if (options_.startupEager)
+        return produceDataSlicesSerial(cancel, use);
+    const unsigned n = lowering_.dataSliceGlobals;
+    // Tiering 12, A5: the slice count from the facts alone; the full plan (roles and uses, read
+    // from the module's operations) only once a slice misses, after the module's latch.
+    const unsigned slices = dataSliceCount(*facts_, n);
+    std::once_flag planOnce;
+    std::optional<DataSlicePlan> plan;
+    std::string planError;
+    auto fullPlan = [&]() -> const DataSlicePlan * {
+        std::call_once(planOnce, [&] {
+            auto mod = sourceModule();
+            if (!mod) {
+                planError = llvm::toString(mod.takeError());
+                return;
+            }
+            const auto tp = std::chrono::steady_clock::now();
+            auto pl = planDataSlices(*mod, *facts_, n);
+            if (options_.stats)
+                options_.stats->record("  data: slice plan", std::chrono::steady_clock::now() - tp);
+            if (!pl)
+                planError = llvm::toString(pl.takeError());
+            else if (pl->slices() != slices)
+                planError = "the data slice plan has another slice count than the facts";
+            else
+                plan = std::move(*pl);
+        });
+        return plan ? &*plan : nullptr;
+    };
+    struct Part {
+        LoweredUnit slice;
+        HeldCacheEntry entry;
+        bool hit = false;
+        std::optional<llvm::Error> error;
+    };
+    std::vector<Part> parts(slices);
+    // The caller's unit state, for parts that run on other compile threads:
+    // the crash report's mark (SYS_011; the name lives for the run) and the
+    // lowering reason the cache key reads.
+    const LowerReason reason = tlLoweringReason;
+    const llvm::StringRef function = tlLoweringFunction;
+    auto one = [&](uint32_t part) {
+        const bool own = !tlInUnit;
+        if (own) {
+            setOnCompileThread(true);
+            tlLoweringFunction = function;
+            tlLoweringReason = reason;
+            tlInUnit = true;
+            if (options_.compileThreadHooks.unitBegins)
+                options_.compileThreadHooks.unitBegins(headName(dataUnitId()));
+        }
+        Part &p = parts[part];
+        [&] {
+            if (cancel && cancel->load(std::memory_order_relaxed)) {
+                p.error = llvm::make_error<LoweringCancelled>();
+                return;
+            }
+            UnitRequest r = request(dataUnitId());
+            r.moduleName += "." + std::to_string(part);
+            // Tiering 12, A4: the slice's entry through the manifest, with no slice module.
+            std::optional<UnitCacheKey> absentKey;   // R-B37
+            if (use == CacheUse::Lookup && options_.manifest) {
+                const auto tm = std::chrono::steady_clock::now();
+                const std::vector<std::string> names = dataSliceExportedNames(*facts_, n, part);
+                p.hit = manifestLookup(dataUnitId(), part, CachedKind::DataUnit, r, &names, p.entry,
+                                       p.slice, &absentKey);
+                if (options_.stats)
+                    options_.stats->record("  data: cache", std::chrono::steady_clock::now() - tm);
+                if (p.hit)
+                    return;
+            }
+            const DataSlicePlan *pl = fullPlan();
+            if (!pl) {
+                p.error = llvm::createStringError(planError);
+                return;
+            }
+            const auto tb = std::chrono::steady_clock::now();
+            auto m = cloneDataSliceModule(*sourceModule(), *facts_, *pl, part);
+            if (options_.stats)
+                options_.stats->record("  data: slice modules", std::chrono::steady_clock::now() - tb);
+            if (!m) {
+                p.error = m.takeError();
+                return;
+            }
+            const auto tc = std::chrono::steady_clock::now();
+            p.hit = use != CacheUse::None &&
+                    cacheLookup(dataUnitId(), CachedKind::DataUnit, **m, r, use == CacheUse::Lookup,
+                                /*recordStats=*/true, p.entry, p.slice, part,
+                                absentKey ? &*absentKey : nullptr);
+            if (options_.stats && use != CacheUse::None)
+                options_.stats->record("  data: cache", std::chrono::steady_clock::now() - tc);
+            if (!p.hit) {
+                const auto tl = std::chrono::steady_clock::now();
+                auto lowered = lowerUnitModule(**m, r, options_.stats, cancel);
+                if (options_.stats)
+                    options_.stats->record("  data: lower slices", std::chrono::steady_clock::now() - tl);
+                if (!lowered) {
+                    m->release()->erase();
+                    p.error = lowered.takeError();
+                    return;
+                }
+                p.slice = std::move(*lowered);
+                if (use != CacheUse::None)
+                    p.entry.facts = encodeUnitFacts(p.slice);   // before the slices' facts are merged
+            }
+            m->release()->erase();
+        }();
+        if (own) {
+            if (options_.compileThreadHooks.unitEnds)
+                options_.compileThreadHooks.unitEnds();
+            tlInUnit = false;
+            tlLoweringFunction = llvm::StringRef();
+            tlLoweringReason = LowerReason::Start;
+            setOnCompileThread(false);
+        }
+    };
+    if (!scheduler_->runPartsBeforeMain(slices, one))
+        for (uint32_t k = 0; k < slices; ++k)   // not before main: on this thread
+            one(k);
+    // The first failing slice in slice order decides, as in the serial path.
+    for (Part &p : parts)
+        if (p.error) {
+            llvm::Error err = std::move(*p.error);
+            for (Part &q : parts)
+                if (q.error && &q != &p)
+                    llvm::consumeError(std::move(*q.error));
+            return std::move(err);
+        }
+    bool allHit = true;
+    HeldUnit held;
+    for (unsigned part = 0; part < slices; ++part) {
+        Part &p = parts[part];
+        allHit &= p.hit;
+        if (use != CacheUse::None)
+            held.cached.push_back(std::move(p.entry));
+        held.bytes += p.slice.object->getBufferSize() + p.slice.diagnostics.size();
+        if (part == 0) {
+            held.lowered = std::move(p.slice);
+            continue;
+        }
+        held.lowered.moreObjects.push_back(std::move(p.slice.object));
+        held.lowered.diagnostics += p.slice.diagnostics;
+        held.lowered.externalNames.insert(held.lowered.externalNames.end(),
+                                          p.slice.externalNames.begin(), p.slice.externalNames.end());
+    }
+    for (const std::string &name : held.lowered.externalNames)
+        held.bytes += name.size();
+    requests_[dataUnitId()].cache.store(use == CacheUse::None ? 0 : allHit ? 1 : 2,
+                                        std::memory_order_relaxed);
+    return std::move(held);
+}
+
+llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<bool> *cancel,
+                                                             CacheUse use) {
     // The data unit in slices of at most `dataSliceGlobals` global definitions,
     // in module order (buildDataUnitModuleFor), each lowered as an object of its
     // own: slice 0 is the held unit's object, the others its `moreObjects`.
@@ -877,7 +1184,10 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
         if (cancel && cancel->load(std::memory_order_relaxed))
             return llvm::make_error<LoweringCancelled>();
         uint64_t defined = 0;
+        const auto tb = std::chrono::steady_clock::now();
         auto m = buildDataUnitModule(n, part, part == 0 ? &defined : nullptr);
+        if (options_.stats)
+            options_.stats->record("  data: slice modules", std::chrono::steady_clock::now() - tb);
         if (!m)
             return m.takeError();
         if (part == 0)
@@ -886,11 +1196,18 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
         r.moduleName += "." + std::to_string(part);
         LoweredUnit slice;
         HeldCacheEntry entry;
+        const auto tc = std::chrono::steady_clock::now();
         const bool hit = use != CacheUse::None &&
                          cacheLookup(dataUnitId(), CachedKind::DataUnit, **m, r,
-                                     use == CacheUse::Lookup, /*recordStats=*/true, entry, slice);
+                                     use == CacheUse::Lookup, /*recordStats=*/true, entry, slice,
+                                     part);
+        if (options_.stats && use != CacheUse::None)
+            options_.stats->record("  data: cache", std::chrono::steady_clock::now() - tc);
         if (!hit) {
+            const auto tl = std::chrono::steady_clock::now();
             auto lowered = lowerUnitModule(**m, r, options_.stats, cancel);
+            if (options_.stats)
+                options_.stats->record("  data: lower slices", std::chrono::steady_clock::now() - tl);
             if (!lowered) {
                 m->release()->erase();
                 return lowered.takeError();
@@ -1116,6 +1433,8 @@ llvm::Error LazyEngine::start() {
         stopTiering(hotPublication_.load() == HotPublication::NoMembarrier ? TierOff::CoreSync
                                                                           : TierOff::Platform);
 
+    LoweringStats *stats = options_.stats;
+    auto logScope = log_ ? startScope(stats, "start: unit log tables") : nullptr;
     if (log_) {
         const std::string hash = planHash(plan_);
         log_->text(UnitLog::Functions, "index,name,unit,ops\n");
@@ -1161,30 +1480,41 @@ llvm::Error LazyEngine::start() {
         log_->text(UnitLog::Objects,
                    "object,unit,code_start,code_size,data_start,data_size,link_s,sha256\n");
     }
+    logScope.reset();
 
     // 6. The stub block.
     {
+        auto blockScope = startScope(stats, "start: stub block");
         auto stubs = StubBlock::create(jit_->codeSlab(), fns, 0, (uint32_t)fns.size(),
                                        reinterpret_cast<const void *>(&__eco_jit_resolver));
+        blockScope.reset();
         if (!stubs)
             return llvm::make_error<LoweringError>(LoweringStage::Link,
                                                    llvm::toString(stubs.takeError()));
         stubs_ = std::move(*stubs);
+        // Tiering 12, B2: the stubs' and slots' symbols are defined when a link first asks for
+        // them (the generator below, after the pages); eagerly only under the start-up of before.
+        auto symScope = options_.startupEager ? startScope(stats, "start: stub symbols") : nullptr;
         std::vector<std::pair<std::string, uint64_t>> stubSyms, slotSyms;
-        stubSyms.reserve(fns.size());
-        slotSyms.reserve(fns.size());
-        for (uint32_t i = 0; i < fns.size(); ++i) {
-            stubSyms.push_back({fns[i].name, stubs_->stubAddress(i)});
-            slotSyms.push_back({"__eco_slot." + fns[i].name, stubs_->slotAddress(i)});
+        if (options_.startupEager) {
+            stubSyms.reserve(fns.size());
+            slotSyms.reserve(fns.size());
+            for (uint32_t i = 0; i < fns.size(); ++i) {
+                stubSyms.push_back({fns[i].name, stubs_->stubAddress(i)});
+                slotSyms.push_back({kSlotPrefix + fns[i].name, stubs_->slotAddress(i)});
+            }
+            if (llvm::Error err = jit_->defineAbsolute(stubSyms, /*callable=*/true))
+                return llvm::make_error<LoweringError>(LoweringStage::Link,
+                                                       llvm::toString(std::move(err)));
+            if (llvm::Error err = jit_->defineAbsolute(slotSyms, /*callable=*/false))
+                return llvm::make_error<LoweringError>(LoweringStage::Link,
+                                                       llvm::toString(std::move(err)));
         }
-        if (llvm::Error err = jit_->defineAbsolute(stubSyms, /*callable=*/true))
-            return llvm::make_error<LoweringError>(LoweringStage::Link,
-                                                   llvm::toString(std::move(err)));
-        if (llvm::Error err = jit_->defineAbsolute(slotSyms, /*callable=*/false))
-            return llvm::make_error<LoweringError>(LoweringStage::Link,
-                                                   llvm::toString(std::move(err)));
+        symScope.reset();
+        auto announceScope = startScope(stats, "start: stub announce");
         JitObject stubObject = stubs_->describe(fns);
         jit_->announceObject(stubObject);
+        announceScope.reset();
 
         // HEAP_101: what a pc is, for the GC stack walk: the slab (every unit), the stub block's code (stubs and lazy
         // entries, which have no frame) and the resolver (whose frame never meets a collection, HEAP_102). Here, on
@@ -1222,18 +1552,22 @@ llvm::Error LazyEngine::start() {
     // counting unit's word is an absolute symbol, as a slot is. The pages
     // hold integers only: never a root, and no pc is ever inside them.
     if (!counting_.empty()) {
+        auto pageScope = startScope(stats, "start: counter page");
         std::string error;
         counterPage_ = CounterPage::create(jit_->codeSlab(), units, error);
         if (!counterPage_)
             return llvm::make_error<LoweringError>(LoweringStage::Link, error);
-        std::vector<std::pair<std::string, uint64_t>> counterSyms;
-        for (uint32_t u = 0; u < units; ++u)
-            if (counting_[u])
-                counterSyms.push_back({std::string(kUnitCounterPrefix) + fns[plan_.units[u].members[0]].name,
-                                       counterPage_->address(u)});
-        if (llvm::Error err = jit_->defineAbsolute(counterSyms, /*callable=*/false))
-            return llvm::make_error<LoweringError>(LoweringStage::Link,
-                                                   llvm::toString(std::move(err)));
+        if (options_.startupEager) {   // else the generator below (B2)
+            auto symScope = startScope(stats, "  start: counter symbols");
+            std::vector<std::pair<std::string, uint64_t>> counterSyms;
+            for (uint32_t u = 0; u < units; ++u)
+                if (counting_[u])
+                    counterSyms.push_back({std::string(kUnitCounterPrefix) + fns[plan_.units[u].members[0]].name,
+                                           counterPage_->address(u)});
+            if (llvm::Error err = jit_->defineAbsolute(counterSyms, /*callable=*/false))
+                return llvm::make_error<LoweringError>(LoweringStage::Link,
+                                                       llvm::toString(std::move(err)));
+        }
         if (countSource_)
             countSource_->attach(counterPage_->words());
         if (log_)
@@ -1247,6 +1581,7 @@ llvm::Error LazyEngine::start() {
     // absolute symbols. Never a root: nothing can collect while the area
     // holds a value that is still to be read.
     if (!swapSites_.empty()) {
+        auto pageScope = startScope(stats, "start: swap page");
         std::string error;
         // Under the lazy modes (HEAP_108) the page has the requests and wait
         // words and, per sited unit, a region: its transfers word and its
@@ -1263,23 +1598,127 @@ llvm::Error LazyEngine::start() {
         }
         if (!swapPage_)
             return llvm::make_error<LoweringError>(LoweringStage::Link, error);
+        auto symScope = startScope(stats, "  start: swap symbols");
         std::vector<std::pair<std::string, uint64_t>> swapSyms;
         swapSyms.push_back({kSwapAreaName, swapPage_->areaAddress()});
         if (loopSites_) {
             swapSyms.push_back({kSwapRequestsName, swapPage_->requestsAddress()});
             swapSyms.push_back({kSwapWaitName, swapPage_->waitAddress()});
         }
-        for (uint32_t u = 0; u < units; ++u)
-            if (swapSites_[u])
-                swapSyms.push_back({std::string(kSwapWordPrefix) + fns[plan_.units[u].members[0]].name,
-                                    loopSites_ ? swapPage_->regionAddress(u) : swapPage_->wordAddress(u)});
+        // Each sited unit's word: here only under the start-up of before step 12; otherwise
+        // defined by B2's generator (below) when a link first asks for it.
+        if (options_.startupEager)
+            for (uint32_t u = 0; u < units; ++u)
+                if (swapSites_[u])
+                    swapSyms.push_back({std::string(kSwapWordPrefix) + fns[plan_.units[u].members[0]].name,
+                                        loopSites_ ? swapPage_->regionAddress(u) : swapPage_->wordAddress(u)});
         if (llvm::Error err = jit_->defineAbsolute(swapSyms, /*callable=*/false))
             return llvm::make_error<LoweringError>(LoweringStage::Link,
                                                    llvm::toString(std::move(err)));
+        symScope.reset();
         if (log_)
             log_->row(UnitLog::Objects, "swap,-6,%" PRIx64 ",0,%" PRIx64 ",%" PRIu64 ",%.6f,\n",
                       swapPage_->start(), swapPage_->start(), swapPage_->bytes(),
                       log_->seconds(monotonicNs()));
+    }
+    // Tiering 12, B2: the stub, slot and counter symbols, defined by a generator when a link
+    // first asks for each. A program name that is also defined eagerly (the runtime table, the
+    // inline-TLS words, the swap page's names) failed the eager `defineAbsolute` with a duplicate
+    // definition; a generator would let the eager one win in silence, so the same failure is
+    // checked for here, with the message of before. So is a generated name that is also a program
+    // function (a function named `__eco_slot.<f>`), which collided the same way.
+    if (!options_.startupEager) {
+        auto symScope = startScope(stats, "start: stub symbols");
+        const auto &byName = plan_.index.byName;
+        auto isCounted = [&](uint32_t i) {
+            const uint32_t u = fns[i].unit;
+            return counterPage_ && u < counting_.size() && counting_[u] &&
+                   plan_.units[u].members[0] == i;
+        };
+        auto isSwapSited = [&](uint32_t i) {
+            const uint32_t u = fns[i].unit;
+            return swapPage_ && u < swapSites_.size() && swapSites_[u] && plan_.units[u].members[0] == i;
+        };
+        std::string generatedCollision;
+        std::string collision = jit_->firstEagerlyDefined([&](llvm::function_ref<bool(llvm::StringRef)> eager) {
+            std::string scratch;
+            for (uint32_t i = 0; i < fns.size(); ++i) {
+                if (eager(fns[i].name))
+                    return;
+                scratch.assign(kSlotPrefix).append(fns[i].name);
+                if (eager(scratch))
+                    return;
+                if (generatedCollision.empty() && byName.count(scratch))
+                    generatedCollision = scratch;
+                if (isCounted(i)) {
+                    scratch.assign(kUnitCounterPrefix).append(fns[i].name);
+                    if (eager(scratch))
+                        return;
+                    if (generatedCollision.empty() && byName.count(scratch))
+                        generatedCollision = scratch;
+                }
+                if (isSwapSited(i)) {
+                    scratch.assign(kSwapWordPrefix).append(fns[i].name);
+                    if (eager(scratch))
+                        return;
+                    if (generatedCollision.empty() && byName.count(scratch))
+                        generatedCollision = scratch;
+                }
+            }
+        });
+        if (collision.empty() && !generatedCollision.empty()) {
+            const char prefix = jit_->globalPrefix();
+            collision = (prefix ? std::string(1, prefix) : std::string()) + generatedCollision;
+        }
+        if (!collision.empty())
+            return llvm::make_error<LoweringError>(
+                LoweringStage::Link,
+                "In <Absolute Symbols>, duplicate definition of symbol '" + collision + "'");
+        StubBlock *stubs = stubs_.get();
+        CounterPage *counters = counterPage_.get();
+        const UnitPlan *plan = &plan_;
+        const std::vector<uint8_t> *counting = &counting_;
+        SwapPage *swap = swapPage_.get();
+        const auto *swapSites = &swapSites_;
+        const bool regions = loopSites_;
+        jit_->addAbsoluteGenerator([stubs, counters, plan, counting, swap, swapSites,
+                                    regions](llvm::StringRef name, uint64_t &address, bool &callable) {
+            const auto &index = plan->index.byName;
+            if (auto it = index.find(name); it != index.end()) {
+                address = stubs->stubAddress(it->second);
+                callable = true;
+                return true;
+            }
+            callable = false;
+            if (name.consume_front(kSlotPrefix)) {
+                auto it = index.find(name);
+                if (it == index.end())
+                    return false;
+                address = stubs->slotAddress(it->second);
+                return true;
+            }
+            if (counters && name.consume_front(kUnitCounterPrefix)) {
+                auto it = index.find(name);
+                if (it == index.end())
+                    return false;
+                const uint32_t u = plan->index.functions[it->second].unit;
+                if (u >= counting->size() || !(*counting)[u] || plan->units[u].members[0] != it->second)
+                    return false;
+                address = counters->address(u);
+                return true;
+            }
+            if (swap && name.consume_front(kSwapWordPrefix)) {   // a sited unit's swap word
+                auto it = index.find(name);
+                if (it == index.end())
+                    return false;
+                const uint32_t u = plan->index.functions[it->second].unit;
+                if (u >= swapSites->size() || !(*swapSites)[u] || plan->units[u].members[0] != it->second)
+                    return false;
+                address = regions ? swap->regionAddress(u) : swap->wordAddress(u);
+                return true;
+            }
+            return false;
+        });
     }
     LazyEngine *expected = nullptr;
     if (!gRunning.compare_exchange_strong(expected, this) || !setResolveTarget(this)) {
@@ -1292,6 +1731,7 @@ llvm::Error LazyEngine::start() {
 
     // 7. The data unit first: units reference its globals by PC32.
     {
+        auto dataScope = startScope(stats, "start: data unit");
         const uint32_t d = dataUnitId();
         requests_[d].requestNs = monotonicNs();
         requests_[d].tid = tid;
@@ -1323,10 +1763,12 @@ llvm::Error LazyEngine::start() {
     }
     if (options_.verbose && pinnedUnits_ > 0)
         std::fprintf(stderr, "%spinned units: %u\n", options_.fatalPrefix.c_str(), pinnedUnits_);
+    auto unitsScope = startScope(stats, "start: start-up units");
     if (!scheduler_->runAll(before)) {
         std::lock_guard<std::mutex> lock(startErrorMutex_);
         return llvm::make_error<LoweringError>(startErrorStage_, startError_);
     }
+    unitsScope.reset();
     loaded_ = true;
     return llvm::Error::success();
 }
@@ -1733,6 +2175,8 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
     }
     if (options_.stats) {
         const auto t1 = std::chrono::steady_clock::now();
+        if (isData && !loaded_.load())
+            options_.stats->record("  data: link", t1 - t0);
         options_.stats->record("JIT link + load", t1 - t0);
         options_.stats->record(jit_->linker() == JITLinkerKind::JITLink ? "  JIT link (JITLink)"
                                                                          : "  JIT link (RuntimeDyld)",
@@ -2033,6 +2477,8 @@ void LazyEngine::failFromInitialiser(uint32_t i) {
 }
 
 void LazyEngine::markMainStarted() {
+    if (options_.moduleLoad)   // a test host's hold (A5) opens once main has started
+        options_.moduleLoad->mainStarted();
     // Hot detection first (SYS_014), on the mutator: whether the source runs
     // is known before the scheduler queues anything for after main.
     if (hotMonitor_ && tierOn_.load()) {
@@ -2153,6 +2599,10 @@ SpeculationNote LazyEngine::speculationNote(uint32_t unit) const {
 }
 
 void LazyEngine::finishForExit() {
+    // A5 (JITC_003's exit rule): a background load not started never runs; a parse in progress
+    // ends first. Before anything waits for work that may wait on the module's latch.
+    if (options_.moduleLoad)
+        options_.moduleLoad->stopForExit();
     if (!scheduler_)
         return;
     // A test host's drain (HEAP_106): the tier queues empty before anything
@@ -2312,10 +2762,29 @@ bool sameFactsParams(const SplitFactsParams &a, const SplitFactsParams &b) {
 }
 } // namespace
 
+const char *tierFactsSourceName(TierFactsSource s) {
+    switch (s) {
+    case TierFactsSource::None: return "none";
+    case TierFactsSource::Base: return "base";
+    case TierFactsSource::Built: return "built";
+    case TierFactsSource::Loaded: return "loaded";
+    }
+    return "?";
+}
+
+void LazyEngine::setTierFactsSink(std::function<void(std::string)> sink) {
+    std::lock_guard<std::mutex> lock(tierFactsSinkMutex_);
+    tierFactsSink_ = std::move(sink);
+    if (tierFactsSink_ && !tierFactsPending_.empty())
+        tierFactsSink_(std::move(tierFactsPending_));
+    tierFactsPending_.clear();
+}
+
 bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
     const SplitFactsParams tp = splitFactsParamsForLevel(kTierUpLevel);
     if (sameFactsParams(tp, splitFactsParamsForLevel(lowering_.optLevel))) {
         tierFactsUsed_ = facts_.get();
+        tierFactsSource_.store(TierFactsSource::Base, std::memory_order_release);
         return true;
     }
     // Serial, on this (tier) thread at its priority, and cancellable: the
@@ -2337,11 +2806,48 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
     } mark(options_.compileThreadHooks);
     std::string why;
     try {
-        auto facts = buildSplitFacts(*module_, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
+        // A5: after the background load's latch, on this tier thread.
+        auto mod = sourceModule();
+        if (!mod) {
+            if (options_.verbose)
+                std::fprintf(stderr, "%stier: stopped (tier split facts: %s)\n",
+                             options_.fatalPrefix.c_str(), oneLine(llvm::toString(mod.takeError())).c_str());
+            return false;
+        }
+        // Tiering 12, A5 (S9): the program set's item, decoded only now that a unit is hot in
+        // this run (HEAP_106). A bad item is reported (the cache removes it) and the facts are
+        // built as without it.
+        const uint64_t workStart = monotonicNs();
+        if (std::unique_ptr<llvm::MemoryBuffer> item = std::move(options_.cachedTierFacts)) {
+            auto loaded = decodeSplitFacts(*mod, item->getBuffer());
+            if (loaded) {
+                tierFactsWorkNs_.store(monotonicNs() - workStart, std::memory_order_relaxed);
+                tierFacts_ = std::move(*loaded);
+                tierFactsUsed_ = tierFacts_.get();
+                tierFactsSource_.store(TierFactsSource::Loaded, std::memory_order_release);
+                return true;
+            }
+            std::string bad = llvm::toString(loaded.takeError());
+            if (options_.tierFactsBad)
+                options_.tierFactsBad(bad);
+            if (cancel.load(std::memory_order_relaxed))
+                return false;
+        }
+        auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
                                      /*serial=*/true);
         if (facts) {
             tierFacts_ = std::move(*facts);
             tierFactsUsed_ = tierFacts_.get();
+            tierFactsWorkNs_.store(monotonicNs() - workStart, std::memory_order_relaxed);
+            tierFactsSource_.store(TierFactsSource::Built, std::memory_order_release);
+            if (options_.storeTierFacts) {
+                std::string bytes = encodeSplitFacts(*tierFacts_);
+                std::lock_guard<std::mutex> lock(tierFactsSinkMutex_);
+                if (tierFactsSink_)
+                    tierFactsSink_(std::move(bytes));
+                else
+                    tierFactsPending_ = std::move(bytes);
+            }
             return true;
         }
         llvm::Error err = facts.takeError();
@@ -2409,10 +2915,6 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
     // phase rows stay tier 0's). Running out of memory here abandons the
     // unit: no link was begun.
     try {
-        auto m = buildUnitModuleFor(*module_, *tierFactsUsed_, plan_, unit);
-        if (!m)
-            return finish(TierLowerResult::Abandoned,
-                          "lowering: " + oneLine(llvm::toString(m.takeError())));
         UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
         // Loop entries (CGEN_109), for a unit whose tier-0 object has swap
         // sites, unless the mode only measures the check.
@@ -2426,10 +2928,28 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
         // turns a scheduling bug into a miss rather than an early hit.
         const bool looked =
             options_.unitCache && tierLookupsOpen_.load(std::memory_order_acquire);
-        // An entry whose facts or pre-link check fail is deleted in there,
-        // and the unit is lowered afresh below, in this job.
-        const bool hit = looked && cacheLookup(unit, CachedKind::HotUnit, **m, req, /*lookup=*/true,
-                                               /*recordStats=*/false, job.entry, job.lowered);
+        // Tiering 12, A4: the entry through the manifest first, in this job (the hot rule of
+        // JITC_001 unchanged), with no tier-1 unit module built.
+        std::optional<UnitCacheKey> absentKey;   // R-B37
+        bool hit = looked && manifestLookup(unit, unit, CachedKind::HotUnit, req, nullptr, job.entry,
+                                            job.lowered, &absentKey);
+        std::optional<mlir::OwningOpRef<mlir::ModuleOp>> m;
+        if (!hit) {
+            auto mod = sourceModule();   // A5: after the module's latch
+            if (!mod)
+                return finish(TierLowerResult::Abandoned,
+                              "lowering: " + oneLine(llvm::toString(mod.takeError())));
+            auto built = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit);
+            if (!built)
+                return finish(TierLowerResult::Abandoned,
+                              "lowering: " + oneLine(llvm::toString(built.takeError())));
+            m = std::move(*built);
+            // An entry whose facts or pre-link check fail is deleted in there,
+            // and the unit is lowered afresh below, in this job.
+            hit = looked && cacheLookup(unit, CachedKind::HotUnit, **m, req, /*lookup=*/true,
+                                        /*recordStats=*/false, job.entry, job.lowered, unit,
+                                        absentKey ? &*absentKey : nullptr);
+        }
         if (hit) {
             // Only abiStable tier-1 objects are stored (below), and the key
             // fixes the module and every lowering input.
@@ -2449,7 +2969,8 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
             }
             job.lowered = std::move(*lowered);
         }
-        m->release()->erase();
+        if (m)
+            m->release()->erase();
         if (!job.lowered.abiStable) {
             std::string names;
             for (const std::string &n : job.lowered.abiChanged)
@@ -2679,7 +3200,10 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
     if (!tierFactsUsed_)
         return finish(TierLowerResult::Abandoned, "the tier split facts were not built");
     try {
-        auto m = buildUnitModuleFor(*module_, *tierFactsUsed_, plan_, unit);
+        auto mod = sourceModule();   // A5: after the module's latch
+        if (!mod)
+            return finish(TierLowerResult::Abandoned, oneLine(llvm::toString(mod.takeError())));
+        auto m = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit);
         if (!m)
             return finish(TierLowerResult::Abandoned, oneLine(llvm::toString(m.takeError())));
         UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
@@ -2845,7 +3369,15 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
     return end(EntryState::Armed, "");
 }
 
+namespace {
+thread_local ThreadFatalPark tlFatalPark = nullptr;
+} // namespace
+
+void setThreadFatalPark(ThreadFatalPark park) { tlFatalPark = park; }
+
 void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason)) {
+    if (tlFatalPark)
+        tlFatalPark(reason, beforePark);   // never returns
     if (!absorbableLowerReason(tlLoweringReason) || !onCompileThread())
         return;
     // Only inside the backend stage: before it (cloning from, or translating

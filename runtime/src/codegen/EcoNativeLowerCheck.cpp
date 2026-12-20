@@ -13,6 +13,30 @@
 //                          [--count-units[=loops]]
 //                          [--swap-census] [--swap-sites[=lazy]] [--loop-entries]
 //                          [--lazy-entries]
+//   eco-native-lower-check <in.mlir> -O<l> --data-slices-check[=<n>]
+//   eco-native-lower-check <in.mlir> -O<l> --program-items-check [--twice]
+//
+// `--data-slices-check` (tiering 12, B1) builds every slice of the data unit
+// of at most n global definitions (default: the JITLink default,
+// kJITLinkDataSliceGlobals) both ways, as the engine before step 12 did
+// (`buildDataUnitModuleFor`, the oracle) and directly (`cloneDataSliceModule`),
+// and compares the two printed in generic form with locations, and the slice
+// counts (the facts' against the oracle's). It prints `data-slices: identical
+// (<k> slices)` and exits 0, or the first differing slice and line and exits 1.
+// Nothing else is lowered and --out is not needed.
+//
+// `--program-items-check` (tiering 12, A2) prepares the program as eco-run does (the plan, the
+// base facts of -O<l>, the tier facts of kTierUpLevel, the external names), writes every
+// program-cache item (the module as bytecode, plan, facts, tierfacts, externs), reads them back
+// into a fresh context and compares: the plan and both fact sets field by field, the external
+// names (as decoded and as recomputed from the loaded module), and, for every code unit (base
+// and tier facts) and every data slice (kJITLinkDataSliceGlobals), the BLAKE3 of the unit
+// module's generic print with locations built from the loaded set against the fresh one. It
+// prints each item's size and encode and decode times, the module's write and eager load times
+// (information for the plan's A5 rule and Open decision 7; never asserted), then
+// `program-items: identical (...)` and exits 0, or the first difference and exits 1. With
+// `--twice` it also runs the pipeline a second time in another context and compares the two
+// modules' printed digests (pipeline determinism; information).
 //
 // `--jit-inline-tls` lowers the units with inline TLS
 // (ObjectLoweringOptions::jitInlineTls, CGEN_104), as eco-run does under
@@ -82,15 +106,20 @@
 #include "EcoUnitPlan.h"
 #include "EcoStubBlock.h"
 #include "EcoTiering.h"
+#include "EcoProgramItems.h"
+#include "EcoJITLink.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include <algorithm>
 
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
@@ -100,7 +129,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <thread>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -152,6 +184,303 @@ bool writeFile(const std::string &path, llvm::StringRef bytes) {
     return true;
 }
 
+// `m`'s generic print with locations, never eliding (as unitContentDigest prints it).
+std::string printGeneric(mlir::ModuleOp m) {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    mlir::OpPrintingFlags flags;
+    flags.printGenericOpForm(true).enableDebugInfo(true, false).assumeVerified(true)
+        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+        .elideLargeResourceString(std::numeric_limits<int64_t>::max());
+    m->print(os, flags);
+    return text;
+}
+
+std::array<uint8_t, 32> printDigest(mlir::ModuleOp m) {
+    return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(printGeneric(m)));
+}
+
+// --items-dump=<dir>: where samePrint writes both prints of the first difference it finds.
+std::string gItemsDump;
+// --module-format=bytecode|text|generic (the module item's encoding).
+eco::jit::ProgramModuleFormat gModuleFormat = eco::jit::ProgramModuleFormat::Bytecode;
+std::once_flag gItemsDumped;
+
+// Whether `a` and `b` print the same; if not, `why` gets `what` and the first differing line.
+bool samePrint(mlir::ModuleOp a, mlir::ModuleOp b, const std::string &what, std::string &why) {
+    const std::string x = printGeneric(a), y = printGeneric(b);
+    if (x == y)
+        return true;
+    if (!gItemsDump.empty())
+        std::call_once(gItemsDumped, [&] {
+            writeFile(gItemsDump + "/fresh.mlir", x);
+            writeFile(gItemsDump + "/loaded.mlir", y);
+        });
+    size_t at = 0, line = 1;
+    while (at < x.size() && at < y.size() && x[at] == y[at])
+        line += x[at++] == '\n';
+    auto lineOf = [&](const std::string &t) {
+        size_t s0 = t.rfind('\n', at ? at - 1 : 0);
+        s0 = s0 == std::string::npos ? 0 : s0 + 1;
+        size_t e = t.find('\n', at);
+        return t.substr(s0, (e == std::string::npos ? t.size() : e) - s0).substr(0, 400);
+    };
+    why = what + " differs at line " + std::to_string(line) + "\n  fresh:  " + lineOf(x) +
+          "\n  loaded: " + lineOf(y);
+    return false;
+}
+
+double msSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// A context as eco-run's loader makes one, with the split translations registered.
+std::unique_ptr<mlir::MLIRContext> loaderContext() {
+    mlir::DialectRegistry registry;
+    eco::registerRequiredDialects(registry);
+    auto ctx = std::make_unique<mlir::MLIRContext>(registry);
+    eco::loadRequiredDialects(*ctx);
+    ctx->allowUnregisteredDialects();
+    eco::registerSplitTranslations(*ctx);
+    return ctx;
+}
+
+// Runs `fn(k)` for k in [0, n) on up to 8 threads; returns false once any call did (the others
+// still run). `fn` writes its message to `why` under the lock it is given.
+bool forEachParallel(uint32_t n, const std::function<bool(uint32_t, std::string &)> &fn,
+                     std::string &firstWhy) {
+    std::atomic<uint32_t> next{0};
+    std::mutex mu;
+    uint32_t firstBad = UINT32_MAX;
+    auto worker = [&] {
+        for (;;) {
+            const uint32_t k = next.fetch_add(1);
+            if (k >= n)
+                return;
+            std::string why;
+            if (!fn(k, why)) {
+                std::lock_guard<std::mutex> lock(mu);
+                if (k < firstBad) {
+                    firstBad = k;
+                    firstWhy = why;
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < 8; ++t)
+        threads.emplace_back(worker);
+    for (std::thread &t : threads)
+        t.join();
+    return firstBad == UINT32_MAX;
+}
+
+// --program-items-check (file comment).
+int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco::UnitPlan &plan,
+                      const eco::SplitFacts &facts, const eco::SplitFacts &tierFacts, bool twice) {
+    using Clock = std::chrono::steady_clock;
+    auto fail = [](const std::string &why) {
+        llvm::outs() << "program-items: " << why << "\n";
+        return 1;
+    };
+    const std::vector<std::string> externs = eco::externalDeclarationNames(module, /*parallel=*/false);
+
+    // Encode.
+    std::string moduleBytes;
+    auto t0 = Clock::now();
+    {
+        llvm::raw_string_ostream os(moduleBytes);
+        if (llvm::Error e = eco::jit::writeProgramModule(module, os, gModuleFormat))
+            return fail(llvm::toString(std::move(e)));
+    }
+    const double writeMs = msSince(t0);
+    t0 = Clock::now();
+    const std::string planBytes = eco::encodeUnitPlan(plan);
+    const double planEnc = msSince(t0);
+    t0 = Clock::now();
+    const std::string factsBytes = eco::encodeSplitFacts(facts);
+    const double factsEnc = msSince(t0);
+    t0 = Clock::now();
+    const std::string tierBytes = eco::encodeSplitFacts(tierFacts);
+    const double tierEnc = msSince(t0);
+    t0 = Clock::now();
+    const std::string externBytes = eco::jit::encodeExternNames(externs);
+    const double externEnc = msSince(t0);
+
+    // Decode into a fresh context.
+    std::unique_ptr<mlir::MLIRContext> ctx = loaderContext();
+    t0 = Clock::now();
+    auto loaded = eco::jit::readProgramModule(llvm::MemoryBufferRef(moduleBytes, "module"), *ctx);
+    const double loadMs = msSince(t0);
+    if (!loaded)
+        return fail(llvm::toString(loaded.takeError()));
+    mlir::ModuleOp lm = **loaded;
+    t0 = Clock::now();
+    auto plan2 = eco::decodeUnitPlan(planBytes);
+    const double planDec = msSince(t0);
+    if (!plan2)
+        return fail(llvm::toString(plan2.takeError()));
+    t0 = Clock::now();
+    auto facts2 = eco::decodeSplitFacts(lm, factsBytes);
+    const double factsDec = msSince(t0);
+    if (!facts2)
+        return fail(llvm::toString(facts2.takeError()));
+    t0 = Clock::now();
+    auto tier2 = eco::decodeSplitFacts(lm, tierBytes);
+    const double tierDec = msSince(t0);
+    if (!tier2)
+        return fail("tier " + llvm::toString(tier2.takeError()));
+    t0 = Clock::now();
+    auto externs2 = eco::jit::decodeExternNames(externBytes);
+    const double externDec = msSince(t0);
+    if (!externs2)
+        return fail(llvm::toString(externs2.takeError()));
+    llvm::outs() << llvm::format("program-items: module %llu bytes, write %.1f ms, load %.1f ms\n",
+                                 (unsigned long long)moduleBytes.size(), writeMs, loadMs);
+    auto row = [](const char *name, const std::string &bytes, double enc, double dec) {
+        llvm::outs() << llvm::format("program-items: %-9s %llu bytes, encode %.1f ms, decode %.1f ms\n",
+                                     name, (unsigned long long)bytes.size(), enc, dec);
+    };
+    row("plan", planBytes, planEnc, planDec);
+    row("facts", factsBytes, factsEnc, factsDec);
+    row("tierfacts", tierBytes, tierEnc, tierDec);
+    row("externs", externBytes, externEnc, externDec);
+
+    // Compare the items.
+    if (eco::encodeUnitPlan(*plan2) != planBytes || plan2->units.size() != plan.units.size() ||
+        plan2->index.functions.size() != plan.index.functions.size())
+        return fail("the plan differs");
+    std::string why;
+    if (!eco::splitFactsEqual(facts, **facts2, why))
+        return fail("the facts differ: " + why);
+    if (!eco::splitFactsEqual(tierFacts, **tier2, why))
+        return fail("the tier facts differ: " + why);
+    if (*externs2 != externs)
+        return fail("the external names differ");
+    if (eco::externalDeclarationNames(lm, /*parallel=*/false) != externs)
+        return fail("the loaded module's external names differ");
+    // R-B39: the parallel walk gives the serial walk's list, on both modules.
+    if (eco::externalDeclarationNames(module, /*parallel=*/true) != externs ||
+        eco::externalDeclarationNames(lm, /*parallel=*/true) != externs)
+        return fail("the parallel walk's external names differ from the serial walk's");
+
+    // Every unit module, both fact sets, and every data slice.
+    const uint32_t units = (uint32_t)plan.units.size();
+    for (int pass = 0; pass < 2; ++pass) {
+        const eco::SplitFacts &fa = pass ? tierFacts : facts;
+        const eco::SplitFacts &fb = pass ? **tier2 : **facts2;
+        if (!forEachParallel(units, [&](uint32_t u, std::string &w) {
+                auto a = eco::buildUnitModuleFor(module, fa, plan, u);
+                auto b = eco::buildUnitModuleFor(lm, fb, *plan2, u);
+                if (!a || !b) {
+                    w = "unit " + std::to_string(u) + ": " +
+                        (a ? llvm::toString(b.takeError()) : llvm::toString(a.takeError()));
+                    if (a)
+                        a->release()->erase();
+                    else if (b)
+                        b->release()->erase();
+                    return false;
+                }
+                const bool same = samePrint(**a, **b, std::string(pass ? "tier-1 " : "") + "unit " +
+                                          std::to_string(u) + " (" +
+                                          plan.index.functions[plan.units[u].members[0]].name + ")",
+                                          w);
+                a->release()->erase();
+                b->release()->erase();
+                return same;
+            }, why))
+            return fail(why);
+    }
+    const unsigned per = eco::jit::kJITLinkDataSliceGlobals;
+    auto sa = eco::planDataSlices(module, facts, per);
+    auto sb = eco::planDataSlices(lm, **facts2, per);
+    if (!sa || !sb)
+        return fail("data slices: " + (sa ? llvm::toString(sb.takeError()) : llvm::toString(sa.takeError())));
+    if (sa->slices() != sb->slices())
+        return fail("the data slice counts differ");
+    const unsigned slices = sa->slices();
+    // Tiering 12, A5: the slice count and each slice's exported names from facts decoded without
+    // their module (a warm start's manifest hits), against the module: the plan's count and the
+    // exported global definitions of each slice module. Then the binding of those facts.
+    {
+        auto unbound = eco::decodeSplitFactsUnbound(lm.getContext(), factsBytes);
+        if (!unbound)
+            return fail("unbound facts: " + llvm::toString(unbound.takeError()));
+        if (eco::dataSliceCount(**unbound, per) != slices)
+            return fail("the data slice count from the facts differs");
+        if (!forEachParallel(slices, [&](uint32_t k, std::string &w) {
+                auto m = eco::cloneDataSliceModule(module, facts, *sa, k);
+                if (!m) {
+                    w = "slice " + std::to_string(k) + ": " + llvm::toString(m.takeError());
+                    return false;
+                }
+                std::vector<std::string> fromModule;
+                for (auto g : (*m)->getOps<mlir::LLVM::GlobalOp>()) {
+                    if (!g.getValue() && g.getInitializerRegion().empty())
+                        continue;
+                    const mlir::LLVM::Linkage l = g.getLinkage();
+                    if (l == mlir::LLVM::Linkage::Private || l == mlir::LLVM::Linkage::Internal ||
+                        l == mlir::LLVM::Linkage::AvailableExternally)
+                        continue;
+                    fromModule.push_back(g.getSymName().str());
+                }
+                m->release()->erase();
+                std::vector<std::string> fromFacts = eco::dataSliceExportedNames(**unbound, per, k);
+                std::sort(fromModule.begin(), fromModule.end());
+                std::sort(fromFacts.begin(), fromFacts.end());
+                if (fromModule != fromFacts) {
+                    w = "slice " + std::to_string(k) + ": " + std::to_string(fromFacts.size()) +
+                        " exported names from the facts, " + std::to_string(fromModule.size()) +
+                        " in the slice module";
+                    return false;
+                }
+                return true;
+            }, why))
+            return fail(why);
+        if (llvm::Error e = eco::bindSplitFacts(**unbound, lm))
+            return fail("binding: " + llvm::toString(std::move(e)));
+        if (!eco::splitFactsEqual(facts, **unbound, why))
+            return fail("the bound facts differ: " + why);
+    }
+    if (!forEachParallel(slices, [&](uint32_t k, std::string &w) {
+            auto a = eco::cloneDataSliceModule(module, facts, *sa, k);
+            auto b = eco::cloneDataSliceModule(lm, **facts2, *sb, k);
+            if (!a || !b) {
+                w = "slice " + std::to_string(k) + " failed";
+                if (a)
+                    llvm::consumeError(b.takeError());
+                else
+                    llvm::consumeError(a.takeError());
+                return false;
+            }
+            const bool same = samePrint(**a, **b, "data slice " + std::to_string(k), w);
+            a->release()->erase();
+            b->release()->erase();
+            return same;
+        }, why))
+        return fail(why);
+    llvm::outs() << "program-items: identical (" << units << " units at both levels, " << slices
+                 << " data slices; slice count and exported names from unbound facts equal; "
+                 << externs.size() << " external names, parallel walk equal)\n";
+
+    if (twice) {
+        std::unique_ptr<mlir::MLIRContext> c2 = loaderContext();
+        auto file = llvm::MemoryBuffer::getFile(input);
+        if (!file)
+            return fail("cannot read the input again");
+        llvm::SourceMgr sm;
+        sm.AddNewSourceBuffer(std::move(*file), llvm::SMLoc());
+        auto m2 = mlir::parseSourceFile<mlir::ModuleOp>(sm, c2.get());
+        if (!m2 || mlir::failed(mlir::verify(*m2)) ||
+            mlir::failed(eco::runEcoToLLVMPipeline(*m2, eco::closedWorldPipelineOptions(), nullptr)))
+            return fail("the second pipeline run failed");
+        eco::prepareSplitSource(*m2);
+        const bool same = printDigest(module) == printDigest(*m2);
+        llvm::outs() << "program-items: pipeline twice: " << (same ? "identical" : "differs") << "\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -171,6 +500,8 @@ int main(int argc, char **argv) {
     bool swapCensus = false, swapSites = false, loopEntries = false;
     // CGEN_110: lazy sites at tier 0; one entry object per admitted loop.
     bool lazySites = false, lazyEntries = false;
+    unsigned dataSlicesCheck = 0;   // --data-slices-check: globals per slice, 0 off
+    bool programItems = false, twice = false;   // --program-items-check [--twice]
     for (int i = 1; i < argc; ++i) {
         llvm::StringRef a(argv[i]);
         if (a.size() == 3 && a.starts_with("-O") && a[2] >= '0' && a[2] <= '3') {
@@ -194,6 +525,23 @@ int main(int argc, char **argv) {
             swapSites = lazySites = true;
         } else if (a == "--lazy-entries") {
             lazyEntries = true;
+        } else if (a == "--program-items-check") {
+            programItems = true;
+        } else if (a == "--module-format=text") {
+            gModuleFormat = eco::jit::ProgramModuleFormat::Text;
+        } else if (a == "--module-format=generic") {
+            gModuleFormat = eco::jit::ProgramModuleFormat::GenericText;
+        } else if (a == "--module-format=bytecode") {
+            gModuleFormat = eco::jit::ProgramModuleFormat::Bytecode;
+        } else if (a.consume_front("--items-dump=")) {
+            gItemsDump = a.str();
+        } else if (a == "--twice") {
+            twice = true;
+        } else if (a == "--data-slices-check") {
+            dataSlicesCheck = 2000;
+        } else if (a.consume_front("--data-slices-check=")) {
+            if (a.getAsInteger(10, dataSlicesCheck) || dataSlicesCheck == 0)
+                return usage();
         } else if (a.consume_front("--hot-unit=")) {
             if (a.empty())
                 return usage();
@@ -220,7 +568,7 @@ int main(int argc, char **argv) {
             return usage();
         }
     }
-    if (input.empty() || out.empty() || !haveLevel)
+    if (input.empty() || (out.empty() && !dataSlicesCheck && !programItems) || !haveLevel)
         return usage();
 
     llvm::InitializeNativeTarget();
@@ -306,7 +654,7 @@ int main(int argc, char **argv) {
     // module; the base facts when the two levels give the same parameters.
     std::unique_ptr<eco::SplitFacts> ownTierFacts;
     const eco::SplitFacts *tierFacts = facts->get();
-    if (!hotUnits.empty()) {
+    if (!hotUnits.empty() || programItems) {
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
         if (tp.imports != fp.imports || tp.leafMaxOps != fp.leafMaxOps ||
             tp.soloThreshold != fp.soloThreshold) {
@@ -321,6 +669,73 @@ int main(int argc, char **argv) {
         }
     }
     eco::installUnitDiagnosticRouting(context);
+
+    if (programItems)
+        return programItemsCheck(input, *module, *plan, **facts, *tierFacts, twice);
+
+    if (dataSlicesCheck) {
+        auto print = [](mlir::ModuleOp m) {
+            std::string text;
+            llvm::raw_string_ostream os(text);
+            mlir::OpPrintingFlags flags;
+            flags.printGenericOpForm(true).enableDebugInfo(true, false).assumeVerified(true)
+                .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+                .elideLargeResourceString(std::numeric_limits<int64_t>::max());
+            m->print(os, flags);
+            return text;
+        };
+        auto slicePlan = eco::planDataSlices(*module, **facts, dataSlicesCheck);
+        if (!slicePlan) {
+            llvm::errs() << "eco-native-lower-check: " << llvm::toString(slicePlan.takeError()) << "\n";
+            return 1;
+        }
+        const unsigned slices = slicePlan->slices();
+        if (eco::splitFactsGlobalDefinitions(**facts) != slicePlan->defs.size()) {
+            llvm::outs() << "data-slices: the facts count " << eco::splitFactsGlobalDefinitions(**facts)
+                         << " definitions, the plan " << slicePlan->defs.size() << "\n";
+            return 1;
+        }
+        for (unsigned part = 0; part < slices; ++part) {
+            uint64_t defined = 0;
+            auto want = eco::buildDataUnitModuleFor(*module, **facts, dataSlicesCheck, part,
+                                                    part == 0 ? &defined : nullptr);
+            auto got = eco::cloneDataSliceModule(*module, **facts, *slicePlan, part);
+            if (!want || !got) {
+                llvm::outs() << "data-slices: slice " << part << " failed: "
+                             << (want ? llvm::toString(got.takeError()) : llvm::toString(want.takeError()))
+                             << "\n";
+                return 1;
+            }
+            if (part == 0) {
+                const unsigned oracle =
+                    (unsigned)std::max<uint64_t>(1, (defined + dataSlicesCheck - 1) / dataSlicesCheck);
+                if (oracle != slices) {
+                    llvm::outs() << "data-slices: " << slices << " slices from the facts, " << oracle
+                                 << " from the clone\n";
+                    return 1;
+                }
+            }
+            const std::string a = print(**want), b = print(**got);
+            want->release()->erase();
+            got->release()->erase();
+            if (a != b) {
+                size_t at = 0, line = 1;
+                while (at < a.size() && at < b.size() && a[at] == b[at])
+                    line += a[at++] == '\n';
+                auto lineOf = [&](const std::string &t) {
+                    size_t s0 = t.rfind('\n', at ? at - 1 : 0);
+                    s0 = s0 == std::string::npos ? 0 : s0 + 1;
+                    size_t e = t.find('\n', at);
+                    return t.substr(s0, (e == std::string::npos ? t.size() : e) - s0).substr(0, 300);
+                };
+                llvm::outs() << "data-slices: slice " << part << " differs at line " << line
+                             << "\n  oracle: " << lineOf(a) << "\n  direct: " << lineOf(b) << "\n";
+                return 1;
+            }
+        }
+        llvm::outs() << "data-slices: identical (" << slices << " slices)\n";
+        return 0;
+    }
 
     if (std::error_code ec = llvm::sys::fs::create_directories(out)) {
         llvm::errs() << "eco-native-lower-check: cannot create " << out << ": " << ec.message()

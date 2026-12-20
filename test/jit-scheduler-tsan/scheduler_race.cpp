@@ -23,8 +23,10 @@
 // thread 0, that a Hot unit's slot holds the tier value, that the two admissions never admit
 // more background jobs than the fake memory allows, that `waitTierIdle` ends with nothing queued,
 // and that nothing tier-related runs after `finishForExit`. Entry rounds (HEAP_108): see
-// `entryRound`. Prints "ok".
+// `entryRound`. Parts rounds (plans/eco-run-tiering-12-lazy-cached-startup.md, B1): see
+// `partsRound`. Latch rounds (tiering 12, A5): see `latchRound`. Prints "ok".
 
+#include "EcoLoadLatch.h"
 #include "EcoUnitScheduler.h"
 
 #include <algorithm>
@@ -85,6 +87,41 @@ void demandRound(unsigned threads, uint32_t seed) {
     }
     second.join();
     if (made != kUnits) fail("a unit was made twice or not at all", made);
+}
+
+// A parts round (tiering 12, B1): unit 0 (the data unit) runs `parts` parts before main through
+// runPartsBeforeMain; each part writes its own plain (non-atomic) result, which the caller reads
+// once the call returned, as the data unit assembles its slices; then the start-up units run and
+// the rest are demanded after main.
+void partsRound(unsigned threads, uint32_t parts, uint32_t seed) {
+    std::vector<uint64_t> results(parts, 0);
+    std::atomic<uint32_t> bad{0};
+    UnitScheduler *self = nullptr;
+    UnitScheduler s(
+        64, threads, eco::jit::kCompileThreadStackBytes, {},
+        [&](uint32_t u, uint32_t, LowerReason, const std::atomic<bool> *) {
+            if (u == 0) {
+                if (!self->runPartsBeforeMain(parts, [&](uint32_t k) {
+                        thread_local std::mt19937 rng(seed + k);
+                        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 31));
+                        results[k] = (uint64_t)k * 7 + 1;
+                    }))
+                    ++bad;
+                for (uint32_t k = 0; k < parts; ++k)
+                    if (results[k] != (uint64_t)k * 7 + 1)
+                        ++bad;
+            }
+            return LowerOutcome{LowerResult::Lowered, 0};
+        },
+        [&](uint32_t, uint32_t) { return true; });
+    self = &s;
+    const uint32_t data[] = {0};
+    if (!s.runAll(data)) fail("the parts unit failed", 0);
+    const uint32_t startUp[] = {1, 2, 3};
+    if (!s.runAll(startUp)) fail("a start-up unit failed", 1);
+    if (bad) fail("a part ran wrong or the call was refused", bad);
+    s.markMainStarted();
+    for (uint32_t u = 4; u < 64; ++u) s.demand(u, u);
 }
 
 // An exit round: units demanded until another thread calls finishForExit at a random point.
@@ -526,6 +563,68 @@ void entryRound(unsigned threads, bool exitEarly, uint32_t seed) {
 
 }  // namespace
 
+// One latch round (A5, the background module load): a load that sleeps 0-200 us writes a plain
+// value (the "module") and opens the latch; `waiters` threads wait at random points and read the
+// value after a successful wait (TSan: the latch orders the write before the reads). Holds: none,
+// until main (opened at a random point), until exit (never runs). With `exitEarly` the exit
+// (`stopForExit`) comes at a random point: a load not started never runs, a load in progress
+// ends before the exit returns, and every wait ends.
+void latchRound(unsigned waiters, eco::jit::ModuleLoadHold hold, bool exitEarly, uint32_t seed) {
+    std::mt19937 rng(seed);
+    auto us = [&](unsigned hi) { return std::chrono::microseconds(rng() % (hi + 1)); };
+    int module = 0;                         // written by the load only
+    std::atomic<int> runs{0}, ended{0};
+    const auto loadSleep = us(200);
+    auto latch = std::make_unique<eco::jit::LoadLatch>();
+    eco::jit::LoadLatch::Work work;
+    work.hold = hold;
+    work.run = [&] {
+        runs.fetch_add(1);
+        std::this_thread::sleep_for(loadSleep);
+        module = 42;
+        ended.fetch_add(1);
+        return std::string();
+    };
+    latch->start(std::move(work));
+    std::atomic<int> ok{0}, refused{0};
+    std::vector<std::thread> ts;
+    for (unsigned i = 0; i < waiters; ++i) {
+        const auto before = us(300);
+        ts.emplace_back([&, before] {
+            std::this_thread::sleep_for(before);
+            std::string why;
+            if (latch->wait(why)) {
+                if (module != 42)
+                    fail("a wait returned before the load's write", 0);
+                ok.fetch_add(1);
+            } else {
+                refused.fetch_add(1);
+            }
+        });
+    }
+    const auto mainAt = us(300), exitAt = us(400);
+    std::this_thread::sleep_for(mainAt);
+    latch->mainStarted();
+    if (exitEarly || hold == eco::jit::ModuleLoadHold::UntilExit) {
+        std::this_thread::sleep_for(exitAt);
+        latch->stopForExit();
+        if (runs.load() != ended.load())
+            fail("the exit returned while the load ran", 0);
+    }
+    for (auto &t : ts)
+        t.join();
+    latch->stopForExit();
+    if (runs.load() > 1)
+        fail("the load ran twice", 0);
+    if (hold == eco::jit::ModuleLoadHold::UntilExit && runs.load() != 0)
+        fail("a load held until exit ran", 0);
+    if ((unsigned)(ok.load() + refused.load()) != waiters)
+        fail("a wait did not end", 0);
+    if (runs.load() == 1 ? refused.load() != 0 : ok.load() != 0)
+        fail("waits disagree with the load", 0);
+    latch.reset();   // joins
+}
+
 int main() {
     uint32_t seed = 1;
     for (unsigned threads : {1u, 2u, 8u}) {
@@ -555,10 +654,21 @@ int main() {
                 for (bool early : {false, true})
                     tierRound(threads, S, forced, early, seed++);
         }
+    // Parts rounds (tiering 12): the data unit's slices in parallel before main.
+    for (unsigned threads : {1u, 2u, 8u})
+        for (uint32_t parts : {1u, 30u, 200u})
+            partsRound(threads, parts, seed++);
     // Entry rounds: entry jobs beside unit jobs, drained and with an early exit.
     for (unsigned threads : {2u, 4u, 8u})
         for (bool early : {false, true})
             entryRound(threads, early, seed++);
+    // Latch rounds (tiering 12, A5).
+    for (unsigned waiters : {1u, 4u, 8u})
+        for (auto hold : {eco::jit::ModuleLoadHold::None, eco::jit::ModuleLoadHold::UntilMain,
+                          eco::jit::ModuleLoadHold::UntilExit})
+            for (bool early : {false, true})
+                for (int k = 0; k < 4; ++k)
+                    latchRound(waiters, hold, early, seed++);
     std::printf("ok\n");
     std::fflush(stdout);
     std::_Exit(0);   // detached demanders of the exit rounds may still be blocked

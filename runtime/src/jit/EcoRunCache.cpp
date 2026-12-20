@@ -20,6 +20,7 @@
 
 #include "EcoRunCache.h"
 
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
@@ -67,7 +68,12 @@ namespace eco::run::cache {
 using eco::jit::CachedKind;
 using eco::jit::CachedUnit;
 using eco::jit::Digest;
+using eco::jit::LoadedProgramModule;
 using eco::jit::LowerReason;
+using eco::jit::ProgramItem;
+using eco::jit::ProgramItemSink;
+using eco::jit::ProgramItemVersions;
+using eco::jit::ProgramKey;
 using eco::jit::UnitCacheKey;
 
 namespace {
@@ -103,11 +109,18 @@ const char *kindName(CachedKind k) {
     case CachedKind::CodeUnit: return "code";
     case CachedKind::DataUnit: return "data";
     case CachedKind::HotUnit: return "hot";
+    case CachedKind::ProgramModule: return "program-module";
+    case CachedKind::ProgramPlan: return "program-plan";
+    case CachedKind::ProgramFacts: return "program-facts";
+    case CachedKind::ProgramTierFacts: return "program-tierfacts";
+    case CachedKind::ProgramExterns: return "program-externs";
+    case CachedKind::ProgramManifest: return "program-manifest";
     }
     return "code";
 }
 
-// The kind `kindName` spells as `name`; false for any other text.
+// The unit kind `kindName` spells as `name`; false for any other text (a program item's kind
+// included: the last-run record never holds one).
 bool kindFromName(llvm::StringRef name, CachedKind &out) {
     for (CachedKind k : {CachedKind::CodeUnit, CachedKind::DataUnit, CachedKind::HotUnit})
         if (name == kindName(k)) {
@@ -336,6 +349,49 @@ Digest entryKey(const EngineKey &engine, CachedKind kind, const Digest &content,
     return blake3(t);
 }
 
+ProgramKey computeProgramKey(const EngineKey &engine, const Digest &input, uint64_t inputBytes,
+                             const ProgramItemVersions &versions) {
+    // check-run-cache-env.py rule 6: these lines only, from the engine key, the input and the
+    // item versions (A1). Never the input's path or mtime.
+    ProgramKey key;
+    std::string &t = key.text;
+    t += "eco-run-program-key=1\n";
+    t += "engine=" + engine.hex() + "\n";
+    t += "input=" + toHex(input) + "\n";
+    t += "input-bytes=" + std::to_string(inputBytes) + "\n";
+    t += "items=";
+    for (unsigned i = 0; i < eco::jit::kProgramItemCount; ++i) {
+        if (i)
+            t += ' ';
+        t += std::string(eco::jit::programItemName((ProgramItem)i)) + ":" + std::to_string(versions[i]);
+    }
+    t += "\n";
+    key.digest = blake3(t);
+    return key;
+}
+
+Digest programItemKey(const ProgramKey &program, ProgramItem item, const Digest &setId,
+                      const ProgramItemVersions &versions) {
+    std::string t = "eco-run-program-item=1\n";
+    t += "program=" + program.hex() + "\n";
+    t += std::string("item=") + eco::jit::programItemName(item) + "\n";
+    t += "version=" + std::to_string(versions[(unsigned)item]) + "\n";
+    if (item != ProgramItem::Module)
+        t += "set=" + toHex(setId) + "\n";
+    return blake3(t);
+}
+
+Digest programSetId(llvm::StringRef moduleBytes) { return blake3(moduleBytes); }
+
+std::string programItemTrailer(const ProgramKey &program, ProgramItem item, const Digest &setId) {
+    std::string t = "eco-run-program-item=1\n";
+    t += "program=" + program.hex() + "\n";
+    t += std::string("item=") + eco::jit::programItemName(item) + "\n";
+    t += "version=" + std::to_string(eco::jit::kProgramItemVersions[(unsigned)item]) + "\n";
+    t += "set=" + (item == ProgramItem::Module ? std::string("-") : toHex(setId)) + "\n";
+    return t;
+}
+
 std::array<uint8_t, kHeaderBytes> encodeHeader(CachedKind kind, const Digest &key,
                                                llvm::ArrayRef<uint8_t> object,
                                                llvm::ArrayRef<uint8_t> facts) {
@@ -357,6 +413,28 @@ std::array<uint8_t, kHeaderBytes> encodeHeader(CachedKind kind, const Digest &ke
     return h;
 }
 
+namespace {
+
+// `encodeHeader` for a payload already digested (a streamed item, R-B36).
+std::array<uint8_t, kHeaderBytes> encodeHeaderDigested(CachedKind kind, const Digest &key,
+                                                       uint64_t objectSize, uint64_t factsSize,
+                                                       const Digest &payloadDigest) {
+    using namespace llvm::support::endian;
+    std::array<uint8_t, kHeaderBytes> h{};
+    std::memcpy(h.data(), kMagic, 8);
+    write32le(h.data() + 8, kLayoutVersion);
+    write32le(h.data() + 12, (uint32_t)kind);
+    std::memcpy(h.data() + 16, key.data(), 32);
+    write64le(h.data() + 48, objectSize);
+    write64le(h.data() + 56, factsSize);
+    std::memcpy(h.data() + 64, payloadDigest.data(), 32);
+    const Digest hd = blake3(llvm::ArrayRef<uint8_t>(h.data(), 96));
+    std::memcpy(h.data() + 96, hd.data(), 32);
+    return h;
+}
+
+} // namespace
+
 llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64_t fileSize) {
     using namespace llvm::support::endian;
     auto bad = [](const char *why) {
@@ -374,7 +452,8 @@ llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64
         return bad("layout version");
     const uint32_t kind = read32le(p + 12);
     if (kind != (uint32_t)CachedKind::CodeUnit && kind != (uint32_t)CachedKind::DataUnit &&
-        kind != (uint32_t)CachedKind::HotUnit)
+        kind != (uint32_t)CachedKind::HotUnit &&
+        (kind < (uint32_t)CachedKind::ProgramModule || kind > (uint32_t)CachedKind::ProgramManifest))
         return bad("kind");
     HeaderFields f;
     f.kind = (CachedKind)kind;
@@ -456,6 +535,8 @@ Config resolveConfig(llvm::StringRef cliCacheDir, bool cliNoCache) {
     llvm::sys::path::remove_dots(dir, /*remove_dot_dot=*/false);
     c.dir = std::string(dir.str());
     c.enabled = true;
+    if (const char *p = std::getenv("ECO_RUN_CACHE_PROGRAM"); p && std::strcmp(p, "0") == 0)
+        c.programEnabled = false;
     return c;
 #endif
 }
@@ -568,13 +649,17 @@ void reportOff(llvm::StringRef reason) {
  * A job of the writer thread (Design 7).
  */
 struct Job {
-    enum Kind { Store, Touch, Linked } kind = Store;
+    // Publish: a program item another thread wrote to `tmp` (streamed, R-B36), renamed to `rel`.
+    enum Kind { Store, Touch, Linked, Publish } kind = Store;
     CachedKind ck = CachedKind::CodeUnit;
     Digest key{};
     std::string head;
     std::unique_ptr<llvm::MemoryBuffer> object;
     std::string facts;
     uint64_t bytes = 0;   // counted in queuedBytes
+    // A program item (A3): its bytes (instead of `object`), its path relative to <D> and its set
+    // directory's (created first); `head` is the program key's hex.
+    std::string itemBytes, rel, setDir, tmp;
 };
 
 /**
@@ -615,6 +700,15 @@ struct WriterState {
     std::atomic<uint64_t> hits{0}, speculativeHits{0}, tierHits{0}, misses{0}, stored{0}, storeFailed{0},
         storeSkipped{0}, dropped{0}, loadFailed{0}, evicted{0}, storeMicros{0}, evictMicros{0};
     std::atomic<bool> storedThisRun{false};
+    // The program level (A3).
+    std::string progDir;   // buildDir + "/prog"
+    std::atomic<uint64_t> programHits{0}, programMisses{0}, programStored{0}, programEvicted{0};
+    std::atomic<bool> programStoredThisRun{false};
+    bool programsEvictedThisRun = false;   // writer only
+    // Set directories used in this run (loaded or stored; "<build id>/<program key hex>"), never
+    // evicted, and the inode of each program item a load checked (path -> (dev, ino)).
+    std::set<std::string> usedPrograms;                        // guarded by usedMu
+    std::map<std::string, std::pair<uint64_t, uint64_t>> usedItems;   // guarded by usedMu
 
     // Keys used in this run (hit or stored), with the inode of a hit's file
     // (loadFailed deletes only that inode). Eviction never removes them.
@@ -626,6 +720,7 @@ struct WriterState {
     bool cleanedThisRun = false;
     bool evictedThisRun = false;
     std::vector<std::string> recordLines;   // "<kind> <key hex> <head>"
+    std::string recordProgram;   // tiering 12, A4: the run's program key (hex), under usedMu
     bool recordDirty = false;
     int64_t recordWrittenMs = -1;
 
@@ -644,6 +739,15 @@ struct WriterState {
                 const char *why, llvm::StringRef reason, double ms) {
         if (reportFd >= 0)
             writeLine(reportFd, reportLine(event, kind, key, head, why, reason, ms));
+    }
+    // A program set's directory and item's path relative to <D>.
+    std::string setRel(const ProgramKey &key) const { return progDir + "/" + key.hex(); }
+    std::string itemRel(const ProgramKey &key, ProgramItem item) const {
+        return setRel(key) + "/" + eco::jit::programItemName(item) + ".p";
+    }
+    void markProgramUsed(const ProgramKey &key) {
+        std::lock_guard<std::mutex> lock(usedMu);
+        usedPrograms.insert(buildId + "/" + key.hex());
     }
     // The entry's path relative to <D>.
     std::string entryRel(const Digest &key) const {
@@ -868,8 +972,11 @@ void storeEntry(WriterState &s, Job &job) {
         std::string reason = std::string(what) + ": " + std::strerror(err);
         s.report("store-failed", kindName(job.ck), &job.key, job.head, "-", reason, -1);
     };
-    llvm::ArrayRef<uint8_t> object(reinterpret_cast<const uint8_t *>(job.object->getBufferStart()),
-                                   job.object->getBufferSize());
+    const bool item = !job.rel.empty();
+    llvm::ArrayRef<uint8_t> object =
+        item ? llvm::arrayRefFromStringRef(job.itemBytes)
+             : llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(job.object->getBufferStart()),
+                                       job.object->getBufferSize());
     llvm::ArrayRef<uint8_t> facts(reinterpret_cast<const uint8_t *>(job.facts.data()),
                                   job.facts.size());
     const std::array<uint8_t, kHeaderBytes> header = encodeHeader(job.ck, job.key, object, facts);
@@ -895,14 +1002,24 @@ void storeEntry(WriterState &s, Job &job) {
     }
     if (::close(fd) != 0)
         return fail(tmp, "close", errno);
-    const std::string shard = s.buildDir + "/" + hex.substr(0, 2);
-    if (::mkdirat(s.dirFd, shard.c_str(), 0700) == 0)
-        ::fchmodat(s.dirFd, shard.c_str(), 0700, 0);
-    if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, s.entryRel(job.key).c_str()) != 0)
-        return fail(tmp, "rename", errno);
-    s.markUsed(job.key, 0, 0);
-    s.stored.fetch_add(1);
-    s.storedThisRun.store(true);
+    if (item) {
+        for (const std::string *d : {&s.progDir, &job.setDir})
+            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
+                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
+        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, job.rel.c_str()) != 0)
+            return fail(tmp, "rename", errno);
+        s.programStored.fetch_add(1);
+        s.programStoredThisRun.store(true);
+    } else {
+        const std::string shard = s.buildDir + "/" + hex.substr(0, 2);
+        if (::mkdirat(s.dirFd, shard.c_str(), 0700) == 0)
+            ::fchmodat(s.dirFd, shard.c_str(), 0700, 0);
+        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, s.entryRel(job.key).c_str()) != 0)
+            return fail(tmp, "rename", errno);
+        s.markUsed(job.key, 0, 0);
+        s.stored.fetch_add(1);
+        s.storedThisRun.store(true);
+    }
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -921,6 +1038,11 @@ void writeRecord(WriterState &s) {
         lines += c == '\n';
     text += "key-text-lines=" + std::to_string(lines) + "\n";
     text += s.engineText;
+    {
+        std::lock_guard<std::mutex> lock(s.usedMu);
+        if (!s.recordProgram.empty())   // tiering 12, A4: prefetch's set
+            text += "program " + s.recordProgram + "\n";
+    }
     for (const std::string &l : s.recordLines) {
         text += l;
         text += '\n';
@@ -942,6 +1064,7 @@ void writeRecord(WriterState &s) {
 
 void cleanup(WriterState &s);
 void evictToCap(WriterState &s);
+void evictPrograms(WriterState &s);
 
 void runJob(WriterState &s, Job &job) {
     if (!s.stampTouched) {
@@ -955,6 +1078,23 @@ void runJob(WriterState &s, Job &job) {
     case Job::Touch:
         ::utimensat(s.dirFd, s.entryRel(job.key).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
         break;
+    case Job::Publish: {
+        for (const std::string *d : {&s.progDir, &job.setDir})
+            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
+                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
+        if (::renameat(s.dirFd, job.tmp.c_str(), s.dirFd, job.rel.c_str()) != 0) {
+            const int err = errno;
+            ::unlinkat(s.dirFd, job.tmp.c_str(), 0);
+            s.storeFailed.fetch_add(1);
+            s.report("store-failed", kindName(job.ck), &job.key, job.head, "-",
+                     std::string("rename: ") + std::strerror(err), -1);
+            break;
+        }
+        s.programStored.fetch_add(1);
+        s.programStoredThisRun.store(true);
+        s.report("store", kindName(job.ck), &job.key, job.head, "-", "streamed", -1);
+        break;
+    }
     case Job::Linked:
         s.recordLines.push_back(std::string(kindName(job.ck)) + " " + toHex(job.key) + " " +
                                 escapeKeyValue(job.head));
@@ -988,6 +1128,10 @@ void *writerMain(void *arg) {
                 s.evictedThisRun = true;
                 evictToCap(s);
             }
+            if (!s.programsEvictedThisRun && s.programStoredThisRun.load() && !s.stopping()) {
+                s.programsEvictedThisRun = true;
+                evictPrograms(s);
+            }
             lock.lock();
             if (!s.queue.empty())
                 continue;
@@ -1004,8 +1148,10 @@ void *writerMain(void *arg) {
         s.busy = true;
         lock.unlock();
         if (s.stopping()) {
-            if (job.kind == Job::Store)
+            if (job.kind == Job::Store || job.kind == Job::Publish)
                 s.dropped.fetch_add(1);
+            if (job.kind == Job::Publish)
+                ::unlinkat(s.dirFd, job.tmp.c_str(), 0);
             return nullptr;
         }
         runJob(s, job);
@@ -1066,6 +1212,20 @@ std::vector<std::string> listDir(int dfd, const std::string &rel) {
     return names;
 }
 
+// Removes the item files of the program set directory `rel` (only names of the item pattern)
+// and the directory if it is then empty; returns the number of files removed.
+unsigned removeProgramSet(WriterState &s, const std::string &rel) {
+    unsigned removed = 0;
+    struct stat st;
+    for (unsigned i = 0; i < eco::jit::kProgramItemCount; ++i) {
+        const std::string p = rel + "/" + eco::jit::programItemName((ProgramItem)i) + ".p";
+        if (lstatAt(s.dirFd, p, st) && !S_ISDIR(st.st_mode) && ::unlinkat(s.dirFd, p.c_str(), 0) == 0)
+            ++removed;
+    }
+    ::unlinkat(s.dirFd, rel.c_str(), AT_REMOVEDIR);   // only if empty: other names stay
+    return removed;
+}
+
 // Steps 1 and 3 of Design 9, once per run when the writer is first idle:
 // temporary files older than an hour, records older than 30 days, and the
 // trees of other eco-run binaries unused for 10 minutes (at most 5,000
@@ -1108,7 +1268,20 @@ void cleanup(WriterState &s) {
             continue;
         unsigned removed = 0;
         bool complete = true;
-        for (const std::string &shard : listDir(s.dirFd, tree)) {
+        // The tree's program sets (A3) go with it.
+        for (const std::string &set : listDir(s.dirFd, tree + "/prog")) {
+            if (s.stopping())
+                return;
+            if (unlinks >= kOtherBuildUnlinksPerRun) {
+                complete = false;
+                break;
+            }
+            if (isKeyName(set, ""))
+                unlinks += removeProgramSet(s, tree + "/prog/" + set);
+        }
+        if (complete)
+            ::unlinkat(s.dirFd, (tree + "/prog").c_str(), AT_REMOVEDIR);   // only if empty
+        for (const std::string &shard : listDir(s.dirFd, complete ? tree : std::string())) {
             if (!isShardName(shard))
                 continue;
             const std::string sp = tree + "/" + shard;
@@ -1228,6 +1401,66 @@ void evictToCap(WriterState &s) {
                                 .count());
 }
 
+// The program sets (A3): at most kProgramSetsMax set directories in <D>, every build tree
+// counted, least recently used first (the newest mtime of the directory and its files), never
+// one this run used. Once per run that stored an item, when the writer is idle.
+void evictPrograms(WriterState &s) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Set {
+        int64_t mtime;
+        std::string rel, id;
+    };
+    std::vector<Set> sets;
+    struct stat st;
+    for (const std::string &id : listDir(s.dirFd, s.v1)) {
+        if (!isBuildIdName(id))
+            continue;
+        const std::string prog = s.v1 + "/" + id + "/prog";
+        for (const std::string &set : listDir(s.dirFd, prog)) {
+            if (s.stopping())
+                return;
+            const std::string rel = prog + "/" + set;
+            if (!isKeyName(set, "") || !lstatAt(s.dirFd, rel, st) || !S_ISDIR(st.st_mode))
+                continue;
+            int64_t newest = mtimeSeconds(st);
+            for (const std::string &f : listDir(s.dirFd, rel)) {
+                struct stat fs;
+                if (lstatAt(s.dirFd, rel + "/" + f, fs))
+                    newest = std::max(newest, mtimeSeconds(fs));
+            }
+            sets.push_back({newest, rel, id + "/" + set});
+        }
+    }
+    std::sort(sets.begin(), sets.end(), [](const Set &a, const Set &b) {
+        return a.mtime != b.mtime ? a.mtime > b.mtime : a.rel < b.rel;
+    });
+    std::set<std::string> used;
+    {
+        std::lock_guard<std::mutex> lock(s.usedMu);
+        used = s.usedPrograms;
+    }
+    unsigned kept = 0;
+    for (const Set &set : sets)
+        if (used.count(set.id))
+            ++kept;
+    for (const Set &set : sets) {
+        if (s.stopping())
+            break;
+        if (used.count(set.id))
+            continue;
+        if (kept < eco::jit::kProgramSetsMax) {
+            ++kept;
+            continue;
+        }
+        removeProgramSet(s, set.rel);
+        s.programEvicted.fetch_add(1);
+        s.report("evict", "-", nullptr, set.id, "-", "program set", -1);
+    }
+    s.evictMicros.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count());
+}
+
 // ========== The last-run record and prefetch (Design 10) ==========
 
 /**
@@ -1242,6 +1475,7 @@ struct Record {
         std::string head;   // escaped
     };
     std::vector<Line> entries;
+    std::string program;   // tiering 12, A4: the `program <key hex>` line, if any
 };
 
 // Reads and parses the record `rel` under `dfd` (at most 64 MiB); false if
@@ -1279,6 +1513,13 @@ bool readRecord(int dfd, const std::string &rel, Record &out) {
     for (; at < lines.size(); ++at) {
         llvm::SmallVector<llvm::StringRef, 3> f;
         lines[at].split(f, ' ', 2);
+        if (f.size() == 2 && f[0] == "program") {
+            Digest d;
+            if (!digestFromHex(f[1], d))
+                return false;
+            out.program = f[1].str();
+            continue;
+        }
         Record::Line l;
         if (f.size() != 3 || !kindFromName(f[0], l.kind))
             return false;
@@ -1336,10 +1577,19 @@ void *prefetchMain(void *arg) {
     }
     const int64_t t0 = steadyMillis();
     uint64_t n = 0;
-    for (const Record::Line &l : r.entries) {
+    // Tiering 12, A4: the last run's program set first (its module is read at once), then its
+    // entries.
+    std::vector<std::string> paths;
+    if (!r.program.empty())
+        for (ProgramItem item : {ProgramItem::Module, ProgramItem::Plan, ProgramItem::Facts,
+                                 ProgramItem::Externs, ProgramItem::Manifest})
+            paths.push_back(s.progDir + "/" + r.program + "/" + eco::jit::programItemName(item) + ".p");
+    for (const Record::Line &l : r.entries)
+        paths.push_back(s.entryRel(l.key));
+    for (const std::string &path : paths) {
         if (s.stopping() || steadyMillis() - t0 > kPrefetchMaxMillis)
             break;
-        int fd = openReadAt(s.dirFd, s.entryRel(l.key));
+        int fd = openReadAt(s.dirFd, path);
         if (fd >= 0) {
             struct stat st;
             if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -1413,6 +1663,7 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     s->buildDir = s->v1 + "/" + s->buildId;
     s->tmpDir = s->v1 + "/tmp";
     s->lastDir = s->v1 + "/last";
+    s->progDir = s->buildDir + "/prog";
     s->maxBytes = cfg.maxBytes;
     s->verbose = cfg.verbose;
     s->engineHex = engine.hex();
@@ -1435,6 +1686,8 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     registerState(s);
     auto c = std::unique_ptr<Cache>(new Cache());
     c->state_ = s;
+    c->engine_ = engine;
+    c->programEnabled_ = cfg.programEnabled;
     struct stat rs;
     if (lstatAt(dirFd, s->recordPath, rs))
         (void)startDetached(&prefetchMain, s);
@@ -1624,6 +1877,337 @@ void Cache::linked(const UnitCacheKey &key, LowerReason linkedBy,
     enqueue(s, std::move(store));
 }
 
+// ========== The program level (A3) ==========
+
+namespace {
+
+// Whether the keyed environment is still the engine key's; once it is not, it never is again in
+// this run (13 review K2).
+bool environmentUnchanged(WriterState &s) {
+    if (!s.environmentChanged.load(std::memory_order_relaxed)) {
+        KeyedEnvironment now = keyedEnvironment(processEnvironment());
+        if (!now.bypass.empty() || now.lines != s.envLines)
+            s.environmentChanged.store(true, std::memory_order_relaxed);
+    }
+    return !s.environmentChanged.load(std::memory_order_relaxed);
+}
+
+// Reads and verifies item `item` of `program` with item key `key` (the checks of a unit lookup:
+// no symlink followed, no blocking, a regular file of the user not writable by group or others,
+// the header, kind, key, payload digest, and the trailer `trailer`). Items are outside the cap.
+// A rejected file is removed while its name still refers to the inode checked. Returns the
+// item's bytes or null; counts and reports a miss.
+std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const ProgramKey &program,
+                                                    ProgramItem item, const Digest &key,
+                                                    const std::string &trailer) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto ms = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    const CachedKind kind = eco::jit::programItemKind(item);
+    const std::string rel = s.itemRel(program, item);
+    const std::string head = program.hex();
+    auto miss = [&](llvm::StringRef reason) -> std::unique_ptr<llvm::MemoryBuffer> {
+        s.programMisses.fetch_add(1);
+        s.report("miss", kindName(kind), &key, head, "start", reason, ms());
+        return nullptr;
+    };
+    int fd = openReadAt(s.dirFd, rel);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ENOENT)
+            return miss("absent");
+        struct stat ls;
+        if (err == ELOOP && lstatAt(s.dirFd, rel, ls) && S_ISLNK(ls.st_mode)) {
+            ::unlinkat(s.dirFd, rel.c_str(), 0);   // the link itself, never its target
+            return miss("rejected:symlink");
+        }
+        return miss("io-error");
+    }
+    struct stat st;
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        return miss("io-error");
+    }
+    auto reject = [&](const char *why) -> std::unique_ptr<llvm::MemoryBuffer> {
+#ifdef ECO_RUN_CACHE_TESTING
+        if (s.hookBeforeUnlink)
+            s.hookBeforeUnlink();
+#endif
+        unlinkIfSame(s.dirFd, rel, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+        ::close(fd);
+        return miss(std::string("rejected:") + why);
+    };
+    if (!S_ISREG(st.st_mode))
+        return reject("not a regular file");
+    if ((unsigned)st.st_uid != s.euid)
+        return reject("owner");
+    if ((st.st_mode & 022) != 0)
+        return reject("mode");
+    const uint64_t size = (uint64_t)st.st_size;
+    if (size < kHeaderBytes + 2)
+        return reject("size");
+    std::array<uint8_t, kHeaderBytes> header;
+    if (!preadAll(fd, header.data(), header.size(), 0))
+        return reject("short read");
+    llvm::Expected<HeaderFields> h = decodeHeader(header, size);
+    if (!h) {
+        llvm::consumeError(h.takeError());
+        return reject("header");
+    }
+    if (h->kind != kind)
+        return reject("kind");
+    if (h->key != key)
+        return reject("key");
+    if (h->factsSize != trailer.size())
+        return reject("trailer");
+    std::unique_ptr<llvm::WritableMemoryBuffer> bytes = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(
+        h->objectSize, std::string("eco-program-") + eco::jit::programItemName(item));
+    if (!bytes) {
+        ::close(fd);
+        return miss("io-error");
+    }
+    std::string tail(h->factsSize, '\0');
+    if (!preadAll(fd, bytes->getBufferStart(), h->objectSize, kHeaderBytes) ||
+        !preadAll(fd, tail.data(), tail.size(), (off_t)(kHeaderBytes + h->objectSize)))
+        return reject("short read");
+    llvm::BLAKE3 payload;
+    payload.update(llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bytes->getBufferStart()),
+                                           bytes->getBufferSize()));
+    payload.update(llvm::arrayRefFromStringRef(tail));
+    if (payload.final() != h->payloadDigest)
+        return reject("payload digest");
+    if (tail != trailer)
+        return reject("trailer");
+    ::close(fd);
+    {
+        std::lock_guard<std::mutex> lock(s.usedMu);
+        s.usedItems[rel] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino};
+    }
+    s.programHits.fetch_add(1);
+    s.report("hit", kindName(kind), &key, head, "start", "", ms());
+    return bytes;
+}
+
+} // namespace
+
+std::string Cache::programItemPath(const ProgramKey &key, ProgramItem item) const {
+    return state_->dir + "/" + state_->itemRel(key, item);
+}
+
+std::optional<LoadedProgramModule> Cache::loadModule(const ProgramKey &key) {
+    WriterState &s = *state_;
+    {
+        // The record's `program` line (A4): asked for first in every run with a program key, hit
+        // or miss, so before any record is written.
+        std::lock_guard<std::mutex> lock(s.usedMu);
+        s.recordProgram = key.hex();
+    }
+    const Digest none{};
+    std::unique_ptr<llvm::MemoryBuffer> bytes =
+        readProgramItem(s, key, ProgramItem::Module, programItemKey(key, ProgramItem::Module, none),
+                        programItemTrailer(key, ProgramItem::Module, none));
+    if (!bytes)
+        return std::nullopt;
+    // The set's last use, for the LRU order of sets (every load, unlike unit entries).
+    ::utimensat(s.dirFd, s.setRel(key).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+    s.markProgramUsed(key);
+    LoadedProgramModule out;
+    out.setId = programSetId(bytes->getBuffer());
+    out.bytes = std::move(bytes);
+    return out;
+}
+
+std::unique_ptr<llvm::MemoryBuffer> Cache::load(const ProgramKey &key, ProgramItem item,
+                                                const Digest &setId) {
+    if (item == ProgramItem::Module)
+        return nullptr;
+    return readProgramItem(*state_, key, item, programItemKey(key, item, setId),
+                           programItemTrailer(key, item, setId));
+}
+
+void Cache::store(const ProgramKey &key, ProgramItem item, const Digest &setId, std::string bytes) {
+    WriterState &s = *state_;
+    const CachedKind kind = eco::jit::programItemKind(item);
+    const Digest set = item == ProgramItem::Module ? Digest{} : setId;
+    const Digest itemKey = programItemKey(key, item, set);
+    auto skip = [&](const char *why) {
+        s.storeSkipped.fetch_add(1);
+        s.report("store-skipped", kindName(kind), &itemKey, key.hex(), "-", why, -1);
+    };
+    if (bytes.empty())
+        return skip("empty");
+    if (!environmentUnchanged(s))
+        return skip("environment changed");
+    std::string trailer = programItemTrailer(key, item, set);
+    const uint64_t total = bytes.size() + trailer.size();
+    {
+        // Items are outside the cap (no cap/4 rule); the queue bound holds.
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (s.queuedBytes + total > kQueueBoundBytes)
+            return skip("queue full");
+    }
+    s.markProgramUsed(key);
+    Job job;
+    job.kind = Job::Store;
+    job.ck = kind;
+    job.key = itemKey;
+    job.head = key.hex();
+    job.itemBytes = std::move(bytes);
+    job.facts = std::move(trailer);
+    job.setDir = s.setRel(key);
+    job.rel = s.itemRel(key, item);
+    job.bytes = total;
+    enqueue(s, std::move(job));
+}
+
+namespace {
+
+/**
+ * Cache::streamModule's sink: the temporary file, its header written last (R-B36).
+ */
+class ModuleSink final : public ProgramItemSink {
+public:
+    ModuleSink(WriterState &s, const ProgramKey &key) : s_(s), key_(key) {}
+    ~ModuleSink() override {
+        if (fd_ >= 0)
+            ::close(fd_);
+        if (!committed_ && !tmp_.empty())
+            ::unlinkat(s_.dirFd, tmp_.c_str(), 0);
+    }
+
+    bool open() {
+        tmp_ = s_.tmpDir + "/" + std::to_string(s_.pid) + "-" + randomHex16() + ".tmp";
+        fd_ = ::openat(s_.dirFd, tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                       0600);
+        if (fd_ < 0) {
+            tmp_.clear();
+            return false;
+        }
+        ::fchmod(fd_, 0600);
+        const std::array<uint8_t, kHeaderBytes> zero{};
+        ok_ = writeAll(fd_, zero.data(), zero.size());   // the header, rewritten at commit
+        buf_.reserve(kBuffer);
+        return ok_;
+    }
+
+    bool write(const char *data, size_t size) override {
+        if (!ok_)
+            return false;
+        const llvm::ArrayRef<uint8_t> bytes(reinterpret_cast<const uint8_t *>(data), size);
+        setHash_.update(bytes);
+        payloadHash_.update(bytes);
+        size_ += size;
+        if (buf_.size() + size > kBuffer && !flush())
+            return false;
+        if (size >= kBuffer)
+            ok_ = writeAll(fd_, data, size);
+        else
+            buf_.append(data, size);
+        return ok_;
+    }
+
+    std::optional<Digest> commit() override {
+        const CachedKind kind = eco::jit::programItemKind(ProgramItem::Module);
+        const Digest itemKey = programItemKey(key_, ProgramItem::Module, Digest{});
+        auto failed = [&](const char *what, int err) -> std::optional<Digest> {
+            s_.storeFailed.fetch_add(1);
+            s_.report("store-failed", kindName(kind), &itemKey, key_.hex(), "-",
+                      std::string(what) + ": " + std::strerror(err), -1);
+            return std::nullopt;
+        };
+        const std::string trailer = programItemTrailer(key_, ProgramItem::Module, Digest{});
+        if (!ok_ || !flush() || !writeAll(fd_, trailer.data(), trailer.size()))
+            return failed("write", errno);
+        payloadHash_.update(llvm::arrayRefFromStringRef(trailer));
+        const std::array<uint8_t, kHeaderBytes> header =
+            encodeHeaderDigested(kind, itemKey, size_, trailer.size(), payloadHash_.final());
+        if (::pwrite(fd_, header.data(), header.size(), 0) != (ssize_t)header.size())
+            return failed("write", errno);
+        const int fd = fd_;
+        fd_ = -1;
+        if (::close(fd) != 0)
+            return failed("close", errno);
+        if (size_ == 0 || !environmentUnchanged(s_)) {
+            s_.storeSkipped.fetch_add(1);
+            s_.report("store-skipped", kindName(kind), &itemKey, key_.hex(), "-",
+                      size_ == 0 ? "empty" : "environment changed", -1);
+            return std::nullopt;
+        }
+        s_.markProgramUsed(key_);
+        Job job;
+        job.kind = Job::Publish;
+        job.ck = kind;
+        job.key = itemKey;
+        job.head = key_.hex();
+        job.setDir = s_.setRel(key_);
+        job.rel = s_.itemRel(key_, ProgramItem::Module);
+        job.tmp = tmp_;
+        committed_ = true;   // the writer owns the file now (it unlinks it if it drops the job)
+        enqueue(s_, std::move(job));
+        return setHash_.final();
+    }
+
+private:
+    static constexpr size_t kBuffer = 1 << 20;
+
+    bool flush() {
+        if (ok_ && !buf_.empty())
+            ok_ = writeAll(fd_, buf_.data(), buf_.size());
+        buf_.clear();
+        return ok_;
+    }
+
+    WriterState &s_;
+    ProgramKey key_;
+    std::string tmp_, buf_;
+    int fd_ = -1;
+    bool ok_ = false, committed_ = false;
+    uint64_t size_ = 0;
+    llvm::BLAKE3 setHash_, payloadHash_;
+};
+
+} // namespace
+
+std::unique_ptr<ProgramItemSink> Cache::streamModule(const ProgramKey &key) {
+    WriterState &s = *state_;
+    const Digest itemKey = programItemKey(key, ProgramItem::Module, Digest{});
+    if (!environmentUnchanged(s)) {
+        s.storeSkipped.fetch_add(1);
+        s.report("store-skipped", kindName(eco::jit::programItemKind(ProgramItem::Module)), &itemKey,
+                 key.hex(), "-", "environment changed", -1);
+        return nullptr;
+    }
+    auto sink = std::make_unique<ModuleSink>(s, key);
+    if (!sink->open()) {
+        s.storeFailed.fetch_add(1);
+        s.report("store-failed", kindName(eco::jit::programItemKind(ProgramItem::Module)), &itemKey,
+                 key.hex(), "-", std::string("create: ") + std::strerror(errno), -1);
+        return nullptr;
+    }
+    return sink;
+}
+
+void Cache::loadFailed(const ProgramKey &key, ProgramItem item, llvm::StringRef reason) {
+    WriterState &s = *state_;
+    const std::string rel = s.itemRel(key, item);
+    std::pair<uint64_t, uint64_t> inode{0, 0};
+    {
+        std::lock_guard<std::mutex> lock(s.usedMu);
+        auto it = s.usedItems.find(rel);
+        if (it != s.usedItems.end()) {
+            inode = it->second;
+            s.usedItems.erase(it);
+        }
+    }
+    if (inode.first || inode.second)
+        unlinkIfSame(s.dirFd, rel, inode.first, inode.second);
+    s.loadFailed.fetch_add(1);
+    s.report("load-failed", kindName(eco::jit::programItemKind(item)), nullptr, key.hex(), "start",
+             reason, -1);
+}
+
 void Cache::loadFailed(const UnitCacheKey &key, llvm::StringRef reason) {
     WriterState &s = *state_;
     std::pair<uint64_t, uint64_t> inode{0, 0};
@@ -1698,6 +2282,10 @@ Counters Cache::counters() const {
     c.pending = s.queuedJobs.load();
     c.storeMicros = s.storeMicros.load();
     c.evictMicros = s.evictMicros.load();
+    c.programHits = s.programHits.load();
+    c.programMisses = s.programMisses.load();
+    c.programStored = s.programStored.load();
+    c.programEvicted = s.programEvicted.load();
     return c;
 }
 
@@ -1728,7 +2316,10 @@ void Cache::setTestHookBeforeWrite(std::function<void()> hook) {
 void Cache::evictNowForTest() {
     cleanup(*state_);
     evictToCap(*state_);
+    evictPrograms(*state_);
 }
+#endif
+#if defined(ECO_RUN_CACHE_TESTING) || defined(ECO_RUN_CACHE_SETTLE)
 bool Cache::waitIdleForTest(unsigned ms) {
     WriterState &s = *state_;
     std::unique_lock<std::mutex> lock(s.mu);
@@ -1764,6 +2355,14 @@ std::optional<CachedUnit> Cache::lookup(const UnitCacheKey &) { return std::null
 void Cache::linked(const UnitCacheKey &, LowerReason, std::optional<CachedUnit>) {}
 void Cache::loadFailed(const UnitCacheKey &, llvm::StringRef) {}
 std::vector<std::string> Cache::lastRunHeads(CachedKind) { return {}; }
+std::optional<LoadedProgramModule> Cache::loadModule(const ProgramKey &) { return std::nullopt; }
+std::unique_ptr<llvm::MemoryBuffer> Cache::load(const ProgramKey &, ProgramItem, const Digest &) {
+    return nullptr;
+}
+void Cache::store(const ProgramKey &, ProgramItem, const Digest &, std::string) {}
+std::unique_ptr<ProgramItemSink> Cache::streamModule(const ProgramKey &) { return nullptr; }
+void Cache::loadFailed(const ProgramKey &, ProgramItem, llvm::StringRef) {}
+std::string Cache::programItemPath(const ProgramKey &, ProgramItem) const { return ""; }
 Counters Cache::counters() const { return {}; }
 std::string Cache::changedSettings() const { return ""; }
 uint64_t Cache::processExiting() { return 0; }

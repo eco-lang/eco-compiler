@@ -1534,7 +1534,58 @@ void testTierDemandFirst() {
 
 }  // namespace
 
+// runPartsBeforeMain (tiering 12, B1), called from inside a unit's lowering as the data unit
+// calls it: every part runs exactly once, on a compile thread, whatever the number of threads
+// (with one, the caller runs them all); nothing is asserted on which thread ran which part.
+void partsRunOnce(unsigned threads) {
+    constexpr uint32_t kParts = 50;
+    std::vector<std::atomic<int>> ran(kParts);
+    std::atomic<int> offThread{0};
+    std::atomic<bool> accepted{false};
+    UnitScheduler *self = nullptr;
+    auto sp = makeScheduler(2, threads, {}, [&](uint32_t u, uint32_t) {
+        if (u == 0)
+            accepted = self->runPartsBeforeMain(kParts, [&](uint32_t k) {
+                ++ran[k];
+                if (UnitScheduler::currentThreadNumber() < 0)
+                    ++offThread;
+            });
+        return true;
+    });
+    self = sp.get();
+    const uint32_t start[] = {0};
+    TEST_ASSERT(sp->runAll(start));
+    TEST_ASSERT(accepted.load());
+    for (uint32_t k = 0; k < kParts; ++k)
+        TEST_ASSERT(ran[k] == 1);
+    TEST_ASSERT(offThread == 0);
+}
+
+void testPartsRunOnce() { partsRunOnce(4); }
+void testPartsOneThread() { partsRunOnce(1); }
+
+// After markMainStarted the call is refused and runs nothing.
+void testPartsRefusedAfterMain() {
+    std::atomic<int> ran{0};
+    std::atomic<bool> accepted{true};
+    UnitScheduler *self = nullptr;
+    auto sp = makeScheduler(2, 2, {}, [&](uint32_t, uint32_t) {
+        accepted = self->runPartsBeforeMain(3, [&](uint32_t) { ++ran; });
+        return true;
+    });
+    self = sp.get();
+    sp->markMainStarted();
+    sp->demand(1, 0);
+    TEST_ASSERT(!accepted.load());
+    TEST_ASSERT(ran == 0);
+}
+
 void registerUnitSchedulerTests(Testing::TestSuite& suite) {
+    suite.add(Testing::TestCase("UnitScheduler: parts before main run once each, on compile threads",
+                                testPartsRunOnce));
+    suite.add(Testing::TestCase("UnitScheduler: parts before main with one compile thread",
+                                testPartsOneThread));
+    suite.add(Testing::TestCase("UnitScheduler: parts are refused after main", testPartsRefusedAfterMain));
     suite.add(Testing::TestCase("UnitScheduler: bound decisions (armed, within reach)",
                                 testBoundDecisions));
     suite.add(Testing::TestCase("UnitScheduler: refs speculates only within reach of first calls",

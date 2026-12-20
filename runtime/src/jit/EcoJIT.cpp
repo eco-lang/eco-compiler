@@ -309,6 +309,20 @@ Error EcoJIT::registerSymbols(
                                    name);
     for (const auto &entry : map)
         tableNames_.insert(entry.first);
+    {
+        const char prefix = jit_->getDataLayout().getGlobalPrefix();
+        std::lock_guard<std::mutex> lock(eagerNamesMutex_);
+        for (const auto &entry : map) {
+            llvm::StringRef n = *entry.first;
+            if (prefix)
+                n.consume_front(llvm::StringRef(&prefix, 1));
+            eagerNames_.insert(n);
+        }
+        if (hostTls_) {
+            eagerNames_.insert(eco::kTlsBumpStateName);
+            eagerNames_.insert(eco::kTlsRootSpName);
+        }
+    }
     if (hostTls_) {   // CGEN_104: the two words as absolute symbols holding their TP offsets
         const std::pair<const char *, int64_t> words[] = {
             {eco::kTlsBumpStateName, hostTls_->bumpState},
@@ -347,39 +361,8 @@ void EcoJIT::echoSessionErrors(std::string prefix, raw_ostream &os) {
     sessionErrorEcho_ = &os;
 }
 
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module) {
-    mlir::Region &body = module->getRegion(0);
-    llvm::StringSet<> used;
-    bool everyDeclarationUsed = false;   // an unknown op may be a symbol table: be safe
-    if (auto uses = mlir::SymbolTable::getSymbolUses(&body))
-        for (const mlir::SymbolTable::SymbolUse &u : *uses)
-            used.insert(u.getSymbolRef().getRootReference().getValue());
-    else
-        everyDeclarationUsed = true;
-    auto wanted = [&](StringRef name, mlir::LLVM::Linkage linkage) {
-        return !name.starts_with("llvm.") &&
-               !name.starts_with("__eco_") &&   // eco::markers::isMarkerName
-               linkage != mlir::LLVM::Linkage::ExternWeak &&
-               (everyDeclarationUsed || used.contains(name));
-    };
-    std::vector<std::string> names;
-    if (body.empty())
-        return names;
-    for (mlir::Operation &op : body.front()) {
-        if (auto f = dyn_cast<mlir::LLVM::LLVMFuncOp>(op)) {
-            if (f.isExternal() && wanted(f.getSymName(), f.getLinkage()))
-                names.push_back(f.getSymName().str());
-        } else if (auto g = dyn_cast<mlir::LLVM::GlobalOp>(op)) {
-            if (!g.getValue() && !g.getInitializerBlock() &&
-                g.getTlsMode() == mlir::LLVM::ThreadLocalMode::NotThreadLocal &&
-                wanted(g.getSymName(), g.getLinkage()))
-                names.push_back(g.getSymName().str());
-        }
-    }
-    std::sort(names.begin(), names.end());
-    names.erase(std::unique(names.begin(), names.end()), names.end());
-    return names;
-}
+// externalDeclarationNames: EcoProgramItems.cpp (tiering 12: the tool and the program cache
+// use it without the engine).
 
 //===----------------------------------------------------------------------===//
 // Linking (plans/eco-run-jit-05-lazy-engine.md, Design 9 and 11)
@@ -716,7 +699,77 @@ Error EcoJIT::defineAbsolute(ArrayRef<std::pair<std::string, uint64_t>> symbols,
     map.reserve(symbols.size());
     for (const auto &[name, address] : symbols)
         map[mangle(name)] = ExecutorSymbolDef(ExecutorAddr(address), flags);
+    {
+        std::lock_guard<std::mutex> lock(eagerNamesMutex_);
+        for (const auto &entry : symbols)
+            eagerNames_.insert(entry.first);
+    }
     return mainJD.define(absoluteSymbols(std::move(map)));
+}
+
+namespace {
+
+// EcoJIT::addAbsoluteGenerator's generator (tiering 12, B2).
+class AbsoluteGenerator final : public DefinitionGenerator {
+public:
+    AbsoluteGenerator(EcoJIT::AbsoluteSymbolSource source, char prefix)
+        : source_(std::move(source)), prefix_(prefix) {}
+
+    Error tryToGenerate(LookupState &, LookupKind, JITDylib &jd, JITDylibLookupFlags,
+                        const SymbolLookupSet &lookupSet) override {
+        SymbolMap map;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &[name, lookupFlags] : lookupSet) {
+            (void)lookupFlags;
+            StringRef n = *name;
+            if (prefix_ && !n.consume_front(StringRef(&prefix_, 1)))
+                continue;
+            uint64_t address = 0;
+            bool callable = false;
+            if (!source_(n, address, callable))
+                continue;
+            // Defined by an earlier call: a lookup that filtered its candidates before that call
+            // defined them (Core.cpp, OL_applyQueryPhase1) finds it defined once this returns.
+            if (!generated_.insert(n).second)
+                continue;
+            JITSymbolFlags flags = JITSymbolFlags::Exported;
+            if (callable)
+                flags |= JITSymbolFlags::Callable;
+            map[name] = ExecutorSymbolDef(ExecutorAddr(address), flags);
+        }
+        if (map.empty())
+            return Error::success();
+        return jd.define(absoluteSymbols(std::move(map)));
+    }
+
+private:
+    EcoJIT::AbsoluteSymbolSource source_;
+    char prefix_;
+    std::mutex mutex_;
+    StringSet<> generated_;   // unmangled; plain strings, so no pool reference outlives the session
+};
+
+} // namespace
+
+void EcoJIT::addAbsoluteGenerator(AbsoluteSymbolSource source) {
+    jit_->getMainJITDylib().addGenerator(std::make_unique<AbsoluteGenerator>(
+        std::move(source), jit_->getDataLayout().getGlobalPrefix()));
+}
+
+char EcoJIT::globalPrefix() const { return jit_->getDataLayout().getGlobalPrefix(); }
+
+std::string EcoJIT::firstEagerlyDefined(
+    function_ref<void(function_ref<bool(StringRef)>)> names) const {
+    std::string found;
+    std::lock_guard<std::mutex> lock(eagerNamesMutex_);
+    names([&](StringRef name) {
+        if (!eagerNames_.contains(name))
+            return false;
+        const char prefix = globalPrefix();
+        found = (prefix ? std::string(1, prefix) : std::string()) + name.str();
+        return true;
+    });
+    return found;
 }
 
 Expected<uint64_t> EcoJIT::slabNeed(const MemoryBuffer &object,

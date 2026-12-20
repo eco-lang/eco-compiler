@@ -48,6 +48,7 @@ struct TierTestEnvironment {
     bool drain = false;        // ECO_RUN_TIER_TEST_DRAIN=1
     bool hold = false;         // ECO_RUN_TIER_TEST_HOLD=lower or lower-no-finish
     bool skipFinish = false;   // ECO_RUN_TIER_TEST_HOLD=lower-no-finish: the host skips finishForExit
+    bool cacheSettle = false;  // ECO_RUN_TIER_TEST_CACHE_SETTLE=1: the host waits for the cache's stores
 };
 
 // Reads the test variables into `options`:
@@ -57,6 +58,17 @@ struct TierTestEnvironment {
 //   ECO_RUN_TIER_TEST_SYNC=1              sync mode (`LoadOptions::tierSync`)
 //   ECO_RUN_TIER_TEST_DRAIN=1             `tierDrainLimit` = kTierTestDrainLimit
 //   ECO_RUN_TIER_TEST_HOLD=lower|lower-no-finish   `tierHoldLower`
+//   ECO_RUN_TIER_TEST_HOLD=extern-check   `externCheckHold` (tiering 12, B4)
+//   ECO_RUN_TIER_TEST_HOLD=serialise|serialise-between|serialise-fatal   `programStoreHold`
+//                                         (tiering 12, A3): the program-item serialiser held
+//                                         inside the module item's write or after it until exit
+//                                         is asked, or a bad-alloc report inside the write
+//   ECO_RUN_TIER_TEST_HOLD=module-load|module-load-exit   `moduleLoadHold` (tiering 12, A5): the
+//                                         background module load waits until main has started,
+//                                         or until the run exits (it then never loads)
+//   ECO_RUN_TIER_TEST_MODULE_LOAD=fail-parse   `moduleLoadFailParse` (tiering 12, R-B38)
+//   ECO_RUN_TIER_TEST_CACHE_SETTLE=1      the host waits for the program-item serialiser and the
+//                                         cache's writer before it exits (tiering 12)
 //   ECO_RUN_TIER_TEST_DETECT=sample|count|count-loops|both|both-loops   `tierDetect` (CGEN_108)
 //   ECO_RUN_TIER_TEST_HOT_CALLS=<n>       `tierHotCalls`, 1 to kTierHotCallsMax
 //   ECO_RUN_TIER_TEST_COUNT_SCAN_MS=<n>   `tierCountScanNs`, 1 to 60000 ms
@@ -66,6 +78,8 @@ struct TierTestEnvironment {
 //                                         overrides the product's ECO_RUN_TIER_SWAP (U13)
 //   ECO_RUN_TIER_TEST_LOOP_AFTER=<n>      `tierLoopRequestAfter`, 1 to kTierLoopRequestAfterMax
 //   ECO_RUN_TIER_TEST_SWAP_LOG=<file>     read by `tierTestCheck`: one line per program appended
+//   ECO_RUN_TIER_TEST_STARTUP=eager|lazy  `startupEager` (tiering 12): eager is the start-up
+//                                         before step 12, for the object-identity gate
 //
 // A selection and sync mode need forced mode (theta 0: `options.tierHotNs`,
 // else ECO_RUN_TIER_HOT_MS). Returns false with a message in `error` for a
@@ -131,12 +145,30 @@ inline bool applyTierTestEnvironment(LoadOptions &options, std::string &error,
     }
     if (const std::string v = value("ECO_RUN_TIER_TEST_HOLD"); !v.empty()) {
         env.any = true;
-        if (v != "lower" && v != "lower-no-finish") {
-            error = "ECO_RUN_TIER_TEST_HOLD: expected lower or lower-no-finish, got '" + v + "'";
+        if (v != "lower" && v != "lower-no-finish" && v != "extern-check" && v != "serialise" &&
+            v != "serialise-between" && v != "serialise-fatal" && v != "module-load" &&
+            v != "module-load-exit") {
+            error = "ECO_RUN_TIER_TEST_HOLD: expected lower, lower-no-finish, extern-check, "
+                    "serialise, serialise-between, serialise-fatal, module-load or "
+                    "module-load-exit, got '" + v + "'";
             return false;
         }
-        options.tierHoldLower = env.hold = true;
-        env.skipFinish = v == "lower-no-finish";
+        if (v == "extern-check") {
+            options.externCheckHold = true;
+        } else if (v == "serialise") {
+            options.programStoreHold = ProgramStoreHold::InModuleWrite;
+        } else if (v == "serialise-between") {
+            options.programStoreHold = ProgramStoreHold::BetweenItems;
+        } else if (v == "serialise-fatal") {
+            options.programStoreHold = ProgramStoreHold::FatalInModuleWrite;
+        } else if (v == "module-load") {
+            options.moduleLoadHold = ModuleLoadHold::UntilMain;
+        } else if (v == "module-load-exit") {
+            options.moduleLoadHold = ModuleLoadHold::UntilExit;
+        } else {
+            options.tierHoldLower = env.hold = true;
+            env.skipFinish = v == "lower-no-finish";
+        }
     }
     if (const std::string v = value("ECO_RUN_TIER_TEST_DETECT"); !v.empty()) {
         env.any = true;
@@ -202,6 +234,38 @@ inline bool applyTierTestEnvironment(LoadOptions &options, std::string &error,
         env.any = true;
         if (!number("ECO_RUN_TIER_TEST_LOOP_AFTER", v, 1, kTierLoopRequestAfterMax, options.tierLoopRequestAfter))
             return false;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_CACHE_SETTLE"); !v.empty()) {
+        env.any = true;
+        if (v != "1") {
+            error = "ECO_RUN_TIER_TEST_CACHE_SETTLE: expected 1, got '" + v + "'";
+            return false;
+        }
+        env.cacheSettle = true;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_MANIFEST_VERIFY"); !v.empty()) {
+        // R-B37: recompute every reused manifest key and count those that differ.
+        env.any = true;
+        if (v != "1") {
+            error = "ECO_RUN_TIER_TEST_MANIFEST_VERIFY: expected 1, got '" + v + "'";
+            return false;
+        }
+        options.manifestVerifyKeys = true;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_MODULE_LOAD"); !v.empty()) {
+        env.any = true;
+        if (v != "fail-parse") {
+            error = "ECO_RUN_TIER_TEST_MODULE_LOAD: expected fail-parse, got '" + v + "'";
+            return false;
+        }
+        options.moduleLoadFailParse = true;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_STARTUP"); !v.empty()) {
+        if (v != "eager" && v != "lazy") {
+            error = "ECO_RUN_TIER_TEST_STARTUP: expected eager or lazy, got '" + v + "'";
+            return false;
+        }
+        options.startupEager = v == "eager";
     }
     if (seen)
         *seen = env;

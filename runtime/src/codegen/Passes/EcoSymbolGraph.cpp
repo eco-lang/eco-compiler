@@ -185,6 +185,9 @@ Graph build(ModuleOp module, bool keepUnusedAddressOf, bool serial,
         } else if (auto gv = dyn_cast<LLVM::GlobalOp>(op)) {
             n.isGlobal = true;
             n.isDef = gv.getValueAttr() || !gv.getInitializerRegion().empty();
+            auto l = gv.getLinkage();
+            n.localGlobal = l == LLVM::Linkage::Private || l == LLVM::Linkage::Internal ||
+                            l == LLVM::Linkage::AvailableExternally;
         }
         g.index[nameAttr] = (uint32_t)g.nodes.size();
         g.nodes.push_back(n);

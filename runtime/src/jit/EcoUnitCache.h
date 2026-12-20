@@ -43,8 +43,21 @@ using Digest = std::array<uint8_t, 32>;
  * of one code unit (`HotUnit`, plans/eco-run-tiering-07-cache.md, CGEN_107),
  * or of the data unit (or one of its slices under JITLink). The stub block is
  * never cached.
+ *
+ * Kinds 16 to 21 are the items of a program set (EcoProgramCache.h, plans/eco-run-tiering-12-lazy-
+ * cached-startup.md A3), in `ProgramItem` order; the last-run record never holds them.
  */
-enum class CachedKind : uint32_t { CodeUnit = 1, DataUnit = 2, HotUnit = 3 };
+enum class CachedKind : uint32_t {
+    CodeUnit = 1,
+    DataUnit = 2,
+    HotUnit = 3,
+    ProgramModule = 16,
+    ProgramPlan = 17,
+    ProgramFacts = 18,
+    ProgramTierFacts = 19,
+    ProgramExterns = 20,
+    ProgramManifest = 21,
+};
 
 /**
  * The key of one entry, as `UnitObjectCache::key` computed it, with what the

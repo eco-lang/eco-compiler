@@ -39,6 +39,7 @@
 #include "platform/SignalReserve.hpp"   // eco_signal_reserve (SYS_013)
 
 #include "llvm/Config/llvm-config.h"
+#include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -103,6 +104,7 @@ struct HostState {
     std::atomic<bool> failing{false};        // a failure is being reported (one reporter)
     bool tierRan = false;                    // finishRun: tiering was running at main
     bool skipFinish = false;                 // test host only: leave the engine running at exit
+    bool cacheSettle = false;                // test host only: wait for the cache's stores at exit
     jit::LazyTotals atMain{};                // the engine's totals when main was reached
     std::string error;                       // the reason a hook failed
 };
@@ -340,6 +342,17 @@ void finishRun() {
     if (h.skipFinish)
         return;
 #endif
+#ifdef ECO_RUN_TIER_TESTING
+    // ECO_RUN_TIER_TEST_CACHE_SETTLE=1 (tiering 12): the program-item serialiser and the cache's
+    // writer finish their stores before the exit stops them, so a later run of a test finds them.
+    // Shipped hosts never wait for the cache (JITC_003).
+    if (h.cacheSettle) {
+        if (linked.programStore)
+            linked.programStore->settle();
+        if (h.program->cache)
+            (void)h.program->cache->waitIdleForTest(600000);
+    }
+#endif
     linked.finishForExit();   // 05 (N5): nothing in flight, speculation and tier work stopped
     h.tierRan = linked.lazyTotals().tierPolicy != 0;   // tiering was running at main
 #ifdef ECO_RUN_TIER_TESTING
@@ -447,7 +460,9 @@ void finishRun() {
                          << t.tierQueued << " queued (" << t.tierAbandoned << " abandoned, "
                          << t.tierCancelled << " cancelled), "
                          << llvm::format("%.3f", (double)t.tierNs / 1e9) << " s lowering and linking, "
-                         << llvm::format("%.3f", (double)t.tierFactsNs / 1e9) << " s facts, "
+                         << llvm::format("%.3f", (double)t.tierFactsNs / 1e9) << " s facts ("
+                         << jit::tierFactsSourceName(linked.engine->tierFactsSource()) << " in "
+                         << llvm::format("%.3f", (double)linked.engine->tierFactsWorkNs() / 1e9) << " s), "
                          << t.tierEntries << " first calls into tier-1 code\n";
             if (linked.engine->tierSwap() != jit::TierSwap::Off)   // CGEN_109, CGEN_110
                 llvm::errs() << "eco-run: tier: swap " << jit::tierSwapName(linked.engine->tierSwap())
@@ -469,6 +484,23 @@ void finishRun() {
                          << " speculative, " << c.tierHits << " tier), " << c.misses << " misses, " << c.stored << " stored, "
                          << c.storeFailed << " store failures, " << cachePending
                          << " not stored at exit, " << c.loadFailed << " load failures\n";
+            if (linked.manifest)   // tiering 12, A4
+                llvm::errs() << "eco-run: cache: manifest: " << linked.manifest->hits() << " hits, "
+                             << linked.manifest->misses() << " misses ("
+                             << linked.manifest->reused.load() << " keys reused, "
+                             << linked.manifest->keysChecked.load() << " checked, "
+                             << linked.manifest->keysDiffer.load() << " differ), "
+                             << linked.manifest->size() << " entries\n";
+            if (const jit::ProgramModuleLoad *ml = linked.engine->moduleLoad())   // tiering 12, A5
+                llvm::errs() << "eco-run: cache: program module: " << ml->stateName() << " in the background ("
+                             << llvm::format("%.3f", std::chrono::duration<double>(ml->loadTime()).count())
+                             << " s), " << ml->waits() << " waits, "
+                             << llvm::format("%.3f", std::chrono::duration<double>(ml->waitTime()).count())
+                             << " s waiting\n";
+            if (linked.programStore)   // tiering 12: what the serialiser had not handed over
+                llvm::errs() << "eco-run: cache: program: " << linked.programItemsNotStored << " of "
+                             << linked.programStore->wanted() << " items not stored at exit"
+                             << (linked.programStore->parked() ? " (serialiser parked)" : "") << "\n";
             const std::string changed = unitCache->changedSettings();
             if (!changed.empty())
                 llvm::errs() << "eco-run: cache: settings changed since the last run of this "
@@ -982,14 +1014,19 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
     eco::initializeLLVMNativeTarget();   // idempotent
     std::unique_ptr<llvm::MemoryBuffer> input;
     {
-        std::optional<LoweringStats::Scope> scope;
-        if (stats)
+        std::optional<LoweringStats::Scope> scope, read;
+        if (stats) {
+            // Start-up rows (tiering 12, S0): everything before the input is read, as one span.
+            stats->record("start: before parse", Clock::now() - LoweringStats::processEpoch());
             scope.emplace(*stats, "MLIR parse + verify");
+            read.emplace(*stats, "  start: read input");
+        }
         // IsVolatile: read into private memory, never mapped, so the bytes stay valid after the
         // file is deleted or changed (M5).
         auto file = llvm::MemoryBuffer::getFile(o.inputPath, /*IsText=*/false,
                                                 /*RequiresNullTerminator=*/true,
                                                 /*IsVolatile=*/true);
+        read.reset();
         if (!file) {
             llvm::errs() << ("eco-run: cannot read " + o.inputPath + ": " +
                              file.getError().message() + "\n");
@@ -1040,6 +1077,7 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
             return nullptr;
         }
         host().skipFinish = env.skipFinish;
+        host().cacheSettle = env.cacheSettle;
         jit::installTierExitChecker("eco-run: ");
     }
 #endif
@@ -1061,8 +1099,25 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
     lo.tier = level.loaderTier;
     if (o.verbose)
         printPreparingLines(o, level.baseLevel);
-    std::unique_ptr<cache::Cache> unitCache = openUnitCache(o, lo);
+    std::unique_ptr<cache::Cache> unitCache;
+    {
+        std::optional<LoweringStats::Scope> scope;
+        if (stats)
+            scope.emplace(*stats, "start: open cache");
+        unitCache = openUnitCache(o, lo);
+    }
     lo.unitCache = unitCache.get();
+    // Tiering 12, A1: the program key of this input, when the cache and its program level are on.
+    if (unitCache && unitCache->programEnabled()) {
+        std::optional<LoweringStats::Scope> scope;
+        if (stats)
+            scope.emplace(*stats, "start: program key");
+        const llvm::StringRef bytes = input->getBuffer();
+        const jit::Digest digest = llvm::BLAKE3::hash(
+            llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+        lo.programKey = cache::computeProgramKey(unitCache->engineKey(), digest, bytes.size());
+        lo.programCache = unitCache.get();
+    }
     // Sub-plan 15: every object of the run passes the code map (D2), before the stub block and
     // the data unit exist: the stub object (announceObject), the data unit, each unit lowered
     // fresh, ahead (06) or loaded from the cache (13), as it links. Neither the listener nor the

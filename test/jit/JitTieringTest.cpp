@@ -1250,10 +1250,11 @@ void testEngineDestroyWithoutFinish() {
         HotMonitor *monitor = p->engine->hotMonitor();
         CHILD_CHECK(monitor->running());
         CHILD_CHECK(runSpinUntil(*p, [&] { return monitor->overAt(spin) != 0; }) >= 0);
-        // The monitor registered with the host like a compile thread: two of those, and it.
-        CHILD_CHECK(started.load() == 3);
+        // The monitor registered with the host like a compile thread: two of those, and it; and
+        // the external-name check job (tiering 12, B4), which started and ended before main.
+        CHILD_CHECK(started.load() == 4);
         p->engine.reset();
-        CHILD_CHECK(ending.load() == 3);
+        CHILD_CHECK(ending.load() == 4);
         CHILD_CHECK(!fileExists(prefix + ".hot.csv"));   // the file is the exit report's
         // The timer is gone and the sampler's slot is free: another sampler starts.
         UnitCodeIndex index;

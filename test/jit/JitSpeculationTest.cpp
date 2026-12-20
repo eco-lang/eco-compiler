@@ -501,6 +501,10 @@ void testExitCancels() {
         o.compileThreadHooks.unitBegins = &exitBegins;
         o.compileThreadHooks.threadEnding = &exitThreadEnding;
         auto p = load(manyUnits(), o);
+        // The external-name check job (tiering 12, B4) registered and ended before main; the
+        // compile threads must not end below.
+        const int endedBeforeMain = gExitThreadEnding.load();
+        CHILD_CHECK(endedBeforeMain == 1);
         p.engine->markMainStarted();
         CHILD_CHECK(waitFor([&] { return p.lazyTotals().specLowered >= 10; }, 30000ms));
         gExitHolding = true;
@@ -519,12 +523,12 @@ void testExitCancels() {
                 CHILD_CHECK(std::stoul(row[8]) >= 1 || t.specCancelled > 0);
             }
         CHILD_CHECK(sawExit);
-        CHILD_CHECK(gExitThreadEnding == 0);
+        CHILD_CHECK(gExitThreadEnding == endedBeforeMain);
         std::this_thread::sleep_for(50ms);
         const auto t2 = p.lazyTotals();
         CHILD_CHECK(t2.specLowered == t.specLowered && t2.specCancelled == t.specCancelled &&
                     t2.unitsLowered == t.unitsLowered);
-        CHILD_CHECK(gExitThreadEnding == 0);
+        CHILD_CHECK(gExitThreadEnding == endedBeforeMain);
         return 0;
     });
 }

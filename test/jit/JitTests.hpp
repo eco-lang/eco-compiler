@@ -17,6 +17,10 @@ void registerJitObjectsTests(Testing::TestSuite& suite);
 // The scheduler (UnitSchedulerTest.cpp): demands, runAll, finishForExit, totals, thread hooks.
 void registerUnitSchedulerTests(Testing::TestSuite& suite);
 
+// Start-up (JitStartupTest.cpp, plans/eco-run-tiering-12-lazy-cached-startup.md): the direct data
+// slices against the oracle.
+void registerJitStartupTests(Testing::TestSuite& suite);
+
 // The stub block and the resolver (JitStubTest.cpp): a lazy 18-argument call, the walk through the
 // resolver, the frame rule, the unwind bytes.
 void registerJitStubTests(Testing::TestSuite& suite);

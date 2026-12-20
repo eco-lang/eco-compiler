@@ -90,13 +90,21 @@ target_include_directories(EcoRunDriverTierTest PRIVATE
 )
 target_link_libraries(EcoRunDriverTierTest PUBLIC EcoProgramLoader EcoJitSymbols EcoRunCrashReport
     LLVMOrcDebugging LLVMOrcTargetProcess)
-target_link_libraries(EcoRunDriverTierTest PRIVATE EcoRunCache)
+# The test host's copy of the cache (tiering 12, ECO_RUN_TIER_TEST_CACHE_SETTLE): compiled again
+# with ECO_RUN_CACHE_SETTLE, which adds `Cache::waitIdleForTest`, so a test host can wait for the
+# writer before it exits. The EcoRunCache library that eco-run links has no such call (M8).
+add_library(EcoRunCacheTierTest STATIC EXCLUDE_FROM_ALL ${_eco_run_dir}/EcoRunCache.cpp)
+target_include_directories(EcoRunCacheTierTest PUBLIC ${_eco_run_dir})
+target_link_libraries(EcoRunCacheTierTest PUBLIC LLVMSupport Threads::Threads)
+target_compile_features(EcoRunCacheTierTest PUBLIC cxx_std_20)
+target_compile_definitions(EcoRunCacheTierTest PRIVATE ECO_RUN_CACHE_SETTLE=1)
+target_link_libraries(EcoRunDriverTierTest PRIVATE EcoRunCacheTierTest)
 target_compile_features(EcoRunDriverTierTest PRIVATE cxx_std_20)
 target_compile_options(EcoRunDriverTierTest PRIVATE -Wno-ambiguous-reversed-operator
     $<IF:$<PLATFORM_ID:Windows>,/EHsc,-fexceptions>)
 eco_drop_no_exceptions_define(EcoRunDriverTierTest)
 target_compile_definitions(EcoRunDriverTierTest PRIVATE ECO_RUN_VERSION="${_eco_run_version}"
-    ECO_RUN_TIER_TESTING=1)
+    ECO_RUN_TIER_TESTING=1 ECO_RUN_CACHE_SETTLE=1)
 
 add_executable(eco-run-tiertest EXCLUDE_FROM_ALL ${_eco_run_dir}/eco_run_main.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
