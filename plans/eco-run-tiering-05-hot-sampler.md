@@ -654,7 +654,9 @@ source's text in `LazyEngine::tierOffDetail()`; `eco-run --verbose` prints `eco-
   signal that has a handler other than its own, so under the storm a run asked to tier goes on
   untiered with reason `timer` and detail `signal 61 has another handler`. `run-eco-run-tests`
   expects exactly that when the storm variable is set. For step 10: a default-on tier under the
-  storm leg tests no tiering.
+  storm leg tests no tiering. (Obsolete since step 07 and user ruling U6: the default detector
+  counts and uses no signal, so a counting run tiers under the storm; only the test host's sampler
+  still refuses. `test/scripts/run-signal-storm.sh` expects exactly that, checked in step 10.)
 - Tests were written beside the code, not before it. The "seen failing" evidence is a mutation
   run: with the handler's thread check removed, the weight forced to 1 and the generation check
   removed, `SamplerWeighsCpu`, `SamplerWeights` and `SamplerStrays` failed, and passed again on

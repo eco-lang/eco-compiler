@@ -81,6 +81,16 @@ struct UnitRequest {
     // is not `None`. Never set with `kHotBodyPrefix` or for the data unit:
     // `lowerUnitModule` refuses both.
     UnitCounting counting = UnitCounting::None;
+    // The loop-swap form (CGEN_109): `None` except in a run of a test host
+    // with loop swapping selected, where a tier-0 unit that may tier has
+    // `Sites` and its tier-1 request `Entries`. Keyed when it is not `None`.
+    // `lowerUnitModule` refuses `Sites` with `kHotBodyPrefix`, `Entries` with
+    // `kLazyBodyPrefix`, and either for the data unit. The lazy forms
+    // (CGEN_110): `LazySites` at tier 0, `Entry` at tier 1, refused likewise.
+    LoopSwap loopSwap = LoopSwap::None;
+    // With `Entry` only (CGEN_110): the one loop entry `__eco_loop.<k>.<f>`
+    // the object defines. Keyed by a line when it is not empty.
+    std::string loopEntry;
 };
 
 /**
@@ -114,7 +124,30 @@ struct LoweredUnit {
     // `abiStable` false, "not known", until its reader says otherwise.
     bool abiStable = false;
     std::vector<std::string> abiChanged;
+    // What a request with a loop-swap form made (CGEN_109): empty otherwise,
+    // and when no loop of the unit is admitted. With `Entries` the object
+    // defines `swap.entries` beside `bodies`, and `abiStable` covers them.
+    LoopSwapFacts swap;
 };
+
+/**
+ * One loop of a unit, for the census of loop swapping
+ * (`eco-native-lower-check --swap-census`).
+ */
+struct LoopCensusRow {
+    std::string function;
+    unsigned number = 0, depth = 1;
+    std::string refusal;        // empty when admitted
+    unsigned liveIns = 0, slots = 0, localAllocas = 0;
+};
+
+// Translates `unitModule` as `lowerUnitModule` does and returns the loop plan
+// (`planLoopSwaps`) of each function of `request.owned`, one row per loop.
+// Lowers nothing. With `dump`, appends the translated IR of each function
+// that has a loop to it.
+llvm::Expected<std::vector<LoopCensusRow>> loopSwapCensus(mlir::ModuleOp unitModule,
+                                                          const UnitRequest &request,
+                                                          std::string *dump = nullptr);
 
 // The target-machine options of every JIT unit: the one source 13 keys.
 // `dwarfUnwindAlways` on Apple, `useInitArray` elsewhere.
@@ -251,7 +284,9 @@ public:
     // committed report stamped gc-leaf that `report` defines unstamped. A
     // unit linked since may call that function without a safepoint on the
     // strength of the stamp, so a body that can collect must never replace
-    // it. Changes nothing.
+    // it. The same for a loop entry `__eco_loop.<k>.<f>` the report defines
+    // (CGEN_109): an error when the committed report stamped `f` and the
+    // entry is unstamped. Changes nothing.
     llvm::Error checkRelower(const GcLeafPartitionReport &report) const;
     // Records the tier-1 `report` of a unit whose tier-0 report is committed:
     // its leaf declarations only. The definitions and their stamps stay the

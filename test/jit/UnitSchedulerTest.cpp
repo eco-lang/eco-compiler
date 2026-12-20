@@ -1275,6 +1275,136 @@ void testTierExit() {
     TEST_ASSERT(s->waitTierIdle(1s));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Lazy loop entries (plans/eco-run-tiering-11-lazy-loop-entries.md, HEAP_108)
+
+using eco::jit::EntryState;
+
+/** The entry callbacks of a TierFake: lowerings on tier threads, publications on thread 0. */
+struct EntryFake {
+    std::mutex m;
+    std::vector<int> lowerThreads, linkThreads;
+    std::vector<std::pair<uint32_t, EntryState>> dropped;
+    std::atomic<int> holdSite{-1}, failSite{-1}, refuseSite{-1};
+    std::atomic<bool> holdBegun{false}, release{false};
+    void attach(TierOptions &t, uint32_t sites) {
+        t.entrySites = sites;
+        t.lowerEntry = [this](uint32_t, uint32_t site, std::chrono::steady_clock::time_point,
+                              const std::atomic<bool> *cancel) {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                lowerThreads.push_back(UnitScheduler::currentThreadNumber());
+            }
+            if ((int)site == holdSite) {
+                holdBegun = true;
+                auto stop = [&] { return cancel && cancel->load(); };
+                while (!release && !stop()) std::this_thread::sleep_for(1ms);
+                if (stop()) return TierLowerResult::Cancelled;
+            }
+            return (int)site == failSite ? TierLowerResult::Abandoned : TierLowerResult::Lowered;
+        };
+        t.publishEntry = [this](uint32_t, uint32_t site) {
+            std::lock_guard<std::mutex> lock(m);
+            linkThreads.push_back(UnitScheduler::currentThreadNumber());
+            return (int)site == refuseSite ? EntryState::Refused : EntryState::Armed;
+        };
+        t.droppedEntry = [this](uint32_t, uint32_t site, EntryState state) {
+            std::lock_guard<std::mutex> lock(m);
+            dropped.push_back({site, state});
+        };
+    }
+};
+
+// Entry jobs: queued once per site, only after main started and within the sites; lowered on a
+// tier thread, linked on thread 0; Armed, Refused or Failed as the callbacks say; the unit's own
+// tier state is not touched.
+void testEntryJobs() {
+    TierFake f(6);
+    EntryFake e;
+    TierOptions o = f.options(1);
+    e.attach(o, 8);
+    e.failSite = 4;
+    e.refuseSite = 5;
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    TEST_ASSERT(!s->requestLoopEntry(1, 3));   // before main
+    s->markMainStarted();
+    publishAll(*s, 6);
+    TEST_ASSERT(s->requestLoopEntry(1, 3));
+    TEST_ASSERT(!s->requestLoopEntry(1, 3));   // once
+    TEST_ASSERT(s->requestLoopEntry(2, 4) && s->requestLoopEntry(2, 5));
+    TEST_ASSERT(!s->requestLoopEntry(2, 8));   // no such site
+    TEST_ASSERT(s->waitTierIdle(60s));
+    TEST_ASSERT(s->entryState(3) == EntryState::Armed && s->entryState(4) == EntryState::Failed &&
+                s->entryState(5) == EntryState::Refused && s->entryState(0) == EntryState::None);
+    TEST_ASSERT(s->tierState(1) == TierState::Cold && s->tierState(2) == TierState::Cold);
+    {
+        std::lock_guard<std::mutex> lock(e.m);
+        TEST_ASSERT(e.lowerThreads.size() == 3 && e.linkThreads.size() == 2 && e.dropped.empty());
+        for (int t : e.lowerThreads) TEST_ASSERT(t == 1 || t == 2);
+        for (int t : e.linkThreads) TEST_ASSERT(t == 0);
+    }
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierLoopQueued == 3 && t.tierLoopLowered == 2 && t.tierLoopArmed == 1 &&
+                t.tierLoopRefused == 1 && t.tierLoopFailed == 1 && t.tierLoopCancelled == 0);
+    TEST_ASSERT(f.prepares == 1);   // the split facts, once, before the first entry
+    s->finishForExit();
+}
+
+// finishForExit cancels the entry in flight and the queued ones (each told to droppedEntry);
+// a request seen after it ends Cancelled at once.
+void testEntryExit() {
+    TierFake f(6);
+    EntryFake e;
+    TierOptions o = f.options(1);
+    e.attach(o, 8);
+    e.holdSite = 2;
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->markMainStarted();
+    publishAll(*s, 6);
+    TEST_ASSERT(s->requestLoopEntry(1, 2));
+    TEST_ASSERT(waitFor([&] { return e.holdBegun.load(); }));
+    TEST_ASSERT(s->requestLoopEntry(1, 6));   // queued behind the one tier thread
+    TEST_ASSERT(s->entryState(6) == EntryState::Queued);
+    s->finishForExit();
+    TEST_ASSERT(s->entryState(2) == EntryState::Cancelled && s->entryState(6) == EntryState::Cancelled);
+    TEST_ASSERT(!s->requestLoopEntry(1, 7) && s->entryState(7) == EntryState::Cancelled);
+    TEST_ASSERT(UnitScheduler::tierWorkInFlightForTest() == 0);
+    {
+        std::lock_guard<std::mutex> lock(e.m);
+        TEST_ASSERT(e.linkThreads.empty());
+        TEST_ASSERT((e.dropped == std::vector<std::pair<uint32_t, EntryState>>{{6, EntryState::Cancelled},
+                                                                                {7, EntryState::Cancelled}}));
+    }
+    TEST_ASSERT(s->totals().tierLoopCancelled == 3);
+}
+
+// stopTiering abandons the queued entries and the one lowered after it; later requests too.
+void testEntryStopAbandons() {
+    TierFake f(6);
+    EntryFake e;
+    TierOptions o = f.options(1);
+    e.attach(o, 8);
+    e.holdSite = 2;
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->markMainStarted();
+    publishAll(*s, 6);
+    TEST_ASSERT(s->requestLoopEntry(1, 2));
+    TEST_ASSERT(waitFor([&] { return e.holdBegun.load(); }));
+    TEST_ASSERT(s->requestLoopEntry(1, 5));
+    s->stopTiering();
+    TEST_ASSERT(s->entryState(5) == EntryState::Abandoned);
+    e.release = true;
+    TEST_ASSERT(waitFor([&] { return s->entryState(2) == EntryState::Abandoned; }));
+    TEST_ASSERT(!s->requestLoopEntry(1, 6) && s->entryState(6) == EntryState::Abandoned);
+    TEST_ASSERT(s->waitTierIdle(60s));
+    {
+        std::lock_guard<std::mutex> lock(e.m);
+        TEST_ASSERT(e.linkThreads.empty() && e.dropped.size() == 3);
+    }
+    TEST_ASSERT(s->totals().tierLoopAbandoned == 3 && s->totals().tierLoopLowered == 1);
+    s->finishForExit();
+}
+
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
 // A tier job whose thread absorbs a fatal error: the unit is Abandoned, the thread parks, the
 // next idle thread takes the tier role and later units still tier.
@@ -1490,4 +1620,8 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
                                 testTierIndependentOfDemandTotals));
     suite.add(Testing::TestCase("UnitScheduler: tier: first calls come before tier jobs",
                                 testTierDemandFirst));
+    suite.add(Testing::TestCase("UnitScheduler: entry: queued once, lowered, linked on thread 0",
+                                testEntryJobs));
+    suite.add(Testing::TestCase("UnitScheduler: entry: finishForExit cancels", testEntryExit));
+    suite.add(Testing::TestCase("UnitScheduler: entry: stopTiering abandons", testEntryStopAbandons));
 }

@@ -47,6 +47,8 @@
 //   ECO_RUN                        the eco-run binary (replaces --eco-run=)
 //   ECO_RUN_EXTRA_FLAGS            flags appended to every eco-run command (blank-split, no quoting)
 //   ECO_RUN_E2E_TAG                names the results file (as --tag=)
+//   ECO_RUN_E2E_REQUIRE_HOT=1      as --require-hot: each eco-run child writes a unit log and a
+//                                  program that ran no tier-1 code fails (the tier parity legs)
 //   ECO_RUN_E2E_TIMEOUT_SECONDS    timeout of each eco-run run (default 600)
 //   ECO_TEST_TIMEOUT_SECONDS       timeout of each native run of the parity engine (default 120)
 //   ECO_TEST_TIMES=1               each result line shows the step times
@@ -162,6 +164,7 @@ struct Args {
     bool paritySelf = false;
     bool keepBinaries = false;
     bool checksParityOnly = false;
+    bool requireHot = false;       // --require-hot / ECO_RUN_E2E_REQUIRE_HOT=1
     std::string tag;
 };
 
@@ -352,6 +355,28 @@ std::string stress_flags_json() {
            ",\"timeoutMs\":0,\"verbose\":false}";
 }
 
+// Whether an eco-run started with `flags` after the runner's own `-O2` compiles every unit at
+// the native level: the last of `-O<n>` and `--optimize` decides the level (as eco-run reads
+// them), `-O2` never tiers, and `--optimize` is `-O2` for every unit only with tiering off
+// (`--tier=off`, or `tierEnv` = ECO_RUN_TIER's value "off" when no `--tier` flag is given). A
+// `-- PARITY: level` test runs only then.
+bool eco_run_at_native_level(const std::vector<std::string>& flags, const std::string& tierEnv) {
+    int level = 2;
+    bool optimize = false;
+    std::string tier = tierEnv;
+    for (const std::string& f : flags) {
+        if (f.size() == 3 && f.rfind("-O", 0) == 0 && f[2] >= '0' && f[2] <= '3') {
+            level = f[2] - '0';
+            optimize = false;
+        } else if (f == "--optimize") {
+            optimize = true;
+        } else if (f.rfind("--tier=", 0) == 0) {
+            tier = f.substr(7);
+        }
+    }
+    return optimize ? tier == "off" : level == 2;
+}
+
 std::vector<TestCase> discover_all(const Args& args) {
     std::vector<TestCase> cases;
     const std::string root = tree_root(args);
@@ -394,6 +419,12 @@ std::vector<TestCase> discover_all(const Args& args) {
                 }
                 if (tc.skip_reason.empty() && tc.port_host && args.engine == Engine::EcoRun)
                     tc.skip_reason = "PORT-HOST: eco-run runs standalone programs only";
+                if (tc.skip_reason.empty() && tc.directive_error.empty() &&
+                    tc.parity.mode == eco_test::ParitySpec::Mode::Level && args.engine != Engine::Aot) {
+                    const char* tierEnv = std::getenv("ECO_RUN_TIER");
+                    if (!eco_run_at_native_level(args.ecoRunFlags, tierEnv ? tierEnv : ""))
+                        tc.skip_reason = "PARITY-LEVEL: " + tc.parity.reason;
+                }
             }
             cases.push_back(std::move(tc));
         }
@@ -614,6 +645,7 @@ int exec_wrapped(int argc, char** argv) {
 struct RunSpec {
     std::vector<std::string> cmd;   // program and its arguments
     int timeoutSeconds = 0;
+    std::vector<std::string> extraEnv;   // NAME=value entries of this child only
 };
 
 // Runs `spec.cmd` with the test's child-environment directives (CheckPatterns.hpp):
@@ -624,7 +656,7 @@ ProcResult run_program(const RunSpec& spec, const std::string& cwd, const std::s
                        const std::optional<std::string>& stdin_text) {
     // A free port per run, as ECO_TEST_PORT (TestPort.hpp,
     // plans/eco-system-library.md Phase 7 step 7.4).
-    std::vector<std::string> env;
+    std::vector<std::string> env = spec.extraEnv;
     if (uses_stress_flags(src)) env.push_back("ECO_AOT_FLAGS_JSON=" + stress_flags_json());
     std::vector<std::pair<std::string, std::string>> known;
     const int port = eco_test::pickFreeTcpPort();
@@ -764,6 +796,67 @@ struct EcoRunOutcome {
     bool startup_failure = false;
 };
 
+// --require-hot (plans/eco-run-tiering-10-switch-on.md, Design 5; JIT_PARITY_001): what the unit
+// log of one eco-run child says about tiering. `events` is the text of <prefix>.events.csv.
+// In sync mode (the child ran with ECO_RUN_TIER_TEST_SYNC=1) the program must have run tier-1
+// code with no first call at tier 0: the `tier-check` row's `entries >= 1` and
+// `first_calls_tier0 == 0`. Otherwise (a drain leg) it must have published a tier-1 unit:
+// `published >= 1`. A `tier` row with outcome `hot` is not evidence: a unit can be published
+// while no tier-1 code ever ran. A program whose log's first line says `tier_eligible=0` has
+// nothing to tier and is exempt.
+struct HotCheck {
+    enum class Kind { Pass, Exempt, Fail } kind = Kind::Fail;
+    std::string reason;   // for Fail and Exempt
+};
+
+HotCheck require_hot_check(const std::string& events, bool sync) {
+    HotCheck c;
+    const std::string first = events.substr(0, events.find('\n'));
+    const size_t eligible = first.find(" tier_eligible=");
+    if (eligible != std::string::npos && first.compare(eligible + 15, 1, "0") == 0 &&
+        (eligible + 16 == first.size() || first[eligible + 16] < '0' || first[eligible + 16] > '9')) {
+        c.kind = HotCheck::Kind::Exempt;
+        c.reason = "tier leg: no eligible unit";
+        return c;
+    }
+    const std::string key = "\n-5,tier-check,";
+    const size_t at = events.find(key);
+    if (at == std::string::npos) {
+        c.reason = "tier leg: no tier-check row (tiering did not run)";
+        return c;
+    }
+    const std::string row = events.substr(at + 1, events.find('\n', at + 1) - at - 1);
+    auto field = [&row](const char* name) -> long long {
+        const std::string k = std::string(name) + "=";
+        size_t p = row.find(k);
+        // `entries=` must not match inside another name: it follows a comma or a blank.
+        while (p != std::string::npos && p > 0 && row[p - 1] != ',' && row[p - 1] != ' ')
+            p = row.find(k, p + 1);
+        if (p == std::string::npos) return -1;
+        return std::strtoll(row.c_str() + p + k.size(), nullptr, 10);
+    };
+    const long long entries = field("entries"), tier0 = field("first_calls_tier0"),
+                    published = field("published");
+    if (sync) {
+        if (entries >= 1 && tier0 == 0) {
+            c.kind = HotCheck::Kind::Pass;
+        } else {
+            c.reason = "tier leg: tier-1 code did not run (" + std::to_string(entries) +
+                       " entries, " + std::to_string(tier0) + " first calls at tier 0)";
+        }
+    } else if (published >= 1) {
+        c.kind = HotCheck::Kind::Pass;
+    } else {
+        c.reason = "tier leg: no Hot unit";
+    }
+    return c;
+}
+
+// The programs --require-hot exempted (no eligible unit) or could not check (ended by a signal,
+// so no exit row was written), for the summary.
+std::mutex g_hot_notes_mutex;
+std::vector<std::string> g_hot_notes;
+
 // The eco-run command line (Design 2): `-O<n> --program-name=<P> --ready-file=<R>`, then the
 // forwarded flags (the last occurrence of an option wins in eco-run), then the MLIR.
 std::vector<std::string> eco_run_command(const Args& args, const std::string& program_path,
@@ -786,6 +879,13 @@ EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::strin
     RunSpec spec;
     spec.cmd = eco_run_command(args, program_path, ready, mlir.string());
     spec.timeoutSeconds = env_seconds("ECO_RUN_E2E_TIMEOUT_SECONDS", 600);
+    // --require-hot: this child's own unit log (silent on success, never in the compared output).
+    const std::string ulog = (run_dir / (tc.stem + ".ulog")).string();
+    if (args.requireHot) {
+        for (const char* ext : {".events.csv", ".plan.csv", ".functions.csv", ".code.csv", ".objects.csv", ".hot.csv"})
+            fs::remove(ulog + ext, ignore);
+        spec.extraEnv.push_back("ECO_RUN_UNIT_LOG=" + ulog);
+    }
     o.p = run_program(spec, tc.aot_shadow, src, stdin_text);
     std::ofstream(run_dir / (tc.stem + ".eco-run.out"), std::ios::binary) << o.p.output;
     const std::optional<std::string> ready_text = slurp(ready);
@@ -801,6 +901,28 @@ EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::strin
     }
     if (ready_text && *ready_text == "ready\n") {
         o.verdict = judge_run(src, o.p, "eco-run");
+        if (args.requireHot) {
+            // A run a signal ended wrote no exit rows: nothing to read, and the parity
+            // comparison judges it as always.
+            if (o.p.term_signal != 0) {
+                std::lock_guard<std::mutex> lock(g_hot_notes_mutex);
+                g_hot_notes.push_back("tier leg: not checked (ended by signal " +
+                                      std::to_string(o.p.term_signal) + "): " + tc.display_name);
+                return o;
+            }
+            const char* sync = std::getenv("ECO_RUN_TIER_TEST_SYNC");
+            const HotCheck c = require_hot_check(slurp(ulog + ".events.csv").value_or(""),
+                                                 sync && std::string(sync) == "1");
+            if (c.kind == HotCheck::Kind::Exempt) {
+                std::lock_guard<std::mutex> lock(g_hot_notes_mutex);
+                g_hot_notes.push_back(c.reason + ": " + tc.display_name);
+            } else if (c.kind == HotCheck::Kind::Fail) {
+                o.verdict = CheckVerdict();
+                o.verdict.who = "eco-run";
+                o.verdict.reason = c.reason;
+                o.verdict.detail = captured;
+            }
+        }
         return o;
     }
     if (ready_text && *ready_text == "failed\n") {
@@ -1166,6 +1288,8 @@ Args parse_args(int argc, char** argv) {
             checks = s.substr(9);
         } else if (s.rfind("--tag=", 0) == 0) {
             a.tag = s.substr(6);
+        } else if (s == "--require-hot") {
+            a.requireHot = true;
         } else {
             std::cerr << "Unknown arg: " << s << "\n";
             a.help = true;
@@ -1196,6 +1320,12 @@ Args parse_args(int argc, char** argv) {
     }
     if ((a.paritySelf || a.checksParityOnly) && a.engine != Engine::Parity) {
         std::cerr << "[eco-run-e2e] --parity-self and --checks=parity-only need --engine=parity\n";
+        a.bad = true;
+    }
+    if (const char* e = std::getenv("ECO_RUN_E2E_REQUIRE_HOT"); e && std::string(e) == "1")
+        a.requireHot = true;
+    if (a.requireHot && a.engine == Engine::Aot) {
+        std::cerr << "[eco-run-e2e] --require-hot needs --engine=eco-run or --engine=parity\n";
         a.bad = true;
     }
     if (a.engine != Engine::Aot) {
@@ -1240,7 +1370,7 @@ void print_help(const char* prog) {
         << "Usage: " << prog << " [--filter <pat>] [--jobs <N>] [--list] [--engine=aot|eco-run|parity]\n"
         << "       [--mlir-from=compile|jit] [--eco-run=<path>] [--eco-run-flag=<flag>]...\n"
         << "       [--list-file=<path>] [--parity-self] [--keep-binaries]\n"
-        << "       [--checks=all|parity-only] [--tag=<name>]\n"
+        << "       [--checks=all|parity-only] [--tag=<name>] [--require-hot]\n"
         << "       " << prog << " --self-test\n"
         << "\n"
         << "Compiles each Elm E2E test via Stage 3's eco-boot-2.js, lowers to\n"
@@ -1266,6 +1396,11 @@ void print_help(const char* prog) {
         << "  --checks=<c>    all (default); parity-only: a CHECK failure in both runs alike is\n"
         << "                  BOTH-FAIL, not a failure (the GC leg).\n"
         << "  --tag=<name>    Results file results-<engine>[-dev]-<name>.tsv (ECO_RUN_E2E_TAG).\n"
+        << "  --require-hot   eco-run, parity: each eco-run child writes a unit log, and a program\n"
+        << "                  that ran fails unless tier-1 code ran in it (sync mode,\n"
+        << "                  ECO_RUN_TIER_TEST_SYNC=1: at least one entry and no first call at\n"
+        << "                  tier 0; else: at least one unit published). A program with no\n"
+        << "                  eligible unit is exempt and listed (ECO_RUN_E2E_REQUIRE_HOT=1).\n"
         << "  --self-test     Run the parity comparison's own cases and exit.\n"
         << "  --help          Show this message.\n";
 }
@@ -1379,8 +1514,57 @@ int self_test() {
                         p.masks.size() == 1 && throws("-- PARITY: sometimes x\n") &&
                         throws("-- PARITY: skip\n") && throws("-- PARITY-MASK: (\n") &&
                         throws("-- PARITY: skip a\n-- PARITY: skip b\n") &&
+                        throws("-- PARITY: level\n") &&
+                        eco_test::parityDirectives("-- PARITY: level folds at -O2\n").mode == ParitySpec::Mode::Level &&
                         eco_test::parityDirectives("-- PARITY-MASK: x\n").mode == ParitySpec::Mode::Full;
         expect("11-directives", ok ? std::string() : std::string("parser"), "");
+    }
+    // 11b. `-- PARITY: level`: which eco-run flag sets leave every unit at the native level. The
+    // comparison of a level test that runs is the full one (case 1).
+    {
+        auto native = [](std::initializer_list<const char*> f, const char* env = "") {
+            return eco_run_at_native_level(std::vector<std::string>(f.begin(), f.end()), env);
+        };
+        const bool ok = native({}) && native({"-O2"}) && native({"-O2", "--tier=on"}) &&
+                        native({"--optimize", "--tier=off"}) && native({"--optimize"}, "off") &&
+                        native({"--optimize", "-O2"}) && !native({"--optimize"}) &&
+                        !native({"--optimize", "--tier=on"}) && !native({"--optimize", "--tier=on"}, "off") &&
+                        !native({"-O0", "--tier=on"}) && !native({"-O0"}) && !native({"-O1"}) &&
+                        !native({"-O3"}) && !native({"-O2", "--optimize"});
+        const ParitySpec level = eco_test::parityDirectives("-- PARITY: level folds at -O2\n");
+        const std::string same = cmp(run("a\nb\n"), run("a\nb\n"), level, true);
+        const std::string differs = cmp(run("a\nb\n"), run("b\na\n"), level, true);
+        expect("11b-level", ok && same.empty() && differs.rfind("PARITY: output differs", 0) == 0
+                                ? std::string() : std::string("level"), "");
+    }
+    // 12. --require-hot on hand-made unit logs (plans/eco-run-tiering-10-switch-on.md).
+    {
+        const std::string head = "# eco-run unit log tier=on tier_hot_ms=0 tier_level=2 tier_threads=2 tier_eligible=3\n"
+                                 "unit,trigger,spec\n";
+        const std::string hot = "4,tier,,1.0,1.1,1.2,,,2,,none,hot\n";
+        auto row = [](const char* kv) { return std::string("-5,tier-check,,1.5,,,,,,,none,") + kv + "\n"; };
+        auto got = [](const std::string& events, bool sync) {
+            const HotCheck c = require_hot_check(events, sync);
+            return c.kind == HotCheck::Kind::Pass ? std::string("pass")
+                 : c.kind == HotCheck::Kind::Exempt ? "exempt: " + c.reason : c.reason;
+        };
+        expect("12a-sync-ran", got(head + hot + row("entries=2 first_calls_tier0=0 published=1"), true), "pass");
+        expect("12b-sync-no-entry", got(head + hot + row("entries=0 first_calls_tier0=0 published=1"), true),
+               "tier leg: tier-1 code did not run (0 entries, 0 first calls at tier 0)");
+        expect("12c-sync-tier0-call", got(head + hot + row("entries=5 first_calls_tier0=1 published=2"), true),
+               "tier leg: tier-1 code did not run (5 entries, 1 first calls at tier 0)");
+        expect("12d-hot-rows-are-not-evidence", got(head + hot + hot, true),
+               "tier leg: no tier-check row (tiering did not run)");
+        expect("12e-drain-published", got(head + row("entries=0 first_calls_tier0=0 published=1"), false), "pass");
+        expect("12f-drain-none", got(head + row("entries=0 first_calls_tier0=0 published=0"), false),
+               "tier leg: no Hot unit");
+        const std::string none = "# eco-run unit log tier=on tier_hot_ms=0 tier_level=2 tier_threads=2 tier_eligible=0\n";
+        expect("12g-no-eligible-unit", got(none + row("entries=0 first_calls_tier0=0 published=0"), true),
+               "exempt: tier leg: no eligible unit");
+        expect("12h-ten-eligible-is-not-zero",
+               got("# eco-run unit log tier=on tier_eligible=10\n" + row("entries=0 first_calls_tier0=0 published=0"), true),
+               "tier leg: tier-1 code did not run (0 entries, 0 first calls at tier 0)");
+        expect("12i-empty-log", got("", true), "tier leg: no tier-check row (tiering did not run)");
     }
     std::cout << (failures == 0 ? "self-test: all cases pass\n" : "self-test: FAILED\n");
     return failures == 0 ? 0 : 1;
@@ -1700,7 +1884,7 @@ int main(int argc, char** argv) {
               << "Tests failed: " << (failed ? g_color.red() : g_color.dim())
               << failed << g_color.reset() << "\n"
               << "Tests skipped: " << skipped.size() + skipped_runs
-              << (eco_run_engine ? " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR, PORT-HOST, JIT-SUITE)\n"
+              << (eco_run_engine ? " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR, PORT-HOST, PARITY-LEVEL, JIT-SUITE)\n"
                                  : " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR)\n")
               << "Of the passes, expected failures: " << xfailed << " (XFAIL-NATIVE)\n";
     if (eco_run_engine) {
@@ -1709,6 +1893,12 @@ int main(int argc, char** argv) {
                   << "Largest eco-run peak RSS: "
                   << (max_rss < 0 ? std::string("-") : std::to_string(max_rss) + " KiB (" + max_rss_test + ")")
                   << "\n";
+    }
+    if (args.requireHot) {
+        std::sort(g_hot_notes.begin(), g_hot_notes.end());
+        std::cout << "Tier check (--require-hot): " << g_hot_notes.size()
+                  << " programs exempt or not checked\n";
+        for (const std::string& n : g_hot_notes) std::cout << "  " << n << "\n";
     }
     std::cout << "\nResult: " << (failed == 0 ? g_color.green() : g_color.red())
               << (failed == 0 ? "PASSED" : "FAILED") << g_color.reset() << "\n";

@@ -432,7 +432,7 @@ run =
                 , D.green (D.fromChars "eco run src/Main.elm --optimize -- input.txt --verbose") |> D.indent 4
                 , reflow "This builds in optimized mode, which builds the fastest program and refuses uses of `Debug` (add --debug to allow them), and runs it with the arguments input.txt and --verbose. Everything after -- goes to the program, flags included. Settings in eco-config.json, ECO_* variables or flags override either mode's defaults, as for `eco make`; ECO_* runtime variables apply to the compiler too, which runs first."
                 , reflow "The program sees the .elm path as its first argument and eco-run as its applicationPath, so it cannot start itself again; build it with `eco make` for that."
-                , reflow "eco-run compiles each part of the program to machine code the first time it is called, at the level --opt-level gives. --split-codegen and --parallel-opt apply to `eco make` only; `eco run` accepts and ignores them."
+                , reflow "eco-run compiles each part of the program to machine code the first time it is called. In both modes, at the mode's default level, it starts at -O0 and compiles the hot parts again at -O2 in the background; --optimize chooses only how the compiler builds the program. With ECO_RUN_TIER=off every part is compiled once: at -O0 in dev mode, at -O2 in optimized mode. Another level given with --opt-level is used for every part. --split-codegen and --parallel-opt apply to `eco make` only; `eco run` accepts and ignores them."
                 ]
     in
     Terminal.Command

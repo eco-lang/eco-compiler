@@ -39,10 +39,12 @@ namespace eco::jit {
 using Digest = std::array<uint8_t, 32>;
 
 /**
- * What an entry holds: the object of one code unit, or of the data unit (or
- * one of its slices under JITLink). The stub block is never cached.
+ * What an entry holds: the object of one code unit, of the tier-1 re-lowering
+ * of one code unit (`HotUnit`, plans/eco-run-tiering-07-cache.md, CGEN_107),
+ * or of the data unit (or one of its slices under JITLink). The stub block is
+ * never cached.
  */
-enum class CachedKind : uint32_t { CodeUnit = 1, DataUnit = 2 };
+enum class CachedKind : uint32_t { CodeUnit = 1, DataUnit = 2, HotUnit = 3 };
 
 /**
  * The key of one entry, as `UnitObjectCache::key` computed it, with what the

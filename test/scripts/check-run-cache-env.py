@@ -11,6 +11,8 @@ script reads every NUL-terminated ECO_[A-Z0-9_]+ string in each archive and chec
   1. in a lowering archive no name is run-only unless listed as audited (ECO_RUN_* never is, M23);
   2. in a lowering archive every name with a diagnostic suffix is of the bypass class;
   3. in a loader archive every name is ECO_RUN_*, ECO_JIT_* or listed in EcoRunCacheEnv.def;
+  5. in EcoRunCacheEnv.def no name of another class comes after a run-only prefix it starts
+     with (the classifier takes the first match);
   4. in the sources under runtime/src/codegen and runtime/src/jit (but the host-only files), the
      number of uses of a file-reading API per file (READS: streams, open/openat/read/pread, the
      MemoryBuffer readers, fopen/popen, mmap, std::filesystem; #include lines not counted) equals
@@ -51,8 +53,10 @@ READ_SITES = {"runtime/src/codegen/EcoBackend.cpp": 1,                 # ECO_CAP
               "runtime/src/jit/EcoTiering.cpp": 1,
               # Tiering 06, test hosts only (ECO_RUN_TIER_TESTING): the list file of
               # ECO_RUN_TIER_TEST_SELECT=list:<file>, which says which units a forced run tiers,
-              # never what a cached (tier-0) object holds.
-              "runtime/src/jit/EcoTierTesting.h": 1,
+              # never what a cached (tier-0) object holds. Phase 8.5: the append to the log
+              # named by ECO_RUN_TIER_TEST_SWAP_LOG, an output (counted since step 10; the
+              # check failed on it from phase 8.5 on).
+              "runtime/src/jit/EcoTierTesting.h": 2,
               # The counting detector experiment (CGEN_108): the definition of
               # `CounterPage::read`, a relaxed load of a counter word. No file.
               "runtime/src/jit/EcoUnitCounters.cpp": 1,
@@ -114,13 +118,20 @@ def main(argv):
                 if kind == "RUN_ONLY_PREFIX":
                     prefixes.append(name)
                 else:
+                    # Rule 5: the classifier takes the first match, so a name listed after a
+                    # run-only prefix it starts with is shadowed by it.
+                    shadow = [p for p in prefixes if name.startswith(p)]
+                    if shadow and kind != "RUN_ONLY":
+                        fail(errors, defpath, name, f"rule 5: listed after the run-only prefix {shadow[0]}")
                     classes[name] = kind
     except OSError as e:
         print(f"check-run-cache-env: {defpath}: {e.strerror}", file=sys.stderr)
         return 1
 
     def run_only(n):
-        return classes.get(n) == "RUN_ONLY" or any(n.startswith(p) for p in prefixes)
+        if n in classes:
+            return classes[n] == "RUN_ONLY"
+        return any(n.startswith(p) for p in prefixes)
 
     try:
         with open(listfile) as f:

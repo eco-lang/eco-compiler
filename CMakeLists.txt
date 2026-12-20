@@ -2092,17 +2092,21 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     )
     set(_full_eco_run COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target run-eco-run-tests)
 
-    # run-eco-run-tests-sampling: the same script with every eco-run sampling its mutator
-    # (ECO_RUN_TIER=on, SYS_014, plans/eco-run-tiering-05-hot-sampler.md): each case must pass as it
-    # does without. Not in ALL, `check` or `full`.
-    add_custom_target(run-eco-run-tests-sampling
+    # run-eco-run-tests-tiered: the same script with every eco-run tiering (ECO_RUN_TIER=on) under
+    # the default detector, which counts entries and loop iterations in tier-0 code (count-loops,
+    # CGEN_108, user ruling U6 of plans/eco-run-tiering.md): each case must pass as it does
+    # without. ECO_RUN_TIERTEST enables the test host's cases, the sampler's among them. Not in
+    # ALL, `check` or `full`. (Until 2026-12-19 this was run-eco-run-tests-sampling, when the
+    # sampler was the default detector.)
+    add_custom_target(run-eco-run-tests-tiered
         COMMAND ${CMAKE_COMMAND} -E env ECO_RUN_TESTS_TIER=on
+            ECO_RUN_TIERTEST=$<TARGET_FILE:eco-run-tiertest>
             sh ${CMAKE_SOURCE_DIR}/test/eco-run/run-eco-run-tests.sh
             ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} $<TARGET_FILE:eco-run>
             $<TARGET_FILE:eco-boot-native> ${NODE_EXECUTABLE} ${_eco_run_stats}
             $<TARGET_FILE:eco-run-cache-tool>
-        DEPENDS eco-run eco-boot-native ecoc guida eco-run-cache-tool
-        COMMENT "Running the eco-run host tests with sampling on"
+        DEPENDS eco-run eco-run-tiertest eco-boot-native ecoc guida eco-run-cache-tool
+        COMMENT "Running the eco-run host tests with tiering on (count-loops)"
         USES_TERMINAL
     )
 
@@ -2175,6 +2179,21 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET aot-e2e-runner AND TARGET eco-boot-na
         DEPENDS aot-e2e-runner aot-port-host eco-run eco-boot-native eco-boot-2
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
         COMMENT "eco-run parity under a tiny nursery")
+    # run-jit-run-e2e-tier: the tier legs of the parity gate over the whole corpus (JIT_PARITY_001;
+    # plans/eco-run-tiering-10-switch-on.md): tier-all, tier-half, tier-drain, tier-default,
+    # tier-gc, tier-gc-caf0 and tier-rtdyld, each its own runner invocation with its own --tag
+    # (test/scripts/run-eco-run-tier-parity.sh). Not in ALL, `check` or `full`: a whole-corpus
+    # parity leg takes 14 to 18 minutes. The quick form (eco-run alone on test/eco-run-quick.txt
+    # with the JIT suite's MLIR) is the script with `quick` after its four paths.
+    if(TARGET eco-run-tiertest)
+        add_custom_target(run-jit-run-e2e-tier
+            COMMAND ${_er_runner} --self-test
+            COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-eco-run-tier-parity.sh
+                ${_er_runner} ${_er_bin} $<TARGET_FILE:eco-run-tiertest> ${CMAKE_SOURCE_DIR}
+            DEPENDS aot-e2e-runner aot-port-host eco-run eco-run-tiertest eco-boot-native eco-boot-2
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
+            COMMENT "eco-run parity with tiering: forced sync, half, drain, the default, tiny nursery, RuntimeDyld")
+    endif()
     add_custom_target(run-eco-run-controls
         COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh
             ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} --spec-cases

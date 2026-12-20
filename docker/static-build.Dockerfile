@@ -401,7 +401,8 @@ RUN cd /tmp/eco-smoke && test -x bin/eco-run \
 
 # eco-run runs a program like the static native build does (exit status and stdout), lazily
 # and eagerly (plans/eco-run-jit-07-host-binary.md, step 7). Built with --optimize both ways, and
-# eco-run lowers at --optimize (-O2), as the native build does; its own default is -O0.
+# eco-run runs with --optimize, as the native build is built; its own default is -O0. On glibc
+# that starts at -O0 and tiers to -O2; where tiering is off it is -O2 throughout.
 RUN cd /tmp/eco-smoke && mkdir -p jitsmoke/src && cd jitsmoke \
  && cp /eco/test/eco-system/elm.json elm.json \
  && printf '%s\n' 'module Main exposing (main)' '' 'import Stream' 'import System' \

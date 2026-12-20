@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Built, with the tests the user's trimmed list (U7) allows, all green; see 'As built'. Held, on the user's go: the whole test binary and stress-test, full, check, bootstrap, the forced-leg matrix of the index (run once at step 10), the static musl Docker check, Mac and Windows builds."
 ---
 
 # `eco run` tiering 08: tooling sees tier-1 code
@@ -522,4 +523,65 @@ Ruled in the index, 2026-12-18 (Part 9):
 
 ## Notes
 
-(Step 0 records here what landed differently in 03 and 06, and the calibrated loop count.)
+Step 0, read in the code on 2026-12-19:
+
+- One `ObjectLinkingLayer`; tier-1 links go through `linkObject` and `publishLinked`, so the
+  listeners and the link plugins see them. Step 3 of this plan was not needed.
+- `LowerReason::TierUp` is 4 (`EcoJITTypes.h`); `lowerHot` and `publishHotUnit` call `unitBegins`
+  and `unitEnds` with it set; tier jobs run on the scheduler's compile threads, which run
+  `threadStarted`; `absorbableLowerReason` covers `TierUp`.
+- The detector under `--tier=on` is `count-loops` (U6): no signal, no timer and no tracer probe, so
+  a program started under gdb tiers. `TierOff::Debugger` arises only for a detector that samples
+  (`ECO_RUN_TIER_TEST_DETECT=sample`, test hosts).
+- The eco-run pipeline takes a module of `llvm.func` only. Whether `passthrough = ["noinline"]`
+  alone keeps a leaf out of a tier-1 caller was not tried: the engine cases set
+  `ECO_SPLIT_IMPORT_LEAF_MAX_OPS=0`, and in the script cases the caller stays in tier-0 code.
+- `crash_tier.mlir`'s loop count is 10^9: 1.4 s at `-O0` on the development machine (one run,
+  unloaded).
+
+## As built (2026-12-19)
+
+As designed, with these differences.
+
+1. **No `tierIgnoreTracer`, no `ECO_RUN_TIER_TEST_TRACED`, no change to `resolveTierPolicy`.**
+   Since step 07 a default tiered run makes no tracer probe, so the gdb cases tier on the shipped
+   `eco-run` as they are. The tracer behaviour itself is unchanged.
+2. **The gdb cases test what is true now.** `gdb-names-tier` runs the shipped `eco-run` under gdb
+   with tiering forced: `--verbose` says `tier: on`, `bt`'s `#0` is `__eco_hot.Crash_probe` and
+   `__eco_body.eco_main` is in the backtrace (bounded retry, as `crash-in-hot`).
+   `gdb-tier-off-debugger` runs `eco-run-tiertest` with `ECO_RUN_TIER_TEST_DETECT=sample`:
+   `tier: off (debugger)` and a normal end. `crash-compile-thread-tier`,
+   `crash-parked-listed-tier` and `crash-tier-facts` run the shipped `eco-run` on
+   `crash_tier.mlir` (not `SleepRun`, not the test host). The script's gdb calls already passed
+   `handle SIG61 nostop noprint pass` (step 05).
+3. **`crashLoweringKindFor(LowerReason)`** (`JitTooling.h`, constexpr) is the one mapping from
+   the engine's reason to `CrashLoweringKind`; eco-run's `unitBegins` hook and the test binary's
+   use it. `CrashLoweringKind`'s underlying type is `unsigned char` (the header includes nothing).
+4. **`kTierSplitFactsName`** = `"<tier split facts>"` (`EcoTiering.h`); `LazyEngine::prepareTier`
+   sets the mark with a scope guard around `buildSplitFacts` only (not when the base level's
+   facts are reused).
+5. **Engine tests.** One fixture (`kTierCrash`) serves the three engine cases; `main` chooses the
+   path by its call count. `tierCrashInColdAfterRedirect` uses the plan's fallback: a helper
+   thread waits until `spin`'s unit is `Hot` and then stores to `@go` through the address
+   `lookupAll` gives; no second thread enters JIT code. `tierBodiesInCodeMap` checks "in the code
+   map when the next listener is told" instead of "before `tierPublished` counted the unit" (a
+   listener must not read scheduler state from inside a link). The cases set
+   `ECO_SPLIT_IMPORT_LEAF_MAX_OPS=0`.
+6. **Script cases.** `crash-in-cold-after-redirect` also requires the `__eco_hot.Crash_spin`
+   perf-map line; `jitdump-tier` requires both names of `Crash_probe` in the dump. Mode 0 of the
+   fixture passes `Crash_spin`'s result (0) to the second `Crash_probe` call. The cases are
+   skipped in the forced `tier` leg (they set their own variables). The "red" run against a
+   listener that skips `eco-hot-*` objects was not made (U7); the four map-reading cases were seen
+   failing once for another reason (the perf map of the wrong pid was read).
+7. **Third prefix (phase 8.5).** No tooling code names a body prefix. `perf-map-tier` asserts a
+   `__eco_body.<f>` line for every `__eco_hot.<f>` line and nothing about other names;
+   `tierBodiesInCodeMap` looks only at the two names of each function it expects.
+8. **Docs.** `docs/eco-run.md` says a program under gdb tiers and what that means for
+   breakpoints set by name, in place of the plan's "does not tier (`tier: off (debugger)`)".
+9. **`unitBegins` with a name that is no function.** The facts mark made
+   `JitTier/FatalBeforeBackendEnds125`'s test hook fire in the facts build; the hook now skips
+   `kTierSplitFactsName`. `CompileThreadHooks::unitBegins`'s comment names the case.
+
+Tests and figures: `/tmp/ecorun/tier-build/reports/step08.md` (JitTooling 10 / 10, `--filter Jit`
+186 / 186, `run-eco-run-tests` and `-tiered` 137 / 0 failed, tier-0 and AOT hashes equal; tiered
+self-compile 105.40 s, with the perf map 105.42 s and 4,192 `__eco_hot.` lines).

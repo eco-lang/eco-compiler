@@ -4,7 +4,9 @@
 // of plans/eco-run-jit-15-tooling-and-release.md, D1-D5. The listener is fed
 // by the engine's linker-neutral object events (05's JitObjectListener, which
 // 11 implements on JITLink): the stub block once, the data unit, then each
-// unit when it links, before any slot points into it (M33f). Links are
+// unit when it links, before any slot points into it (M33f), and each tier-1
+// object before its slots are redirected (HEAP_105). Every named code symbol
+// is taken, whatever its prefix. Links are
 // serialised, so calls never overlap; the mutexes keep the map and the file
 // correct for any host.
 //

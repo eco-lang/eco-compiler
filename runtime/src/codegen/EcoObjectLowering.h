@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace eco {
 
@@ -63,6 +64,85 @@ constexpr const char *unitCountingName(UnitCounting c) {
            : c == UnitCounting::EntriesAndLoops ? "entries+loops"
                                                 : "none";
 }
+
+/**
+ * The loop-swap form of a unit request (CGEN_109; an experiment behind a
+ * test-host switch, plans/eco-run-tiering-08x5-loop-swapping.md). `None` in
+ * every shipped host. `Sites`: a tier-0 object carries a swap site on each
+ * back edge of each admitted loop. `Entries`: a tier-1 object carries one
+ * loop entry `__eco_loop.<k>.<f>` per admitted loop `k` of owned function
+ * `f`. The data unit has neither.
+ *
+ * The lazy forms (CGEN_110, plans/eco-run-tiering-11-lazy-loop-entries.md):
+ * `LazySites`: a tier-0 object carries a lazy swap site on each back edge of
+ * each admitted loop, which tests the loop's own word; `Entry`: a tier-1
+ * object defines only the one loop entry `UnitRequest::loopEntry`.
+ */
+enum class LoopSwap : uint8_t {
+    None,
+    Sites,
+    Entries,
+    LazySites,
+    Entry,
+};
+
+// "none", "sites", "entries", "lazy-sites" or "entry": the value of the
+// request key line.
+constexpr const char *loopSwapName(LoopSwap s) {
+    return s == LoopSwap::Sites       ? "sites"
+           : s == LoopSwap::Entries   ? "entries"
+           : s == LoopSwap::LazySites ? "lazy-sites"
+           : s == LoopSwap::Entry     ? "entry"
+                                      : "none";
+}
+
+// The names of loop swapping (CGEN_109, HEAP_107), reserved as the body
+// prefixes are: a loop entry is `__eco_loop.<k>.<f>`; the engine defines
+// `__eco_swap.<head public name>` (the unit's swap word, followed by its
+// transfers word) and `__eco_swap_area` (the transfer area) as absolute
+// symbols inside the code slab.
+inline constexpr char kLoopEntryPrefix[] = "__eco_loop.";
+inline constexpr char kSwapWordPrefix[] = "__eco_swap.";
+inline constexpr char kSwapAreaName[] = "__eco_swap_area";
+// The lazy forms' page-wide words (CGEN_110, HEAP_108): the requests word a
+// lazy site adds 1 to when it requests its entry, and the wait word, not 0
+// only in the wait mode (`lazy-only`). Under the lazy forms
+// `__eco_swap.<head>` names the unit's region: its transfers word, then one
+// loop word per site.
+inline constexpr char kSwapRequestsName[] = "__eco_swap_requests";
+inline constexpr char kSwapWaitName[] = "__eco_swap_wait";
+// The values of a loop word (HEAP_108): 0 idle; 1 .. kLoopWordNever - 1 a
+// countdown; kLoopWordNever (wait mode only) the request ends without an
+// entry; kLoopWordLimit and above the armed entry's address.
+inline constexpr uint64_t kLoopWordNever = 65535;
+inline constexpr uint64_t kLoopWordLimit = 65536;
+
+// The words of the transfer area: the most live-ins of one loop that are not
+// parameters of its function. And the most admitted loops of one function
+// (each entry is a clone of most of the function).
+inline constexpr unsigned kSwapAreaWords = 32;
+inline constexpr unsigned kSwapMaxLoops = 4;
+
+/**
+ * What a lowering with a loop-swap form made (an output, in the unit facts):
+ * the digest of its loop plan and, in site order, the name of the loop entry
+ * of each site (`Sites`: the entry each site jumps to through the unit's swap
+ * table; `Entries`: the entries the object defines). The engine arms a unit
+ * only when its tier-0 and tier-1 facts are equal (HEAP_107).
+ *
+ * The lazy forms (CGEN_110) add, per site, the digest of that loop's plan
+ * text alone (`LazySites`: one per site; `Entry`: the one entry's, which is
+ * also `digest`). The eager forms leave it empty.
+ */
+struct LoopSwapFacts {
+    std::string digest;                 // 16 hex digits; empty with no form
+    std::vector<std::string> entries;   // `__eco_loop.<k>.<f>`, site order
+    std::vector<std::string> siteDigests;   // 16 hex digits each, site order; lazy forms only
+    bool empty() const { return digest.empty() && entries.empty(); }
+    bool operator==(const LoopSwapFacts &o) const {
+        return digest == o.digest && entries == o.entries && siteDigests == o.siteDigests;
+    }
+};
 
 /**
  * Which consumer an object is lowered for (CGEN_103).

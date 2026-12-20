@@ -8,7 +8,7 @@ module Terminal.Make exposing
     , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
-    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir
+    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
     )
 
 {-| The `eco make` command: it compiles a project's Elm code and writes the
@@ -92,7 +92,7 @@ the parsers for the flags' values.
 
 # Build Modes
 
-@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir
+@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
 
 -}
 
@@ -944,7 +944,15 @@ handleRunOutput ctx guestArgs artifacts =
                                         mlirPath
                                         |> Task.mapError Exit.MakeBadGenerate
                                 )
-                            |> Task.map (\_ -> Just ( nativeSettings ctx.ecoConfig.native, launch ))
+                            |> Task.map
+                                (\_ ->
+                                    let
+                                        settings : Eco.NativeDriver.Settings
+                                        settings =
+                                            nativeSettings ctx.ecoConfig.native
+                                    in
+                                    Just ( { settings | optLevel = runLevel ctx.desiredMode ctx.ecoConfig.native }, launch )
+                                )
                     )
 
         name :: _ ->
@@ -983,6 +991,42 @@ checkDocsWithPaths paths maybeDocs =
 
         _ ->
             Task.succeed ()
+
+
+{-| The level `eco run` hands to eco-run. A build at its mode's default level
+hands over the mode and not a level (`runtime/src/codegen/EcoNativeAPI.h`):
+
+  - optimized mode at `-O2` sends the code `-2`, which asks for `eco-run
+    --optimize`;
+  - dev mode and debug mode at `-O0` send `-1`, which leaves the level out.
+
+In both eco-run starts every part of the program at `-O0` and compiles the hot
+parts again at `-O2` while it runs. When tiering is off it compiles every part
+at the mode's level: `-O2` in optimized mode, `-O0` in dev mode. Any other
+level is passed as `-O<n>`, and eco-run does not tier at an explicit level.
+
+`--optimize -O2` cannot be told from `--optimize` here, nor `-O0` from no flag
+in dev mode, because the settings merge the mode's default with the file, the
+environment and the flags. Both ask for the mode; `ECO_RUN_TIER=off` gives the
+one level for every part.
+
+-}
+runLevel : DesiredMode -> Config.NativeConfig -> Int
+runLevel mode native =
+    case mode of
+        Prod _ ->
+            if native.optLevel == Config.defaultNative.optLevel then
+                -2
+
+            else
+                native.optLevel
+
+        _ ->
+            if native.optLevel == Config.devDefaults.native.optLevel then
+                -1
+
+            else
+                native.optLevel
 
 
 {-| Returns the mode the `--debug` and `--optimize` flags select. Both together

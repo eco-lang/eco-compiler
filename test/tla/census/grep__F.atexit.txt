@@ -11,8 +11,11 @@ runtime/src/allocator/RuntimeExports.cpp: std::atexit(dispatchStatsDumpImpl);
 runtime/src/allocator/RuntimeExports.cpp: std::atexit(eco_ctor_census_dump);
 runtime/src/allocator/StringOps.cpp: std::atexit(print);
 runtime/src/allocator/ValueHash.cpp: std::atexit(print);
+runtime/src/codegen/ecoc.cpp: std::atexit([] {
 runtime/src/embed/eco_embed.cpp: std::atexit(atexitStopEcoThread);
 runtime/src/jit/EcoRunDriver.cpp: std::atexit(&atExit);
+runtime/src/jit/EcoTierTesting.h: std::atexit([] {
 runtime/src/platform/ProgramStart.cpp: std::atexit(atexitPrintStats);
+runtime/src/platform/ProgramStart.cpp: std::call_once(atExitOnce, [] { std::atexit(stormReportAtExit); });
 system-kernel/src/eco-system/Terminal/Terminal.cpp: std::atexit(&restoreAtExit);
 system-kernel/src/eco-system/Tls/TlsContext.cpp: std::atexit(&tlsQuiesce);

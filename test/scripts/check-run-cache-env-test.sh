@@ -65,5 +65,16 @@ while [ "$k" -le "$n" ]; do
     k=$((k + 1))
 done
 check include-is-not-a-read 0 lowering ECO_INLINE_ALLOC "$W/src-include"
+# A keyed name that starts with a run-only prefix (ECO_RUN_TIER_SWAP, user ruling U13): accepted in
+# a loader archive; rule 5 refuses a def that lists such a name after the prefix.
+check loader-keyed-run-prefix 0 loader ECO_RUN_TIER_SWAP
+printf 'ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_RUN_")\nECO_RUN_CACHE_ENV_KEYED("ECO_RUN_X", "x")\n' > "$W/shadow.def"
+printf 'xx\000ECO_INLINE_ALLOC\000yy' > "$W/shadow.a"
+printf 'loader %s\n' "$W/shadow.a" > "$W/shadow.list"
+got=0
+python3 "$ROOT/test/scripts/check-run-cache-env.py" "$ROOT" "$W/shadow.list" --sources "$W/src" --def "$W/shadow.def" \
+    > "$W/shadow.out" 2>&1 || got=$?
+if [ "$got" = 1 ] && grep -q "rule 5" "$W/shadow.out"; then echo "PASS keyed-after-prefix"; else
+    echo "FAIL keyed-after-prefix: status $got"; cat "$W/shadow.out"; failures=$((failures + 1)); fi
 rm -rf "$W"
 [ "$failures" = 0 ]

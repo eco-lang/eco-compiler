@@ -158,10 +158,62 @@ TierPolicy resolveTierPolicyWith(TierPolicy requested, bool lazy, unsigned baseL
     return TierPolicy::Off;
 }
 
+TierProbes tierProbesFor(TierDetect d, TierProbes probes) {
+    if (d != TierDetect::Sample)
+        probes.timer = nullptr;
+    if (!tierDetectSamples(d)) {
+        probes.reserveSignal = nullptr;
+        probes.tracerPid = nullptr;
+    }
+    return probes;
+}
+
 TierPolicy resolveTierPolicy(TierPolicy requested, bool lazy, unsigned baseLevel, unsigned threads,
-                             std::string &error, TierOff &why) {
-    return resolveTierPolicyWith(requested, lazy, baseLevel, threads, processTierProbes(), error,
-                                 why);
+                             std::string &error, TierOff &why, TierDetect detect) {
+    return resolveTierPolicyWith(requested, lazy, baseLevel, threads,
+                                 tierProbesFor(detect, processTierProbes()), error, why);
+}
+
+TierOff tierPreflight() {
+    return CoreSync::registerProcess() ? TierOff::None : TierOff::CoreSync;
+}
+
+const char *tierSwapName(TierSwap s) {
+    switch (s) {   // no default: a new enumerator must be named here
+    case TierSwap::Off: return "off";
+    case TierSwap::Check: return "check";
+    case TierSwap::On: return "on";
+    case TierSwap::Only: return "only";
+    case TierSwap::Lazy: return "lazy";
+    case TierSwap::LazyCheck: return "lazy-check";
+    case TierSwap::LazyOnly: return "lazy-only";
+    }
+    return "off";
+}
+
+bool parseTierSwap(const std::string &text, TierSwap &out) {
+    for (TierSwap s : {TierSwap::Off, TierSwap::Check, TierSwap::On, TierSwap::Only, TierSwap::Lazy,
+                       TierSwap::LazyCheck, TierSwap::LazyOnly})
+        if (text == tierSwapName(s)) {
+            out = s;
+            return true;
+        }
+    return false;
+}
+
+bool resolveProductTierSwap(TierSwap &out, std::string &error) {
+    const char *v = std::getenv("ECO_RUN_TIER_SWAP");
+    if (!v) {
+        out = kDefaultTierSwap;
+        return true;
+    }
+    const std::string text(v);
+    if (text == "off" || text == "lazy") {
+        out = text == "off" ? TierSwap::Off : TierSwap::Lazy;
+        return true;
+    }
+    error = "ECO_RUN_TIER_SWAP: expected off or lazy, got '" + text + "'";
+    return false;
 }
 
 const char *tierDetectName(TierDetect d) {

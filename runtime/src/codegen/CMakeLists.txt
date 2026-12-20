@@ -774,6 +774,7 @@ add_library(EcoNativeDriverStatic STATIC
     EcoSplit.cpp  # plans/mlir-split-backend-05-ecosplit.md
     EcoUnitPlan.cpp  # plans/eco-run-jit-05-lazy-engine.md
     EcoUnitLowering.cpp  # plans/eco-run-jit-05-lazy-engine.md
+    EcoLoopSwap.cpp  # plans/eco-run-tiering-08x5-loop-swapping.md
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
@@ -841,6 +842,7 @@ add_library(EcoProgramLoader STATIC
     ../jit/EcoTiering.cpp
     ../jit/EcoHotSampler.cpp
     ../jit/EcoUnitCounters.cpp
+    ../jit/EcoLoopSwapPage.cpp
     ../jit/EcoJIT.cpp
     ../jit/EcoJITLink.cpp
     ../jit/EcoJitTls.cpp

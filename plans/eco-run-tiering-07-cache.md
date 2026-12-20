@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Built, with the tests the user's trimmed list (U7) allows, all green; see 'As built'. Held, on the user's go: the whole test binary and stress-test, full, check, bootstrap, the forced-leg matrix of the index (sync/drain x suites, run once at step 10), the signal storm leg, the static musl Docker check, Mac and Windows builds."
 ---
 
 # `eco run` tiering 07: tier-1 objects in the unit cache
@@ -587,4 +588,67 @@ Ruled in the index, 2026-12-18 (Part 9):
 
 ## Notes
 
-(Step 0 records here the names that landed differently in 02-06.)
+Step 0, 2026-12-19: what landed differently in 02-06, phase 6.5 and its follow-up.
+
+- `kUnitRequestFields` is 5 (`moduleName, owned, bodyPrefix, lowering, counting`), not 3. Both
+  later fields are keyed by a line only when not default. A tier-1 request never counts.
+- `preLinkCheck` already compared with `request.bodyPrefix + request.owned[k]` (02 did it).
+- `lowerHot`, `publishHotUnit`, `tierLowered_` (`std::optional<LoweredUnit>` per unit), the
+  `dropped` callback and `logTierRow` (cache column fixed `none`) as the plan assumes.
+- `whyName(TierUp)` was already `tier`.
+- A tier-0 object that is not `abiStable` was already never stored (06, `publishHeldWith`).
+- The slab-reserve refusal read "the code slab has <n> bytes free, and the link of up to ...".
+- Sync mode tiers the units published before `main` inside `scheduler_->markMainStarted()`,
+  which runs before `mainStartedFlag_` is set: the plan's "main started" guard needs a flag of
+  its own (`tierLookupsOpen_`).
+- Since user ruling U6 the default detector counts, so with tiering on the tier-0 request lines
+  carry `counting=entries+loops`: the plan's assertion "tier-0 request lines are the same as in a
+  run with tiering off" holds only without that line.
+
+## As built (2026-12-19)
+
+**Part A (not in this plan): user ruling U6.** `--tier=on` detects by `count-loops` in every
+host. Recorded in `plans/eco-run-tiering-06x5-counting-detector.md`, last addendum.
+
+**Part B, as designed, with these differences.**
+
+1. `LazyEngine::TierJob {lowered, entry, copy, cache}` is the per-unit slot (the plan's record;
+   the key is `entry.key`). It carries the whole `LoweredUnit` on a hit and on a miss.
+2. `tierLookupsOpen_` (set in `markMainStarted` before the scheduler is told) is the guard, not
+   `mainStartedFlag_` (see Notes).
+3. The store copy is taken in `lowerHot` directly (object copy plus `encodeUnitFacts`), not
+   through `storeCopies`, before the diagnostics are cleared, so a stored tier-1 entry keeps its
+   warnings as a tier-0 one does.
+4. `kTierSlabReserveRefusal` = "the code slab's tier reserve: " and begins the refusal's reason
+   (after `publishHot`'s own "tier-1 object of unit <u> refused: "). A failed publish of a hit
+   deletes the entry unless the text has that or `CodeSlab::kExhaustedPrefix`, or memory ran out
+   before the link (added: the object is not at fault there either).
+5. `kindFromName` beside `kindName` (both in `EcoRunCache.cpp`) is the one mapping the last-run
+   record uses in each direction.
+6. `--verbose`: `eco-run: cache: <n> hits (<s> speculative, <t> tier), ...`.
+7. Tests. `test/jit/JitTierCacheTest.cpp` has the plan's nine cases plus
+   `storeFollowsPublication` (the order of the publication hook and `linked`, split out of
+   `coldStoresAfterPublish`) and `tierZeroAbiUnstableNotStored` (the cache-store half 06 left).
+   They use one in-memory recording cache and run both runs of a warm case in one child.
+   Differences from the plan's table: `coldStoresAfterPublish` compares tier-0 request lines
+   without the `counting=` line (Notes); `abandonedNotStored` uses a slab of half the reserve (as
+   06's `SlabReserveAbandons` does) and also shows that a cached object refused for the reserve
+   keeps its entry; `warmHits` warms under `count-loops` and runs under `count` as its second
+   detector (no signal needed) instead of counting backend calls; `hitRunsHotObjectRefusal`
+   substitutes objects compiled from IR that define the body plus a global, or plus an
+   initialiser; `noStatsRows` compares the statistics rows with the cache's own count of tier-0
+   lookups. The engine cases were not seen red first (they passed on their first run, after the
+   engine change); the cache library cases were (`HotKindKeys` and the old `HeaderHostile` row
+   `kind 3`, which is now `kind 4`).
+   `test/jit/EcoRunCacheTest.cpp`: the six cases. `run_cache_test.py`: `tier-store-after-publish`
+   and `tier-warm` (`--tier-eco-run`); `test/eco-run/src/TierCacheRun.elm`.
+8. Structure asked by `plans/eco-run-tiering-08x5-loop-swapping.md` ("Requires of 07"): the
+   hot-object check and the store take the bodies from the lowered unit's `bodies`; the
+   field-count guard is untouched; `encodeUnitFacts` / `decodeUnitFacts` stay the only reader and
+   writer; `TierJob` holds the whole `LoweredUnit`; the `__eco_hot.` assertion in
+   `coldStoresAfterPublish` is commented as true of requests without loop entries. One site
+   still compares a body name with `bodyPrefix + owned[k]`: `preLinkCheck` (13 and 02's, shared
+   by both tiers), beside `publishHot`'s own check (03's). Phase 8.5's L1 changes those two.
+9. Invariants: JITC_001 and JITC_003 amended (six fields each); JITC_004 unused.
+
+**Figures** are in the step report (`/tmp/ecorun/tier-build/reports/step07.md`).

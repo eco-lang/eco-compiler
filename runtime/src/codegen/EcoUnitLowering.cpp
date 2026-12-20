@@ -2,6 +2,8 @@
 
 #include "EcoUnitLowering.h"
 
+#include "EcoLoopSwap.h"
+
 #include "LoweringStats.h"
 #include "../jit/EcoTiering.h"
 
@@ -15,6 +17,7 @@
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/SmallVectorMemoryBuffer.h"
@@ -335,6 +338,25 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         if (request.owned.empty())
             return fail("the data unit carries no counting form (CGEN_108)");
     }
+    // Sites are tier 0's, entries tier 1's, and the data unit has no loop (CGEN_109).
+    if (request.loopSwap != LoopSwap::None) {
+        if (request.owned.empty())
+            return fail("the data unit carries no loop-swap form (CGEN_109)");
+        if (hot && request.loopSwap == LoopSwap::Sites)
+            return fail("a tier-1 request carries no swap sites (CGEN_109)");
+        if (!hot && request.loopSwap == LoopSwap::Entries)
+            return fail("a tier-0 request carries no loop entries (CGEN_109)");
+        // The lazy forms (CGEN_110): lazy sites at tier 0, one entry at tier 1
+        // (uncounted, as every tier-1 request is), named by `loopEntry`.
+        if (hot && request.loopSwap == LoopSwap::LazySites)
+            return fail("a tier-1 request carries no lazy swap sites (CGEN_110)");
+        if (!hot && request.loopSwap == LoopSwap::Entry)
+            return fail("a tier-0 request carries no loop entry (CGEN_110)");
+        if (request.loopSwap == LoopSwap::Entry && request.loopEntry.empty())
+            return fail("an entry request names no loop entry (CGEN_110)");
+    }
+    if (request.loopSwap != LoopSwap::Entry && !request.loopEntry.empty())
+        return fail("a loop entry is named without the entry form (CGEN_110)");
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     if (cancelled())
         return llvm::make_error<LoweringCancelled>();
@@ -385,6 +407,42 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (hasReachabilityStamp(*lm))
         if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
             return fail(llvm::toString(std::move(err)));
+    // Loop swapping (CGEN_109), on the translated IR, which is the same for
+    // both tiers: swap sites at tier 0, loop entries at tier 1.
+    // The lazy forms (CGEN_110): lazy sites at tier 0; one loop entry, the
+    // object's only definition, at tier 1.
+    LoopSwapFacts swap;
+    const bool sites = request.loopSwap == LoopSwap::Sites || request.loopSwap == LoopSwap::LazySites;
+    const bool entry = request.loopSwap == LoopSwap::Entry;
+    if (request.loopSwap == LoopSwap::Sites)
+        swap = addLoopSwapSites(*lm, request.owned);
+    else if (request.loopSwap == LoopSwap::Entries)
+        swap = addLoopEntries(*lm, request.owned);
+    else if (request.loopSwap == LoopSwap::LazySites)
+        swap = addLazyLoopSwapSites(*lm, request.owned);
+    else if (entry) {
+        auto one = addLoopEntry(*lm, request.owned, request.loopEntry);
+        if (!one)
+            return fail(llvm::toString(one.takeError()));
+        swap = std::move(*one);
+    }
+    // The functions this changed or made must be valid IR before the backend
+    // runs on them (the translation's own verification is off in release).
+    if (!swap.empty()) {
+        std::string why;
+        llvm::raw_string_ostream os(why);
+        bool broken = false;
+        if (sites)
+            for (const std::string &n : request.owned)
+                if (const llvm::Function *f = lm->getFunction(n); f && !f->isDeclaration())
+                    broken = broken || llvm::verifyFunction(*f, &os);
+        if (request.loopSwap == LoopSwap::Entries || entry)
+            for (const std::string &e : swap.entries)
+                if (const llvm::Function *f = lm->getFunction(e))
+                    broken = broken || llvm::verifyFunction(*f, &os);
+        if (broken)
+            return fail("loop swapping made invalid IR (CGEN_109): " + os.str());
+    }
     std::unique_ptr<llvm::TargetMachine> tm =
         createEcoTargetMachine(*lm, request.lowering.optLevel, [&] {
             EcoObjectCodegenOptions o = unitCodegenOptions();
@@ -395,10 +453,16 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         return fail("createEcoTargetMachine failed");
 
     PartitionWorkerInfo info;
-    info.exports = request.owned;
+    // An entry object exports its entry alone: its members are import copies
+    // or declarations now, and it has no bodies (CGEN_110).
+    if (!entry)
+        info.exports = request.owned;
+    if (request.loopSwap == LoopSwap::Entries || entry)   // the entries are reached from outside too
+        info.exports.insert(info.exports.end(), swap.entries.begin(), swap.entries.end());
     LazyUnitNames names;
     names.bodyPrefix = request.bodyPrefix;
-    names.owned = request.owned;
+    if (!entry)
+        names.owned = request.owned;
     names.counting = request.counting;
     llvm::SmallVector<char, 0> buffer;
 
@@ -433,24 +497,84 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         std::move(buffer), request.moduleName, /*RequiresNullTerminator=*/false);
     // The calling-interface check (CGEN_107): the body as emitted against the
     // member as translated. `lm` is the module the object was emitted from.
-    for (size_t k = 0; k < request.owned.size(); ++k) {
+    for (size_t k = 0; k < names.owned.size(); ++k) {
         const llvm::Function *body =
             k < names.bodies.size() ? lm->getFunction(names.bodies[k]) : nullptr;
         if (!body || translatedAbi[k].empty() || memberAbiSignature(*body) != translatedAbi[k])
             out.abiChanged.push_back(request.owned[k]);
     }
+    // A loop entry has its function's calling interface too: a swap site
+    // reaches it by a tail call of the function's own type.
+    if (request.loopSwap == LoopSwap::Entries || entry)
+        for (const std::string &e : swap.entries) {
+            const llvm::StringRef of = loopEntryFunction(e);
+            const auto at = std::find(request.owned.begin(), request.owned.end(), of);
+            const llvm::Function *entry = lm->getFunction(e);
+            if (at == request.owned.end() || !entry || entry->isDeclaration() ||
+                memberAbiSignature(*entry) != translatedAbi[at - request.owned.begin()])
+                out.abiChanged.push_back(e);
+        }
+    if (sites)
+        if (llvm::Error err = checkLoopSwapSites(*lm, swap.entries.size(),
+                                                 request.loopSwap == LoopSwap::LazySites))
+            return fail(llvm::toString(std::move(err)));
     out.abiStable = out.abiChanged.empty();
     if (hot) {
-        const std::string refusal =
-            hotObjectRefusal(out.object->getMemBufferRef(), names.bodies);
+        std::vector<std::string> defined = names.bodies;
+        defined.insert(defined.end(), swap.entries.begin(), swap.entries.end());
+        const std::string refusal = hotObjectRefusal(out.object->getMemBufferRef(), defined);
         if (!refusal.empty())
             return fail("tier-1 object refused (CGEN_107): " + refusal);
     }
     out.bodies = std::move(names.bodies);
+    out.swap = std::move(swap);
     out.gcReport = std::move(info.gcReport);
     out.externalNames = std::move(names.externalNames);
     out.diagnostics = std::move(llvmDiags.warnings);
     return std::move(out);
+}
+
+llvm::Expected<std::vector<LoopCensusRow>> loopSwapCensus(mlir::ModuleOp unitModule,
+                                                          const UnitRequest &request,
+                                                          std::string *dump) {
+    llvm::LLVMContext ctx;
+    std::unique_ptr<llvm::Module> lm = mlir::translateModuleToLLVMIR(
+        unitModule, ctx, request.moduleName, /*disableVerification=*/true);
+    if (!lm)
+        return llvm::make_error<LoweringError>(LoweringStage::Backend,
+                                               request.moduleName + ": translation failed");
+    if (llvm::Function *mf = lm->getFunction("main"))
+        mf->setName("eco_main");
+    std::vector<LoopCensusRow> rows;
+    for (const std::string &n : request.owned) {
+        llvm::Function *f = lm->getFunction(n);
+        if (!f || f->isDeclaration())
+            continue;
+        const LoopSwapPlan plan = planLoopSwaps(*f);
+        if (dump && plan.found) {
+            llvm::raw_string_ostream os(*dump);
+            f->print(os);
+        }
+        for (const LoopSwapLoop &loop : plan.loops) {
+            LoopCensusRow r;
+            r.function = n;
+            r.number = loop.number;
+            r.liveIns = (unsigned)loop.liveIns.size();
+            for (const LoopSwapLiveIn &in : loop.liveIns)
+                r.slots += in.slot >= 0;
+            r.localAllocas = (unsigned)loop.localAllocas.size();
+            rows.push_back(std::move(r));
+        }
+        for (const LoopSwapRefusal &refused : plan.refused) {
+            LoopCensusRow r;
+            r.function = n;
+            r.number = refused.number;
+            r.depth = refused.depth;
+            r.refusal = refused.reason;
+            rows.push_back(std::move(r));
+        }
+    }
+    return std::move(rows);
 }
 
 llvm::Error GcLeafLedger::check(const GcLeafPartitionReport &report) const {
@@ -476,12 +600,22 @@ llvm::Error GcLeafLedger::checkRelower(const GcLeafPartitionReport &report) cons
     llvm::StringSet<> stampedHere;
     for (const std::string &n : report.stampedDefs)
         stampedHere.insert(n);
-    for (const std::string &n : report.allDefs)
+    for (const std::string &n : report.allDefs) {
         if (stamped_.contains(n) && !stampedHere.contains(n))
             return llvm::createStringError(std::errc::invalid_argument,
                                            "the tier-1 body of '%s' lost the gc-leaf stamp its "
                                            "tier-0 body has (CGEN_072 X, CGEN_107)",
                                            n.c_str());
+        // A loop entry (CGEN_109) takes over a call of its function's tier-0
+        // body in the middle: where that body is stamped, its callers have
+        // no safepoint at the call, so the entry must not collect either.
+        if (const llvm::StringRef of = loopEntryFunction(n);
+            !of.empty() && stamped_.contains(of) && !stampedHere.contains(n))
+            return llvm::createStringError(std::errc::invalid_argument,
+                                           "the loop entry '%s' lacks the gc-leaf stamp the "
+                                           "tier-0 body of its function has (CGEN_072 X, CGEN_109)",
+                                           n.c_str());
+    }
     return llvm::Error::success();
 }
 

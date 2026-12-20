@@ -26,11 +26,24 @@ namespace eco::jit {
 // (CGEN_107; plans/eco-run-tiering.md D5, D13).
 inline constexpr unsigned kTierUpLevel = 2;
 
+// The name the host's `unitBegins` hook gets for the build of the tier-up
+// level's split facts (`LazyEngine::prepareTier`), which is no unit's work:
+// a crash in it reads "while lowering <tier split facts> (tier-up)" (SYS_011).
+inline constexpr const char kTierSplitFactsName[] = "<tier split facts>";
+
 // The free bytes of the code slab a tier-1 link must leave (HEAP_105):
 // `LazyEngine::publishHot` refuses an object whose link would leave less, so
-// tier-1 code never takes the room first calls need. Provisional: step 09
-// freezes it with step 00's slab table.
+// tier-1 code never takes the room first calls need. Frozen by step 09 at
+// step 03's value, not tuned: the compiler's self-compile links about 47 MiB
+// of code in a 1536 MiB slab (its 2,409 tier-1 objects hold 3.5 MiB of code
+// and 3.9 MiB of data before page rounding).
 inline constexpr uint64_t kTierSlabReserve = 64ull << 20;
+
+// How `LazyEngine::publishHot`'s refusal for the slab's tier reserve begins
+// (after the "tier-1 object of unit <u> refused: " prefix). A cached tier-1
+// object refused for it, or for a full slab, is not at fault and keeps its
+// entry (JITC_001).
+inline constexpr const char *kTierSlabReserveRefusal = "the code slab's tier reserve: ";
 
 // The sampler's real-time signal (SYS_013, SYS_014): `eco::platform::kSampleSignal`
 // (runtime/src/platform/SignalReserve.hpp), repeated here so this header needs
@@ -44,13 +57,17 @@ inline constexpr int kTierSampleSignal = 61;
 // most once per tick (4 ms with CONFIG_HZ=250) and, while the period is below
 // the tick, each carries the periods that passed as its overrun count. A
 // period below the tick therefore costs no extra signal and buys no finer
-// resolution; a period above it lowers the signal rate. Provisional: step 09
-// tunes it.
+// resolution; a period above it lowers the signal rate. Step 05's value. The
+// sampler is a test-host detector since user ruling U6 and step 09 did not
+// tune it; step 10's decision round revisits sampling.
 inline constexpr std::chrono::nanoseconds kTierSamplePeriod = std::chrono::milliseconds(1);
 
 // Theta: the sampled CPU time of the mutator inside one unit (the sum of its
-// samples' weights) at which the unit counts as hot. Provisional (step 09
-// freezes it); ECO_RUN_TIER_HOT_MS overrides it for a run.
+// samples' weights) at which the unit counts as hot, under a sampling
+// detector (a test-host choice since user ruling U6). The value of ruling
+// R-B1, not tuned by step 09: step 10's decision round revisits sampling
+// (phase 6.5 found 4 ms or less the fair setting against counting).
+// ECO_RUN_TIER_HOT_MS overrides it for a run.
 inline constexpr std::chrono::nanoseconds kTierHotCpu = std::chrono::milliseconds(10);
 
 // The entries of the sample ring between the signal handler and the monitor.
@@ -65,18 +82,22 @@ inline constexpr std::chrono::nanoseconds kTierMonitorPeriod = std::chrono::mill
 inline constexpr uint64_t kTierHotMsMax = 3'600'000;
 
 /**
- * How a run finds its hot units. `Sample` is the detector of every shipped
- * host (SYS_014). `Count` and `CountLoops` are an experiment beside it
- * (CGEN_108, plans/eco-run-tiering-06x5-counting-detector.md): tier-0 code of
- * the units that may tier counts its entries (and, under `CountLoops`, its
- * loop iterations) in a counter page, and the monitor reads the counts. Only
- * the test hosts select them, through `LazyEngineOptions::tierDetect`
- * (EcoTierTesting.h reads ECO_RUN_TIER_TEST_DETECT). `Both` and `BothLoops`
- * run the sampler and a counting detector together (`Count`'s and
+ * How a run finds its hot units. `CountLoops` is the detector of every host
+ * (`kDefaultTierDetect`, user ruling U6 of plans/eco-run-tiering.md; CGEN_108):
+ * tier-0 code of the units that may tier counts its entries and its loop
+ * iterations in a counter page, and the monitor reads the counts. No signal
+ * and no timer is used. `Count` counts entries only. `Sample` is the sampler
+ * of SYS_014 (a CPU-time timer on the mutator and signal 61). `Both` and
+ * `BothLoops` run the sampler and a counting detector together (`Count`'s and
  * `CountLoops`'s counted tier-0 code): a unit is found hot when either gives
- * it a verdict (`EitherSource`, EcoUnitCounters.h).
+ * it a verdict (`EitherSource`, EcoUnitCounters.h). Anything but the default
+ * is selected only by the test hosts, through `LazyEngineOptions::tierDetect`
+ * (EcoTierTesting.h reads ECO_RUN_TIER_TEST_DETECT).
  */
 enum class TierDetect : uint8_t { Sample, Count, CountLoops, Both, BothLoops };
+
+// The detector of a run whose host names none: every shipped host.
+inline constexpr TierDetect kDefaultTierDetect = TierDetect::CountLoops;
 
 // Returns "sample", "count", "count-loops", "both" or "both-loops".
 const char *tierDetectName(TierDetect d);
@@ -94,12 +115,77 @@ constexpr bool tierDetectSamples(TierDetect d) {
     return d == TierDetect::Sample || d == TierDetect::Both || d == TierDetect::BothLoops;
 }
 
+/**
+ * Hot loop swapping (CGEN_109, HEAP_107; an experiment,
+ * plans/eco-run-tiering-08x5-loop-swapping.md). `Off` in every shipped host;
+ * a test host selects another through `LazyEngineOptions::tierSwap`
+ * (EcoTierTesting.h reads ECO_RUN_TIER_TEST_SWAP). With tiering on at base
+ * level 0:
+ * - `Check`: tier-0 objects of units that may tier carry swap sites; tier-1
+ *   objects carry no loop entries, so no unit is ever armed (the cost of the
+ *   check alone);
+ * - `On`: tier-1 objects carry loop entries too, and a published unit whose
+ *   two lowerings agree is armed: a call running one of its admitted loops in
+ *   tier-0 code moves into tier-1 code at the next back edge;
+ * - `Only`: as `On`, but a tier-1 publication does not redirect the unit's
+ *   slots, so tier-1 code is reached through transfers and through nothing
+ *   else (the deterministic test leg; with sync mode every admitted loop
+ *   transfers at its first back edge).
+ *
+ * The lazy modes (CGEN_110, HEAP_108,
+ * plans/eco-run-tiering-11-lazy-loop-entries.md): tier-0 objects carry lazy
+ * swap sites (one loop word per admitted loop) and tier-1 unit objects carry
+ * no loop entries; an entry object is lowered for one loop when that loop
+ * requests it:
+ * - `LazyCheck`: no loop word is ever wanted (the cost of the lazy check);
+ * - `Lazy`: at a unit's tier-1 publication each of its loop words is set to
+ *   the countdown `kTierLoopRequestAfter`; the back edge that counts it to 0
+ *   requests the loop's entry, which the engine lowers, links and arms;
+ * - `LazyOnly`: as `Lazy` with a countdown of 1, the slots never redirected
+ *   and the requesting back edge waiting until its entry is armed or refused
+ *   (the deterministic test leg; needs sync mode and a counting detector).
+ */
+enum class TierSwap : uint8_t { Off, Check, On, Only, Lazy, LazyCheck, LazyOnly };
+
+// Whether `s` is one of the lazy modes.
+constexpr bool tierSwapLazy(TierSwap s) {
+    return s == TierSwap::Lazy || s == TierSwap::LazyCheck || s == TierSwap::LazyOnly;
+}
+
+// Returns "off", "check", "on", "only", "lazy", "lazy-check" or "lazy-only".
+const char *tierSwapName(TierSwap s);
+
+// Parses one of the seven names into `out`; returns false for anything else.
+bool parseTierSwap(const std::string &text, TierSwap &out);
+
+// The loop-swap mode of every tiered run of the product eco-run (user ruling
+// U13, 2026-12-20): lazy loop entries. Off in every other host unless set.
+inline constexpr TierSwap kDefaultTierSwap = TierSwap::Lazy;
+
+// The product switch ECO_RUN_TIER_SWAP: `off` or `lazy`; unset gives
+// kDefaultTierSwap. Anything else returns false with `error` set to
+// "ECO_RUN_TIER_SWAP: expected off or lazy, got '<v>'". A test host's
+// ECO_RUN_TIER_TEST_SWAP, applied after it, overrides it.
+bool resolveProductTierSwap(TierSwap &out, std::string &error);
+
+// The countdown of a lazy loop word (HEAP_108): a loop requests its entry at
+// the `kTierLoopRequestAfter`-th tier-0 back edge after its unit's tier-1
+// publication. Provisional (step 11's measurement checks it). At most
+// `kTierLoopRequestAfterMax`, below the word's `never` value.
+inline constexpr uint64_t kTierLoopRequestAfter = 4096;
+inline constexpr uint64_t kTierLoopRequestAfterMax = 65534;
+
 // The count (entries of a unit's bodies, plus loop iterations under
 // `CountLoops`) at which a counting detector finds a unit hot. Calibrated on
 // the development set against theta (`kTierHotCpu`) by the rule of
-// plans/eco-run-tiering-06x5-counting-detector.md, Design 5, and frozen
-// before any compiler row ran under `count`; the plan's decision record has
-// the runs. ECO_RUN_TIER_TEST_HOT_CALLS overrides it in a test host.
+// plans/eco-run-tiering-06x5-counting-detector.md, Design 5. Frozen by step
+// 09 (plans/eco-run-tiering-09-tuning.md, decision record): against 10,000,
+// 30,000 and 300,000, one run each under `CountLoops`, no candidate was more
+// than 2 % better. The compiler's self-compile took 108.3, 107.1, 106.3 (this
+// value) and 107.2 s; lower thresholds tier 1.7 to 2.4 times the units for
+// no gain and back the tier queue up; 300,000 saves 5 % of CPU but is 2.5 %
+// slower on the benchmark suite's tuning half.
+// ECO_RUN_TIER_TEST_HOT_CALLS overrides it in a test host.
 inline constexpr uint64_t kTierHotCalls = 102400;
 
 // The largest threshold a test host may ask for: nothing reaches it, so
@@ -107,13 +193,22 @@ inline constexpr uint64_t kTierHotCalls = 102400;
 inline constexpr uint64_t kTierHotCallsMax = 1ull << 62;
 
 // The most tier jobs lowered at once (HEAP_106): the effective number is
-// `tierThreadCount`. Provisional: step 09 freezes it.
+// `tierThreadCount`. Step 01's measured choice (ruling R-B2), frozen by step
+// 09 without tuning: at the frozen threshold and cap the tier queue is not
+// backed up (wait from verdict to job start: median 4 ms, 95th percentile
+// 0.1 s on the compiler's self-compile with 2 tier threads).
 inline constexpr unsigned kTierThreadsMax = 2;
 
 // A unit with more ops than this is never lowered again: its tier-1 emission
-// would be the longest thing an exit may wait for (HEAP_106). Step 00's
-// value; provisional until step 09.
-inline constexpr uint64_t kTierMaxUnitOps = 2048;
+// would be the longest thing an exit may wait for (HEAP_106). Frozen by step
+// 09 (plans/eco-run-tiering-09-tuning.md, decision record): the smallest of
+// 8192, 32768 and no cap that beat step 00's 2048, and the larger two were no
+// better. Against 2048 the benchmark suite is 3.0 to 3.6 % faster (one hot
+// function of 8,036 ops, 2.6 times faster once it tiers) and the compiler's
+// self-compile 0.7 to 1.7 % faster. The price: the longest single tier-1
+// lowering seen rose from 0.15 s to 0.41 s on 12 CPUs, above the 0.25 s
+// that step 00's rule (D7) allowed. 16 units of the compiler stay above it.
+inline constexpr uint64_t kTierMaxUnitOps = 8192;
 
 // Memory admission of one tier job, beside `kSpeculationMemoryFloor`: the
 // value of `kSpeculativeJobBytes` (EcoSpeculation.h, measured at -O2), which
@@ -121,7 +216,8 @@ inline constexpr uint64_t kTierMaxUnitOps = 2048;
 inline constexpr uint64_t kTierJobBytes = 32ull << 20;
 
 // Memory admission of the build of the tier-up level's split facts: step 00
-// measured at most 158 MiB of resident growth on the compiler. Provisional.
+// measured at most 158 MiB of resident growth on the compiler. Frozen by step
+// 09 at that value, not tuned.
 inline constexpr uint64_t kTierFactsBytes = 160ull << 20;
 
 // The effective number k of compile threads that lower tier jobs in a run
@@ -155,8 +251,9 @@ constexpr bool tierEligible(uint64_t ops, bool pinned, bool isData) {
  */
 enum class TierPolicy : uint8_t { Default, Off, On };
 
-// The policy of an eco-run whose command line and environment give none. Test
-// hosts never read it: for them an undecided policy is `Off`.
+// The policy of an eco-run at an explicit -O<n> whose command line and
+// environment give none (a run with no -O<n> tiers: `run::chooseRunLevel`).
+// Test hosts never read it: for them an undecided policy is `Off`.
 inline constexpr TierPolicy kDefaultTierPolicy = TierPolicy::Off;
 
 // Returns "default", "off" or "on".
@@ -178,9 +275,9 @@ enum class TierOff : uint8_t {
     Platform,      // not Linux x86-64, or no locked public unwinder (step 06)
     OneThread,     // one compile thread (step 06)
     CoreSync,      // no membarrier (step 06)
-    Timer,         // the sample signal or the sample timer cannot be had
+    Timer,         // the sample signal or the sample timer cannot be had (a sampling detector only)
     Census,        // ECO_CALL_CENSUS (step 06)
-    Debugger,      // a tracer is attached: it would stop at every sample
+    Debugger,      // a tracer is attached: it would stop at every sample (a sampling detector only)
 };
 
 // The reason as `eco-run --verbose` prints it between the brackets of
@@ -207,6 +304,13 @@ struct TierProbes {
 // /proc/self/status.
 TierProbes processTierProbes();
 
+// The probes a run under detector `d` asks. A detector that counts alone
+// (`Count`, `CountLoops`: the default) uses no signal and no timer, so the
+// three sampler probes (`reserveSignal`, `timer`, `tracerPid`) are null and
+// the reasons `Timer` and `Debugger` cannot arise. `Both` and `BothLoops` do
+// not ask the timer (a sampler that cannot start leaves them counting alone).
+TierProbes tierProbesFor(TierDetect d, TierProbes probes);
+
 // Resolves the policy of a run and, when it is `Off`, the reason in `why`
 // (`None` when it is `On`). `requested` decides unless it is `Default`; then
 // ECO_RUN_TIER (`off` or `on`; anything else returns `Off` with `error` set to
@@ -218,9 +322,21 @@ TierProbes processTierProbes();
 // call census is on (`Census`), the sample signal cannot be reserved or a
 // sample timer cannot be created (`Timer`), or a tracer is attached
 // (`Debugger`). The signal, timer and tracer probes run only when the policy
-// would otherwise be on.
+// would otherwise be on, and only under a sampling detector
+// (`tierProbesFor`): the default detector counts and asks none of them.
 TierPolicy resolveTierPolicy(TierPolicy requested, bool lazy, unsigned baseLevel, unsigned threads,
-                             std::string &error, TierOff &why);
+                             std::string &error, TierOff &why,
+                             TierDetect detect = kDefaultTierDetect);
+
+// What a run that would tier must have and can only learn by asking the
+// kernel: registers the process for membarrier's SYNC_CORE command
+// (`CoreSync::registerProcess`, idempotent; HEAP_105). Returns `None`, or
+// `CoreSync` when the kernel or a seccomp filter refuses. The eco-run driver
+// calls it before it chooses the base level of an --optimize run
+// (`eco::run::chooseRunLevel`), so a refusal gives -O2 and never untiered
+// -O0. The sample timer of a sampling detector is asked by
+// `resolveTierPolicyWith` (`TierProbes::timer`), also before the level.
+TierOff tierPreflight();
 
 // `resolveTierPolicy` with the answers in `probes`.
 TierPolicy resolveTierPolicyWith(TierPolicy requested, bool lazy, unsigned baseLevel,
@@ -267,9 +383,19 @@ struct TierTestSnapshot {
     bool sync = false;           // `LazyEngineOptions::tierSync`
     bool drained = false;        // a drain was asked for
     bool drainTimedOut = false;
+    bool selection = false;      // a forced run tiers only some eligible units (`TierSelection`)
     uint64_t eligible = 0;       // units that may tier (`tier_eligible`)
     uint64_t queued = 0, published = 0, abandoned = 0, cancelled = 0;
     uint64_t entries = 0, firstCallsTier0 = 0;
+    // Loop swapping (CGEN_109): the mode, and what `LazyTotals` counted.
+    TierSwap swap = TierSwap::Off;
+    uint64_t swapSites = 0, swapUnits = 0, swapArmed = 0, swapRefused = 0, swaps = 0;
+    // Lazy loop entries (HEAP_108): loop words wanted, requests seen, entry
+    // objects lowered, armed, refused and failed, and seen requests that did
+    // not end armed.
+    uint64_t loopWanted = 0, loopRequested = 0, loopLowered = 0, loopArmed = 0, loopRefused = 0,
+             loopFailed = 0, loopNotArmed = 0;
+    bool loopWait = false;   // `LazyOnly`: the wait word was set when main started
 };
 
 // The record (a copy), and the engine's store.

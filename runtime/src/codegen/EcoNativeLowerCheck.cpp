@@ -11,6 +11,8 @@
 //                          [--jit-inline-tls]
 //                          [--hot-unit=<head>]... [--hot-all]
 //                          [--count-units[=loops]]
+//                          [--swap-census] [--swap-sites[=lazy]] [--loop-entries]
+//                          [--lazy-entries]
 //
 // `--jit-inline-tls` lowers the units with inline TLS
 // (ObjectLoweringOptions::jitInlineTls, CGEN_104), as eco-run does under
@@ -53,12 +55,26 @@
 // on stdout: `count: units <n> counted <n> form <entries|entries+loops>`.
 // Tier-1 objects and the data unit are never counted.
 //
+// Loop swapping (CGEN_109, CGEN_110): `--swap-sites` lowers the tier-0
+// objects of units that may tier with swap sites (`--swap-sites=lazy`: lazy
+// sites) and writes `swap-<k>.txt` (`swap_digest`, one `loop_entry` per site
+// and, for lazy sites, one `site_digest` per site); `--loop-entries` lowers
+// the tier-1 objects with every loop entry. `--lazy-entries` (with
+// `--hot-unit` or `--hot-all`) lowers, for each chosen unit that may tier,
+// one entry object per admitted loop (`LoopSwap::Entry`) and writes
+// `entry-<k>-<entry>.o` and one row per entry into `entries.txt`: `unit
+// entry result bytes lower_ms unit_ms reason`, where result is lowered,
+// failed or refused and unit_ms is that unit's tier-1 lowering time. With
+// `--swap-sites=lazy` too, each lowered entry's digest is checked against its
+// tier-0 site digest; one more stdout line counts the mismatches.
+//
 // Units are lowered in parallel, as the engine's compile threads would. Two
 // runs give byte-identical objects (13's R3).
 //
 //===----------------------------------------------------------------------===//
 
 #include "EcoBackend.h"
+#include "EcoLoopSwap.h"
 #include "EcoObjectLowering.h"
 #include "EcoPipeline.h"
 #include "EcoSplit.h"
@@ -83,6 +99,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -96,7 +115,8 @@ namespace {
 int usage() {
     llvm::errs() << "usage: eco-native-lower-check <in.mlir> -O<0-3> --out=<dir> "
                     "[--unit-max-ops=<n>] [--units=<k,...>] [--jit-inline-tls] "
-                    "[--hot-unit=<head>]... [--hot-all] [--count-units[=loops]]\n";
+                    "[--hot-unit=<head>]... [--hot-all] [--count-units[=loops]] "
+                    "[--swap-census] [--swap-sites[=lazy]] [--loop-entries] [--lazy-entries]\n";
     return 2;
 }
 
@@ -146,6 +166,11 @@ int main(int argc, char **argv) {
     std::vector<std::string> hotHeads;
     bool hotAll = false;
     eco::UnitCounting counting = eco::UnitCounting::None;
+    // Loop swapping (CGEN_109): the census of loops (no object is lowered);
+    // tier-0 objects with swap sites; tier-1 objects with loop entries.
+    bool swapCensus = false, swapSites = false, loopEntries = false;
+    // CGEN_110: lazy sites at tier 0; one entry object per admitted loop.
+    bool lazySites = false, lazyEntries = false;
     for (int i = 1; i < argc; ++i) {
         llvm::StringRef a(argv[i]);
         if (a.size() == 3 && a.starts_with("-O") && a[2] >= '0' && a[2] <= '3') {
@@ -159,6 +184,16 @@ int main(int argc, char **argv) {
             counting = eco::UnitCounting::Entries;
         } else if (a == "--count-units=loops") {
             counting = eco::UnitCounting::EntriesAndLoops;
+        } else if (a == "--swap-census") {
+            swapCensus = true;
+        } else if (a == "--swap-sites") {
+            swapSites = true;
+        } else if (a == "--loop-entries") {
+            loopEntries = true;
+        } else if (a == "--swap-sites=lazy") {
+            swapSites = lazySites = true;
+        } else if (a == "--lazy-entries") {
+            lazyEntries = true;
         } else if (a.consume_front("--hot-unit=")) {
             if (a.empty())
                 return usage();
@@ -312,8 +347,68 @@ int main(int argc, char **argv) {
     lowering.unitMaxOps = cap;
     lowering.jitInlineTls = jitInlineTls;
 
+    // The census of loops (--swap-census): swap-census.txt has one row per
+    // loop of each unit that may tier, "unit ops function k depth liveins
+    // slots allocas status", and stdout the totals by status. Nothing is
+    // lowered.
+    if (swapCensus) {
+        std::vector<std::string> texts(plan->units.size());
+        std::atomic<int> bad{0};
+        {
+            llvm::DefaultThreadPool pool;
+            for (uint32_t u = 0; u < plan->units.size(); ++u)
+                pool.async([&, u] {
+                    if (!eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false))
+                        return;
+                    auto m = eco::buildUnitModuleFor(*module, **facts, *plan, u);
+                    if (!m) {
+                        llvm::consumeError(m.takeError());
+                        ++bad;
+                        return;
+                    }
+                    // With --units=, the translated IR of the units' looping functions too.
+                    std::string ir;
+                    auto rows = eco::loopSwapCensus(**m, eco::unitRequestFor(*plan, u, lowering),
+                                                    only.count(u) ? &ir : nullptr);
+                    if (!ir.empty())
+                        writeFile(out + "/swap-ir-" + std::to_string(u) + ".ll", ir);
+                    if (!rows) {
+                        llvm::consumeError(rows.takeError());
+                        ++bad;
+                        return;
+                    }
+                    llvm::raw_string_ostream os(texts[u]);
+                    for (const eco::LoopCensusRow &r : *rows)
+                        os << u << "\t" << plan->units[u].ops << "\t" << r.function << "\t"
+                           << r.number << "\t" << r.depth << "\t" << r.liveIns << "\t" << r.slots
+                           << "\t" << r.localAllocas << "\t"
+                           << (r.refusal.empty() ? "admitted" : r.refusal) << "\n";
+                });
+            pool.wait();
+        }
+        std::string all = "unit\tops\tfunction\tk\tdepth\tliveins\tslots\tallocas\tstatus\n";
+        std::map<std::string, uint64_t> byStatus;
+        uint64_t loops = 0;
+        for (const std::string &t : texts) {
+            all += t;
+            llvm::SmallVector<llvm::StringRef, 16> lines;
+            llvm::StringRef(t).split(lines, '\n', -1, false);
+            for (llvm::StringRef line : lines) {
+                ++loops;
+                ++byStatus[line.rsplit('\t').second.str()];
+            }
+        }
+        if (!writeFile(out + "/swap-census.txt", all))
+            return 1;
+        llvm::outs() << "swap census: loops " << loops << "\n";
+        for (const auto &kv : byStatus)
+            llvm::outs() << "  " << kv.second << "\t" << kv.first << "\n";
+        return bad ? 1 : 0;
+    }
+
     // The data unit, then the units, in parallel.
     std::atomic<int> failures{0};
+    std::atomic<uint64_t> sited{0}, siteCount{0}, entryCount{0};   // --swap-sites, --loop-entries
     std::atomic<uint64_t> counted{0};   // units lowered with a counting form (--count-units)
     std::mutex errMutex;
     auto report = [&](const std::string &what, llvm::Error err) {
@@ -337,6 +432,12 @@ int main(int argc, char **argv) {
             units.push_back(u);
     std::vector<uint32_t> hotList(hotUnits.begin(), hotUnits.end());
     std::vector<HotResult> hotResults(hotList.size());
+    // --lazy-entries: per chosen unit, its rows of entries.txt; the site
+    // digests of the lazy tier-0 objects and the entries' digests, by entry.
+    std::vector<std::string> entryRows(hotList.size());
+    std::mutex digestMutex;
+    std::map<std::string, std::string> siteDigestOf, entryDigestOf;
+    std::atomic<uint64_t> entriesLowered{0}, entriesFailed{0}, entriesRefused{0};
     {
         llvm::DefaultThreadPool pool;
         // The tier-1 objects: each job writes its own files and its own slot
@@ -346,7 +447,10 @@ int main(int argc, char **argv) {
                 const uint32_t u = hotList[h];
                 const std::string what = "hot unit " + std::to_string(u);
                 HotResult &r = hotResults[h];
-                const eco::UnitRequest request = eco::hotUnitRequestFor(*plan, u, lowering);
+                eco::UnitRequest request = eco::hotUnitRequestFor(*plan, u, lowering);
+                if (loopEntries &&
+                    eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false))
+                    request.loopSwap = eco::LoopSwap::Entries;
                 std::string text;
                 llvm::raw_string_ostream os(text);
                 os << "module " << request.moduleName << "\n"
@@ -373,7 +477,59 @@ int main(int argc, char **argv) {
                 if (!tier)
                     return failed(tier.takeError());
                 r.copiesTier1 = importCopies(**tier);
+                // The lazy entries (CGEN_110), before the unit's own lowering
+                // consumes nothing: the census gives the admitted loops.
+                std::vector<std::string> wanted;
+                if (lazyEntries &&
+                    eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false)) {
+                    auto rows = eco::loopSwapCensus(**tier, request, nullptr);
+                    if (!rows)
+                        return failed(rows.takeError());
+                    for (const eco::LoopCensusRow &row : *rows)
+                        if (row.refusal.empty())
+                            wanted.push_back(eco::loopEntryName(row.number, row.function));
+                }
+                const auto t0 = std::chrono::steady_clock::now();
                 auto lowered = eco::lowerUnitModule(**tier, request);
+                const double unitMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                for (const std::string &e : wanted) {
+                    auto em = eco::buildUnitModuleFor(*module, *tierFacts, *plan, u);
+                    if (!em)
+                        return failed(em.takeError());
+                    eco::UnitRequest er = eco::hotUnitRequestFor(*plan, u, lowering);
+                    er.loopSwap = eco::LoopSwap::Entry;
+                    er.loopEntry = e;
+                    er.moduleName = "eco-loop-" + e.substr(sizeof(eco::kLoopEntryPrefix) - 1);
+                    const auto e0 = std::chrono::steady_clock::now();
+                    auto el = eco::lowerUnitModule(**em, er);
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - e0).count();
+                    char cells[96];
+                    std::string result = "lowered", reason;
+                    uint64_t bytes = 0;
+                    if (!el) {
+                        reason = llvm::toString(el.takeError());
+                        result = reason.find("refused") != std::string::npos ? "refused" : "failed";
+                        for (char &c : reason)
+                            if (c == '\n' || c == '\t') c = ' ';
+                    } else if (!el->abiStable) {
+                        result = "failed";
+                        reason = "abi changed";
+                    } else {
+                        bytes = el->object->getBufferSize();
+                        if (!writeFile(out + "/entry-" + std::to_string(u) + "-" + e + ".o",
+                                       el->object->getBuffer()))
+                            ++failures;
+                        std::lock_guard<std::mutex> lock(digestMutex);
+                        entryDigestOf[e] = el->swap.digest;
+                    }
+                    (result == "lowered" ? entriesLowered : result == "refused" ? entriesRefused
+                                                                                 : entriesFailed) += 1;
+                    std::snprintf(cells, sizeof cells, "\t%s\t%llu\t%.3f\t%.3f\t", result.c_str(),
+                                  (unsigned long long)bytes, ms, unitMs);
+                    entryRows[h] += std::to_string(u) + "\t" + e + cells + reason + "\n";
+                }
                 if (!lowered) {
                     std::string why = llvm::toString(lowered.takeError());
                     static const char kRefused[] = "tier-1 object refused (CGEN_107): ";
@@ -391,6 +547,12 @@ int main(int argc, char **argv) {
                 r.abiStable = lowered->abiStable;
                 for (const std::string &b : lowered->bodies)
                     os << "body " << b << "\n";
+                if (!lowered->swap.empty()) {
+                    os << "swap_digest " << lowered->swap.digest << "\n";
+                    for (const std::string &e : lowered->swap.entries)
+                        os << "loop_entry " << e << "\n";
+                    entryCount += lowered->swap.entries.size();
+                }
                 os << "object_bytes " << lowered->object->getBufferSize() << "\n"
                    << "abi_stable " << (lowered->abiStable ? 1 : 0) << "\n"
                    << "abi_changed";
@@ -417,6 +579,9 @@ int main(int argc, char **argv) {
                     request.counting = counting;
                     ++counted;
                 }
+                if (swapSites &&
+                    eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false))
+                    request.loopSwap = lazySites ? eco::LoopSwap::LazySites : eco::LoopSwap::Sites;
                 auto lowered = eco::lowerUnitModule(**m, request);
                 if (!lowered) {
                     report("unit " + std::to_string(u), lowered.takeError());
@@ -425,6 +590,22 @@ int main(int argc, char **argv) {
                 if (!writeFile(out + "/unit-" + std::to_string(u) + ".o",
                                (*lowered).object->getBuffer()))
                     ++failures;
+                if (!lowered->swap.empty()) {
+                    std::string text = "swap_digest " + lowered->swap.digest + "\n";
+                    for (const std::string &e : lowered->swap.entries)
+                        text += "loop_entry " + e + "\n";
+                    for (const std::string &d : lowered->swap.siteDigests)
+                        text += "site_digest " + d + "\n";
+                    if (!lowered->swap.siteDigests.empty()) {
+                        std::lock_guard<std::mutex> lock(digestMutex);
+                        for (size_t k = 0; k < lowered->swap.entries.size(); ++k)
+                            siteDigestOf[lowered->swap.entries[k]] = lowered->swap.siteDigests[k];
+                    }
+                    ++sited;
+                    siteCount += lowered->swap.entries.size();
+                    if (!writeFile(out + "/swap-" + std::to_string(u) + ".txt", text))
+                        ++failures;
+                }
             });
         pool.wait();
     }
@@ -439,6 +620,30 @@ int main(int argc, char **argv) {
     if (counting != eco::UnitCounting::None)
         llvm::outs() << "count: units " << units.size() << " counted " << counted.load() << " form "
                      << eco::unitCountingName(counting) << "\n";
+    if (swapSites)
+        llvm::outs() << "swap sites: units " << sited.load() << " sites " << siteCount.load() << "\n";
+    if (loopEntries)
+        llvm::outs() << "loop entries: " << entryCount.load() << "\n";
+    if (lazyEntries) {
+        std::string all = "unit\tentry\tresult\tbytes\tlower_ms\tunit_ms\treason\n";
+        for (const std::string &rows : entryRows)
+            all += rows;
+        if (!writeFile(out + "/entries.txt", all))
+            ++failures;
+        llvm::outs() << "lazy entries: lowered " << entriesLowered.load() << " failed "
+                     << entriesFailed.load() << " refused " << entriesRefused.load() << "\n";
+        if (lazySites) {
+            uint64_t checked = 0, differ = 0;
+            for (const auto &[e, d] : entryDigestOf)
+                if (auto it = siteDigestOf.find(e); it != siteDigestOf.end()) {
+                    ++checked;
+                    differ += it->second != d;
+                }
+            llvm::outs() << "lazy entry digests: checked " << checked << " differ " << differ << "\n";
+            if (differ)
+                ++failures;
+        }
+    }
     if (!hotList.empty()) {
         uint64_t lowered = 0, refused = 0, unstable = 0, c0 = 0, c1 = 0;
         for (const HotResult &r : hotResults) {

@@ -48,7 +48,8 @@ void clearEnvironment() {
     for (const char *v : {"ECO_RUN_TIER", "ECO_RUN_TIER_HOT_MS", "ECO_RUN_TIER_TEST_SELECT",
                           "ECO_RUN_TIER_TEST_SYNC", "ECO_RUN_TIER_TEST_DRAIN", "ECO_RUN_TIER_TEST_HOLD",
                           "ECO_RUN_TIER_TEST_DETECT", "ECO_RUN_TIER_TEST_HOT_CALLS",
-                          "ECO_RUN_TIER_TEST_COUNT_SCAN_MS"})
+                          "ECO_RUN_TIER_TEST_COUNT_SCAN_MS", "ECO_RUN_TIER_TEST_SWAP",
+                          "ECO_RUN_TIER_TEST_SWAP_LOG", "ECO_RUN_TIER_TEST_LOOP_AFTER"})
         unsetenv(v);
 }
 
@@ -127,7 +128,7 @@ void testEnvSelect() {
         {
             LoadOptions o;
             CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env) && !env.any);
-            CHILD_CHECK(o.tierDetect == eco::jit::TierDetect::Sample && o.tierHotCalls == 0 &&
+            CHILD_CHECK(o.tierDetect == eco::jit::kDefaultTierDetect && o.tierHotCalls == 0 &&
                         o.tierCountScanNs == 0);
         }
         for (const auto &[text, want] :
@@ -161,6 +162,74 @@ void testEnvSelect() {
             LoadOptions o;
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error.rfind(std::string(name) + ": expected ", 0) == 0);
+        }
+        // The loop-swap switch (CGEN_109): four names; `only` needs sync mode.
+        clearEnvironment();
+        {
+            LoadOptions o;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env) && o.tierSwap == eco::jit::TierSwap::Off);
+        }
+        for (const auto &[text, want] :
+             {std::pair<const char *, eco::jit::TierSwap>{"off", eco::jit::TierSwap::Off},
+              {"check", eco::jit::TierSwap::Check},
+              {"on", eco::jit::TierSwap::On},
+              {"lazy", eco::jit::TierSwap::Lazy},
+              {"lazy-check", eco::jit::TierSwap::LazyCheck}}) {
+            setenv("ECO_RUN_TIER_TEST_SWAP", text, 1);
+            LoadOptions o;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env) && env.any && o.tierSwap == want);
+        }
+        setenv("ECO_RUN_TIER_TEST_SWAP", "only", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error == "ECO_RUN_TIER_TEST_SWAP=only needs sync mode (ECO_RUN_TIER_TEST_SYNC=1)");
+        }
+        setenv("ECO_RUN_TIER_HOT_MS", "0", 1);
+        setenv("ECO_RUN_TIER_TEST_SYNC", "1", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierSwap == eco::jit::TierSwap::Only);
+        }
+        // The lazy modes (CGEN_110): `lazy-only` needs sync mode and a counting detector; the
+        // countdown is 1 to kTierLoopRequestAfterMax.
+        setenv("ECO_RUN_TIER_TEST_SWAP", "lazy-only", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierSwap == eco::jit::TierSwap::LazyOnly);
+        }
+        setenv("ECO_RUN_TIER_TEST_DETECT", "sample", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error == "ECO_RUN_TIER_TEST_SWAP=lazy-only needs a counting detector, not "
+                                 "ECO_RUN_TIER_TEST_DETECT=sample");
+        }
+        unsetenv("ECO_RUN_TIER_TEST_DETECT");
+        unsetenv("ECO_RUN_TIER_TEST_SYNC");
+        {
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error == "ECO_RUN_TIER_TEST_SWAP=lazy-only needs sync mode (ECO_RUN_TIER_TEST_SYNC=1)");
+        }
+        setenv("ECO_RUN_TIER_TEST_SYNC", "1", 1);
+        setenv("ECO_RUN_TIER_TEST_LOOP_AFTER", "65534", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierLoopRequestAfter == 65534);
+        }
+        for (const char *bad : {"0", "65535", "1x"}) {
+            setenv("ECO_RUN_TIER_TEST_LOOP_AFTER", bad, 1);
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_LOOP_AFTER: expected ", 0) == 0);
+        }
+        unsetenv("ECO_RUN_TIER_TEST_LOOP_AFTER");
+        setenv("ECO_RUN_TIER_TEST_SWAP", "always", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_SWAP: expected ", 0) == 0);
         }
         clearEnvironment();
         setenv("ECO_RUN_TIER_TEST_SYNC", "1", 1);   // sync without forced mode

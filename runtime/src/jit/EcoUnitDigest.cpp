@@ -93,6 +93,8 @@ const char *const kFactsHeader = "eco-unit-facts=2";
 constexpr int kSectionCount = 6;
 const char *const kSections[kSectionCount] = {"bodies",     "stamped-defs",   "all-defs",
                                               "leaf-decls", "external-names", "diagnostics"};
+const char *const kSwapSection = "swap";   // optional, after the six (CGEN_109)
+const char *const kSwapSitesSection = "swap-sites";   // optional, after swap only (CGEN_110)
 
 void appendSection(std::string &out, const char *name, const std::vector<std::string> &names) {
     out += name;
@@ -139,6 +141,18 @@ std::string encodeUnitFacts(const eco::LoweredUnit &lowered) {
     if (!lowered.diagnostics.empty())
         diagnostics.push_back(lowered.diagnostics);
     appendSection(out, kSections[5], diagnostics);
+    // The swap facts (CGEN_109), an optional last section written only when
+    // there are any, so the text of every other unit is unchanged: the
+    // digest, then the loop entries in site order.
+    if (!lowered.swap.empty()) {
+        std::vector<std::string> swap{lowered.swap.digest};
+        swap.insert(swap.end(), lowered.swap.entries.begin(), lowered.swap.entries.end());
+        appendSection(out, kSwapSection, swap);
+        // The lazy forms' site digests (CGEN_110), one per entry, only when
+        // there are any: eager facts text is unchanged.
+        if (!lowered.swap.siteDigests.empty())
+            appendSection(out, kSwapSitesSection, lowered.swap.siteDigests);
+    }
     return out;
 }
 
@@ -179,6 +193,39 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             parsed[s].push_back(std::move(name));
         }
     }
+    // The optional swap section (CGEN_109).
+    eco::LoopSwapFacts swap;
+    if (at < lines.size()) {
+        llvm::StringRef line = lines[at++];
+        uint64_t n = 0;
+        if (!line.consume_front(kSwapSection) || !line.consume_front("=") || line.empty() ||
+            line.size() > 9 || line.getAsInteger(10, n) || n < 2 || n > lines.size() - at)
+            return bad("bad swap section");
+        for (uint64_t k = 0; k < n; ++k) {
+            std::string name;
+            if (!unescapeName(lines[at++], name) || name.empty())
+                return bad("bad escape in swap");
+            if (k == 0)
+                swap.digest = std::move(name);
+            else
+                swap.entries.push_back(std::move(name));
+        }
+        // Then, optionally, one site digest per entry (CGEN_110).
+        if (at < lines.size() && lines[at].starts_with(kSwapSitesSection)) {
+            llvm::StringRef sl = lines[at++];
+            uint64_t m = 0;
+            if (!sl.consume_front(kSwapSitesSection) || !sl.consume_front("=") || sl.empty() ||
+                sl.size() > 9 || sl.getAsInteger(10, m) || m != swap.entries.size() ||
+                m > lines.size() - at)
+                return bad("bad swap-sites section");
+            for (uint64_t k = 0; k < m; ++k) {
+                std::string digest;
+                if (!unescapeName(lines[at++], digest) || digest.empty())
+                    return bad("bad escape in swap-sites");
+                swap.siteDigests.push_back(std::move(digest));
+            }
+        }
+    }
     if (at != lines.size())
         return bad("trailing lines");
     if (parsed[5].size() > 1 || (parsed[5].size() == 1 && parsed[5][0].empty()))
@@ -189,6 +236,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
     lowered.gcReport.leafDecls = std::move(parsed[3]);
     lowered.externalNames = std::move(parsed[4]);
     lowered.diagnostics = parsed[5].empty() ? std::string() : std::move(parsed[5][0]);
+    lowered.swap = std::move(swap);
     return llvm::Error::success();
 }
 

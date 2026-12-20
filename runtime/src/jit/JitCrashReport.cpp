@@ -78,8 +78,26 @@ constexpr int kKindMain = 1;
 constexpr int kKindProgram = 2;
 constexpr int kKindCompile = 3;
 
+// StackSlot::loweringKind
+constexpr uint8_t kLoweringDemand = static_cast<uint8_t>(CrashLoweringKind::Demand);
+
+// The report's word for a lowering kind, or null for a demand lowering (no
+// mark). Constant strings only: called from the signal handler.
+const char *loweringMark(uint8_t kind) {
+    switch (static_cast<CrashLoweringKind>(kind)) {
+    case CrashLoweringKind::Speculative:
+        return "speculative";
+    case CrashLoweringKind::TierUp:
+        return "tier-up";
+    case CrashLoweringKind::Demand:
+        break;
+    }
+    return nullptr;
+}
+
 static_assert(std::atomic<uintptr_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
+static_assert(std::atomic<uint8_t>::is_always_lock_free);
 static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<size_t>::is_always_lock_free);
 static_assert(std::atomic<const char *>::is_always_lock_free);
@@ -93,7 +111,8 @@ struct StackSlot {
     std::atomic<long> tid{0};   // the kernel thread id on Linux; 0 elsewhere
     std::atomic<int> kind{kKindNone};
     std::atomic<const char *> lowering{nullptr};   // compile threads: the unit's head, or null
-    std::atomic<bool> speculative{false};
+    // compile threads: a CrashLoweringKind, why `lowering` is being lowered
+    std::atomic<uint8_t> loweringKind{0};
     std::atomic<bool> parked{false};
     char parkedReason[160] = {};
     std::atomic<bool> used{false};
@@ -234,7 +253,7 @@ void registerStack(int slot, int kind) {
         return;
     StackSlot &s = gStacks[slot];
     s.lowering.store(nullptr, std::memory_order_release);
-    s.speculative.store(false, std::memory_order_release);
+    s.loweringKind.store(kLoweringDemand, std::memory_order_release);
     s.lo.store(lo, std::memory_order_release);
     s.hi.store(hi, std::memory_order_release);
     s.tid.store(currentThreadId(), std::memory_order_release);
@@ -501,8 +520,12 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
             if (const char *f = stack->lowering.load(std::memory_order_acquire)) {
                 l.str(" while lowering ");
                 l.strMax(f, kMaxNameBytes);
-                if (stack->speculative.load(std::memory_order_acquire))
-                    l.str(" (speculative)");
+                if (const char *mark =
+                        loweringMark(stack->loweringKind.load(std::memory_order_acquire))) {
+                    l.str(" (");
+                    l.str(mark);
+                    l.str(")");
+                }
             }
             if (overflow)
                 l.str("; stack overflow");
@@ -601,7 +624,11 @@ void crashHandler(int sig, siginfo_t *si, void *ucv) {
         if (const char *f = s.lowering.load(std::memory_order_acquire)) {
             l.str(" (while lowering ");
             l.strMax(f, kMaxNameBytes);
-            l.str(", speculative)");
+            if (const char *mark = loweringMark(s.loweringKind.load(std::memory_order_acquire))) {
+                l.str(", ");
+                l.str(mark);
+            }
+            l.str(")");
         }
         l.str("\n");
         l.flush();
@@ -685,7 +712,7 @@ void forgetCrashReporterThread() {
     s.kind.store(kKindNone, std::memory_order_release);
     s.tid.store(0, std::memory_order_release);
     s.lowering.store(nullptr, std::memory_order_release);
-    s.speculative.store(false, std::memory_order_release);
+    s.loweringKind.store(kLoweringDemand, std::memory_order_release);
     s.lo.store(0, std::memory_order_release);
     s.hi.store(0, std::memory_order_release);
     if (s.altStack) {
@@ -700,16 +727,16 @@ void forgetCrashReporterThread() {
     tSlot = -1;
 }
 
-void noteCrashReporterLowering(const char *functionName, bool speculative) {
+void noteCrashReporterLowering(const char *functionName, CrashLoweringKind kind) {
     if (tSlot < kFirstCompileSlot)
         return;
     StackSlot &s = gStacks[tSlot];
     if (functionName) {
-        s.speculative.store(speculative, std::memory_order_release);
+        s.loweringKind.store(static_cast<uint8_t>(kind), std::memory_order_release);
         s.lowering.store(functionName, std::memory_order_release);
     } else {
         s.lowering.store(nullptr, std::memory_order_release);
-        s.speculative.store(false, std::memory_order_release);
+        s.loweringKind.store(kLoweringDemand, std::memory_order_release);
     }
 }
 
@@ -734,7 +761,7 @@ void rearmCrashReporter() {}
 void markGuestStarted() {}
 void prepareCrashReporterThread(CrashThreadKind) {}
 void forgetCrashReporterThread() {}
-void noteCrashReporterLowering(const char *, bool) {}
+void noteCrashReporterLowering(const char *, CrashLoweringKind) {}
 void noteCrashReporterParked(const char *) {}
 } // namespace eco::run
 

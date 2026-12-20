@@ -8,6 +8,7 @@ Natively the process dies of the overflow.
 -}
 
 -- XFAIL-NATIVE: native ends the process by design (D8): unbounded recursion overflows the stack; the JVM (M1) and JS catch
+-- PARITY: level unbounded recursion: at -O2 LLVM folds `depth 0` to a constant in its caller (exit 0, wrong text); at -O0 the stack overflows (signal 11); with only `depth` at -O2 its body is a loop of 2^63 turns
 -- CHECK: overflow: ["This test failed because it threw an exception: \"RangeError: Maximum call stack size exceeded\""]
 -- CHECK: after: ["pass"]
 

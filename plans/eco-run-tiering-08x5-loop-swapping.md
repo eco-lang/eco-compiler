@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-19
+status: partial
+updated: 2026-12-20
+remaining: "Built and measured behind ECO_RUN_TIER_TEST_SWAP (default off). Ruled: U9 kept the eager form behind the test switch and U13 (2026-12-20) shipped the lazy form of step 11 (plans/eco-run-tiering-11-lazy-loop-entries.md) on by default, reusing this phase's admission, sites and transfer (CGEN_109, HEAP_107); eager stays reachable only through ECO_RUN_TIER_TEST_SWAP. Open: the held gates (full, check, bootstrap, the whole test binary, stress-test, Docker/musl, macOS, Windows); the measurement was one run per arm with count-loops only (no sampler rows, no W2/W5/W6b, no 4-CPU rows); L9 (masked check) not built because the check read below 2 %."
 ---
 
 # `eco run` tiering, phase 8.5: hot loop swapping (on-stack replacement), an exploration
@@ -1007,8 +1008,60 @@ For the user, after the record exists:
 
 ## Decision record
 
-(Filled in by L8 and L10.)
+Measured 2026-12-19 (`benchmarks/eco-run-tiering-swap/results.md`, `runs.csv`), trimmed by user
+ruling U7 to one run per arm under count-loops (two for W1), so the Design 10 verdict words are
+read from single runs and no spread exists.
+
+| workload | swap off | check | on |
+|---|---|---|---|
+| W7 OneLongCall, s | 8.53 | 8.59 | 5.15 |
+| W6a LongCalls, s | 5.54 | 5.56 | 5.13 |
+| W1 optimized self-compile, s (CPU s) | 105.66, 105.50 (266) | 106.67, 106.87 (268) | 108.74, 110.54 (295, 299) |
+| W4 Bench jit-core, whole-list geomean ms | 91.87 | 91.83 | 94.23 |
+| W3 Hello build, s | 31.27 | not run | 31.84 |
+
+- **Under count-loops swapping is worse** on W1 (+2.9 % and +4.8 % wall, +11 to 12 % CPU), W4
+  (+2.6 %) and W3 (+1.8 %, one run), and better on none of them.
+- **"long loops leave tier 0": yes.** W7 -40 % (below untiered `-O2`, 5.28 s) and W6a -7 %, one
+  transfer each.
+- **"the check costs": about 1 % on W1** (+1.0 %, +1.3 %), 0.0 % on W4's whole list. Below the
+  2 % set for L9, which was not built.
+- **"entries cost": yes.** Tier-1 text x 1.85 and tier lowering time x 1.67 on W1. This, not the
+  check, is what makes the `on` arm slower: every tier-1 object is lowered with a clone of the
+  function per admitted loop, and the self-compile takes only 108 to 123 transfers.
+
+The decision (keep, drop, or keep with lazy entries) is the user's; see "Open decisions" 5 to 7.
+The obvious next variant, not built: lower a unit's entries only when one of its swap sites is
+first reached, so the tier-1 lowering of a unit that never transfers costs what it does today.
 
 ## As built
 
-(Filled in when the phase ends.)
+Differences from the design above, each deliberate:
+
+- **Names and limits.** `kSwapMaxLoops` = 4 and `kSwapAreaWords` = 32 (`EcoObjectLowering.h`).
+  The planner is `EcoLoopSwap.{h,cpp}`, the page `runtime/src/jit/EcoLoopSwapPage.{h,cpp}`.
+- **Admission.** As Design 2, with rule 2 already widened (an alloca whose uses are all in one
+  block is admitted and the entry gets a fresh one) and a function-wide rule added: a function
+  with an `eco_gc_push_stack_range` not closed in its own block has no site (it refused nothing
+  in the three censuses). GC-pointer live-ins must be base pointers; the list markers that yield
+  an object's own address count as bases. Rule 4's base+offset widening was not applied: the
+  census admitted 68.6 % of Bench's loops, 70.0 % of the compiler's (84 % by count-loops weight).
+- **`LoweredUnit::bodies` holds member bodies only**; entry names are in `LoweredUnit::swap`
+  (`LoopSwapFacts`: digest and entries). `LazyUnitNames` has no loop-swap field.
+- **An entry keeps its function's linkage** and is added to the unit's exports (capacity hoisting
+  needs covered functions to keep their linkage).
+- **The facts section `swap`** is an optional seventh section written only when not empty; the
+  facts header version is unchanged.
+- **`only` mode** does not count first calls into tier-0 code and its per-program check is "a
+  unit tiered and no unit with sites was left unarmed"; `ECO_RUN_TIER_TEST_SWAP_LOG=<file>`
+  appends one line of totals per program.
+- **Under `check` the `refused` total counts every tiered unit with sites** (they have no
+  entries by construction); it means something only under `on` and `only`.
+- **L9 not built.** Detector rows other than count-loops, W2, W5, W6b and the 4-CPU rows not run.
+- The collector question (L0): no collector needs mutator roots between statepoints
+  (`ThreadLocalHeap.cpp` `collectStackRootsFromStackMap`, called only from `minorGC`, `majorGC`
+  and `startMarkCycle` on the owner thread; `design_docs/parallel-gc.md` 3.2 and 5.1). HEAP_107
+  records it.
+- L4: on `List.foldl`'s body in Bench the check is `mov`, `cmp`, `jne` (no store) and the cold
+  block ends `add rsp; jmp *rax`. Tier-0 text +5.6 % on all of Bench with sites, tier-1 +83 %
+  with entries.

@@ -71,9 +71,9 @@ F.bgEp	runtime/src/allocator/*.cpp runtime/src/allocator/*.hpp	bg_ep_ =
 F.externalRoots	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	addExternalRootScanner
 F.zapFiller	runtime/src/allocator/*.cpp runtime/src/allocator/*.hpp	writeFiller[(]z[.]p
 F.vnodeRegistry	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp	vnodeRegistry
-F.atfork	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	pthread_atfork
-F.atexit	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	std::atexit|[^_]atexit[(]
-F.fork	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	[^A-Za-z_]fork[(]
+F.atfork	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*/*.h runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	pthread_atfork
+F.atexit	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*/*.h runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	std::atexit|[^_]atexit[(]
+F.fork	runtime/src/*/*.cpp runtime/src/*/*.hpp runtime/src/*/*.h runtime/src/*.cpp elm-kernel/src/*/*.cpp elm-kernel/src/*/*.hpp eco-kernel/src/*/*.cpp eco-kernel/src/*/*.hpp system-kernel/src/*/*/*.cpp system-kernel/src/*/*/*.hpp	[^A-Za-z_]fork[(]
 F.promoMu	runtime/src/allocator/*.cpp runtime/src/allocator/*.hpp	promo_mu_
 F.threadMutex	runtime/src/allocator/*.cpp runtime/src/allocator/*.hpp	thread_mutex_
 F.pageWorkCalls	runtime/src/allocator/*.cpp runtime/src/allocator/*.hpp	acquireOldGenBlock[(]|releaseOldGenBlock[(]|onReuse[(]|onRelease[(]|onFreshBump[(]|syncPoint[(]

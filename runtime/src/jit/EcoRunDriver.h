@@ -9,10 +9,12 @@
 #ifndef ECO_RUN_DRIVER_H
 #define ECO_RUN_DRIVER_H
 
+#include "EcoTiering.h"         // eco::jit::TierPolicy, TierOff, TierProbes (LLVM-free)
 #include "EcoUnitScheduler.h"   // eco::jit::kMaxJitThreads (LLVM-free)
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,14 +45,21 @@ using eco::jit::kMaxJitThreads;
  */
 struct Options {
     std::string inputPath;              // the MLIR file (text or bytecode)
-    unsigned optLevel = 0;              // -O0..-O3 or --optimize (-O2): the level of every unit
+    unsigned optLevel = 0;              // -O0..-O3: the base level of every unit; 2 after
+                                        // --optimize, where `chooseRunLevel` decides the level
+    bool levelGiven = false;            // -O<n> was the last level option: that level, and no
+                                        // tiering unless asked for. False with no level option
+                                        // (dev mode: start at -O0 and tier to -O2, or every
+                                        // unit at -O0 when tiering is off) and after --optimize
+    bool optimize = false;              // --optimize was the last level option: start at -O0 and
+                                        // tier to -O2, or every unit at -O2 when tiering is off
     unsigned jitThreads = 0;            // --jit-threads; 0: automatic
     bool eager = false;                 // --eager
     bool eagerFromEnvironment = false;  // ECO_JIT_EAGER=1
     std::string speculate;              // --speculate: "off", "plan" or "refs"; empty: sub-plan
                                         // 06's resolution (ECO_RUN_SPECULATE, then its default)
-    std::string tier;                   // --tier: "off" or "on"; empty: ECO_RUN_TIER, then
-                                        // eco::jit::kDefaultTierPolicy
+    std::string tier;                   // --tier: "off" or "on"; empty: ECO_RUN_TIER, then on,
+                                        // or eco::jit::kDefaultTierPolicy after -O<n>
     std::optional<uint64_t> tierHotMs;  // ECO_RUN_TIER_HOT_MS when set: theta in milliseconds
     std::string programName;            // the guest's argv[0]; filled in when not given
     std::string cacheDir;               // object cache directory (sub-plan 13); empty: no cache
@@ -73,6 +82,43 @@ enum class Command { Run, Help, Version };
 // ECO_RUN_SPECULATE and ECO_RUN_TIER.
 bool parseCommandLine(int argc, const char *const *argv, Options &options, Command &command,
                       std::string &error);
+
+/**
+ * What `chooseRunLevel` asks about the process, so a test can answer instead.
+ */
+struct TierInputs {
+    bool lazy = true;                  // the run is not eager
+    unsigned threads = 1;              // the compile threads the run will have
+    jit::TierProbes probes;            // as `jit::tierProbesFor` gives them for the run's detector
+    // `jit::tierPreflight`: asked only when tiering would otherwise be on. Null: no reason.
+    std::function<jit::TierOff()> preflight;
+};
+
+/**
+ * The base level of a run and whether it tiers, decided before the program is loaded.
+ */
+struct RunLevel {
+    unsigned baseLevel = 0;                                // the level of every tier-0 unit
+    jit::TierPolicy tier = jit::TierPolicy::Off;           // On or Off: what the run does
+    jit::TierOff why = jit::TierOff::Default;              // the reason when Off; None when On
+    jit::TierPolicy loaderTier = jit::TierPolicy::Default; // the policy to hand `loadProgram`
+    std::string error;                                     // a bad ECO_RUN_TIER value
+};
+
+// Chooses the base level and the tier policy of a run (plans/eco-run-tiering-10-switch-on.md,
+// user ruling U8). Pure: everything about the process comes through `inputs`.
+//
+// With no -O<n> the run is in one of eco's two modes: dev mode, or optimized mode with
+// `options.optimize`. In both, a policy that neither --tier nor ECO_RUN_TIER decides is on. When
+// tiering is then on the base level is 0 and hot units are lowered again at kTierUpLevel. When it
+// is off for any reason known before the load (the flag, the environment, an eager run, the
+// platform, one compile thread, the call census, no membarrier, and under a sampling detector the
+// timer and a tracer) every unit is lowered at the mode's level: -O0 in dev mode, -O2 under
+// --optimize. So --optimize never gives untiered -O0.
+//
+// With `options.levelGiven` the base level is `options.optLevel` and an undecided policy is
+// `jit::kDefaultTierPolicy` (off): an explicit level never tiers by itself.
+RunLevel chooseRunLevel(const Options &options, const TierInputs &inputs);
 
 // Returns the text --help prints.
 std::string usageText();

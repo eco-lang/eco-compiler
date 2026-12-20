@@ -164,7 +164,11 @@ it lies inside that tree. It is started as
 `eco-run -O<optLevel> --program-name=<programName> (--cache-dir=<dir> | --no-cache) --delete-input <mlirPath> -- <guestArgs>`:
 `CacheIn dir` becomes `--cache-dir=<dir>` and `NoCache` becomes `--no-cache`.
 Only `settings.optLevel` is passed; eco-run lowers each part of the program on
-its first call, so `splitCodegen` and `parallelOpt` are not used.
+its first call, so `splitCodegen` and `parallelOpt` are not used. Two negative
+values are codes (`runtime/src/codegen/EcoNativeAPI.h`): `-2` sends
+`--optimize` in the place of `-O<optLevel>` (eco-run then starts at `-O0` and
+compiles hot parts again at `-O2`), and any other negative value leaves the
+level out.
 
 Fails with a `String` saying why eco-run could not be found or started. Only
 the unified `eco` (Stage 9) has a working implementation; elsewhere it fails

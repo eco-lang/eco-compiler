@@ -17,7 +17,8 @@
 //   options (field by field), the linker and inline-TLS flavour with the TLS
 //   offsets, and every ECO_* variable not classified run-only
 //   (EcoRunCacheEnv.def). A present diagnostic variable turns the cache off.
-//   An *entry key* is BLAKE3 of the engine key, the kind, the unit's content
+//   An *entry key* is BLAKE3 of the engine key, the kind (a code unit, the
+//   data unit, or a code unit's tier-1 re-lowering, `hot`), the unit's content
 //   digest and its lowering request. An entry is stored only while the keyed
 //   environment is still the one the engine key was computed from.
 // - The entry (Design 5): a 128-byte header (magic, layout version, kind, the
@@ -189,7 +190,8 @@ void reportOff(llvm::StringRef reason);
  * The counts of one run; read from atomics, safe at exit.
  */
 struct Counters {
-    uint64_t hits = 0, speculativeHits = 0, misses = 0, stored = 0, storeFailed = 0,
+    // `speculativeHits` and `tierHits` (hits looked up by a tier job, kind hot) are parts of `hits`.
+    uint64_t hits = 0, speculativeHits = 0, tierHits = 0, misses = 0, stored = 0, storeFailed = 0,
              storeSkipped = 0, dropped = 0, loadFailed = 0, evicted = 0, pending = 0;
     uint64_t storeMicros = 0, evictMicros = 0;
 };

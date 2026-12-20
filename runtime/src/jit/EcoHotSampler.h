@@ -333,6 +333,11 @@ public:
         std::chrono::nanoseconds period = kTierMonitorPeriod;
         void (*threadStarted)() = nullptr;                    // first thing on the thread
         void (*threadEnding)() = nullptr;                     // last thing before it ends
+        // Called on the monitor thread after each poll round (the last one,
+        // made by `stop`, with `last` true), without any lock of the
+        // monitor's; `nowNs` is the round's time. The lazy loop-entry
+        // request scan (HEAP_108). Null: nothing.
+        std::function<void(int64_t nowNs, bool last)> afterPoll;
     };
 
     HotMonitor(HotSource &source, Config config);

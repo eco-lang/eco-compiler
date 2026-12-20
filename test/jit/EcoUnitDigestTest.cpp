@@ -282,6 +282,100 @@ int main() {
         result("CountingRequestKey", ok, entries + loops);
     }
     {
+        // A request with a loop-swap form (CGEN_109) is the same request plus one `loopSwap`
+        // line, different for the two forms; and a unit's swap facts round-trip as an optional
+        // last section that a unit without them does not have.
+        eco::UnitRequest r;
+        r.moduleName = "eco-unit-x";
+        r.owned = {"x", "y"};
+        std::string plain, sites, entries;
+        eco::jit::appendUnitRequestKey(r, plain);
+        r.loopSwap = eco::LoopSwap::Sites;
+        eco::jit::appendUnitRequestKey(r, sites);
+        r.loopSwap = eco::LoopSwap::Entries;
+        eco::jit::appendUnitRequestKey(r, entries);
+        auto without = [](std::string s, const std::string &line) {
+            const size_t at = s.find(line);
+            return at == std::string::npos ? std::string("?") : s.erase(at, line.size());
+        };
+        bool ok = plain.find("loopSwap") == std::string::npos && sites != entries &&
+                  without(sites, "loopSwap=sites\n") == plain &&
+                  without(entries, "loopSwap=entries\n") == plain;
+        eco::LoweredUnit u = sampleUnit(), back;
+        const std::string before = eco::jit::encodeUnitFacts(u);
+        u.swap.digest = "0123456789abcdef";
+        u.swap.entries = {"__eco_loop.0.a", std::string("__eco_loop.1.b\\c")};
+        const std::string with = eco::jit::encodeUnitFacts(u);
+        llvm::Error err = eco::jit::decodeUnitFacts(with, back);
+        ok = ok && !err && back.swap == u.swap && sameFacts(u, back) &&
+             with.substr(0, before.size()) == before && before.find("swap=") == std::string::npos;
+        if (err) llvm::consumeError(std::move(err));
+        eco::LoweredUnit bad;
+        llvm::Error err2 = eco::jit::decodeUnitFacts(with + "swap=2\nx\ny\n", bad);
+        ok = ok && !!err2;
+        if (err2) llvm::consumeError(std::move(err2));
+        result("LoopSwapRequestKey", ok, sites + entries + with);
+    }
+    {
+        // The lazy forms (CGEN_110): `lazy-sites` is one more `loopSwap` value, different from
+        // `sites`; an entry request is the request plus a `loopSwap=entry` and a `loopEntry`
+        // line, so two entries of one unit have different keys; a request without the forms
+        // keeps its bytes.
+        eco::UnitRequest r;
+        r.moduleName = "eco-hot-x";
+        r.owned = {"x", "y"};
+        r.bodyPrefix = eco::kHotBodyPrefix;
+        std::string plain, lazy, sites, e0, e1;
+        eco::jit::appendUnitRequestKey(r, plain);
+        r.loopSwap = eco::LoopSwap::LazySites;
+        eco::jit::appendUnitRequestKey(r, lazy);
+        r.loopSwap = eco::LoopSwap::Sites;
+        eco::jit::appendUnitRequestKey(r, sites);
+        r.loopSwap = eco::LoopSwap::Entry;
+        r.loopEntry = "__eco_loop.0.x";
+        eco::jit::appendUnitRequestKey(r, e0);
+        r.loopEntry = "__eco_loop.1.x";
+        eco::jit::appendUnitRequestKey(r, e1);
+        auto without = [](std::string s, const std::string &line) {
+            const size_t at = s.find(line);
+            return at == std::string::npos ? std::string("?") : s.erase(at, line.size());
+        };
+        bool ok = plain.find("loopEntry") == std::string::npos && lazy != sites && e0 != e1 &&
+                  without(lazy, "loopSwap=lazy-sites\n") == plain &&
+                  without(without(e0, "loopSwap=entry\n"), "loopEntry=__eco_loop.0.x\n") == plain &&
+                  without(without(e1, "loopSwap=entry\n"), "loopEntry=__eco_loop.1.x\n") == plain;
+        result("LoopEntryRequestKey", ok, lazy + e0 + e1);
+    }
+    {
+        // The lazy forms' site digests (CGEN_110) round-trip as an optional `swap-sites`
+        // section directly after `swap`, one line per entry; the eager facts text is byte for
+        // byte what it was; the decoder refuses the section with the wrong count or without
+        // `swap`.
+        eco::LoweredUnit u = sampleUnit(), back;
+        u.swap.digest = "0123456789abcdef";
+        u.swap.entries = {"__eco_loop.0.a", "__eco_loop.1.b"};
+        const std::string eager = eco::jit::encodeUnitFacts(u);
+        const std::string golden = eco::jit::encodeUnitFacts(sampleUnit()) +
+                                   "swap=3\n0123456789abcdef\n__eco_loop.0.a\n__eco_loop.1.b\n";
+        bool ok = eager == golden;
+        u.swap.siteDigests = {"1111111111111111", "2222222222222222"};
+        const std::string lazy = eco::jit::encodeUnitFacts(u);
+        llvm::Error err = eco::jit::decodeUnitFacts(lazy, back);
+        ok = ok && !err && back.swap == u.swap && sameFacts(u, back) &&
+             lazy == eager + "swap-sites=2\n1111111111111111\n2222222222222222\n";
+        if (err) llvm::consumeError(std::move(err));
+        const std::string base = eco::jit::encodeUnitFacts(sampleUnit());
+        for (const std::string &text : {eager + "swap-sites=1\n1111111111111111\n",
+                                        eager + "swap-sites=3\na\nb\nc\n",
+                                        base + "swap-sites=2\na\nb\n", lazy + "swap-sites=2\na\nb\n"}) {
+            eco::LoweredUnit bad;
+            llvm::Error e = eco::jit::decodeUnitFacts(text, bad);
+            ok = ok && !!e;
+            if (e) llvm::consumeError(std::move(e));
+        }
+        result("SwapSitesFacts", ok, lazy);
+    }
+    {
         // The lines of a tier-0 request are byte for byte the ones written before
         // UnitRequest::bodyPrefix existed (plans/eco-run-tiering-02-hot-objects.md), so no
         // cached tier-0 entry changed key. A new line in tier-0 requests fails here: that is a

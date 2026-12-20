@@ -479,7 +479,7 @@ void headerCases() {
             {"factsSize 2^64-1", [&] { write64le(h + 56, UINT64_MAX); }},
             {"version 2", [&] { write32le(h + 8, 2); }},
             {"kind 0", [&] { write32le(h + 12, 0); }},
-            {"kind 3", [&] { write32le(h + 12, 3); }},
+            {"kind 4", [&] { write32le(h + 12, 4); }},   // 3 is the hot kind (HotKindHeader)
         };
         bool ok = true;
         std::string why;
@@ -1200,6 +1200,160 @@ void configCase() {
 
 } // namespace
 
+// The hot kind (plans/eco-run-tiering-07-cache.md): tier-1 objects are entries of their own kind,
+// with a key of their own, stored and found like any other, and named `hot` and `tier` in the
+// report and the last-run record. Code and data keys are the ones written before the kind existed.
+void hotCases() {
+    const std::string facts = "eco-unit-facts=1\nbodies=0\n";
+    {
+        bool ok = true;
+        std::string why;
+        const std::string o = bytesOf(300, 1), f = bytesOf(20, 2);
+        const Digest key = contentOf(o + "k");
+        auto h = cache::encodeHeader(CachedKind::HotUnit, key, llvm::arrayRefFromStringRef(o),
+                                     llvm::arrayRefFromStringRef(f));
+        auto d = cache::decodeHeader(h, 128 + o.size() + f.size());
+        if (!d) {
+            ok = false;
+            why += llvm::toString(d.takeError()) + "; ";
+        } else if (d->kind != CachedKind::HotUnit || d->key != key) {
+            ok = false;
+            why += "fields differ; ";
+        }
+        for (uint32_t bad : {0u, 4u}) {
+            auto hb = cache::encodeHeader((CachedKind)bad, key, llvm::arrayRefFromStringRef(o),
+                                          llvm::arrayRefFromStringRef(f));
+            auto db = cache::decodeHeader(hb, 128 + o.size() + f.size());
+            if (db) {
+                ok = false;
+                why += "kind " + std::to_string(bad) + " accepted; ";
+            } else if (llvm::toString(db.takeError()).find("kind") == std::string::npos) {
+                ok = false;
+                why += "kind " + std::to_string(bad) + " refused for another reason; ";
+            }
+        }
+        result("HotKindHeader", ok, why);
+    }
+    {
+        const cache::EngineKey e = keyOf(baseInputs());
+        const Digest c = contentOf("unit module text");
+        const std::string lines = "moduleName=eco-unit-f\nowned=f\n";
+        const std::string code = cache::toHex(cache::entryKey(e, CachedKind::CodeUnit, c, lines));
+        const std::string data = cache::toHex(cache::entryKey(e, CachedKind::DataUnit, c, lines));
+        const std::string hot = cache::toHex(cache::entryKey(e, CachedKind::HotUnit, c, lines));
+        // Golden: the tier-0 keys of this engine, content and request, as computed before the
+        // hot kind existed. A change here invalidates every stored tier-0 entry.
+        const bool ok = hot != code && hot != data && code != data &&
+                        code == "c86f8ac12386ea33c19185b4492adcb44ae46962fee83eed7b8633d2caf479d6" &&
+                        data == "87bb5f323092f44494f1c69413da070a6d5ef702cf1a20735f1174453572360a";
+        result("HotKindKeys", ok, "code " + code + " data " + data + " hot " + hot);
+    }
+    {
+        const std::string d = caseDir("HotKindMismatch");
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        auto c = openCache(d);
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        UnitCacheKey k = keyFor(*c, "f", LowerReason::TierUp, CachedKind::HotUnit);
+        const std::string p = c->entryPath(k.digest);
+        mkdir(p.substr(0, p.find_last_of('/')).c_str(), 0700);
+        writeAllTo(p, entryBytes(CachedKind::CodeUnit, k.digest, bytesOf(50, 1), facts));
+        bool ok = !c->lookup(k) && !exists(p);
+        c->waitIdleForTest(5000);
+        const std::string r = readAll(report);
+        ok = ok && r.find("miss\thot\t" + cache::toHex(k.digest) + "\tf\ttier\trejected:kind") != std::string::npos;
+        result("HotKindMismatch", ok, r);
+    }
+    {
+        const std::string d = caseDir("HotStoreAndHit");
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        auto c = openCache(d);
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        UnitCacheKey k = keyFor(*c, "f", LowerReason::TierUp, CachedKind::HotUnit);
+        UnitCacheKey code = keyFor(*c, "f", LowerReason::Demand, CachedKind::CodeUnit);
+        bool ok = k.digest != code.digest && !c->lookup(k);
+        const std::string object = bytesOf(4000, 7);
+        c->linked(k, LowerReason::TierUp, unitOf(object, facts));
+        ok = ok && waitFor([&] { return exists(c->entryPath(k.digest)); }, 5000);
+        c->waitIdleForTest(5000);
+        auto hit = c->lookup(k);
+        ok = ok && hit && hit->object->getBuffer() == object && hit->facts == facts;
+        ok = ok && !c->lookup(code);   // the tier-0 key of the same unit finds nothing
+        c->linked(k, LowerReason::TierUp, std::nullopt);
+        c->waitIdleForTest(5000);
+        const cache::Counters n = c->counters();
+        ok = ok && n.hits == 1 && n.tierHits == 1 && n.speculativeHits == 0;
+        const std::string r = readAll(report), kx = cache::toHex(k.digest);
+        ok = ok && r.find("linked\thot\t" + kx + "\tf\ttier\tmiss") != std::string::npos &&
+             r.find("store\thot\t" + kx + "\tf\t") != std::string::npos &&
+             r.find("hit\thot\t" + kx + "\tf\ttier\t") != std::string::npos &&
+             r.find("linked\thot\t" + kx + "\tf\ttier\thit") != std::string::npos;
+        result("HotStoreAndHit", ok, r);
+    }
+    {
+        // The tiering variables are run-only: they change which units tier, never an object.
+        cache::EngineInputs a = baseInputs();
+        cache::EngineInputs b = a;
+        b.environment.push_back("ECO_RUN_TIER=on");
+        cache::EngineInputs c = a;
+        c.environment.push_back("ECO_RUN_TIER=off");
+        c.environment.push_back("ECO_RUN_TIER_HOT_MS=0");
+        c.environment.push_back("ECO_RUN_TIER_TEST_SYNC=1");
+        c.environment.push_back("ECO_RUN_TIER_TEST_DETECT=sample");
+        bool ok = keyOf(a).digest == keyOf(b).digest && keyOf(a).digest == keyOf(c).digest;
+        // The base level is keyed: a run that tiers from -O0 and one at -O2 share no entry.
+        cache::EngineInputs o0 = a, o2 = a;
+        o0.loweringLines = "optLevel=0\nflavour=Jit\n";
+        o2.loweringLines = "optLevel=2\nflavour=Jit\n";
+        ok = ok && keyOf(o0).digest != keyOf(o2).digest;
+        result("EngineKeyTierUnchanged", ok, "a tiering variable is keyed, or the base level is not");
+    }
+    {
+        // The product loop-swap switch is keyed (user ruling U13, CGEN_110): it decides whether
+        // tier-0 objects carry lazy swap sites, so its values never share an entry, although its
+        // name starts with the run-only prefix ECO_RUN_.
+        cache::EngineInputs a = baseInputs();
+        cache::EngineInputs off = a, lazy = a;
+        off.environment.push_back("ECO_RUN_TIER_SWAP=off");
+        lazy.environment.push_back("ECO_RUN_TIER_SWAP=lazy");
+        const bool ok = cache::classifyEnv("ECO_RUN_TIER_SWAP") == cache::EnvClass::Keyed &&
+                        cache::classifyEnv("ECO_RUN_TIER_SWAPX") == cache::EnvClass::RunOnly &&
+                        keyOf(off).digest != keyOf(lazy).digest && keyOf(off).digest != keyOf(a).digest;
+        result("EngineKeyTierSwapKeyed", ok, "ECO_RUN_TIER_SWAP is not keyed");
+    }
+    {
+        const std::string d = caseDir("HotRecordLines");
+        bool ok = true;
+        const cache::EngineKey e = processEngine();
+        std::string record;
+        {
+            auto c = openCache(d, 1ull << 30, &e);
+            c->linked(keyFor(*c, "f", LowerReason::Demand, CachedKind::CodeUnit), LowerReason::Demand,
+                      unitOf(bytesOf(100, 1), facts));
+            UnitCacheKey hot = keyFor(*c, "f", LowerReason::TierUp, CachedKind::HotUnit);
+            c->linked(hot, LowerReason::TierUp, unitOf(bytesOf(200, 2), facts));
+            c->waitIdleForTest(5000);
+            ok = waitFor([&] { return c->lastRunHeads(CachedKind::HotUnit).size() == 1; }, 3000);
+            ok = ok && c->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"f"} &&
+                 c->lastRunHeads(CachedKind::HotUnit) == std::vector<std::string>{"f"} &&
+                 c->lastRunHeads(CachedKind::DataUnit).empty();
+            for (const std::string &f : listDir(d + "/v1/last"))
+                record = readAll(d + "/v1/last/" + f);
+            ok = ok && record.find("\nhot " + cache::toHex(hot.digest) + " f\n") != std::string::npos;
+        }
+        // A second open reads the record with its hot line, and prefetches both entries.
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        auto c2 = openCache(d, 1ull << 30, &e);
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        ok = ok && waitFor([&] { return readAll(report).find("prefetch\t") != std::string::npos; }, 10000);
+        ok = ok && c2->lastRunHeads(CachedKind::HotUnit) == std::vector<std::string>{"f"} &&
+             c2->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"f"};
+        result("HotRecordLines", ok, record + " / " + readAll(report));
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && std::strcmp(argv[1], "--child") == 0)
         return childMain(argv[2], argv[3]);
@@ -1218,6 +1372,7 @@ int main(int argc, char **argv) {
     raceCase();
     reviewCases();
     configCase();
+    hotCases();
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

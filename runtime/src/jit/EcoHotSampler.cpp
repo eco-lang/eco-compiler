@@ -521,7 +521,10 @@ void HotMonitor::threadMain() {
         // it collects what was still on its way.
         const bool last = stopping_;
         lock.unlock();
-        pollNow(hotMonotonicNs());
+        const int64_t now = hotMonotonicNs();
+        pollNow(now);
+        if (config_.afterPoll)
+            config_.afterPoll(now, last);
         lock.lock();
         if (last)
             break;

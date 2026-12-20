@@ -1,7 +1,7 @@
 ---
 status: partial
 updated: 2026-12-19
-remaining: "Built and measured (C0 to C9); the decision record is filled in and its word is 'worse' for entry counting (count-loops: no different from sampling). Owed: the user's ruling on the record (keep or remove the experiment's code, 'Removal'); 09 re-takes the detector rows on its frozen binary; held gates on the user's go: the whole test binary and stress-test, full, check, bootstrap, the static musl Docker check, Mac and Windows builds. Known and left alone: three eco-system programs fail under the tiny nursery with the walk check with tiering off as well (As built)."
+remaining: "Built and measured (C0 to C9), plus the either detector (both, both-loops; addenda to 'Decision record' and 'As built'). Record: entry counting is worse than sampling by the fixed rule; count-loops and both are no different; both-loops reads better on the optimized self-compile. A user ruling relayed by the coordinator on 2026-12-19 chooses count-loops going forward and re-explores sampling at the end of the series; that ruling cut the either-detector measurement short (Bench jit-core has under 3 passes there and is not read). Owed: a new plan for what that ruling sets in motion (Design 9's list); 09 re-takes the detector rows on its frozen binary; held gates on the user's go: the whole test binary and stress-test, full, check, bootstrap, the static musl Docker check, Mac and Windows builds. Known and left alone: three eco-system programs fail under the tiny nursery with the walk check with tiering off as well (As built)."
 ---
 
 # `eco run` tiering, phase 6.5: a counting detector beside the sampler (exploration)
@@ -886,6 +886,93 @@ is the proof); the comparison was taken with 06's provisional sampler constants 
 it); W4's and W5's noise bands are wide (n 11 % and 27 %), so only large differences read there;
 the calibration grid's edge was reached, so "equal picks" was never achieved.
 
+### Addendum 2026-12-19: the either detector measured (`both`, `both-loops`)
+
+Taken after the record above with the same protocol; 166 runs, every output checked, none
+failed, none dropped; rows in `benchmarks/eco-run-tiering-detect/runs.csv` (label prefix
+`6x5b-`), tables in `results.md` ("Follow-up"). All five arms were re-taken together, so each
+table is one session on one binary. The branch was rebased onto master during the session: W1
+and the sweep are on the binary from before the rebase (`eco-run-tiertest` 00683a90e1dd685a...),
+W2, W3, W4, W6a, W6b on the rebuilt one (141e822319da10b5...). Check rows on the rebuilt
+binaries: stock `eco-run` `-O2` 141.72 s and `-O0` 149.42 s, `sample` 107.25 s, `both-loops`
+105.52 s, all within 0.8 % of W1's medians: the rebase did not move the baseline.
+
+A user ruling relayed by the coordinator (2026-12-19: `count-loops` is the detector going
+forward, sampling is re-explored at the end of the series, testing is trimmed) cut the session
+short: **W4 has one whole pass and part of a second and is not read by the rule**; no extension
+passes were taken after it.
+
+Medians; `d` against `sample`; reading by the rule's `n = max(1 %, 2 x the larger spread)`.
+
+| workload (passes) | off-O0 | off-O2 | sample | count | count-loops | both | both-loops |
+|---|---|---|---|---|---|---|---|
+| W1 optimized self-compile, s (5) | 149.17 | 141.98 | 108.05 | 106.21 (-1.7 %, no different) | 105.62 (-2.2 %, n 6.7 %, no different) | 107.05 (-0.9 %, no different) | **105.47 (-2.4 %, n 2.1 %, better)** |
+| W2 dev self-compile, s (3) | 176.95 | 168.20 | 132.96 | 131.88 (-0.8 %, no different) | **131.15 (-1.4 %, n 1.0 %, better)** | 131.99 (-0.7 %, no different) | 131.68 (-1.0 %, no different) |
+| W3 Hello build, s (5) | 30.22 | - | 30.44 | 30.61 (no different) | 30.72 (no different) | 30.51 (no different) | 30.84 (no different) |
+| W4 jit-core held-out, ms (1 to 2, not read) | 169.11 | - | 78.79 | 94.02 | 77.02 | 77.31 | 76.88 |
+| W6a LongCalls, s (3) | 8.55 | - | 5.60 | **8.64 (worse)** | 5.55 | 5.62 | 5.61 |
+| W6b ShortCalls, s (5) | 3.68 | - | 3.72 | **4.17 (worse)** | **4.78 (worse)** | **4.20 (worse)** | **4.81 (worse)** |
+
+By the rule over the optimized-mode workloads read here (W1, W3; W4 not read, W5 not retaken):
+`count`, `count-loops` and `both` are **no different** from sampling, `both-loops` is **better**
+(on W1 only, by 2.4 % against a band of 2.1 %). On W1 `count-loops` has the same median
+advantage but one slow run of five (108.56 s) widens its band to 6.7 %.
+
+| W1 (5 passes) | user+sys s | units tiered | tier lowering s | precision | recall by unit | recall by hot time | wasted tier work |
+|---|---|---|---|---|---|---|---|
+| sample | 247.0 | 818 | 15.3 | 0.76 | 0.82 | 0.971 | 0.18 |
+| count | 256.5 | 2,094 | 25.0 | 0.35 | 0.94 | 0.990 | 0.46 |
+| count-loops | 263.9 | 2,389 | 32.5 | 0.32 | 0.99 | 0.998 | 0.56 |
+| both | 258.9 | 2,153 (219 by sample, 1,963 by count) | 27.2 | 0.35 | 0.98 | 0.997 | 0.47 |
+| both-loops | 265.8 | 2,417 (111 by sample, 2,332 by count) | 33.4 | 0.32 | 0.99 | 0.999 | 0.56 |
+
+W2 reads the same way (precision 0.75, 0.28, 0.27, 0.28, 0.26; recall by hot time 0.970, 0.986,
+0.997, 0.995, 0.998; tiered 921, 2,919, 3,216, 3,003, 3,245). Peak RSS is the same in every arm
+(10.2 to 10.4 GiB on W1 and W2). First tier-1 publication on W1 is 4.2 to 4.3 s after main in
+every arm.
+
+**Detector-only overhead** (nothing tiers) against `off-O0`: W1 `both-only` +1.5 %,
+`both-loops-only` +2.4 %, both inside the band (the second arm has one run of 215.91 s among
+five, kept). W4, not decision-grade: `both-only` +2.5 % (2 runs), `both-loops-only` +5.0 %
+(1 run); 6.5 had count-only +2.4 % and count-loops-only +4.5 % there.
+
+**Sweep on W1** (single runs, not decision-grade).
+
+| setting | s wall | units tiered | tier lowering s | user+sys s |
+|---|---|---|---|---|
+| sample, theta 10 ms (median of 5, for reference) | 108.05 | 818 | 15.3 | 247.0 |
+| sample, theta 3 ms | 106.00 | 2,147 | 34.1 | 265.0 |
+| sample, theta 1 ms | 106.12 | 2,189 | 35.4 | 266.6 |
+| both-loops, theta 10 ms, N 102,400 | 106.48 | 2,413 | 33.9 | 268.5 |
+| both-loops, theta 3 ms | 106.03 | 3,022 (1,375 by sample) | 42.3 | 275.5 |
+| both-loops, theta 1 ms (extra) | 105.55 | 3,062 (1,451 by sample) | 43.6 | 277.1 |
+
+What the sweep says: **most of counting's lead over the sampler on the self-compile is its
+lower effective threshold, not the method.** The sampler at theta 1 ms or 3 ms tiers about as
+many units as counting does (2,150 to 2,190 against 2,094 and 2,389) and lands at 106.0 to
+106.1 s, where `count` (106.2) and `count-loops` (105.6) are. Theta 1 ms and 3 ms are the same
+setting in practice: a signal arrives once per 4 ms tick and stands for about 4 ms, so any
+theta at or below 4 ms means "one sample". Past about 2,100 units more tiering buys nothing
+measurable here: 3,000 units read 105.6 to 106.0 s for 8 to 10 s more lowering CPU. What the
+method itself changes is elsewhere: which units are picked (the same ones every run under
+counting), how soon (median verdict lag 2.8 to 3.7 s against 6.9 s), the cost of counted
+tier-0 code (ShortCalls +12 % and +29 %), and that entry counts alone never see a long call.
+
+**What `both` buys and costs.** Over sampling alone: counting's earlier and wider picks, which
+is 0.9 % (`both`, inside the band) to 2.4 % (`both-loops`) on the optimized self-compile, for
+10 to 19 s more CPU and the counted code's cost on small-call code. Over `count` alone: the
+sampler catches the long calls entry counts cannot see (LongCalls 5.62 s against 8.64 s; on
+jit-core's one pass `both` reads as `count-loops` does, not as `count`), and about 100 hot-list
+units per self-compile get their verdict from the sampler first. Over `count-loops` alone:
+nothing measurable (W1 105.47 against 105.62 s, W2 131.68 against 131.15 s; the sampler gives
+111 of 2,417 verdicts), while the signal, the timer and the sampler's exposure come back. `both`
+also keeps tiering alive on counts when the sampler cannot start. The ship decision is not made
+here.
+
+**UNVERIFIED in this addendum:** W4 under the rule (cut); the 215.91 s run's cause; the storm
+leg's form of the script case `tier-detect-both` (written, not run: `run-signal-storm` was not
+in this follow-up's gates).
+
 ## As built
 
 Built 2026-12-19, C0 to C9. Report: `/tmp/ecorun/tier-build/reports/step06x5.md` (scratch).
@@ -938,3 +1025,112 @@ under the sampler and under counting alike (298 passed, 3 failed each): a defect
 configuration, beside R-B6's tenure-grant abort, not of this phase.
 
 **Owed on the user's go.** The ruling on the record; the held gates named in the front matter.
+
+### Addendum 2026-12-19: the either detector (`both`, `both-loops`)
+
+Built after the record above, on the user's ruling that no detector is chosen before step 10 and
+that sampling, counting and both together are carried forward (RULINGS R-B15). Report:
+`/tmp/ecorun/tier-build/reports/step06x5b.md` (scratch).
+
+**What was added.**
+
+- `TierDetect::{Both, BothLoops}` (`EcoTiering.{h,cpp}`; names `both`, `both-loops`;
+  `tierDetectCounts`, `tierDetectCountsLoops`, `tierDetectSamples`). The test hosts' switch
+  `ECO_RUN_TIER_TEST_DETECT` takes the two new names (`EcoTierTesting.h`). Nothing else reads them.
+- `eco::jit::EitherSource` (`EcoUnitCounters.{h,cpp}`): one `HotSource` that owns the sampler and
+  the `CountSource`. The `HotMonitor`, its one over-listener call and `requestTierUp` are
+  unchanged; `requestTierUp` already ignores a unit that is not Cold, and the source itself
+  reports a unit only the first time either part names it and records which part did
+  (`by(unit)`, `verdictsBy`).
+  - `start`: the count source first (it needs nothing from the system), then the sampler. A
+    sampler that cannot start (no timer, another handler on signal 61) leaves the run tiering on
+    counts alone: `start` still returns true, `sampling()` is false, `sampleOff()` has the
+    sampler's words, and `--verbose` prints `tier: sampling off (<reason>), counting alone`.
+    The reverse cannot happen. The load does not ask the sample-timer probe under any counting
+    detector (as under `count`); the signal reservation and the tracer rule stay.
+  - `stop`: the sampler first (its timer is deleted), then the count source. With a drain
+    `finishForExit` stops the source before the drain waits, as under `count` (the rule keys on
+    "the run counts"), so the final count poll comes before the drain and the sample timer is
+    gone before the scheduler closes. Without a drain the order is the sampler's.
+  - `poll`: the sampler, then the counters.
+- Engine (`EcoLazyEngine.{h,cpp}`): the one construction site builds the sampler when the
+  detector samples, the count source when it counts, and the either source over the two when
+  both; counted units, the counter page and the request field are exactly `count`'s (`both`) and
+  `count-loops`'s (`both-loops`), so the counted tier-0 objects and their cache keys are the
+  same as under counting alone. `eitherSource()`, `tierSamplingOffDetail()`.
+- Unit log: `events.csv`'s first line ends `tier_detect=both tier_hot_calls=<n>` (or
+  `both-loops`). `hot.csv` in the two new modes only: the sampler's pairs with their real
+  values, then `detect=both hot_calls= counted= scans=`, then `sampling=on|off by_sample=<n>
+  by_count=<n>`; header `unit,samples,cpu_s,state,over_s,calls,by`; `by` is `sample`, `count`
+  or empty for a unit without a verdict. The files of `sample` and of `count` / `count-loops`
+  runs are byte for byte what they were.
+- `--verbose` (`EcoRunDriver.cpp`): `tier: on (to -O2, <k> threads, both, hot <theta> ms or <n>
+  calls)` and at exit `tier: both: <n> units over (<a> by <theta> ms sampled, <b> by <n>
+  calls), <s> samples, <t> s sampled CPU, <d> dropped`.
+- Tests: `JitCount/EitherSourcePoll` (either part gives a verdict once; the exact `hot.csv`
+  text), `EitherSampleCannotStart`, `EngineBoth` (both forms), `BothSamplerCannotStart`
+  (another handler on signal 61: the run tiers by count), `BothDrainTakesFinalCount`,
+  `TierUpByEither` (by count with theta out of reach, by sample with the count out of reach,
+  and `both-loops`); the two names in `JitTier/TestEnvSelect`; `jit-tier-tsan` arm `either`
+  (the two parts race to give a unit its verdict while a third thread reads the source's
+  state); script case `tier-detect-both` in `run-eco-run-tests.sh`, and the detector legs run
+  under `ECO_RUN_TESTS_TIER_DETECT=both|both-loops`.
+- Invariants: SYS_014 and CGEN_108 amended (the either detector; the drain order under a
+  counting detector, which CGEN_108 did not state).
+- Harness: `detect-run.py` rows `both`, `both-loops`, `both-only`, `both-loops-only`;
+  `detect-analyse.py arms` (one table per workload over every arm, each read against `sample`
+  by the same `d` and `n`) and `csv`.
+
+**Not changed.** With the switch unset or at `sample`, `count`, `count-loops`: behaviour, unit
+logs, and the 13,934 tier-0 and 10 AOT object hashes (equal to step 04's, before and after the
+rebase onto master of 2026-12-19). No default, no documented option.
+
+**Removal.** If the either mode is not kept: `EitherSource`, the two enumerators and their three
+helpers, the engine's third branch and two accessors, the two `--verbose` forms, the six
+`JitCount` cases, the TSan arm, the script case, the invariants' either sentences. If counting
+goes, this goes with it.
+
+### Addendum 2026-12-19: user ruling U6 applied (`count-loops` is what `--tier=on` does)
+
+Done with step 07 (`plans/eco-run-tiering-07-cache.md`, part A of its build). The ruling is U6 of
+`plans/eco-run-tiering.md`: counting with loops is the detector going forward, and sampling is
+looked at again only in step 10's decision round. `--tier` itself stays opt-in (default off).
+
+What changed:
+
+- **Default.** `kDefaultTierDetect = TierDetect::CountLoops` (`EcoTiering.h`) is the default of
+  `LoadOptions::tierDetect` and `LazyEngineOptions::tierDetect`, so `--tier=on`, `ECO_RUN_TIER=on`
+  and `ECO_RUNNER_FLAGS=--tier=on` count in every host: `eco-run`, `eco-run-tiertest`, the JIT
+  E2E runner. With tiering on, tier-0 code of the units that may tier carries entry and loop-latch
+  counters; no sample handler is installed and no timer is armed.
+- **Still test-host only.** `sample`, `count`, `both`, `both-loops` through
+  `ECO_RUN_TIER_TEST_DETECT`. No product option names a detector (step 10 decides).
+- **Policy.** `tierProbesFor(detect, probes)` (`EcoTiering.cpp`) is the one place that says which
+  probes a detector asks. A detector that counts alone asks none of the sampler's three (signal
+  reservation, sample timer, tracer), so `tier: off (timer)` and `tier: off (debugger)` no longer
+  arise under the default; a run tiers under a debugger and under the signal storm hook. `both` /
+  `both-loops` ask for the signal and the tracer, not the timer (as before). Signal 61 stays
+  reserved by `eco-run` before `main` (SYS_013 unchanged).
+- **`--verbose`.** The load line is `tier: on (to -O2, <k> threads, count-loops, hot 102400
+  calls)`, with `, forced` after `calls` under `ECO_RUN_TIER_HOT_MS=0` (new); the exit line is
+  `tier: count-loops: <n> units over 102400 calls`. The sampler's lines are unchanged and appear
+  only under the switch.
+- **`ECO_RUN_TIER_HOT_MS`.** Under the default only `0` (forced mode) has an effect; other valid
+  values are accepted and ignored by counting. The help text and `docs/options.md` say so.
+- **Unit log.** A default tiered run's `events.csv` head ends `tier_detect=count-loops
+  tier_hot_calls=102400` and its `hot.csv` is the counting form (`... detect=count-loops
+  hot_calls= counted= scans=`, column `calls`), as 6.5 built them.
+- **Objects.** With tiering off: unchanged (hashes equal to step 04's). With tiering on: tier-0
+  objects are the counted ones, under their own key line (`counting=entries+loops`).
+- **Tests.** `JitTiering/*` (the sampler's suite) and `JitTier/LogRows` name `Sample`
+  explicitly; `JitTiering/Policy` gained the `tierProbesFor` cases; `run-eco-run-tests.sh`
+  expects counting in its tiering cases (`tier-verbose-on`, `tier-report`,
+  `tier-unit-log-counting`), also under the storm, and keeps one sampler case behind the switch
+  (`tier-detect-sample`, with its storm branch); the CMake leg `run-eco-run-tests-sampling` is now
+  `run-eco-run-tests-tiered`.
+- **Invariants and docs.** CGEN_108 (no longer "experiment only") and SYS_014 (the sampler is a
+  test-host detector) reworded; `docs/eco-run.md` ("Hot detection" under "Tiering", the debugger
+  note, the cache section), `docs/options.md`, `docs/build-targets.md`.
+
+The "Removal" lists above now describe removing the *default*, not an experiment: if sampling is
+chosen at step 10, set `kDefaultTierDetect` back to `Sample` and revert the texts named here.

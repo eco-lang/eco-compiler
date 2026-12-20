@@ -23,6 +23,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+// Keyed although it starts with ECO_RUN_ (listed first: the first match wins). The loop-swap
+// switch of the product (user ruling U13, CGEN_110): it decides whether tier-0 objects carry
+// lazy swap sites. The request key differs between its values already (a loopSwap line); the
+// variable is keyed as well.
+ECO_RUN_CACHE_ENV_KEYED("ECO_RUN_TIER_SWAP", "EcoTiering.cpp resolveProductTierSwap, EcoRunDriver.cpp")
+
 // Run-only: eco-run's own settings (M23), the heap configuration (HEAP_082: no
 // lowering code reads it), the harnesses.
 ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_RUN_")

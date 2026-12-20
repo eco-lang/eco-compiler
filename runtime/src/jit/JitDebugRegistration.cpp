@@ -6,7 +6,8 @@
 // emitted, the copy is linked into the GDB JIT descriptor. Under the lazy
 // engine that happens per unit as it links, on the compile thread that links
 // it, before any slot points into the unit (M33f), so gdb knows a function
-// before it can run. Nothing else in eco-run registers objects, so one mutex
+// before it can run; tier-1 objects the same way on the tier thread that links
+// them, while the program runs. Nothing else in eco-run registers objects, so one mutex
 // guards the descriptor.
 //
 //===----------------------------------------------------------------------===//

@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-19
+remaining: "Constants frozen and the one evaluation taken; see 'As built' and 'Decision record'. Not evaluated: bar 3's start-up probes (3b), bars 2 and 4 on 4 CPUs, the D17 gauge (no CPU time per unit under counting). Bar 4's json-long part reads FAIL by 0.7 % on two runs of a noisy row: step 10's decision round repeats it. Held, on the user's go: the whole test binary and stress-test, full, check, bootstrap, the static musl Docker check, Mac and Windows builds."
 ---
 
 # `eco run` tiering 09: tune and freeze the constants, then one evaluation
@@ -607,6 +608,195 @@ Ruled in the index, 2026-12-18 (Part 9):
 - Durations of the evaluation on 12 and on 4 CPUs.
 - Whether `SYS_014` / `HEAP_106` quote provisional values.
 
-## Decision record
+## As built (2026-12-19)
 
-(Filled in by this step.)
+The plan above was written for the sampler. Rulings made during the build change what this step
+tunes and how much it measures; this section and the decision record are what was done.
+
+**Rulings acted on** (`/tmp/ecorun/tier-build/RULINGS.md`): R-B16 (U6: `count-loops` is the
+detector; U7: one run per arm, few rows), R-B17 (the quiet gate before every timed row: busy CPUs
+over 5 s below 0.5; readings were 0.02 to 0.15), R-B18 to R-B20 (references; loop swapping off in
+every row), R-B5 (kept inputs under `/tmp/ecorun/tier-build/keep/`).
+
+**What was tuned, and what was not.**
+
+- Tuned: `kTierHotCalls` (the count-loops threshold) and `kTierMaxUnitOps`. One run per candidate;
+  a candidate replaces the provisional value only if it is more than 2 % better on the workload it
+  targets and not more than 1 % worse on the others; a winner is confirmed by one repeat of it and
+  of the provisional value.
+- Not tuned, frozen at their values: `kTierThreadsMax` (2; the tier queue is not backed up on 12
+  CPUs at the frozen values), `kTierSlabReserve`, `kTierFactsBytes`.
+- Not tuned, left for step 10's decision round: `kTierSamplePeriod` and `kTierHotCpu` (the
+  sampler is a test-host detector since U6).
+- Measured only: the first-publication delay of the tier split facts (decision record, item 4).
+
+**Deviations from the plan.**
+
+- No `benchmarks/eco-run-tier09.sh`, no `spec-predict-*` overrides, no `FROZEN` / `EVALUATED`
+  files, no `benchmarks/eco-run-tiering-tuning/`: the rows were taken with a scratch driver
+  (`/tmp/ecorun/tier-build/step09/meas/run.py`, built on
+  `benchmarks/eco-run-tiering-detect/detect-run.py` as step 07's was). The evaluation ran once,
+  after the freeze, on the frozen binary (sha256 `54d94389...`).
+- Tuning rows used `eco-run-tiertest` (the threshold through `ECO_RUN_TIER_TEST_HOT_CALLS`, the
+  cap through three scratch binaries that differ in that constant only); evaluation rows used the
+  stock `eco-run`.
+- `kTierMaxUnitOps` was tuned on the compiler's self-compile as well as on Bench, and theta and k
+  were not "00's and 01's values by rule" but what the rulings left: this replaces Design 2.
+- One run per row, not interleaved pairs; Design 5's "inconclusive" rule was not applied. A second
+  run was taken only where the first was within 3 % of a bar.
+- Baselines are the frozen binary's own untiered rows of the same session; step 00's proposed
+  figures are shown beside them.
+- Rows not taken: the start-up probes (TD3), the sampler cost rows (TD4), the detector rows under
+  `count` or `sample`, `make --optimize` of Bench (EV4), bars 2 and 4 on 4 CPUs.
+- A warm-cache row was taken (the plan had none).
+- Every row carried `--report-lowering` and a unit log, which earlier steps' rows did not both
+  carry; the base tuning row read 106.3 s against the 105.5 to 105.7 s reference, and its repeat
+  105.4 s.
+
+**Changed in the tree:** `runtime/src/jit/EcoTiering.h` (`kTierMaxUnitOps` 2048 to 8192; comments
+of the frozen constants), `docs/eco-run.md` (the cap), this plan, the index. No invariant row
+names a value that changed. No test hard-codes the cap; the tests that print 102400 still hold.
+
+**Tests after the freeze** (each once; output under `/tmp/ecorun/tier-build/step09/`):
+`test --filter Jit` 191 / 191, `--filter Unit` 71 / 71, `run-eco-run-tests` and
+`run-eco-run-tests-tiered` 137 cases and 0 failed each, `elm-core/` under
+`ECO_RUNNER_FLAGS=--tier=on ECO_GC_WALK_CHECK=1` 117 / 117, tier-0 (13,934) and AOT (10) object
+hashes with tiering off equal to step 04's.
+
+## Decision record (2026-12-19)
+
+12 CPUs unless said; `--no-cache`; `count-loops`; loop swapping off; one run per row. Wall in
+seconds, Bench in ms (geomean of the 26 jit-core medians).
+
+### 1. Frozen constants
+
+| constant | value | how chosen |
+|---|---|---|
+| `kTierHotCalls` | 102,400 (kept) | tuned: no candidate more than 2 % better (table 2) |
+| `kTierMaxUnitOps` | **8192** (was 2048) | tuned: smallest candidate that won; confirmed by a repeat (table 3) |
+| `kTierThreadsMax` | 2 (kept; effective 1 on 4 CPUs) | not tuned: queue wait from verdict to job start has median 4 ms and 95th percentile 0.09 to 0.10 s on the self-compile |
+| `kTierSlabReserve` | 64 MiB (kept) | not tuned: the self-compile links 47 MiB of code in a 1536 MiB slab |
+| `kTierFactsBytes` | 160 MiB (kept) | not tuned: step 00's measurement |
+| `kTierHotCpu`, `kTierSamplePeriod` | 10 ms, 1 ms (kept) | not tuned: sampler only; step 10's decision round |
+| `kTierUpLevel`, `kTierMonitorPeriod`, `kTierJobBytes`, `kTierSampleRing` | unchanged | not in scope |
+
+### 2. `kTierHotCalls` (cap 2048, `eco-run-tiertest`)
+
+| threshold | self-compile wall | CPU | units tiered | tier lowering | queue wait p95 | Bench tuning half | its units, lowering |
+|---|---|---|---|---|---|---|---|
+| 10,000 | 108.26 | 303.7 | 5,798 | 65.0 s | 1.51 s | 103.39 | 112, 2.23 s |
+| 30,000 | 107.07 | 288.0 | 4,031 | 50.4 s | 0.56 s | 102.38 | 112, 2.21 s |
+| **102,400** | 106.34 (repeat 105.43) | 268.9 | 2,390 | 32.9 s | 0.06 s | 102.88 (repeat 102.71) | 108, 2.19 s |
+| 300,000 | 107.21 | 254.8 | 1,425 | 21.3 s | 0.03 s | 105.48 | 94, 1.97 s |
+
+No candidate is better by more than 2 % on either workload. Lower thresholds cost 19 to 35 s of
+CPU and back the queue up for no wall time. 300,000 saves 14 s of CPU (5 %) at +0.8 % wall on the
+self-compile, but is 2.5 % slower on the Bench half (`list-fold` 64 ms against 42: its loop is
+found too late), so "prefer the higher threshold when flat" does not apply. Kept: 102,400.
+
+### 3. `kTierMaxUnitOps` (threshold 102,400, `eco-run-tiertest`)
+
+| cap | Bench (26) | `dc-list-mapn` | self-compile wall | CPU | units tiered | tier lowering | longest single lowering | exit row | units over the cap: compiler / Bench |
+|---|---|---|---|---|---|---|---|---|---|
+| 2048 | 91.31 (repeat 91.15) | 150 (153) | 106.34 (105.43) | 268.9 | 2,390 | 32.9 s | 0.146 s | 0.8 ms | 183 / 8 |
+| **8192** | 88.06 (repeat 88.42) | 59 (59) | 104.48 (104.72) | 266.6 | 2,409 | 36.5 s | 0.410 s | 0.8 ms | 16 / 2 |
+| 32768 | 87.82 | 57 | 105.24 | 267.7 | 2,408 | 37.0 s | 0.419 s | 0.8 ms | 1 / 0 |
+| none | 87.78 | 58 | 104.74 | 268.3 | 2,410 | 37.3 s | 0.426 s | 0.7 ms | 0 / 0 |
+
+8192 is 3.6 % and 3.0 % better than 2048 on Bench (its target) and 1.7 % and 0.7 % better on the
+self-compile; 32768 and no cap are within 0.3 % of it. Chosen: 8192, the smallest that wins.
+What it costs: 27 units above 2048 ops tier on the self-compile (4.0 s of lowering), and the
+longest single tier lowering rises from 0.15 s to 0.41 s (a unit of 7,333 ops; 0.44 to 0.46 s in
+the evaluation rows). That is above the 0.25 s that step 00's rule for this cap (D7, Lmax)
+allowed: an exit that falls inside such a lowering waits for it. No exit in any row did: the exit
+rows read 0.1 to 5 ms. The hot function of `dc-list-mapn` has 8,036 ops, so 8192 fits it with
+156 ops to spare; that is a fact about this benchmark, not a rule. The user may prefer no cap.
+
+### 4. First-publication delay of the tier split facts (measured only; nothing built)
+
+- Self-compile: first verdict 2.8 s after main, the facts build takes 1.43 to 1.47 s, first
+  publication at 4.2 to 4.3 s; 22 of 2,390 units wait for it. Hello build: 6 of 34. Bench: first
+  verdict 0.18 s after main, facts 0.20 s, first publication 0.40 s, in processes that run about
+  1.0 s after main: in the median process every tiered unit waits for the facts.
+- Where the time goes (scratch timing patch, reverted): on the compiler 1.37 s = symbol graph
+  0.82 s, op counts 0.40 s, solo callees 0.06 s, big `$cap` test 0.07 s, rest 0.02 s; on Bench
+  0.21 s = 0.15 + 0.05 + 0.02. So 89 % is spent rebuilding two things that do not depend on the
+  level and that the base facts already hold.
+- Fix A (recommended): let the tier facts reuse the base facts' symbol graph and op counts, and
+  compute only the level's own parts (about 0.15 s on the compiler, 0.02 s on Bench). A change in
+  `EcoSplit.cpp` and `SplitFacts` ownership.
+- Fix B: start the facts build when main starts, on the first tier thread. Two lines in the
+  scheduler, but it then runs in every tiered run, also those in which nothing becomes hot (1.4 s
+  of CPU and up to 158 MiB on a compiler-sized program), every short program's exit then cancels
+  it, and HEAP_106 says otherwise today.
+- Not built: neither is a constants change, and B is not obviously safe. The gain is bounded by
+  the delay times the share of time not saved by `-O2` code: under 0.75 s (0.7 %) on the
+  self-compile. On Bench it moves the first timed runs, not the median.
+
+### 5. The evaluation (frozen stock `eco-run`, sha256 `54d94389...`)
+
+| row | wall or figure | user+sys | peak RSS MiB | gate | units tiered | tier lowering | output |
+|---|---|---|---|---|---|---|---|
+| self-compile, optimized MLIR, tiered | 105.16 | 271.0 | 10,441 | 0.07 | 2,408 | 36.6 s | equal |
+| same, untiered `-O2` / `-O0` | 141.75 / 149.84 | 384.9 / 269.7 | 10,387 / 10,311 | 0.04 | | | equal |
+| self-compile, dev MLIR, tiered | 130.08 | 294.0 | 10,236 | 0.03 | 3,233 | 38.5 s | equal |
+| same, untiered `-O0` / `-O2` | 178.47 / 169.33 | 294.5 / 402.8 | 10,168 / 10,246 | 0.03, 0.07 | | | equal |
+| Hello build, optimized compiler, tiered / `-O0` | 30.51 / 30.58 | 106.2 / 105.4 | 3,173 / 3,474 | 0.03, 0.06 | 34 | 0.39 s | equal |
+| Hello build, dev-MLIR compiler, tiered / `-O0` | 31.87, 31.11 / 31.17, 30.52 | 104.7, 102.6 / 101.4, 98.7 | 3,177 / 3,041 | 0.03, 0.04 | 44 | 0.52 s | equal |
+| Bench jit-core, tiered / `-O2` / `-O0` | 87.83 / 89.27 / 191.65 ms | 709 / 791 / 739 | 712 / 714 / 701 (geomean) | 0.04 | 194 | 4.2 s | sizes ok |
+| Bench json-long median, tiered / `-O2` | 63, 68.5 / 60, 63 ms | 39.2 / 39.2 | 703 / 693 | 0.02 to 0.06 | 13 | 0.17 s | ok |
+| self-compile, tiered, cache cold fill | 107.48 | 279.8 | 10,402 | 0.04 | 2,409 (all miss) | 38.4 s | equal |
+| self-compile, tiered, cache warm | 90.75 | 197.7 | 10,374 | 0.04 | 2,398 (2,397 hits) | 1.8 s | equal |
+| 4 CPUs: self-compile tiered | 116.17 | 232.1 | 10,321 | 0.04 | 2,424 | 34.6 s | equal |
+| 4 CPUs: untiered `-O0` / `-O2` | 159.45 / 173.28 | 237.6 / 345.7 | 10,312 / 10,376 | 0.04, 0.05 | | | equal |
+| 4 CPUs: Hello tiered / `-O0` | 39.04 / 38.92 | 76.8 / 74.6 | 3,149 / 3,088 | 0.04 | 34 | 0.34 s | equal |
+
+On 4 CPUs one tier thread runs (k = 1) and the queue is backed up: wait from verdict to job start
+has median 0.10 s and 95th percentile 0.77 s (12 CPUs: 0.005 s and 0.09 s).
+
+### 6. The bars (index Part 5)
+
+| bar | 12 CPUs | 4 CPUs |
+|---|---|---|
+| 1 optimized self-compile: at most 126.31 s (step 00) and at least 5 % below untiered `-O2` | **PASS**: 105.16 s, 25.8 % below 141.75 | **PASS**: 116.17 s, 33.0 % below 173.28 |
+| 2 dev self-compile: at most 159.35 s and at least 10 % below untiered `-O0` | **PASS**: 130.08 s, 27.1 % below 178.47 | not run |
+| 3 Hello build at most 1.05 x untiered `-O0` | **PASS**: optimized compiler 0.998 x; dev-MLIR compiler 1.022 x and 1.019 x (two runs). Against step 00's fixed figures: 30.51 against 30.67 passes; 31.87 and 31.11 against 31.67: one run over, one under | **PASS**: 1.003 x |
+| 3b start-up probes | not evaluated | not evaluated |
+| 4 Bench geomean at most 1.10 x untiered `-O2` | **PASS**: 0.984 x | not run |
+| 4 json-long median at most 1.05 x untiered `-O2` | **FAIL**: 1.050 x and 1.087 x; 1.057 x on the 20 timed runs of each arm pooled (65 against 61.5 ms). Step 00's fixed figure is 65.1 ms. The fastest timed run is 56 to 58 ms tiered against 52 to 53 ms. Phase 6.5 measured a 26.6 % noise band on this row | not run |
+| 5 peak RSS at most 12 GiB and at most untiered `-O0` + 1 GiB | **PASS**: 10.20 GiB, +130 MiB (dev MLIR 10.00 GiB, +68 MiB) | **PASS**: 10.08 GiB, +9 MiB |
+| 6 identical outputs, no gate regression | **PASS** | **PASS** |
+
+Background CPU of tier jobs: 36.6 s of lowering and linking plus 1.45 s of facts on the optimized
+self-compile (38.5 s on dev MLIR), on idle threads; the whole run's CPU is 271 s, against 270 s
+untiered at `-O0` and 385 s at `-O2`.
+
+A-opt (bars 1, 3 opt rows, 4, 5, 6, the stack check): every bar passes on 12 CPUs except bar 4's
+json-long part. A-dev (bars 2, 3 dev rows, 5, 6): all pass. Neither gates step 10 (U3).
+
+### 7. A-opt stack check (optimized MLIR, `-O0 --tier=on`, 64 MiB program thread)
+
+| program | `-O2 --tier=off` | `-O0 --tier=on` | verdict |
+|---|---|---|---|
+| `DeepRecursion64MiBStackTest` | exit 0, expected line | exit 0, same output (3 units tiered) | pass |
+| `LocalMultiNonTailRecTest` | exit 0 | exit 0, same output | pass |
+| `CoreIssue1123NestedCmdBatchStackOverflowTest` | exit 0 | exit 0, same output | pass |
+| `TestRunThunkStackOverflowTest` | exit 0, prints `overflow: ["Expect.equal"]` | stack overflow (signal 11), also at `-O0 --tier=off` | **fail by the plan's letter**; see below |
+
+`TestRunThunkStackOverflowTest` recurses without bound and is marked `XFAIL-NATIVE`: natively the
+process is meant to die of the overflow. At `-O0` it does. At `-O2` LLVM removes the recursion, so
+the run ends, with neither of the test's expected lines. It is not evidence about stack depth.
+
+`DeepRecursionRun`, bisected under eco-run: deepest passing depth 2,083,538 at `-O2 --tier=off`
+(32 bytes a frame) and 1,375,774 at `-O0`, with tiering on or off (48 bytes): ratio 0.66. The
+native overflow depth is D = 2,033,286, so D/2 = 1,016,643 still passes at `-O0 --tier=on`
+(D18 (a) holds for this program). The deepest corpus program, `DeepRecursion64MiBStackTest`, uses
+31.1 MiB of the 64 MiB at `-O0` by its header (not re-measured). Verdict: **pass**, with the one
+by-design overflow listed.
+
+### 8. Not evaluated
+
+- The D17 gauge (7b): `hot.csv` holds no CPU time per unit under counting, so `cold_hot_share`
+  does not fall out of these rows. What is known: units above 8192 ops are never tiered (16 in the
+  compiler, 2 in Bench); no unit was abandoned and no facts build failed in any row.
+- Bar 3b, bars 2 and 4 on 4 CPUs, the sampler cost bound, D5.

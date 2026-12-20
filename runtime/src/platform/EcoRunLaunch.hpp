@@ -163,19 +163,39 @@ struct EcoRunRequest {
     std::string programName; // the guest's argv[0]; "" leaves eco-run's default
     std::string cacheDir;    // "" -> --no-cache
     int optLevel = -1;       // the level of every lazy unit, clamped to 3; negative: leave out
+    bool optimize = false;   // send --optimize in the place of -O<n> (optLevel is then unused)
     bool deleteInput = true;
     std::vector<std::string> guestArgs;
 };
 
+// The level code by which `eco run` asks for `eco-run --optimize` (runtime/src/codegen/
+// EcoNativeAPI.h; `Terminal.Make.runLevel` in the compiler sends it for an optimized-mode build
+// at the mode's default level).
+inline constexpr int kEcoRunOptimizeLevel = -2;
+
+// Puts the level code `eco run` hands over into the request: `kEcoRunOptimizeLevel` asks for
+// --optimize, any other negative value leaves the level out (`runLevel` sends -1 for a dev-mode
+// build at the mode's default level: eco-run's own default is dev mode, which tiers from -O0),
+// 0 and above is -O<n>.
+inline void ecoRunRequestLevel(int level, EcoRunRequest &r) {
+    r.optimize = level == kEcoRunOptimizeLevel;
+    r.optLevel = r.optimize ? -1 : level;
+}
+
 // The argv that starts `exe` on the request:
-//   exe -O<n> --program-name=<p> (--cache-dir=<d> | --no-cache) --delete-input <mlir> -- <guest args>
+//   exe [--optimize | -O<n>] --program-name=<p> (--cache-dir=<d> | --no-cache) --delete-input <mlir> -- <guest args>
+// --optimize when the request says so (eco-run then starts every unit at -O0 and lowers hot units
+// again at -O2, or lowers every unit at -O2 when tiering is off; SYS_010), else -O<n>, or no
+// level option at all (dev mode: tiered from -O0, or every unit at -O0 when tiering is off).
 // No --split, --parallel-opt, --jit-threads, --eager or --speculate: eco-run lowers lazily on its
 // own automatic thread count, and ECO_JIT_EAGER, ECO_RUN_SPECULATE and ECO_JIT_UNIT_MAX_OPS reach
 // it through the environment. `--` is always sent, so a guest's `-O3` never reaches eco-run's
 // parser.
 inline std::vector<std::string> ecoRunArgv(const std::string &exe, const EcoRunRequest &r) {
     std::vector<std::string> a{exe};
-    if (r.optLevel >= 0)
+    if (r.optimize)
+        a.push_back("--optimize");
+    else if (r.optLevel >= 0)
         a.push_back("-O" + std::to_string(std::min(r.optLevel, 3)));
     if (!r.programName.empty())
         a.push_back("--program-name=" + r.programName);

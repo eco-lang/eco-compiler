@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -319,8 +320,10 @@ void testFatalBeforeBackend() {
         eco::jit::installDefaultFatalHandlers("JitTier: ");
         LoadOptions o = forcedOptions();
         o.tierDrainLimit = 120s;
-        o.compileThreadHooks.unitBegins = [](const char *) {
-            if (eco::jit::currentLoweringReason() == eco::jit::LowerReason::TierUp)
+        // (a tier job's hook, not the one around the build of the tier split facts)
+        o.compileThreadHooks.unitBegins = [](const char *root) {
+            if (eco::jit::currentLoweringReason() == eco::jit::LowerReason::TierUp &&
+                std::strcmp(root, eco::jit::kTierSplitFactsName) != 0)
                 llvm::report_fatal_error("tier test fatal");
         };
         auto p = load(manyUnits(), o);
@@ -606,6 +609,10 @@ void testLogRows() {
             LoadOptions o = forcedOptions();
             if (!on) o.tier = TierPolicy::Off;
             o.tierDrainLimit = 120s;
+            // Under the sampler: it alone leaves the tier-0 objects of a tiered run equal to an
+            // untiered run's. The default detector's tier-0 objects count (CGEN_108) and its
+            // log rows are JitCount's.
+            o.tierDetect = eco::jit::TierDetect::Sample;
             const std::string pre = prefix + (on ? "-on" : "-off");
             setenv("ECO_RUN_UNIT_LOG", pre.c_str(), 1);
             LOAD_OR_FAIL(p, manyUnits(), o);

@@ -96,7 +96,26 @@ int64_t steadyMillis() {
         .count();
 }
 
-const char *kindName(CachedKind k) { return k == CachedKind::DataUnit ? "data" : "code"; }
+// The spelling of a kind in the entry key's `kind=` line, the report and the
+// last-run record. No default: a new kind must be named here.
+const char *kindName(CachedKind k) {
+    switch (k) {
+    case CachedKind::CodeUnit: return "code";
+    case CachedKind::DataUnit: return "data";
+    case CachedKind::HotUnit: return "hot";
+    }
+    return "code";
+}
+
+// The kind `kindName` spells as `name`; false for any other text.
+bool kindFromName(llvm::StringRef name, CachedKind &out) {
+    for (CachedKind k : {CachedKind::CodeUnit, CachedKind::DataUnit, CachedKind::HotUnit})
+        if (name == kindName(k)) {
+            out = k;
+            return true;
+        }
+    return false;
+}
 
 const char *whyName(LowerReason why) {
     switch (why) {
@@ -354,7 +373,8 @@ llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64
     if (read32le(p + 8) != kLayoutVersion)
         return bad("layout version");
     const uint32_t kind = read32le(p + 12);
-    if (kind != (uint32_t)CachedKind::CodeUnit && kind != (uint32_t)CachedKind::DataUnit)
+    if (kind != (uint32_t)CachedKind::CodeUnit && kind != (uint32_t)CachedKind::DataUnit &&
+        kind != (uint32_t)CachedKind::HotUnit)
         return bad("kind");
     HeaderFields f;
     f.kind = (CachedKind)kind;
@@ -592,7 +612,7 @@ struct WriterState {
     std::atomic<bool> environmentChanged{false};
 
     // Counters (Counters).
-    std::atomic<uint64_t> hits{0}, speculativeHits{0}, misses{0}, stored{0}, storeFailed{0},
+    std::atomic<uint64_t> hits{0}, speculativeHits{0}, tierHits{0}, misses{0}, stored{0}, storeFailed{0},
         storeSkipped{0}, dropped{0}, loadFailed{0}, evicted{0}, storeMicros{0}, evictMicros{0};
     std::atomic<bool> storedThisRun{false};
 
@@ -1259,10 +1279,9 @@ bool readRecord(int dfd, const std::string &rel, Record &out) {
     for (; at < lines.size(); ++at) {
         llvm::SmallVector<llvm::StringRef, 3> f;
         lines[at].split(f, ' ', 2);
-        if (f.size() != 3 || (f[0] != "code" && f[0] != "data"))
-            return false;
         Record::Line l;
-        l.kind = f[0] == "data" ? CachedKind::DataUnit : CachedKind::CodeUnit;
+        if (f.size() != 3 || !kindFromName(f[0], l.kind))
+            return false;
         if (!digestFromHex(f[1], l.key))
             return false;
         l.head = f[2].str();
@@ -1547,6 +1566,8 @@ std::optional<CachedUnit> Cache::lookup(const UnitCacheKey &key) {
     s.hits.fetch_add(1);
     if (key.why == LowerReason::Speculative)
         s.speculativeHits.fetch_add(1);
+    if (key.why == LowerReason::TierUp)
+        s.tierHits.fetch_add(1);
     s.report("hit", kindName(key.kind), &key.digest, key.head, whyName(key.why), "", ms());
     CachedUnit out;
     out.object = std::move(object);
@@ -1666,6 +1687,7 @@ Counters Cache::counters() const {
     Counters c;
     c.hits = s.hits.load();
     c.speculativeHits = s.speculativeHits.load();
+    c.tierHits = s.tierHits.load();
     c.misses = s.misses.load();
     c.stored = s.stored.load();
     c.storeFailed = s.storeFailed.load();

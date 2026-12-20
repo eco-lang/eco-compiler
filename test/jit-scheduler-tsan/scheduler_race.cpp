@@ -22,7 +22,8 @@
 // on tier-role threads (or the speculative thread under the fallback) and tier links only on
 // thread 0, that a Hot unit's slot holds the tier value, that the two admissions never admit
 // more background jobs than the fake memory allows, that `waitTierIdle` ends with nothing queued,
-// and that nothing tier-related runs after `finishForExit`. Prints "ok".
+// and that nothing tier-related runs after `finishForExit`. Entry rounds (HEAP_108): see
+// `entryRound`. Prints "ok".
 
 #include "EcoUnitScheduler.h"
 
@@ -418,6 +419,111 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     if (!exitEarly) delete s;
 }
 
+// Entry rounds (plans/eco-run-tiering-11-lazy-loop-entries.md, HEAP_108): as a tier round, with
+// entry jobs beside the unit jobs. A requester thread asks for random entry sites (as the monitor
+// forwards seen requests) while a monitor asks for random units. The fake `lowerEntry` sleeps
+// 0-200 us, fails 2 % and honours the cancellation flag; the fake `publishEntry` (thread 0 only)
+// arms or refuses. Each round checks that no site is lowered or linked twice, links only on
+// thread 0 and only after its lowering, that `droppedEntry` is told of each site at most once,
+// that the entry totals add up to what was queued after a drain, and that nothing runs after
+// `finishForExit`.
+void entryRound(unsigned threads, bool exitEarly, uint32_t seed) {
+    using eco::jit::EntryState;
+    using eco::jit::TierLowerResult;
+    constexpr uint32_t n = 2000, sites = 4 * n;
+    const unsigned k = eco::jit::tierThreadCount(threads, 0, threads + 2);
+    if (k == 0) return;
+    auto *lowered = new std::vector<std::atomic<uint32_t>>(sites);
+    auto *linked = new std::vector<std::atomic<uint32_t>>(sites);
+    auto *dropped = new std::vector<std::atomic<uint32_t>>(sites);
+    auto *afterExit = new std::atomic<bool>(false);
+    eco::jit::TierOptions tier;
+    tier.policy = eco::jit::TierPolicy::On;
+    tier.threads = k;
+    tier.eligible.assign(n, 1);
+    tier.prepare = [](const std::atomic<bool> &) { return true; };
+    tier.lower = [=](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *) {
+        if (afterExit->load()) fail("a tier job ran after finishForExit", u);
+        return TierLowerResult::Lowered;
+    };
+    tier.publish = [=](uint32_t u) {
+        if (afterExit->load()) fail("a tier link ran after finishForExit", u);
+        return true;
+    };
+    tier.entrySites = sites;
+    tier.lowerEntry = [=](uint32_t, uint32_t site, std::chrono::steady_clock::time_point,
+                          const std::atomic<bool> *cancel) {
+        if (afterExit->load()) fail("an entry job ran after finishForExit", site);
+        thread_local std::mt19937 rng(seed * 31337 + site);
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 201));
+        if (cancel && cancel->load(std::memory_order_relaxed)) return TierLowerResult::Cancelled;
+        if (rng() % 100 < 2) return TierLowerResult::Abandoned;
+        if (++(*lowered)[site] != 1) fail("an entry was lowered twice", site);
+        return TierLowerResult::Lowered;
+    };
+    tier.publishEntry = [=](uint32_t, uint32_t site) {
+        if (afterExit->load()) fail("an entry link ran after finishForExit", site);
+        if (UnitScheduler::currentThreadNumber() != 0) fail("an entry link ran off thread 0", site);
+        if ((*lowered)[site].load() != 1) fail("an entry link without a lowered object", site);
+        if (++(*linked)[site] != 1) fail("an entry was linked twice", site);
+        return site % 5 == 0 ? EntryState::Refused : EntryState::Armed;
+    };
+    tier.droppedEntry = [=](uint32_t, uint32_t site, EntryState) {
+        if (++(*dropped)[site] != 1) fail("an entry was dropped twice", site);
+    };
+    auto *s = new UnitScheduler(
+        n, threads, eco::jit::kCompileThreadStackBytes, {},
+        [](uint32_t, uint32_t, LowerReason, const std::atomic<bool> *) { return LowerOutcome{LowerResult::Lowered, 1}; },
+        [](uint32_t, uint32_t) { return true; }, {}, tier);
+    s->setAfterExitHandler([](const char *) {
+        for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+    });
+    for (uint32_t u = 0; u < 200; ++u) s->demand(u, u);
+    s->markMainStarted();
+    auto *stop = new std::atomic<bool>(false);
+    std::thread requester([s, stop, seed] {
+        std::mt19937 rng(seed ^ 0x51ed27u);
+        while (!stop->load()) {
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t site = rng() % sites;
+                s->requestLoopEntry(site / 4, site);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    });
+    std::thread monitor([s, stop, seed] {
+        std::mt19937 rng(seed ^ 0x9e3779b9u);
+        while (!stop->load()) {
+            for (int i = 0; i < 16; ++i) s->requestTierUp(rng() % 200);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::microseconds(std::mt19937(seed)() % 30000));
+    stop->store(true);
+    requester.join();
+    monitor.join();
+    if (!exitEarly && !s->waitTierIdle(std::chrono::seconds(120))) fail("waitTierIdle reached its limit", 2);
+    s->finishForExit();
+    afterExit->store(true);
+    if (UnitScheduler::tierWorkInFlightForTest() != 0) fail("entry work in flight after finishForExit", 0);
+    const eco::jit::LazyTotals t = s->totals();
+    uint32_t armed = 0, refused = 0;
+    for (uint32_t site = 0; site < sites; ++site) {
+        const EntryState st = s->entryState(site);
+        if (st == EntryState::Lowering || st == EntryState::Linking) fail("an entry job outlived the exit", site);
+        if (!exitEarly && st == EntryState::Queued) fail("an entry left queued after waitTierIdle", site);
+        armed += st == EntryState::Armed;
+        refused += st == EntryState::Refused;
+        if ((st == EntryState::Armed || st == EntryState::Refused) != ((*linked)[site].load() == 1))
+            fail("an entry's state disagrees with its link", site);
+    }
+    if (armed != t.tierLoopArmed || refused != t.tierLoopRefused) fail("the entry totals disagree", armed);
+    if (!exitEarly && t.tierLoopArmed + t.tierLoopRefused + t.tierLoopFailed != t.tierLoopQueued)
+        fail("a drained round left a queued entry without an outcome", t.tierLoopQueued);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!exitEarly) delete s;
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +555,10 @@ int main() {
                 for (bool early : {false, true})
                     tierRound(threads, S, forced, early, seed++);
         }
+    // Entry rounds: entry jobs beside unit jobs, drained and with an early exit.
+    for (unsigned threads : {2u, 4u, 8u})
+        for (bool early : {false, true})
+            entryRound(threads, early, seed++);
     std::printf("ok\n");
     std::fflush(stdout);
     std::_Exit(0);   // detached demanders of the exit rounds may still be blocked

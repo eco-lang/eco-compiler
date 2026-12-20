@@ -52,14 +52,23 @@ enum class CrashThreadKind { Program, Compile };
 void prepareCrashReporterThread(CrashThreadKind kind = CrashThreadKind::Program);
 void forgetCrashReporterThread();
 
+// What a compile thread is lowering, for the report's wording.
+enum class CrashLoweringKind : unsigned char {
+    Demand,        // a first call, a start-up or pinned unit, or eager mode: no mark
+    Speculative,   // 06: ahead of the unit's first call      -> " (speculative)"
+    TierUp,        // tiering: again at the tier-up level     -> " (tier-up)"
+};
+
 // On a registered compile thread: the function whose unit it starts lowering
 // (a name that lives for the whole run, from 05's program index), or null when
-// the unit is done; `speculative` when 06 lowers the unit ahead of its first
-// call (the report then says so).
-void noteCrashReporterLowering(const char *functionName, bool speculative = false);
+// the unit is done. `kind` says why the unit is being lowered: ahead of its
+// first call (06) or again for tiering (plans/eco-run-tiering.md); the report
+// marks both.
+void noteCrashReporterLowering(const char *functionName,
+                               CrashLoweringKind kind = CrashLoweringKind::Demand);
 
 // On a registered compile thread that sub-plan 06 is about to park for ever
-// after an LLVM fatal error in a speculative job (06 calls it, through the
+// after an LLVM fatal error in a speculative or tier-up job (06 calls it, through the
 // `beforePark` argument eco-run passes to absorbSpeculativeFatal, once the
 // thread is certain to park): copies at most 159 bytes of `reason` into the
 // slot and marks it parked. Never undone (a parked thread never runs

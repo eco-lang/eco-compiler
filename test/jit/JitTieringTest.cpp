@@ -220,6 +220,45 @@ void testResolvePolicy() {
     gTracerAnswer = 0;
     TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, p, error, why) == TierPolicy::On);
     TEST_ASSERT(why == TierOff::None && error.empty());
+    // The default detector counts (CGEN_108, user ruling U6): it asks none of the sampler's
+    // probes, so no signal, no timer and no tracer turns tiering off. The other conditions stand.
+    using eco::jit::TierDetect;
+    using eco::jit::tierProbesFor;
+    TEST_ASSERT(eco::jit::kDefaultTierDetect == TierDetect::CountLoops);
+    for (TierDetect d : {TierDetect::CountLoops, TierDetect::Count}) {
+        p = scriptedProbes(nullptr);
+        gReserveAnswer = gTimerAnswer = false;
+        gTracerAnswer = 1;
+        TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(d, p), error, why) ==
+                    TierPolicy::On);
+        TEST_ASSERT(why == TierOff::None && gReserveCalls == 0 && gTimerCalls == 0 && gTracerCalls == 0);
+        TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 2, 8, tierProbesFor(d, p), error, why) ==
+                    TierPolicy::Off);
+        TEST_ASSERT(why == TierOff::Level);
+        p.census = true;
+        TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(d, p), error, why) ==
+                    TierPolicy::Off);
+        TEST_ASSERT(why == TierOff::Census);
+    }
+    // The sampler asks all three; the either detector asks for the signal and the tracer, not
+    // the timer (its sampler may fail to start and leave the run counting).
+    p = scriptedProbes(nullptr);
+    gTimerAnswer = false;
+    TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(TierDetect::Sample, p), error,
+                                      why) == TierPolicy::Off);
+    TEST_ASSERT(why == TierOff::Timer && gReserveCalls == 1 && gTimerCalls == 1);
+    for (TierDetect d : {TierDetect::Both, TierDetect::BothLoops}) {
+        p = scriptedProbes(nullptr);
+        gTimerAnswer = false;
+        TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(d, p), error, why) ==
+                    TierPolicy::On);
+        TEST_ASSERT(gReserveCalls == 1 && gTimerCalls == 0 && gTracerCalls == 1);
+        p = scriptedProbes(nullptr);
+        gTracerAnswer = 1;
+        TEST_ASSERT(resolveTierPolicyWith(TierPolicy::On, true, 0, 8, tierProbesFor(d, p), error, why) ==
+                    TierPolicy::Off);
+        TEST_ASSERT(why == TierOff::Debugger);
+    }
 }
 
 void testHotMs() {
@@ -996,6 +1035,9 @@ eco::jit::LoadOptions spinLoadOptions(TierPolicy tier) {
     o.speculate = eco::jit::SpeculatePolicy::Off;
     o.fatalPrefix = "JitTiering: ";
     o.tier = tier;
+    // These cases are the sampler's (SYS_014). The default detector counts (CGEN_108, user
+    // ruling U6), so the sampler is named: it stays covered while it is a test-host choice.
+    o.tierDetect = eco::jit::TierDetect::Sample;
     return o;
 }
 

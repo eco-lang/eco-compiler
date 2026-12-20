@@ -26,12 +26,19 @@ consteval std::size_t fieldCount() {
 // raise the count.
 constexpr std::size_t kObjectLoweringOptionsFields = 7;
 // optLevel, flavour, unitMaxOps, verbose, functionSections, dataSliceGlobals, jitInlineTls
-constexpr std::size_t kUnitRequestFields = 5;      // moduleName, owned, bodyPrefix, lowering, counting
+constexpr std::size_t kUnitRequestFields = 7;
+// moduleName, owned, bodyPrefix, lowering, counting, loopSwap, loopEntry
 // bodyPrefix: keyed, by a line only when it is not kLazyBodyPrefix, so the lines of a tier-0
 // request are the ones written before the field existed (CGEN_107).
 // counting: keyed, by a line only when it is not UnitCounting::None, so the lines of an
 // uncounted request are unchanged and a counted object never shares an entry with an uncounted
 // one (CGEN_108).
+// loopSwap: keyed, by a line only when it is not LoopSwap::None, so the lines of a request
+// without the form are unchanged, and an object with swap sites or loop entries never shares an
+// entry with one without (CGEN_109).
+// loopEntry: keyed, by a line only when it is not empty (only with LoopSwap::Entry), so the
+// lines of every other request are unchanged and two entries of one unit never share an entry
+// (CGEN_110).
 constexpr std::size_t kCodegenOptionsFields = 3;   // dwarfUnwindAlways, useInitArray, functionSections
 constexpr std::size_t kBackendJobFields = 18;
 // kind, tm, optLevel, needsFramePointerAttr, preRS4GCDumpPath, postRS4GCDumpPath, objectFilePath,
@@ -160,6 +167,12 @@ void appendUnitRequestKey(const eco::UnitRequest &request, std::string &out) {
     // `counting=entries+loops`, absent for `None`.
     if (request.counting != eco::UnitCounting::None)
         line(out, "", "counting", eco::unitCountingName(request.counting));
+    // And for the loop-swap form (CGEN_109): `loopSwap=sites` or `loopSwap=entries`.
+    if (request.loopSwap != eco::LoopSwap::None)
+        line(out, "", "loopSwap", eco::loopSwapName(request.loopSwap));
+    // And the one entry of an entry object (CGEN_110), absent when empty.
+    if (!request.loopEntry.empty())
+        line(out, "", "loopEntry", escapeValue(request.loopEntry));
     objectLoweringLines(request.lowering, "lowering.", out);
 }
 

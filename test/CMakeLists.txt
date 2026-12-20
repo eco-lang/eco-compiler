@@ -179,12 +179,15 @@ add_executable(test
         jit/JitSpeculationTest.cpp
         jit/JitObjectEventsTest.cpp
         jit/JitToolingTest.cpp
+        jit/EcoRunLevelTest.cpp
         jit/JitLinkTest.cpp
         jit/JitTierTest.cpp
         jit/JitTieringTest.cpp
         jit/JitTierUpTest.cpp
         jit/JitTierTestEnvTest.cpp
         jit/JitCountTest.cpp
+        jit/JitSwapTest.cpp
+        jit/JitTierCacheTest.cpp
         jit/TlsOffsetsTest.cpp
         jit/TlsRelocRewriteTest.cpp
         jit/TlsJitLinkTest.cpp

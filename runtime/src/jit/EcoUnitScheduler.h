@@ -100,6 +100,28 @@ const char *tierStateName(TierState s);
 enum class TierLowerResult : uint8_t { Lowered, Abandoned, Cancelled };
 
 /**
+ * The state of one lazy loop site's entry job (HEAP_108,
+ * plans/eco-run-tiering-11-lazy-loop-entries.md), beside its unit's tier
+ * state, which stays `Hot` whatever the entry comes to. A site leaves `None`
+ * once; the last five are final.
+ */
+enum class EntryState : uint8_t {
+    None,        // not requested (or requested and not seen yet)
+    Queued,      // seen requested, waiting for a tier thread
+    Lowering,    // a tier thread lowers its entry object
+    Linking,     // lowered; waiting for compile thread 0, or being linked by it
+    Armed,       // its loop word holds the entry's address
+    Refused,     // its tier-0 and tier-1 loop plans differ: nothing linked
+    Failed,      // the lowering or the link failed (or an absorbed fatal error)
+    Cancelled,   // stopped at exit
+    Abandoned,   // stopped by `stopTiering`
+};
+
+// Returns "none", "queued", "lowering", "linking", "armed", "refused",
+// "failed", "cancelled" or "abandoned".
+const char *entryStateName(EntryState s);
+
+/**
  * How a scheduler tiers (HEAP_106). The default tiers nothing.
  */
 struct TierOptions {
@@ -160,6 +182,23 @@ struct TierOptions {
     // moved to: the engine frees the object and writes the log row. Null:
     // nothing.
     std::function<void(uint32_t unit, TierState state)> dropped;
+    // Lazy loop entries (HEAP_108): the number of site ids (0: none);
+    // `lowerEntry` lowers site `site`'s entry object of Hot unit `unit` on a
+    // tier thread (as `lower`; `queuedAt` is when the request was seen);
+    // `publishEntry` links and arms it on compile thread 0 and says how that
+    // ended (Armed, Refused or Failed); `droppedEntry` is called under the
+    // mutex for each site that ends in a state the engine did not report
+    // (Cancelled, Abandoned, or Failed after an absorbed fatal error), after
+    // `lowerEntry` returned Lowered or not. Entry jobs come before unit jobs
+    // on tier threads and before unit links on thread 0. Null `lowerEntry` or
+    // `publishEntry`: no entry is ever queued.
+    uint32_t entrySites = 0;
+    std::function<TierLowerResult(uint32_t unit, uint32_t site,
+                                  std::chrono::steady_clock::time_point queuedAt,
+                                  const std::atomic<bool> *cancel)>
+        lowerEntry;
+    std::function<EntryState(uint32_t unit, uint32_t site)> publishEntry;
+    std::function<void(uint32_t unit, uint32_t site, EntryState state)> droppedEntry;
 };
 
 /**
@@ -316,6 +355,25 @@ struct LazyTotals {
     // mode, first calls of a unit of the sync set that returned a tier-0 body.
     uint64_t tierEntries = 0;
     uint64_t tierFirstCallsTier0 = 0;
+    // Loop swapping (CGEN_109), filled by the engine, all 0 with it off:
+    // swap sites in the tier-0 objects linked, the units those are in, units
+    // armed, units published at tier 1 but not armed although one of their
+    // two objects had sites or entries, and transfers taken.
+    uint64_t tierSwapSites = 0;
+    uint32_t tierSwapUnits = 0;
+    uint32_t tierSwapArmed = 0;
+    uint32_t tierSwapRefused = 0;
+    uint64_t tierSwaps = 0;
+    // Lazy loop entries (HEAP_108), 0 unless a lazy mode ran: sites wanted
+    // and seen requested (the engine's), entry jobs queued, lowered, and how
+    // they ended; the wall of lowering and linking them, summed; the latency
+    // from a request seen to its entry armed (sum and maximum); and the text
+    // of the entries linked.
+    uint64_t tierLoopWanted = 0, tierLoopRequested = 0;
+    uint32_t tierLoopQueued = 0, tierLoopLowered = 0, tierLoopArmed = 0, tierLoopRefused = 0,
+             tierLoopFailed = 0, tierLoopCancelled = 0, tierLoopAbandoned = 0;
+    uint64_t tierLoopNs = 0, tierLoopLatencyNsSum = 0, tierLoopLatencyNsMax = 0;
+    uint64_t tierLoopTextBytes = 0;
 };
 
 // The requester of a unit no call asked for (start-up, pinned and eager
@@ -459,6 +517,16 @@ public:
     // is queued at most once. The one way detection reaches the scheduler;
     // any thread, takes only the mutex.
     bool requestTierUp(uint32_t unit);
+    // Lazy loop entries (HEAP_108): site `site` of `unit` was seen requested.
+    // Queues its entry job and returns true when the site is None, `unit` is
+    // Hot, main has started and tiering runs (on, not stopped, not closing);
+    // allowed in sync mode and under a selection. When tiering stopped or the
+    // scheduler is closing the site becomes Abandoned or Cancelled instead
+    // (and false is returned). Otherwise false and nothing changes. Any
+    // thread; takes only the mutex.
+    bool requestLoopEntry(uint32_t unit, uint32_t site);
+    // Site `site`'s entry state; any thread.
+    EntryState entryState(uint32_t site) const;
     // Moves a Cold `unit` to Abandoned (the engine: its tier-0 lowering
     // changed an ABI); false when it was not Cold. Any thread.
     bool abandonTier(uint32_t unit);
@@ -553,6 +621,18 @@ private:
     // again at once (something ran or it waited out a budget), false when it
     // has nothing to do.
     bool tierTurn(std::unique_lock<std::mutex> &lock, int number, unsigned limit, bool enterRole);
+    // Lazy loop entries: the next entry job (or false; `budgetBound` as
+    // `takeTier`); runs one on thread `number`; compile thread 0 links the
+    // front of the entry link queue; ends a site Cancelled or Abandoned (with
+    // the count and `droppedEntry`).
+    struct EntryJob {
+        uint32_t unit = 0, site = 0;
+        std::chrono::steady_clock::time_point queuedAt{};
+    };
+    bool takeEntry(EntryJob &job, bool &budgetBound, unsigned limit);
+    void runEntry(std::unique_lock<std::mutex> &lock, int number, const EntryJob &job);
+    void runEntryLink(std::unique_lock<std::mutex> &lock);
+    void dropEntryLocked(const EntryJob &job, EntryState state);
     // stopTiering's work.
     void stopTieringLocked();
     // A piece of tier work in flight ended: the exit wait's end.
@@ -624,6 +704,10 @@ private:
     std::atomic<bool> tierPrepareCancel_{false};   // set by finishForExit
     std::chrono::steady_clock::time_point closingAt_{};
     bool tierExitPending_ = false;   // tier work was in flight when finishForExit began
+    // Lazy loop entries (HEAP_108), under mutex_: each site's state, the
+    // queued entry jobs and the lowered ones thread 0 links (both FIFO).
+    std::vector<EntryState> entryStates_;
+    std::deque<EntryJob> entryQueue_, entryLinkQueue_;
     /**
      * A started compile thread and, under mutex_, its current job.
      */

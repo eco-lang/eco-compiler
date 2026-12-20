@@ -178,6 +178,48 @@ void testArgvClamps() {
     TEST_ASSERT(a.size() >= 2 && a[1] == "-O3");
 }
 
+// `eco run --optimize` asks eco-run for --optimize, not for -O2: eco-run then starts at -O0 and
+// tiers, or lowers every unit at -O2 when tiering is off (SYS_010).
+void testArgvOptimize() {
+    EcoRunRequest r;
+    r.mlirPath = "/m.mlir";
+    r.programName = "src/Main.elm";
+    r.cacheDir = "/c";
+    r.optimize = true;
+    const std::vector<std::string> want{"/e/eco-run", "--optimize", "--program-name=src/Main.elm",
+                                        "--cache-dir=/c", "--delete-input", "/m.mlir", "--"};
+    TEST_ASSERT(ecoRunArgv("/e/eco-run", r) == want);
+    // A level left in the request is not sent beside it.
+    r.optLevel = 2;
+    TEST_ASSERT(ecoRunArgv("/e/eco-run", r) == want);
+}
+
+// The level code of the hand-over: -2 is --optimize, other negative values send no level (-1 is
+// what a dev-mode `eco run` sends: eco-run's own default, which tiers from -O0), and 0 and above
+// is -O<n>.
+void testRequestLevel() {
+    struct Row {
+        int code;
+        bool optimize;
+        int level;
+        const char *second;   // argv[1]
+    };
+    const Row rows[] = {{-2, true, -1, "--optimize"}, {-1, false, -1, "--no-cache"},
+                        {-3, false, -3, "--no-cache"}, {0, false, 0, "-O0"},
+                        {2, false, 2, "-O2"},         {9, false, 9, "-O3"}};
+    TEST_ASSERT(kEcoRunOptimizeLevel == -2);
+    for (const Row &row : rows) {
+        EcoRunRequest r;
+        r.mlirPath = "/m.mlir";
+        r.optimize = !row.optimize;   // the helper sets both fields
+        ecoRunRequestLevel(row.code, r);
+        TEST_ASSERT(r.optimize == row.optimize);
+        TEST_ASSERT(r.optLevel == row.level);
+        const std::vector<std::string> a = ecoRunArgv("/e/eco-run", r);
+        TEST_ASSERT(a.size() >= 2 && a[1] == row.second);
+    }
+}
+
 // ---- staleHandOffFiles ----
 
 // Creates `dir/name`, last modified `age` before now.
@@ -478,6 +520,8 @@ void registerEcoRunLaunchTests(Testing::TestSuite &suite) {
     suite.add(Testing::UnitTest("EcoRunLaunch: argv no cache", testArgvNoCache));
     suite.add(Testing::UnitTest("EcoRunLaunch: argv defaults", testArgvDefaults));
     suite.add(Testing::UnitTest("EcoRunLaunch: argv clamps", testArgvClamps));
+    suite.add(Testing::UnitTest("EcoRunLaunch: argv optimize", testArgvOptimize));
+    suite.add(Testing::UnitTest("EcoRunLaunch: request level code", testRequestLevel));
     suite.add(Testing::UnitTest("EcoRunLaunch: stale files", testStaleFiles));
     suite.add(Testing::UnitTest("EcoRunLaunch: stale files, missing dir", testStaleFilesMissingDir));
 #endif

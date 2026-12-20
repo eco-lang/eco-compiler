@@ -466,6 +466,8 @@ def cmd_arms(a):
             base = "off-O0" if row.endswith("-only") else "sample" if row in ARMS and row != "sample" else None
             if base and base in rows:
                 d, n, word = reading(f, fig(rows[base]))
+                if min(len(f), len(fig(rows[base]))) < 3:   # the rule reads only 3 passes or more
+                    word = "not read (under 3 passes)"
                 cmp_cells = f"{base} | {pct(d)} | {100 * n:.1f} % | {word}"
                 if row in ARMS:
                     words[row][w] = word
@@ -489,7 +491,10 @@ def cmd_arms(a):
                 for arm in ARMS[1:]:
                     if arm in rows and "sample" in rows:
                         d, n, word = reading([r[key] for r in rows[arm]], [r[key] for r in rows["sample"]])
-                        cells.append(f"{arm} {pct(d)} (n {100 * n:.1f} %: {word})")
+                        if min(len(rows[arm]), len(rows["sample"])) < 3:
+                            cells.append(f"{arm} {pct(d)} (not read)")
+                        else:
+                            cells.append(f"{arm} {pct(d)} (n {100 * n:.1f} %: {word})")
                 print(f"\n{label} against sample: " + "; ".join(cells))
             # per workload: each arm's median against sample's
             if "sample" in rows:
@@ -499,8 +504,8 @@ def cmd_arms(a):
                     print(f"| {nme} | " + " | ".join(fmt(med([r['medians'][nme] for r in rows[arm] if r.get('medians')])) for arm in ARMS if arm in rows) + " |")
         print()
     print("## The rule's word for each arm against sample\n")
-    print("The 6.5 rule over the optimized-mode workloads taken here (W1, W3, W4; W5 json-long was not retaken, so it "
-          "counts as neither better nor worse): better if better on W1 or W3 and worse on none; worse if worse on any "
+    print("The 6.5 rule over the optimized-mode workloads taken here with at least 3 passes (W5 json-long was not retaken; "
+          "a workload that is not read counts as neither better nor worse): better if better on W1 or W3 and worse on none; worse if worse on any "
           "and better on none; mixed if both; else no different.\n")
     print("| arm | W1 | W2 (not in the rule) | W3 | W4 held-out | W6a | W6b | word |\n|---|---|---|---|---|---|---|---|")
     for arm in ARMS[1:]:

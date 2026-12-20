@@ -1353,6 +1353,9 @@ int main(int argc, char* argv[]) {
     // eco-run's tooling (plans/eco-run-jit-15-tooling-and-release.md)
     Testing::TestSuite jitToolingTests("JitTooling");
     registerJitToolingTests(jitToolingTests);
+    // The level and tier policy of an eco-run invocation (plans/eco-run-tiering-10-switch-on.md)
+    Testing::TestSuite jitRunLevelTests("JitRunLevel");
+    registerJitRunLevelTests(jitRunLevelTests);
     Testing::TestSuite jitLinkTests("JitLink");
     registerJitLinkTests(jitLinkTests);
     // Publication while the mutator runs (plans/eco-run-tiering-03-concurrent-publication.md)
@@ -1361,6 +1364,10 @@ int main(int argc, char* argv[]) {
     registerJitTierUpTests(jitTierTests);
     registerJitTierTestEnvTests(jitTierTests);
     registerJitCountTests(jitTierTests);
+    registerJitSwapTests(jitTierTests);
+    // Tier-1 objects in the unit cache (plans/eco-run-tiering-07-cache.md)
+    Testing::TestSuite jitTierCacheTests("JitTierCache");
+    registerJitTierCacheTests(jitTierCacheTests);
     // Hot detection by sampling (plans/eco-run-tiering-05-hot-sampler.md)
     Testing::TestSuite jitTieringTests("JitTiering");
     registerJitTieringTests(jitTieringTests);
@@ -1712,8 +1719,10 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(jitSpeculationTests));
     suite.add(std::move(jitObjectEventsTests));
     suite.add(std::move(jitToolingTests));
+    suite.add(std::move(jitRunLevelTests));
     suite.add(std::move(jitLinkTests));
     suite.add(std::move(jitTierTests));
+    suite.add(std::move(jitTierCacheTests));
     suite.add(std::move(jitTierRunTests));
     suite.add(std::move(jitTieringTests));
     suite.add(std::move(tlsOffsetsTests));

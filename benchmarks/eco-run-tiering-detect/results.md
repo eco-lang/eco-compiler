@@ -458,3 +458,241 @@ Entry counts miss long calls: **yes**
 
 - sample: 3 runs, pick counts [9, 8, 7], in every run 7, in any run 9, identical sets: no
 - count: 3 runs, pick counts [9, 9, 9], in every run 9, in any run 9, identical sets: yes
+
+---
+
+# Follow-up: the either detector (`both`, `both-loops`), 2026-12-19
+
+Produced by `detect-analyse.py --root /tmp/ecorun/tier-build/step06x5b/meas arms` from 166 rows
+`detect-run.py` took on 2026-12-19 after the tables above (same machine, same protocol: one
+binary per comparison, `--no-cache`, unit log on, rows interleaved and rotated by two per pass,
+every run behind the load gate, every output checked, none failed, none dropped). The rows are
+appended to `runs.csv` with the label prefix `6x5b-`. Report:
+`/tmp/ecorun/tier-build/reports/step06x5b.md`; record: the plan's "Decision record", addendum.
+
+Arms: `sample`, `count`, `count-loops` as above; `both` = sampler + entry counters, `both-loops`
+= sampler + entry and loop counters (a unit tiers when either gives it a verdict); `both-only`,
+`both-loops-only` = both detectors running with thresholds out of reach (nothing tiers).
+
+**Binaries.** The branch was rebased onto master during the session. W1 and the sweep ran on
+the binary built before the rebase (`eco-run-tiertest` sha256 00683a90e1dd685a...); W2, W3,
+W4, W6a, W6b on the rebuilt one (141e822319da10b5...). The check rows on the rebuilt binaries
+(`rb9`, `rebase` below) are within 0.8 % of W1's medians, so the rebase did not move the
+baseline. No table mixes binaries.
+
+**Cut short by user ruling** (the user chose `count-loops` going forward): W4 has one whole pass
+and part of a second (no second `off-O0`, `sample` or `both-loops-only` run). Its rows are
+**not decision-grade** and the rule is not applied to them ("not read"). Everything else has 3
+or 5 passes. In W1, `both-loops-only`'s fifth run read 215.91 s against 151.6 to 156.4 s for the
+other four (load at start 1.43; cause unknown; kept, the median is unaffected).
+
+The column "hot-list units only this source found" in the accuracy table: of the hot-list hits
+whose verdict came from the sampler, those whose count was below the threshold when the run
+ended (tier-1 code does not count, so this overstates it); of those whose verdict came from the
+counters, those whose sampled CPU never reached theta in the whole run.
+
+## W1 optimized self-compile (s wall; 5 passes)
+
+| arm | runs | median | spread | against | d | n | reading | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 151.24, 148.73, 148.61, 149.17, 150.78 | 149.17 | 1.8 % | - | - | - | - | 149.17 | 268.33 | 10257 | - | - | 0 | 0 | - | 1.47, 1.39, 1.33, 1.38, 1.47 |
+| off-O2 | 142.31, 141.03, 141.84, 141.98, 143.53 | 141.98 | 1.8 % | - | - | - | - | 141.98 | 385.42 | 10330 | - | - | 0 | 0 | - | 1.35, 1.35, 1.32, 1.34, 1.49 |
+| sample | 108.17, 107.63, 108.05, 107.63, 108.66 | 108.05 | 1.0 % | - | - | - | - | 108.05 | 247.01 | 10277 | 841 | - | 818 | 15.30 | 4.35 | 1.43, 1.47, 1.36, 1.44, 1.32 |
+| count | 106.21, 106.04, 106.33, 105.95, 106.96 | 106.21 | 1.0 % | sample | -1.7 % | 1.9 % | no different | 106.21 | 256.46 | 10396 | 2094 | - | 2094 | 24.95 | 4.25 | 1.35, 1.43, 1.28, 1.45, 1.38 |
+| count-loops | 105.04, 105.79, 105.62, 105.54, 108.56 | 105.62 | 3.3 % | sample | -2.2 % | 6.7 % | no different | 105.62 | 263.90 | 10348 | 2389 | - | 2389 | 32.53 | 4.21 | 1.30, 1.41, 1.41, 1.31, 1.47 |
+| both | 107.05, 107.11, 107.20, 106.50, 107.05 | 107.05 | 0.7 % | sample | -0.9 % | 1.9 % | no different | 107.05 | 258.93 | 10338 | 2177 | 219 / 1963 | 2153 | 27.19 | 4.21 | 1.48, 1.44, 1.47, 1.28, 1.37 |
+| both-loops | 106.29, 105.16, 105.33, 105.47, 105.88 | 105.47 | 1.1 % | sample | -2.4 % | 2.1 % | better | 105.47 | 265.81 | 10321 | 2443 | 111 / 2332 | 2417 | 33.41 | 4.21 | 1.38, 1.49, 1.27, 1.35, 1.41 |
+| both-only | 151.81, 150.83, 151.43, 151.83, 149.70 | 151.43 | 1.4 % | off-O0 | +1.5 % | 3.5 % | no different | 151.43 | 271.93 | 10259 | 0 | 0 / 0 | 0 | 0 | - | 1.27, 1.32, 1.32, 1.41, 1.42 |
+| both-loops-only | 151.76, 152.69, 156.37, 151.60, 215.91 | 152.69 | 42.1 % | off-O0 | +2.4 % | 84.2 % | no different | 152.69 | 274.95 | 10319 | 0 | 0 / 0 | 0 | 0 | - | 1.40, 1.46, 1.40, 1.34, 1.43 |
+
+## W2 dev self-compile (s wall; 3 passes)
+
+| arm | runs | median | spread | against | d | n | reading | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 176.22, 176.95, 177.43 | 176.95 | 0.7 % | - | - | - | - | 176.95 | 290.95 | 10214 | - | - | 0 | 0 | - | 1.28, 1.46, 1.28 |
+| off-O2 | 168.12, 169.14, 168.20 | 168.20 | 0.6 % | - | - | - | - | 168.20 | 401.69 | 10175 | - | - | 0 | 0 | - | 1.47, 1.33, 1.30 |
+| sample | 132.96, 132.98, 132.72 | 132.96 | 0.2 % | - | - | - | - | 132.96 | 267.25 | 10212 | 945 | - | 921 | 16.45 | 3.30 | 1.35, 1.49, 1.37 |
+| count | 131.88, 132.83, 131.54 | 131.88 | 1.0 % | sample | -0.8 % | 2.0 % | no different | 131.88 | 279.20 | 10262 | 2919 | - | 2919 | 26.75 | 4.61 | 1.36, 1.37, 1.32 |
+| count-loops | 131.44, 131.15, 131.00 | 131.15 | 0.3 % | sample | -1.4 % | 1.0 % | better | 131.15 | 286.54 | 10238 | 3216 | - | 3216 | 33.41 | 4.69 | 1.49, 1.47, 1.46 |
+| both | 131.99, 133.59, 131.50 | 131.99 | 1.6 % | sample | -0.7 % | 3.2 % | no different | 131.99 | 282.60 | 10216 | 3028 | 237 / 2777 | 3003 | 29.54 | 3.89 | 1.33, 1.49, 1.29 |
+| both-loops | 130.20, 131.68, 131.71 | 131.68 | 1.1 % | sample | -1.0 % | 2.3 % | no different | 131.68 | 288.66 | 10314 | 3268 | 130 / 3138 | 3245 | 34.56 | 4.39 | 1.34, 1.43, 1.34 |
+
+## W3 Hello build (s wall; 5 passes)
+
+| arm | runs | median | spread | against | d | n | reading | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 30.25, 30.14, 30.22, 29.93, 30.33 | 30.22 | 1.3 % | - | - | - | - | 30.22 | 104.00 | 3371 | - | - | 0 | 0 | - | 1.35, 1.47, 1.39, 1.40, 1.45 |
+| sample | 29.99, 30.44, 30.56, 30.28, 31.02 | 30.44 | 3.4 % | - | - | - | - | 30.44 | 106.18 | 3429 | 5 | - | 5 | 0.11 | 7.15 | 1.28, 1.39, 1.36, 1.46, 1.30 |
+| count | 30.61, 30.68, 31.04, 30.59, 30.54 | 30.61 | 1.6 % | sample | +0.6 % | 6.8 % | no different | 30.61 | 106.91 | 3433 | 26 | - | 26 | 0.23 | 4.28 | 1.37, 1.30, 1.40, 1.29, 1.33 |
+| count-loops | 30.58, 31.05, 30.65, 30.92, 30.72 | 30.72 | 1.5 % | sample | +0.9 % | 6.8 % | no different | 30.72 | 107.40 | 3473 | 34 | - | 34 | 0.42 | 4.30 | 1.48, 1.41, 1.45, 1.32, 1.48 |
+| both | 30.40, 31.77, 30.51, 30.41, 30.79 | 30.51 | 4.5 % | sample | +0.2 % | 9.0 % | no different | 30.51 | 106.48 | 3445 | 30 | 5 / 26 | 30 | 0.34 | 4.13 | 1.27, 1.45, 1.42, 1.48, 1.35 |
+| both-loops | 31.05, 30.49, 30.84, 30.57, 30.99 | 30.84 | 1.8 % | sample | +1.3 % | 6.8 % | no different | 30.84 | 107.61 | 3450 | 36 | 3 / 33 | 36 | 0.43 | 4.25 | 1.43, 1.30, 1.27, 1.32, 1.37 |
+
+## W4 Bench jit-core (ms geomean (held-out half); 2 passes)
+
+| arm | runs | median | spread | against | d | n | reading | whole list ms | tuning half ms | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 169.11 | 169.11 | 0.0 % | - | - | - | - | 190.09 | 207.11 | 245.32 | 725.30 | 698.5 | 0 | - | 0 | 0 | - | 1.14 |
+| sample | 78.79 | 78.79 | 0.0 % | - | - | - | - | 94.25 | 107.49 | 183.58 | 689.57 | 704.1 | 112 | - | 111 | 2.80 | 0.42 | 1.42 |
+| count | 93.19, 94.86 | 94.02 | 1.8 % | sample | +19.3 % | 3.6 % | not read (under 3 passes) | 108.47 | 120.47 | 189.10 | 692.60 | 709.6 | 140.00 | - | 140.00 | 2.06 | 0.40 | 1.35, 1.28 |
+| count-loops | 76.73, 77.31 | 77.02 | 0.8 % | sample | -2.2 % | 1.5 % | not read (under 3 passes) | 91.20 | 103.24 | 184.00 | 695.55 | 711.7 | 193.00 | - | 193.00 | 3.89 | 0.40 | 1.37, 1.32 |
+| both | 77.48, 77.14 | 77.31 | 0.4 % | sample | -1.9 % | 1.0 % | not read (under 3 passes) | 91.62 | 103.77 | 184.00 | 693.63 | 712.2 | 179.00 | 52.00 / 128.00 | 178.00 | 3.44 | 0.40 | 1.44, 1.46 |
+| both-loops | 77.08, 76.67 | 76.88 | 0.5 % | sample | -2.4 % | 1.1 % | not read (under 3 passes) | 90.73 | 102.46 | 184.90 | 697.73 | 711.8 | 194.00 | 6.00 / 188.00 | 193.00 | 3.92 | 0.40 | 1.27, 1.27 |
+| both-only | 173.34, 173.43 | 173.39 | 0.0 % | off-O0 | +2.5 % | 1.0 % | not read (under 3 passes) | 193.19 | 209.14 | 250.44 | 733.81 | 704.2 | 0.00 | 0.00 / 0.00 | 0.00 | 0.00 | - | 1.42, 1.33 |
+| both-loops-only | 177.61 | 177.61 | 0.0 % | off-O0 | +5.0 % | 1.0 % | not read (under 3 passes) | 196.35 | 211.33 | 251.14 | 731.20 | 703.2 | 0 | 0 / 0 | 0 | 0 | - | 1.37 |
+
+The figure is the geomean of the held-out half; W4's peak RSS is the geomean over the 26 workloads; picked, tiered and tier lowering are sums over the 26 workloads of the per-workload medians; first publication is the median over the workloads that tiered.
+
+whole list against sample: count +15.1 % (not read); count-loops -3.2 % (not read); both -2.8 % (not read); both-loops -3.7 % (not read)
+
+tuning half against sample: count +12.1 % (not read); count-loops -4.0 % (not read); both -3.5 % (not read); both-loops -4.7 % (not read)
+
+| jit-core workload | sample | count | count-loops | both | both-loops |
+|---|---|---|---|---|---|
+| array-map-captured | 35 | 34.50 | 30.50 | 32.00 | 29.50 |
+| base64 | 119 | 185.50 | 119.00 | 119.50 | 120.50 |
+| binary-trees | 114 | 113.50 | 113.50 | 114.50 | 113.00 |
+| bytes-dynamic | 98 | 141.00 | 102.50 | 100.50 | 102.00 |
+| cb-list-filter-pap | 73 | 137.00 | 69.50 | 71.00 | 70.00 |
+| ctor-tokens | 28 | 33.50 | 28.00 | 28.50 | 28.50 |
+| dc-list-mapn | 155 | 185.50 | 157.00 | 156.00 | 155.00 |
+| dict | 149 | 148.00 | 147.00 | 151.00 | 150.50 |
+| fib | 145 | 148.00 | 143.50 | 146.00 | 145.50 |
+| hashed-spine | 52 | 68.50 | 51.50 | 52.50 | 52.50 |
+| hot-lambda | 117 | 116.50 | 117.00 | 118.00 | 118.50 |
+| json | 71 | 73.50 | 73.00 | 73.00 | 71.00 |
+| kernel-callbacks | 97 | 152.50 | 90.50 | 92.00 | 92.50 |
+| list-fold | 65 | 68.00 | 48.50 | 40.00 | 41.50 |
+| list-map | 58 | 101.50 | 54.50 | 53.00 | 54.50 |
+| list-prepend-append | 64 | 88.00 | 63.00 | 65.00 | 62.50 |
+| mandelbrot | 200 | 200.00 | 200.50 | 200.00 | 200.50 |
+| matmul | 110 | 110.50 | 112.50 | 113.00 | 110.50 |
+| merkletrees | 188 | 189.00 | 188.50 | 187.50 | 187.00 |
+| nbody | 127 | 125.00 | 123.00 | 125.00 | 123.50 |
+| seqdict-int | 97 | 92.50 | 85.50 | 92.00 | 85.50 |
+| set-algebra | 134 | 130.00 | 129.00 | 129.00 | 125.00 |
+| spectral-norm | 100 | 100.50 | 101.00 | 99.00 | 101.50 |
+| string-append | 86 | 94.50 | 84.00 | 87.00 | 85.00 |
+| string-search-split-rope | 86 | 99.00 | 84.50 | 83.00 | 85.00 |
+| word-freq | 132 | 136.00 | 124.00 | 130.50 | 124.50 |
+
+## W6a LongCalls (s wall; 3 passes)
+
+| arm | runs | median | spread | against | d | n | reading | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 8.54, 8.55, 8.57 | 8.55 | 0.4 % | - | - | - | - | 8.55 | 8.67 | 88 | - | - | 0 | 0 | - | 1.38, 1.20, 1.13 |
+| sample | 5.59, 5.60, 5.61 | 5.60 | 0.4 % | - | - | - | - | 5.60 | 5.70 | 92 | 1 | - | 1 | 0.01 | 0.06 | 1.35, 1.16, 1.11 |
+| count | 8.64, 8.65, 8.64 | 8.64 | 0.1 % | sample | +54.3 % | 1.0 % | worse | 8.64 | 8.75 | 87 | 0 | - | 0 | 0 | - | 1.30, 1.20, 1.10 |
+| count-loops | 5.55, 5.55, 5.58 | 5.55 | 0.5 % | sample | -0.9 % | 1.1 % | no different | 5.55 | 5.67 | 92 | 1 | - | 1 | 0.01 | 0.05 | 1.27, 1.16, 1.08 |
+| both | 5.61, 5.63, 5.62 | 5.62 | 0.4 % | sample | +0.4 % | 1.0 % | no different | 5.62 | 5.72 | 93 | 1 | 1 / 0 | 1 | 0.01 | 0.06 | 1.25, 1.23, 1.15 |
+| both-loops | 5.62, 5.59, 5.61 | 5.61 | 0.5 % | sample | +0.2 % | 1.1 % | no different | 5.61 | 5.71 | 94 | 1 | 0 / 1 | 1 | 0.01 | 0.05 | 1.21, 1.21, 1.14 |
+
+## W6b ShortCalls (s wall; 5 passes)
+
+| arm | runs | median | spread | against | d | n | reading | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | loads |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| off-O0 | 3.67, 3.68, 3.85, 3.68, 3.62 | 3.68 | 6.2 % | - | - | - | - | 3.68 | 4.16 | 110 | - | - | 0 | 0 | - | 1.08, 1.11, 1.08, 1.06, 1.15 |
+| sample | 3.78, 3.83, 3.72, 3.70, 3.71 | 3.72 | 3.5 % | - | - | - | - | 3.72 | 4.19 | 113 | 1 | - | 1 | 0.00 | 0.07 | 1.07, 1.10, 1.08, 1.30, 1.14 |
+| count | 4.11, 4.17, 4.08, 4.17, 4.22 | 4.17 | 3.4 % | sample | +12.1 % | 7.0 % | worse | 4.17 | 4.63 | 113 | 1 | - | 1 | 0.01 | 0.06 | 1.06, 1.05, 1.07, 1.30, 1.21 |
+| count-loops | 4.78, 4.84, 4.77, 4.91, 4.74 | 4.78 | 3.6 % | sample | +28.5 % | 7.1 % | worse | 4.78 | 5.29 | 113 | 2 | - | 1 | 0.02 | 0.06 | 1.06, 1.05, 1.06, 1.27, 1.19 |
+| both | 4.23, 4.25, 4.12, 4.20, 4.07 | 4.20 | 4.3 % | sample | +12.9 % | 8.6 % | worse | 4.20 | 4.69 | 114 | 1 | 0 / 1 | 1 | 0.01 | 0.06 | 1.06, 1.04, 1.09, 1.25, 1.18 |
+| both-loops | 4.81, 4.93, 4.96, 4.81, 4.76 | 4.81 | 4.2 % | sample | +29.3 % | 8.3 % | worse | 4.81 | 5.32 | 114 | 2 | 0 / 2 | 1 | 0.02 | 0.06 | 1.05, 1.12, 1.09, 1.23, 1.16 |
+
+## The rule's word for each arm against sample
+
+The 6.5 rule over the optimized-mode workloads taken here with at least 3 passes (W5 json-long was not retaken; a workload that is not read counts as neither better nor worse): better if better on W1 or W3 and worse on none; worse if worse on any and better on none; mixed if both; else no different.
+
+| arm | W1 | W2 (not in the rule) | W3 | W4 held-out | W6a | W6b | word |
+|---|---|---|---|---|---|---|---|
+| count | no different | no different | no different | not read (under 3 passes) | worse | worse | **no different** |
+| count-loops | no different | better | no different | not read (under 3 passes) | no different | worse | **no different** |
+| both | no different | no different | no different | not read (under 3 passes) | no different | worse | **no different** |
+| both-loops | better | no different | no different | not read (under 3 passes) | no different | worse | **better** |
+
+## Wrong picks and misses against step 00's hot lists (W1, W2)
+
+| workload | arm | pass | picks | oracle | hits | precision | recall | recall by hot time | wasted tier work | picks by sample: n, precision | picks by count: n, precision | hot-list units only this source found |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| W1 | sample | p1 | 841 | 781 | 636 | 0.756 | 0.814 | 0.970 | 0.186 | - | - | - |
+| W1 | sample | p2 | 839 | 781 | 637 | 0.759 | 0.816 | 0.971 | 0.181 | - | - | - |
+| W1 | sample | p3 | 832 | 781 | 643 | 0.773 | 0.823 | 0.972 | 0.183 | - | - | - |
+| W1 | sample | p4 | 847 | 781 | 638 | 0.753 | 0.817 | 0.971 | 0.186 | - | - | - |
+| W1 | sample | p5 | 854 | 781 | 654 | 0.766 | 0.837 | 0.971 | 0.173 | - | - | - |
+| W1 | count | p1 | 2094 | 781 | 737 | 0.352 | 0.944 | 0.990 | 0.463 | - | - | - |
+| W1 | count | p2 | 2095 | 781 | 737 | 0.352 | 0.944 | 0.990 | 0.461 | - | - | - |
+| W1 | count | p3 | 2095 | 781 | 737 | 0.352 | 0.944 | 0.990 | 0.460 | - | - | - |
+| W1 | count | p4 | 2094 | 781 | 737 | 0.352 | 0.944 | 0.990 | 0.459 | - | - | - |
+| W1 | count | p5 | 2094 | 781 | 737 | 0.352 | 0.944 | 0.990 | 0.460 | - | - | - |
+| W1 | count-loops | p1 | 2389 | 781 | 770 | 0.322 | 0.986 | 0.998 | 0.553 | - | - | - |
+| W1 | count-loops | p2 | 2389 | 781 | 770 | 0.322 | 0.986 | 0.998 | 0.557 | - | - | - |
+| W1 | count-loops | p3 | 2390 | 781 | 770 | 0.322 | 0.986 | 0.998 | 0.555 | - | - | - |
+| W1 | count-loops | p4 | 2389 | 781 | 770 | 0.322 | 0.986 | 0.998 | 0.555 | - | - | - |
+| W1 | count-loops | p5 | 2390 | 781 | 770 | 0.322 | 0.986 | 0.998 | 0.556 | - | - | - |
+| W1 | both | p1 | 2176 | 781 | 759 | 0.349 | 0.972 | 0.996 | 0.472 | 227, 0.546 | 1949, 0.326 | sample 103, count 209 |
+| W1 | both | p2 | 2183 | 781 | 765 | 0.350 | 0.980 | 0.997 | 0.469 | 222, 0.536 | 1961, 0.329 | sample 101, count 213 |
+| W1 | both | p3 | 2176 | 781 | 763 | 0.351 | 0.977 | 0.997 | 0.466 | 213, 0.526 | 1963, 0.332 | sample 92, count 205 |
+| W1 | both | p4 | 2177 | 781 | 758 | 0.348 | 0.971 | 0.996 | 0.473 | 208, 0.500 | 1969, 0.332 | sample 88, count 208 |
+| W1 | both | p5 | 2187 | 781 | 764 | 0.349 | 0.978 | 0.997 | 0.467 | 219, 0.489 | 1968, 0.334 | sample 95, count 216 |
+| W1 | both-loops | p1 | 2445 | 781 | 776 | 0.317 | 0.994 | 0.999 | 0.556 | 111, 0.342 | 2334, 0.316 | sample 29, count 235 |
+| W1 | both-loops | p2 | 2446 | 781 | 773 | 0.316 | 0.990 | 0.999 | 0.562 | 106, 0.349 | 2340, 0.315 | sample 29, count 248 |
+| W1 | both-loops | p3 | 2443 | 781 | 774 | 0.317 | 0.991 | 0.999 | 0.564 | 115, 0.304 | 2328, 0.317 | sample 25, count 246 |
+| W1 | both-loops | p4 | 2443 | 781 | 776 | 0.318 | 0.994 | 0.999 | 0.559 | 115, 0.296 | 2328, 0.319 | sample 27, count 246 |
+| W1 | both-loops | p5 | 2437 | 781 | 772 | 0.317 | 0.988 | 0.998 | 0.559 | 105, 0.295 | 2332, 0.318 | sample 24, count 242 |
+| W2 | sample | p1 | 945 | 864 | 708 | 0.749 | 0.819 | 0.971 | 0.163 | - | - | - |
+| W2 | sample | p2 | 982 | 864 | 711 | 0.724 | 0.823 | 0.970 | 0.191 | - | - | - |
+| W2 | sample | p3 | 914 | 864 | 692 | 0.757 | 0.801 | 0.965 | 0.147 | - | - | - |
+| W2 | count | p1 | 2919 | 864 | 802 | 0.275 | 0.928 | 0.986 | 0.468 | - | - | - |
+| W2 | count | p2 | 2920 | 864 | 802 | 0.275 | 0.928 | 0.986 | 0.468 | - | - | - |
+| W2 | count | p3 | 2919 | 864 | 802 | 0.275 | 0.928 | 0.986 | 0.472 | - | - | - |
+| W2 | count-loops | p1 | 3216 | 864 | 854 | 0.266 | 0.988 | 0.997 | 0.519 | - | - | - |
+| W2 | count-loops | p2 | 3216 | 864 | 854 | 0.266 | 0.988 | 0.997 | 0.517 | - | - | - |
+| W2 | count-loops | p3 | 3213 | 864 | 854 | 0.266 | 0.988 | 0.997 | 0.519 | - | - | - |
+| W2 | both | p1 | 3031 | 864 | 833 | 0.275 | 0.964 | 0.995 | 0.476 | 236, 0.525 | 2795, 0.254 | sample 113, count 216 |
+| W2 | both | p2 | 3028 | 864 | 836 | 0.276 | 0.968 | 0.995 | 0.474 | 254, 0.551 | 2774, 0.251 | sample 117, count 204 |
+| W2 | both | p3 | 3014 | 864 | 838 | 0.278 | 0.970 | 0.995 | 0.476 | 237, 0.561 | 2777, 0.254 | sample 110, count 194 |
+| W2 | both-loops | p1 | 3260 | 864 | 856 | 0.263 | 0.991 | 0.998 | 0.526 | 124, 0.411 | 3136, 0.257 | sample 37, count 240 |
+| W2 | both-loops | p2 | 3268 | 864 | 856 | 0.262 | 0.991 | 0.998 | 0.533 | 130, 0.377 | 3138, 0.257 | sample 40, count 255 |
+| W2 | both-loops | p3 | 3278 | 864 | 858 | 0.262 | 0.993 | 0.999 | 0.533 | 138, 0.341 | 3140, 0.258 | sample 37, count 264 |
+
+## Detection lag (seconds from a unit's first call; median over the passes of each quantile)
+
+| workload | arm | verdict lag p50 | p90 | tier-1 lag p50 | p90 | first publication s | last publication s |
+|---|---|---|---|---|---|---|---|
+| W1 | sample | 6.898 | 34.981 | 6.907 | 34.991 | 4.35 | 90.10 |
+| W1 | count | 3.682 | 21.949 | 3.700 | 21.973 | 4.25 | 88.02 |
+| W1 | count-loops | 2.845 | 20.430 | 2.876 | 20.475 | 4.21 | 87.24 |
+| W1 | both | 3.671 | 22.277 | 3.687 | 22.294 | 4.21 | 88.79 |
+| W1 | both-loops | 2.847 | 20.389 | 2.866 | 20.396 | 4.21 | 87.17 |
+| W2 | sample | 8.901 | 47.824 | 8.916 | 47.829 | 3.30 | 116.62 |
+| W2 | count | 5.160 | 31.218 | 5.182 | 31.243 | 4.61 | 115.24 |
+| W2 | count-loops | 4.573 | 30.073 | 4.578 | 30.081 | 4.69 | 114.44 |
+| W2 | both | 5.074 | 30.569 | 5.099 | 30.590 | 3.89 | 115.59 |
+| W2 | both-loops | 4.475 | 30.123 | 4.511 | 30.180 | 4.39 | 115.05 |
+| W3 | sample | 0.456 | 3.692 | 1.818 | 4.788 | 7.15 | 9.35 |
+| W3 | count | 3.876 | 3.908 | 3.886 | 3.916 | 4.28 | 6.24 |
+| W3 | count-loops | 3.934 | 3.972 | 3.943 | 3.977 | 4.30 | 12.62 |
+| W3 | both | 3.746 | 3.864 | 3.755 | 3.871 | 4.13 | 12.55 |
+| W3 | both-loops | 3.606 | 3.885 | 3.670 | 3.894 | 4.25 | 12.64 |
+| W6a | sample | 0.017 | 0.017 | 0.024 | 0.024 | 0.06 | 0.06 |
+| W6a | count-loops | 0.006 | 0.006 | 0.016 | 0.016 | 0.05 | 0.05 |
+| W6a | both | 0.017 | 0.017 | 0.026 | 0.026 | 0.06 | 0.06 |
+| W6a | both-loops | 0.006 | 0.006 | 0.017 | 0.017 | 0.05 | 0.05 |
+| W6b | sample | 0.020 | 0.020 | 0.029 | 0.029 | 0.07 | 0.07 |
+| W6b | count | 0.005 | 0.005 | 0.016 | 0.016 | 0.06 | 0.06 |
+| W6b | count-loops | 0.009 | 0.009 | 0.017 | 0.017 | 0.06 | 0.06 |
+| W6b | both | 0.009 | 0.009 | 0.021 | 0.021 | 0.06 | 0.06 |
+| W6b | both-loops | 0.008 | 0.008 | 0.018 | 0.018 | 0.06 | 0.06 |
+
+## Single runs (the sweep; not decision-grade)
+
+| workload | row | label | figure | wall s | user+sys s | peak RSS MiB | picked | by sample / by count | tiered | tier lowering s | first publication s | load | setting |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| W1 | sample | sweepT1 | 106.12 | 106.12 | 266.55 | 10461 | 2231 | - | 2189 | 35.41 | 2.55 | 1.45 | ECO_RUN_TIER_HOT_MS=1 |
+| W1 | sample | sweepT3 | 106.00 | 106.00 | 265.02 | 10350 | 2186 | - | 2147 | 34.09 | 3.01 | 1.42 | ECO_RUN_TIER_HOT_MS=3 |
+| W1 | both-loops | sweepT10N102400 | 106.48 | 106.48 | 268.48 | 10384 | 2438 | 106 / 2332 | 2413 | 33.90 | 3.15 | 1.45 | ECO_RUN_TIER_TEST_DETECT=both-loops ECO_RUN_TIER_HOT_MS=10 ECO_RUN_TIER_TEST_HOT_CALLS=102400 |
+| W1 | both-loops | sweepT3 | 106.03 | 106.03 | 275.47 | 10385 | 3058 | 1375 / 1683 | 3022 | 42.34 | 2.92 | 1.45 | ECO_RUN_TIER_TEST_DETECT=both-loops ECO_RUN_TIER_HOT_MS=3 |
+| W1 | both-loops | sweepT1 | 105.55 | 105.55 | 277.14 | 10438 | 3100 | 1451 / 1649 | 3062 | 43.61 | 2.79 | 1.36 | ECO_RUN_TIER_TEST_DETECT=both-loops ECO_RUN_TIER_HOT_MS=1 |
+| W1 | off-O2 | rb9 | 141.72 | 141.72 | 387.56 | 10198 | - | - | 0 | 0 | - | 1.27 |  |
+| W1 | off-O0 | rb9 | 149.42 | 149.42 | 267.20 | 10311 | - | - | 0 | 0 | - | 1.40 |  |
+| W1 | sample | rebase | 107.25 | 107.25 | 245.77 | 10253 | 832 | - | 806 | 15.32 | 2.98 | 1.27 |  |
+| W1 | both-loops | rebase | 105.52 | 105.52 | 265.63 | 10343 | 2444 | 118 / 2326 | 2418 | 33.21 | 4.24 | 1.39 | ECO_RUN_TIER_TEST_DETECT=both-loops |

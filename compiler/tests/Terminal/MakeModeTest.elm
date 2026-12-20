@@ -21,6 +21,12 @@ What the tests establish:
   - Dev mode starts from `Config.devDefaults` and optimized mode from
     `Config.default`.
   - Jar output is always in optimized mode, and allows `--optimize --debug`.
+  - `runLevel`: an optimized-mode build at the default level hands eco-run the
+    code `-2` (`--optimize`) and a dev-mode or debug-mode build at its default
+    level the code `-1` (no level); both tier (user ruling U8,
+    plans/eco-run-tiering-10-switch-on.md). Every other level is handed over
+    itself. Without it `eco run --optimize` could go back to plain `-O2`, plain
+    `eco run` to untiered `-O0`, or an explicit `-O<n>` could start tiering.
   - Optimized mode keeps the build dir; dev mode uses `dev` inside it, with and
     without `--builddir`; `--builddir dev` is refused.
 
@@ -143,7 +149,43 @@ suite =
             , test "--builddir jit-cache is refused" <|
                 \_ -> Make.parseBuildDir "jit-cache" |> Expect.equal Nothing
             ]
+        , describe "runLevel: the level eco run hands to eco-run"
+            [ test "optimized mode at the default level asks for --optimize (code -2)" <|
+                \_ -> Make.runLevel (Make.Prod { debugAllowed = False }) Config.defaultNative |> Expect.equal -2
+            , test "optimized mode with Debug allowed asks for --optimize too" <|
+                \_ -> Make.runLevel (Make.Prod { debugAllowed = True }) Config.defaultNative |> Expect.equal -2
+            , test "optimized mode at -O1 passes 1" <|
+                \_ -> Make.runLevel (Make.Prod { debugAllowed = False }) (nativeAt 1) |> Expect.equal 1
+            , test "optimized mode at -O3 passes 3" <|
+                \_ -> Make.runLevel (Make.Prod { debugAllowed = False }) (nativeAt 3) |> Expect.equal 3
+            , test "dev mode at its level 0 sends no level (code -1)" <|
+                \_ -> Make.runLevel Make.Dev (nativeAt 0) |> Expect.equal -1
+            , test "dev mode at the dev defaults' own level sends no level" <|
+                \_ -> Make.runLevel Make.Dev Config.devDefaults.native |> Expect.equal -1
+            , test "debug mode at its level 0 sends no level" <|
+                \_ -> Make.runLevel Make.Debug (nativeAt 0) |> Expect.equal -1
+            , test "dev mode at -O1 passes 1" <|
+                \_ -> Make.runLevel Make.Dev (nativeAt 1) |> Expect.equal 1
+            , test "optimized mode at -O0 passes 0, not the dev code" <|
+                \_ -> Make.runLevel (Make.Prod { debugAllowed = False }) (nativeAt 0) |> Expect.equal 0
+            , test "dev mode at -O2 passes 2, not --optimize" <|
+                \_ -> Make.runLevel Make.Dev (nativeAt 2) |> Expect.equal 2
+            , test "debug mode at -O2 passes 2" <|
+                \_ -> Make.runLevel Make.Debug (nativeAt 2) |> Expect.equal 2
+            ]
         ]
+
+
+{-| The default native settings at another level.
+-}
+nativeAt : Int -> Config.NativeConfig
+nativeAt level =
+    let
+        native : Config.NativeConfig
+        native =
+            Config.defaultNative
+    in
+    { native | optLevel = level }
 
 
 boolStr : Bool -> String

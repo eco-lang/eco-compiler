@@ -60,6 +60,12 @@ struct TierTestEnvironment {
 //   ECO_RUN_TIER_TEST_DETECT=sample|count|count-loops|both|both-loops   `tierDetect` (CGEN_108)
 //   ECO_RUN_TIER_TEST_HOT_CALLS=<n>       `tierHotCalls`, 1 to kTierHotCallsMax
 //   ECO_RUN_TIER_TEST_COUNT_SCAN_MS=<n>   `tierCountScanNs`, 1 to 60000 ms
+//   ECO_RUN_TIER_TEST_SWAP=off|check|on|only|lazy|lazy-check|lazy-only   `tierSwap` (CGEN_109,
+//                                         CGEN_110); `only` and `lazy-only` need sync mode, and
+//                                         `lazy-only` a counting detector (not `sample`);
+//                                         overrides the product's ECO_RUN_TIER_SWAP (U13)
+//   ECO_RUN_TIER_TEST_LOOP_AFTER=<n>      `tierLoopRequestAfter`, 1 to kTierLoopRequestAfterMax
+//   ECO_RUN_TIER_TEST_SWAP_LOG=<file>     read by `tierTestCheck`: one line per program appended
 //
 // A selection and sync mode need forced mode (theta 0: `options.tierHotNs`,
 // else ECO_RUN_TIER_HOT_MS). Returns false with a message in `error` for a
@@ -171,6 +177,32 @@ inline bool applyTierTestEnvironment(LoadOptions &options, std::string &error,
             return false;
         options.tierCountScanNs = ms * 1'000'000ull;
     }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_SWAP"); !v.empty()) {
+        env.any = true;
+        if (!parseTierSwap(v, options.tierSwap)) {
+            error = "ECO_RUN_TIER_TEST_SWAP: expected off, check, on, only, lazy, lazy-check or lazy-only, got '" +
+                    v + "'";
+            return false;
+        }
+        // Without the slots redirected, only a tier-up inside the first
+        // call's pause makes what runs deterministic.
+        if ((options.tierSwap == TierSwap::Only || options.tierSwap == TierSwap::LazyOnly) && !options.tierSync) {
+            error = std::string("ECO_RUN_TIER_TEST_SWAP=") + tierSwapName(options.tierSwap) +
+                    " needs sync mode (ECO_RUN_TIER_TEST_SYNC=1)";
+            return false;
+        }
+        // A waiting back edge is served by the monitor's scan, which only a
+        // counting detector's monitor runs often enough (HEAP_108).
+        if (options.tierSwap == TierSwap::LazyOnly && options.tierDetect == TierDetect::Sample) {
+            error = "ECO_RUN_TIER_TEST_SWAP=lazy-only needs a counting detector, not ECO_RUN_TIER_TEST_DETECT=sample";
+            return false;
+        }
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_LOOP_AFTER"); !v.empty()) {
+        env.any = true;
+        if (!number("ECO_RUN_TIER_TEST_LOOP_AFTER", v, 1, kTierLoopRequestAfterMax, options.tierLoopRequestAfter))
+            return false;
+    }
     if (seen)
         *seen = env;
     return true;
@@ -181,8 +213,13 @@ inline bool applyTierTestEnvironment(LoadOptions &options, std::string &error,
 // passes (also when tiering did not run or main was not entered), else the
 // failure:
 //
+//   swap `only`:  "tier test: no unit tiered up", or "tier test: <n> units with
+//                 swap sites not armed"
+//   swap `lazy-only`: "tier test: no unit tiered up", "tier test: the loop wait was
+//                 not set" (no monitor when main started), or "tier test: <n> loop
+//                 entries not armed"
 //   sync mode:    "tier test: tier-1 code did not run" (no first call entered
-//                 a tier-1 body), or "tier test: <n> first calls ran tier 0"
+//                 a tier-1 body; not asked under a unit selection), or "tier test: <n> first calls ran tier 0"
 //   drain alone:  "tier test: no unit tiered up"
 //
 // A program with no eligible unit is exempt: `exempt` is then set and the
@@ -191,6 +228,21 @@ inline std::string tierTestCheck(bool *exempt = nullptr) {
     if (exempt)
         *exempt = false;
     const TierTestSnapshot s = tierTestSnapshot();
+    // With loop swapping (CGEN_109) and a log named, what this program's run
+    // came to, whatever its mode: the swap legs count programs with it.
+    if (s.filled && s.ran && s.mainStarted && s.swap != TierSwap::Off)
+        if (const char *path = std::getenv("ECO_RUN_TIER_TEST_SWAP_LOG"); path && *path)
+            if (std::FILE *f = std::fopen(path, "a")) {
+                std::fprintf(f, "mode=%s swap_sites=%llu swap_units=%llu armed=%llu refused=%llu swaps=%llu published=%llu"
+                                " requested=%llu lowered=%llu loop_armed=%llu loop_refused=%llu loop_failed=%llu\n",
+                             tierSwapName(s.swap), (unsigned long long)s.swapSites,
+                             (unsigned long long)s.swapUnits, (unsigned long long)s.swapArmed,
+                             (unsigned long long)s.swapRefused, (unsigned long long)s.swaps,
+                             (unsigned long long)s.published, (unsigned long long)s.loopRequested,
+                             (unsigned long long)s.loopLowered, (unsigned long long)s.loopArmed,
+                             (unsigned long long)s.loopRefused, (unsigned long long)s.loopFailed);
+                std::fclose(f);
+            }
     if (!s.filled || !s.ran || !s.mainStarted || (!s.sync && !s.drained))
         return {};
     if (s.eligible == 0) {
@@ -198,10 +250,33 @@ inline std::string tierTestCheck(bool *exempt = nullptr) {
             *exempt = true;
         return {};
     }
+    // The swap mode `only`: no slot is redirected, so no first call enters a
+    // tier-1 body; tier-1 code runs through transfers. Every unit with swap
+    // sites that tiered must have been armed.
+    // `lazy-only`: tier-1 code runs through loop entries alone; every request
+    // seen must have ended armed (HEAP_108).
+    if (s.sync && s.swap == TierSwap::LazyOnly) {
+        if (s.published == 0)
+            return "tier test: no unit tiered up";
+        if (!s.loopWait)
+            return "tier test: the loop wait was not set";
+        if (s.loopNotArmed != 0)
+            return "tier test: " + std::to_string(s.loopNotArmed) + " loop entries not armed";
+        return {};
+    }
+    if (s.sync && s.swap == TierSwap::Only) {
+        if (s.published == 0)
+            return "tier test: no unit tiered up";
+        if (s.swapRefused != 0)
+            return "tier test: " + std::to_string(s.swapRefused) + " units with swap sites not armed";
+        return {};
+    }
     if (s.sync) {
         if (s.firstCallsTier0 != 0)
             return "tier test: " + std::to_string(s.firstCallsTier0) + " first calls ran tier 0";
-        if (s.entries == 0)
+        // Under a selection the chosen units may be none of those the program calls
+        // again after they tiered (a small program's main unit): nothing to demand.
+        if (s.entries == 0 && !s.selection)
             return "tier test: tier-1 code did not run";
         return {};
     }

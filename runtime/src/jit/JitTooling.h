@@ -16,6 +16,7 @@
 
 #include "EcoJIT.h"   // EcoJITOptions, LinkPluginFactory (11); EcoJITTypes.h (05)
 #include "JitCodeMap.h"
+#include "JitCrashReport.h"   // CrashLoweringKind
 
 namespace eco::run {
 
@@ -48,8 +49,17 @@ std::unique_ptr<eco::jit::JitObjectListener> makeCodeMapListener(const ToolingOp
 // elsewhere); the caller adds them only to an engine that links with JITLink.
 std::vector<eco::jit::LinkPluginFactory> toolingLinkPlugins(const ToolingOptions &options);
 
+// The crash report's mark for a unit lowered for `reason`: what a host's
+// `unitBegins` hook passes to noteCrashReporterLowering, with
+// `eco::jit::currentLoweringReason()` (SYS_011).
+constexpr CrashLoweringKind crashLoweringKindFor(eco::jit::LowerReason reason) {
+    return reason == eco::jit::LowerReason::Speculative ? CrashLoweringKind::Speculative
+           : reason == eco::jit::LowerReason::TierUp    ? CrashLoweringKind::TierUp
+                                                        : CrashLoweringKind::Demand;
+}
+
 // eco-run's LLVM fatal-error prelude (06 Design 8; D6 step 7b). On a compile
-// thread running a speculative job that 06 parks for ever
+// thread running a speculative or tier-up job that 06 parks for ever
 // (eco::jit::absorbSpeculativeFatal), marks the thread's crash-report slot
 // parked with `reason` (with `options.crashReport`) and never returns.
 // Returns at once anywhere else, marking nothing.

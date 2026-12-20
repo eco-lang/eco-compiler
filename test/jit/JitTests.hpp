@@ -45,6 +45,7 @@ void registerJitObjectEventsTests(Testing::TestSuite& suite);
 // eco-run's tooling (JitToolingTest.cpp, plans/eco-run-jit-15-tooling-and-release.md): the code
 // map's keys, the crash reporter on an unregistered thread, two crashes at once, the parked line.
 void registerJitToolingTests(Testing::TestSuite& suite);
+void registerJitRunLevelTests(Testing::TestSuite& suite);
 
 // EcoJIT on JITLink (JitLinkTest.cpp, plans/eco-run-jit-11-jitlink.md, step 1): the packed slab,
 // the per-link record, eh-frame registration with LLVM libunwind, the publish order, failures,
@@ -74,6 +75,11 @@ void registerJitTierUpTests(Testing::TestSuite& suite);
 void registerJitTierTestEnvTests(Testing::TestSuite& suite);
 // JitCount/*: the counting detector of plans/eco-run-tiering-06x5-counting-detector.md (CGEN_108).
 void registerJitCountTests(Testing::TestSuite& suite);
+// JitSwap/*: hot loop swapping (JitSwapTest.cpp, plans/eco-run-tiering-08x5-loop-swapping.md,
+// CGEN_109, HEAP_107).
+void registerJitSwapTests(Testing::TestSuite& suite);
+// Tier-1 objects in the unit cache (plans/eco-run-tiering-07-cache.md): JitTierCache/<name>.
+void registerJitTierCacheTests(Testing::TestSuite& suite);
 
 // Inline TLS for JIT code (plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104).
 // TlsOffsetsTest.cpp (T1): the host's thread-pointer offsets of the two TLS words, checked on a

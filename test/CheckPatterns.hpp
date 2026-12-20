@@ -712,7 +712,7 @@ inline std::string verifyPatterns(const std::string& output,
 //                    skips the test, and rejects the line without a reason; for behaviour
 //                    the JVM backend cannot have (E8, docs/jvm-backend.md). The native
 //                    harnesses and the JS runners ignore it, as they ignore `-- SKIP-JS:`.
-//   -- PARITY: unordered|exit-only|skip <reason>
+//   -- PARITY: unordered|exit-only|skip|level <reason>
 //                    how the parity engine of the AOT runner (aot_e2e_main.cpp
 //                    --engine=parity, plans/eco-run-jit-10-parity-gate.md Design 5)
 //                    compares the native run with the eco-run run: `unordered` compares
@@ -720,6 +720,14 @@ inline std::string verifyPatterns(const std::string& output,
 //                    status and signal, `skip` compares nothing. Without it the output is
 //                    compared byte for byte after normalisation. The reason is required;
 //                    at most one line. Every other harness ignores it.
+//                    `level` marks a program whose behaviour depends on the level its
+//                    functions are compiled at (unbounded recursion: folded away at -O2, a
+//                    stack overflow at -O0, an endless loop where only the recursive
+//                    function is at -O2). It is compared in full when eco-run compiles
+//                    every unit at the native level (-O2, no tiering); in an eco-run or
+//                    parity run whose ECO_RUN_EXTRA_FLAGS start units below -O2 or tier
+//                    (the tier legs), the runner does not run it and lists it as skipped
+//                    (PARITY-LEVEL), because no outcome of such a run is wrong.
 //   -- PARITY-MASK: <regex>
 //                    an ECMAScript regex (std::regex); in the parity comparison every
 //                    match, in both outputs, becomes `<MASK>` (repeatable). For printed
@@ -921,14 +929,14 @@ inline bool checkModeOptimizedDirective(const std::string& content) {
 /// The `-- PARITY:` and `-- PARITY-MASK:` directives (plans/eco-run-jit-10-parity-gate.md,
 /// Design 5): how the parity engine of the AOT runner compares the native and eco-run runs.
 struct ParitySpec {
-    enum class Mode { Full, Unordered, ExitOnly, Skip };
+    enum class Mode { Full, Unordered, ExitOnly, Skip, Level };   // Level compares as Full
     Mode mode = Mode::Full;
     std::string reason;               // for every mode but Full
     std::vector<std::string> masks;   // ECMAScript regexes; matches become <MASK>
 };
 
 /// Reads a test's parity directives. Throws std::runtime_error on a mode other than unordered /
-/// exit-only / skip, on a missing reason, on two `-- PARITY:` lines, or on a mask that std::regex
+/// exit-only / skip / level, on a missing reason, on two `-- PARITY:` lines, or on a mask that std::regex
 /// rejects. `-- PARITY:` does not match `-- PARITY-MASK:` lines: the whole marker, colon
 /// included, is compared.
 inline ParitySpec parityDirectives(const std::string& content) {
@@ -948,9 +956,10 @@ inline ParitySpec parityDirectives(const std::string& content) {
         if (mode == "unordered") spec.mode = ParitySpec::Mode::Unordered;
         else if (mode == "exit-only") spec.mode = ParitySpec::Mode::ExitOnly;
         else if (mode == "skip") spec.mode = ParitySpec::Mode::Skip;
+        else if (mode == "level") spec.mode = ParitySpec::Mode::Level;
         else
             throw std::runtime_error("-- PARITY: '" + mode +
-                                     "' (the modes are unordered, exit-only and skip)");
+                                     "' (the modes are unordered, exit-only, skip and level)");
         if (reason.empty())
             throw std::runtime_error("-- PARITY: " + mode + " needs a reason");
         spec.reason = reason;

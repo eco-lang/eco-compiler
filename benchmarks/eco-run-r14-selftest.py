@@ -148,6 +148,29 @@ def reader_cases():
         check("R4", "plan", counted.plan, log.plan)
         check("R4", "costs", r14.unit_costs(counted.events), r14.unit_costs(log.events))
         check("R4", "body address", r14.code_table(c, counted.functions).attribute(0x2012), 4)
+        # R5 (plans/eco-run-tiering-11-lazy-loop-entries.md, E8): a log of a run with lazy loop
+        # entries. The `tier-swap` row carries the loop pairs, there is a `tier-loop` row per
+        # entry request and objects.csv has a `loop` row: the reader skips and counts the rows and
+        # reads everything else as before.
+        z = os.path.join(d, "lazy")
+        open(z + ".events.csv", "w").write(
+            first + " tier=on tier_hot_ms=10 tier_level=2 tier_threads=2 tier_eligible=2\n" + rest
+            + "3,tier,,2.500000,2.510000,2.700000,2.710000,,4,5120,none,hot\n"
+            + "3,tier-loop,1,2.800000,2.801000,2.900000,2.901000,,4,1536,none,armed\n"
+            + "3,tier-loop,0,2.950000,,,,,,0,none,cancelled\n"
+            + "-6,tier-swap,,4.030000,,,,,,,none,mode=lazy swap_sites=3 swap_units=2 armed=0 refused=0"
+            " swaps=1 wanted=3 requested=2 queued=2 lowered=1 loop_armed=1 loop_refused=0 loop_failed=0"
+            " loop_cancelled=1 loop_abandoned=0 loop_ns=1000000 latency_ns_sum=101000000"
+            " latency_ns_max=101000000 loop_text=1200\n")
+        for ext in ("functions", "plan", "code"):
+            open(f"{z}.{ext}.csv", "w").write(open(f"{p}.{ext}.csv").read())
+        open(z + ".objects.csv", "w").write(
+            open(p + ".objects.csv").read() + "loop,3,7f0000002000,1200,0,0,2.901000,\n")
+        lazy = r14.read_unit_log(z)
+        check("R5", "events", lazy.events, log.events)
+        check("R5", "skipped", lazy.skipped, dict(log.skipped, **{"tier": 1, "tier-loop": 2, "tier-swap": 1}))
+        check("R5", "costs", r14.unit_costs(lazy.events), r14.unit_costs(log.events))
+        check("R5", "body address", r14.code_table(z, lazy.functions).attribute(0x2012), 4)
         bad = os.path.join(d, "bad")
         open(bad + ".functions.csv", "w").write("index,name,unit,ops\n")
         open(bad + ".plan.csv", "w").write("# eco-run unit plan v2 plan_hash=0\nunit,ops,members,refs\n")

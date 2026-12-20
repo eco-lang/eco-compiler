@@ -54,6 +54,7 @@
 #include "EcoJIT.h"
 #include "EcoJITTypes.h"
 #include "EcoJitResolver.h"
+#include "EcoLoopSwapPage.h"
 #include "EcoSpeculation.h"
 #include "EcoStubBlock.h"
 #include "EcoTiering.h"
@@ -78,6 +79,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace eco {
@@ -144,6 +147,11 @@ enum class TierSeam {
     HotBeforeLink,     // in `publishHot` after its refusals, before the link begins; may throw
     HotAfterLink,      // in `publishHot` once the object is linked; may throw
     HotBeforeStores,   // in `publishHot` before the slot stores; true skips the stores
+    // Lazy loop entries (HEAP_108): in `lowerLoopEntry` after a lowering
+    // (`lowered` may be changed; true fails the entry), and in
+    // `publishLoopEntry` before its facts check (`lowered` may be changed).
+    EntryLowered,
+    EntryBeforeLink,
 };
 
 /**
@@ -191,8 +199,8 @@ struct LazyEngineOptions {
     bool tierHoldLower = false;
     // Called at the points of `TierSeam`; see there. Null: nothing.
     std::function<bool(TierSeam point, uint32_t unit, LoweredUnit *lowered)> tierSeam;
-    // The hot detector (CGEN_108; plain fields no shipped host sets, an
-    // experiment beside the sampler). With `Count` or `CountLoops` and
+    // The hot detector (CGEN_108). The default, `CountLoops`, is what every
+    // host uses; the others are chosen by a test host. With `Count` or `CountLoops` and
     // tiering on, every unit that may tier is lowered at tier 0 with a
     // counting form (`UnitRequest::counting`), no sample signal or timer is
     // used, and the monitor reads the counter page instead: a unit is hot
@@ -201,9 +209,16 @@ struct LazyEngineOptions {
     // `kTierMonitorPeriod`). With `Both` or `BothLoops` the sampler runs as
     // well and a unit is hot when either finds it so (`EitherSource`). With
     // tiering off they change nothing.
-    TierDetect tierDetect = TierDetect::Sample;
+    TierDetect tierDetect = kDefaultTierDetect;
     uint64_t tierHotCalls = 0;
     uint64_t tierCountScanNs = 0;
+    // Hot loop swapping (CGEN_109, HEAP_107; `TierSwap` says what each value
+    // does). `Off` in every shipped host. With tiering off, or at a base
+    // level other than 0, it changes nothing.
+    TierSwap tierSwap = TierSwap::Off;
+    // The lazy modes' countdown `N` (HEAP_108): 0 is `kTierLoopRequestAfter`
+    // (1 under `LazyOnly`); otherwise at most `kTierLoopRequestAfterMax`.
+    uint64_t tierLoopRequestAfter = 0;
 };
 
 /**
@@ -419,8 +434,9 @@ public:
     const std::string &tierOffDetail() const { return tierOffDetail_; }
     // Theta in nanoseconds (0: forced mode).
     uint64_t tierHotNs() const { return options_.tierHotNs; }
-    // The detector of this run (CGEN_108): `Sample` unless a test host chose
-    // a counting one and tiering was on in `create`.
+    // The detector of this run (CGEN_108): the options' (`kDefaultTierDetect`
+    // unless a test host chose another) when it counts and tiering was on in
+    // `create`, else `Sample`.
     TierDetect tierDetect() const { return counting_.empty() ? TierDetect::Sample : options_.tierDetect; }
     // The count that makes a unit hot under a counting detector.
     uint64_t tierHotCalls() const { return options_.tierHotCalls; }
@@ -436,6 +452,31 @@ public:
     UnitCounting unitCounting(uint32_t unit) const {
         return unit < counting_.size() ? (UnitCounting)counting_[unit] : UnitCounting::None;
     }
+    // Loop swapping (CGEN_109): the mode of this run (`Off` unless a test
+    // host chose another and tiering was on at base level 0 in `create`),
+    // whether `unit`'s tier-0 request has swap sites, and the swap page (null
+    // with the mode `Off`, and before `start`).
+    TierSwap tierSwap() const { return swapSites_.empty() ? TierSwap::Off : options_.tierSwap; }
+    bool unitSwapSites(uint32_t unit) const { return unit < swapSites_.size() && swapSites_[unit]; }
+    const SwapPage *swapPage() const { return swapPage_.get(); }
+    // Lazy loop entries (CGEN_110, HEAP_108; the lazy modes only). The site
+    // id of site `k` of `unit` (UINT32_MAX when it has none). `scanLoopRequests`
+    // reads the loop words of the sites wanted and not yet seen (the
+    // monitor's `afterPoll` does, after each round) and returns the site ids
+    // seen requested; with `forward` it hands each to the scheduler
+    // (`requestLoopEntry`), and a site the scheduler does not take ends
+    // there. `lowerLoopEntry` lowers a site's entry object (a tier thread;
+    // the scheduler's `lowerEntry`); `publishLoopEntry` links it and arms its
+    // loop word (compile thread 0, or any thread but the mutator in tests;
+    // the scheduler's `publishEntry`).
+    uint32_t loopSiteId(uint32_t unit, uint32_t k) const;
+    std::vector<uint32_t> scanLoopRequests(bool forward);
+    // The scheduler's state of site id `site`'s entry job (None: never queued).
+    EntryState loopEntryState(uint32_t site) const;
+    TierLowerResult lowerLoopEntry(uint32_t unit, uint32_t site,
+                                   std::chrono::steady_clock::time_point queuedAt,
+                                   const std::atomic<bool> *cancel);
+    EntryState publishLoopEntry(uint32_t unit, uint32_t site);
     // The counter words of a run whose detector counts (null otherwise, and
     // before `start`).
     const CounterPage *counterPage() const { return counterPage_.get(); }
@@ -525,8 +566,13 @@ private:
     // The key of `module` lowered by `request` as an object of `unit`; with
     // `lookup`, a verified entry that passes the pre-link check goes into
     // `out` and true is returned (13 Design 1, 8).
-    bool cacheLookup(uint32_t unit, mlir::ModuleOp module, const UnitRequest &request,
-                     bool lookup, HeldCacheEntry &entry, LoweredUnit &out);
+    // `kind` is the entry's: `CodeUnit` or `DataUnit` for a tier-0 object,
+    // `HotUnit` for a tier-1 one, whose pre-link check also runs
+    // `hotObjectRefusal` (JITC_001). With `recordStats` false nothing goes
+    // into the lowering statistics (a tier job records none).
+    bool cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp module,
+                     const UnitRequest &request, bool lookup, bool recordStats,
+                     HeldCacheEntry &entry, LoweredUnit &out);
     // The scheduler's `Publish` for `unit`: stage 3 of `held_[unit]`, the
     // totals, the unit log's `call:` or start row, the hooks. Returns false
     // after reporting a failure.
@@ -592,6 +638,50 @@ private:
     // `hotSource_` again when it is the count source, to attach the words.
     std::vector<uint8_t> counting_;
     std::unique_ptr<CounterPage> counterPage_;
+    // Loop swapping (CGEN_109, HEAP_107), all empty with the mode `Off`. Per
+    // unit: whether its tier-0 request has swap sites, fixed in `create`; the
+    // swap facts of its tier-0 object, kept at its publication; and its swap
+    // table once armed (the entries' addresses by site number), which tier-0
+    // code may read for the rest of the run. Written under the link lock.
+    std::vector<uint8_t> swapSites_;
+    std::unique_ptr<SwapPage> swapPage_;
+    std::vector<LoopSwapFacts> swapFacts_;
+    std::vector<std::unique_ptr<uint64_t[]>> swapTables_;
+    std::atomic<uint64_t> swapSitesLinked_{0};
+    std::atomic<uint32_t> swapUnitsLinked_{0}, swapArmed_{0}, swapRefused_{0};
+    // Lazy loop entries (HEAP_108), all empty unless a lazy mode runs: each
+    // unit's first site id (`siteBase_[u] + k`, the bound kSwapMaxLoops x
+    // members per unit), the countdown, the wait mode, the request scanner;
+    // per site with an entry job, what the unit log and the publication need
+    // (under `entryMutex_`); and the totals the engine keeps.
+    struct LoopEntryJob {
+        std::optional<LoweredUnit> lowered;   // between lowerLoopEntry and publishLoopEntry
+        int64_t seenNs = 0, startNs = 0, loweredNs = 0, armedNs = 0;
+        int thread = -1;
+        uint64_t objectBytes = 0;
+        bool logged = false;   // its tier-loop row is written
+    };
+    std::vector<uint32_t> siteBase_;
+    uint32_t loopSites_ = 0;
+    uint64_t loopRequestAfter_ = 0;
+    bool loopWait_ = false;
+    std::unique_ptr<LoopRequestScanner> loopScanner_;
+    std::mutex entryMutex_;
+    std::unordered_map<uint32_t, LoopEntryJob> entryJobs_;
+    std::atomic<uint64_t> loopWanted_{0}, loopRequested_{0}, loopTextBytes_{0};
+    bool loopWaitOn_ = false;   // the wait word was set (markMainStarted)
+    // Whether tier-1 publications keep the slots at tier 0 (`Only`,
+    // `LazyOnly`): tier-1 code is then reached through transfers alone.
+    bool slotsKept() const {
+        return (options_.tierSwap == TierSwap::Only || options_.tierSwap == TierSwap::LazyOnly) &&
+               !swapSites_.empty();
+    }
+    // The unit and site number of a site id.
+    std::pair<uint32_t, uint32_t> siteOf(uint32_t site) const;
+    // The tier-loop row of site `site` (once), with `outcome`; and the end
+    // of a wait-mode request that was not armed (the `never` store).
+    void logLoopRow(uint32_t site, const char *outcome);
+    void endLoopWait(uint32_t site);
     CountSource *countSource_ = nullptr;
     // `hotSource_` again when it is the source over the sampler and the count
     // source (either detector); `countSource_` is then its count source.
@@ -648,7 +738,18 @@ private:
     // `publishHotUnit` (the same single-writer, single-reader rule as
     // `held_`; the scheduler's `dropped` callback frees one nobody links).
     std::vector<uint8_t> tierEligible_, tierSelected_, tierZeroAbiStable_;
-    std::vector<std::optional<LoweredUnit>> tierLowered_;
+    // What `lowerHot` hands to `publishHotUnit` for one unit: the whole
+    // lowered unit (from the backend or from the cache), and the cache's
+    // view of it (plans/eco-run-tiering-07-cache.md): the key and whether it
+    // was a hit, the copy to store after a miss once the unit is published
+    // (JITC_003), and the unit log's cache column (0 none, 1 hit, 2 miss).
+    struct TierJob {
+        LoweredUnit lowered;
+        HeldCacheEntry entry;
+        std::optional<CachedUnit> copy;
+        uint8_t cache = 0;
+    };
+    std::vector<std::optional<TierJob>> tierLowered_;
     uint32_t tierEligibleCount_ = 0;
     unsigned tierThreads_ = 0;
     // Per unit: the times of its tier job for the unit log (monotonic ns; 0:
@@ -657,11 +758,15 @@ private:
         std::atomic<int64_t> hotNs{0}, startNs{0}, loweredNs{0}, publishedNs{0};
         std::atomic<int> thread{-1};
         std::atomic<uint64_t> objectBytes{0};
+        std::atomic<uint8_t> cache{0};   // the `tier` row's cache column: 0 none, 1 hit, 2 miss
     };
     std::unique_ptr<TierRecord[]> tierRecords_;
     // Per function: its tier-1 body once its unit was published hot (0 before).
     std::unique_ptr<std::atomic<uint64_t>[]> hotBody_;
     std::atomic<bool> mainStartedFlag_{false};
+    // Set by `markMainStarted` before the scheduler is told: from then on a
+    // tier job may look its unit up in the cache, never before (JITC_001).
+    std::atomic<bool> tierLookupsOpen_{false};
     std::atomic<uint64_t> tierEntries_{0}, tierFirstCallsTier0_{0};
     std::atomic<bool> exitNoted_{false};   // the first `finishForExit` began
 };

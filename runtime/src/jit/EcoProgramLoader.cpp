@@ -212,15 +212,13 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     if (!speculateError.empty())
         return loadError(LoweringStage::Pipeline, speculateError);
     // Tiering (plans/eco-run-tiering-05-hot-sampler.md, Design 7): the policy
-    // and theta, resolved before any work for the same reason. Resolving a
-    // policy that would be on reserves the sample signal (SYS_013).
+    // and theta, resolved before any work for the same reason. The default
+    // detector counts (CGEN_108) and asks nothing of the system; a sampling
+    // detector (test hosts) also asks for the sample signal, the sample timer
+    // and that no tracer is attached (SYS_014).
     std::string tierError;
     TierOff tierOff = TierOff::Default;
-    // A counting detector (CGEN_108, test hosts only) uses no sample timer,
-    // so that one probe is not asked; every other condition is the sampler's.
-    TierProbes probes = processTierProbes();
-    if (options.tierDetect != TierDetect::Sample)
-        probes.timer = nullptr;
+    const TierProbes probes = tierProbesFor(options.tierDetect, processTierProbes());
     const TierPolicy tier = resolveTierPolicyWith(options.tier, !eager, options.optLevel, threads,
                                                   probes, tierError, tierOff);
     if (!tierError.empty())
@@ -287,6 +285,8 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     eo.tierDetect = options.tierDetect;
     eo.tierHotCalls = options.tierHotCalls;
     eo.tierCountScanNs = options.tierCountScanNs;
+    eo.tierLoopRequestAfter = options.tierLoopRequestAfter;
+    eo.tierSwap = options.tierSwap;
     eo.verbose = options.verbose;
     eo.fatalPrefix = options.fatalPrefix;
     eo.lateFailure = options.lateFailure;

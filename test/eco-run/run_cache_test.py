@@ -3,6 +3,10 @@
 "E2E", JITC_001..003). Run by test/eco-run/run-eco-run-tests.sh.
 
 usage: run_cache_test.py --eco-run <eco-run> --work <dir> --mlir <dir> --tool <eco-run-cache-tool>
+                         [--tier-eco-run <eco-run-tiertest>]
+
+--tier-eco-run names the test host of tiering: the tier-warm case then runs it in sync mode, so
+every unit is tiered inside its first call and its tier-1 object is queued for storing early.
 
 --work holds HelloRun.mlir, ArgsRun.mlir, CacheEditA.mlir and CacheEditB.mlir (run-eco-run-tests.sh
 makes them); --mlir is test/eco-run/mlir (exit_code.mlir). Each case runs in a fresh directory under
@@ -69,15 +73,16 @@ class Case:
         return os.path.join(self.dir, *p)
 
     def run(self, mlir, args=(), cache=None, env=None, spec="off", flags=(), cwd=None, guest=(),
-            preexec=None, exe=None, timeout=180):
+            preexec=None, exe=None, timeout=180, level="-O2"):
         self.n += 1
         report = self.path(f"r{self.n}.tsv")
         e = {k: v for k, v in os.environ.items() if not k.startswith("ECO_RUN_")}
         e["ECO_RUN_CACHE_REPORT"] = report
         e.update(env or {})
-        # -O2 first: eco-run's default is -O0 (2026-12-18), these cases were written against -O2,
-        # and a level in `flags` comes later, so it wins.
-        cmd = [exe or A.eco_run, "-O2"]
+        # -O2 first: eco-run with no level is dev mode, which tiers from -O0 (user ruling U8,
+        # 2026-12-20); these cases were written against plain -O2, and a level in `flags` comes
+        # later, so it wins. `level=None` sends no level at all: dev mode itself.
+        cmd = [exe or A.eco_run] + ([level] if level else [])
         if spec == "off":
             cmd.append("--speculate=off")
         cmd += list(flags)
@@ -273,6 +278,132 @@ def input_rewritten_during_runs():
     c.finish()
 
 
+# ---------- Tier-1 objects (plans/eco-run-tiering-07-cache.md) ----------
+
+TIER_ENV = {"ECO_RUN_TIER": "on", "ECO_RUN_TIER_HOT_MS": "0"}
+
+
+def tier_rows(prefix):
+    """The unit log's `tier` rows as {head: (cache column, outcome)}."""
+    rows, head = unit_log_rows(prefix)
+    return {head(int(x[0])): (x[10], x[11]) for x in rows if len(x) > 11 and x[1] == "tier"}
+
+
+def tier_store_after_publish():
+    c = Case("tier-store-after-publish")
+    m = W("TierCacheRun.mlir")
+    off = c.run(m, flags=["-O0"])
+    ul = c.path("ul")
+    r = c.run(m, cache=c.path("c"), flags=["-O0"], env=dict(TIER_ENV, ECO_RUN_UNIT_LOG=ul))
+    c.check(off.rc == 0 and r.rc == 0 and filt_out(r.out) == filt_out(off.out) and "done" in r.out,
+            f"rc {off.rc} {r.rc} out {filt_out(r.out)[:80]!r} / {filt_out(off.out)[:80]!r}")
+    linked_miss = set()
+    for e in r.events:
+        if e["kind"] != "hot":
+            continue
+        if e["event"] in ("hit", "miss", "linked", "load-failed"):
+            c.check(e["why"] == "tier", f"{e['event']} of hot {e['head']} with why {e['why']}")
+        if e["event"] == "linked" and e["reason"] == "miss":
+            linked_miss.add(e["key"])
+        if e["event"] == "store":
+            c.check(e["key"] in linked_miss, f"store of hot {e['head']} without an earlier linked miss")
+    c.check(not [e for e in r.events if e["kind"] != "hot" and e["why"] == "tier"], "a tier lookup of another kind")
+    rows = tier_rows(ul)
+    hot_linked = {e["head"] for e in r.ev("linked") if e["kind"] == "hot"}
+    bad = sorted(h for h in hot_linked if rows.get(h, ("", ""))[1] != "hot")
+    c.check(not bad, f"linked hot without a hot tier row: {bad[:5]}")
+    c.check(hot_linked, "no tier-1 object was linked")
+    bad = sorted(h for h, (col, _) in rows.items() if col not in ("none", "hit", "miss"))
+    c.check(not bad, f"tier rows with another cache column: {bad[:5]}")
+    print(f"  tier-store-after-publish: {len(hot_linked)} tier-ups, "
+          f"{len([e for e in r.ev('store') if e['kind'] == 'hot'])} stored before the exit")
+    c.finish()
+
+
+def tier_warm():
+    c = Case("tier-warm")
+    cache = c.path("c")
+    m = W("TierCacheRun.mlir")
+    exe = A.tier_eco_run or A.eco_run
+    env = dict(TIER_ENV)
+    if A.tier_eco_run:
+        env["ECO_RUN_TIER_TEST_SYNC"] = "1"
+    off = c.run(m, flags=["-O0"])
+    stored_ever = False
+    for k in range(1, 4):
+        before = set(entries(cache))
+        ul = c.path(f"ul{k}")
+        r = c.run(m, cache=cache, flags=["-O0"], env=dict(env, ECO_RUN_UNIT_LOG=ul), exe=exe)
+        c.check(r.rc == 0 and filt_out(r.out) == filt_out(off.out), f"run {k}: rc {r.rc} out {filt_out(r.out)[:80]!r}")
+        rows = tier_rows(ul)
+        hot = [e for e in r.lookups() if e["kind"] == "hot"]
+        hits = [e for e in hot if e["event"] == "hit"]
+        stored_ever = stored_ever or any(e["kind"] == "hot" for e in r.ev("store"))
+        if k > 1:
+            # Every tier-1 entry that was there before the run is found, linked for `tier`, and
+            # its unit's tier row says so.
+            missed = sorted(e["head"] for e in hot if e["event"] == "miss" and e["key"] in before)
+            c.check(not missed, f"run {k}: stored tier-1 entries missed: {missed[:5]}")
+            hit_keys = {e["key"] for e in hits}
+            linked = {e["key"] for e in r.ev("linked") if e["kind"] == "hot" and e["why"] == "tier" and e["reason"] == "hit"}
+            failed = {e["key"] for e in r.ev("load-failed")}
+            c.check(hit_keys - failed <= linked or r.ev("exit"), f"run {k}: {len(hit_keys - failed - linked)} hits not linked")
+            bad = sorted(e["head"] for e in hits if e["key"] in linked and rows.get(e["head"], ("",))[0] != "hit")
+            c.check(not bad, f"run {k}: tier rows of hits without `hit`: {bad[:5]}")
+            print(f"  tier-warm: {len(hits)} tier hits of {len(hot)} tier-ups in run {k}")
+    if not stored_ever:
+        print("  tier-warm: nothing stored")
+    c.finish()
+
+
+def count_keys_apart():
+    """Keys only, so nothing depends on what a run managed to store. A run that tiers counts in
+    its tier-0 code (CGEN_108), so its units have other keys than an untiered run's at the same
+    level; `--optimize` is exactly `-O0 --tier=on` when it tiers and exactly `-O2` when
+    tiering is off (plans/eco-run-tiering-10-switch-on.md); and a run with no level (dev mode,
+    user ruling U8) is exactly `-O0 --tier=on` when it tiers and exactly `-O0 --tier=off` when
+    tiering is off. So the first tiered dev-mode run over a cache filled by untiered dev-mode
+    runs finds none of the counted units there."""
+    c = Case("count-keys-apart")
+    m = W("TierCacheRun.mlir")
+
+    def heads(run):
+        return {(e["kind"], e["head"]): e["key"] for e in run.lookups()}
+
+    off0 = c.run(m, cache=c.path("off0"), flags=["-O0", "--tier=off"])
+    on0 = c.run(m, cache=c.path("on0"), flags=["-O0", "--tier=on"])
+    on0b = c.run(m, cache=c.path("on0b"), flags=["-O0", "--tier=on"])
+    off2 = c.run(m, cache=c.path("off2"), flags=["-O2"])
+    opt = c.run(m, cache=c.path("opt"), flags=["--optimize", "--verbose"])
+    optoff = c.run(m, cache=c.path("optoff"), flags=["--optimize", "--tier=off"])
+    dev = c.run(m, cache=c.path("dev"), flags=["--verbose"], level=None)
+    devoff = c.run(m, cache=c.path("devoff"), flags=["--tier=off"], level=None)
+    for name, r in (("-O0 off", off0), ("-O0 on", on0), ("-O2", off2), ("--optimize", opt), ("--optimize off", optoff),
+                    ("no level", dev), ("no level off", devoff)):
+        c.check(r.rc == 0 and "done" in r.out, f"{name}: rc {r.rc}")
+    a, b = heads(off0), heads(on0)
+    apart = [h for h in a if h in b and a[h] != b[h]]
+    c.check(a and b and apart, "a counted run and an uncounted run looked up the same keys")
+    c.check(heads(on0b) == b, "two counted runs looked up different keys")
+    c.check(not (set(a.values()) & {b[h] for h in apart}), "a counted unit's key is also an uncounted unit's")
+    c.check(heads(optoff) == heads(off2), "--optimize --tier=off does not look up -O2's keys")
+    if "eco-run: tier: on " in opt.err:
+        c.check(heads(opt) == b, "--optimize does not look up the keys of -O0 --tier=on")
+    else:
+        # A host on which tiering cannot run: --optimize is -O2 there.
+        c.check(heads(opt) == heads(off2), "--optimize without tiering does not look up -O2's keys")
+    c.check(heads(devoff) == a, "no level with --tier=off does not look up the keys of -O0 --tier=off")
+    if "eco-run: tier: on " in dev.err:
+        c.check(heads(dev) == b, "no level does not look up the keys of -O0 --tier=on")
+    else:
+        # A host on which tiering cannot run: dev mode is plain -O0 there.
+        c.check(heads(dev) == a, "no level without tiering does not look up -O0's keys")
+    print(f"  count-keys-apart: {len(apart)} of {len(a)} units keyed apart; --optimize "
+          + ("tiers" if "eco-run: tier: on " in opt.err else "does not tier on this host") + "; no level "
+          + ("tiers" if "eco-run: tier: on " in dev.err else "does not tier on this host"))
+    c.finish()
+
+
 EVICT_INPUTS = ("HelloRun.mlir", "ArgsRun.mlir", "CacheEditA.mlir")
 
 
@@ -350,7 +481,8 @@ def off_switch():
 
 
 CASES = [deterministic_keys, bypass, build_id, speculation_store_after_link, racing_processes,
-         input_rewritten_during_runs, evict_while_running, file_size_limit, no_cache_dir, off_switch]
+         input_rewritten_during_runs, evict_while_running, file_size_limit, no_cache_dir, off_switch,
+         tier_store_after_publish, tier_warm, count_keys_apart]
 
 
 def main():
@@ -360,6 +492,7 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--mlir", required=True)
     ap.add_argument("--tool", required=True)
+    ap.add_argument("--tier-eco-run", default="")
     ap.add_argument("--only", default="")
     A = ap.parse_args()
     for case in CASES:

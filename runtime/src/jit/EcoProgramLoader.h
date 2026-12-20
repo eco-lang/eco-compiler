@@ -84,15 +84,26 @@ struct LoadOptions {
     bool tierSync = false;
     bool tierHoldLower = false;
     std::function<bool(TierSeam point, uint32_t unit, LoweredUnit *lowered)> tierSeam;
-    // The hot detector, also plain fields no shipped host sets (CGEN_108;
-    // `LazyEngineOptions` says what each does). Under `Count` or
-    // `CountLoops` the load does not probe for a sample timer: the run uses
-    // none. Under `Both` or `BothLoops` it does not probe either: a sampler
-    // that cannot start leaves the run on counting alone. `tierHotCalls` 0 is `kTierHotCalls`; a value above
+    // The hot detector (CGEN_108; `LazyEngineOptions` says what each does).
+    // Every host leaves the default, `CountLoops`; a test host may choose
+    // another (`ECO_RUN_TIER_TEST_DETECT`). `tierProbesFor` says what the
+    // load probes: under `Count` or `CountLoops` none of the sampler's
+    // probes, under `Both` or `BothLoops` not the sample timer (a sampler
+    // that cannot start leaves the run on counting alone). `tierHotCalls` 0 is `kTierHotCalls`; a value above
     // `kTierHotCallsMax` fails the load (stage Pipeline).
-    TierDetect tierDetect = TierDetect::Sample;
+    TierDetect tierDetect = kDefaultTierDetect;
     uint64_t tierHotCalls = 0;
     uint64_t tierCountScanNs = 0;
+    // Hot loop swapping (CGEN_109; `TierSwap` says what each value does).
+    // `Off` in every shipped host; a test host may choose another
+    // (`ECO_RUN_TIER_TEST_SWAP`). With tiering off it changes nothing.
+    TierSwap tierSwap = TierSwap::Off;
+    // Under the lazy swap modes (HEAP_108), the back edges a wanted loop
+    // word counts down before its site requests an entry; 0 is the mode's
+    // default (`kTierLoopRequestAfter`, 1 under `LazyOnly`), at most
+    // `kTierLoopRequestAfterMax`. A test host's knob
+    // (`ECO_RUN_TIER_TEST_LOOP_AFTER`).
+    uint64_t tierLoopRequestAfter = 0;
     // At most this many global definitions per data-unit object under JITLink
     // (ObjectLoweringOptions::dataSliceGlobals); empty: kJITLinkDataSliceGlobals.
     // Must be at least 1. Under RuntimeDyld the data unit is one object and a

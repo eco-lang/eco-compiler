@@ -301,10 +301,13 @@ run dev-debug "$ECO" run "$LOCAL" src/DebugLog.elm
 [ "$(rc_of dev-debug)" = 0 ] && grep -q 'debug-log' "$P/dev-debug.err" \
     && result dev-debug 0 1 "" || result dev-debug 0 0 "rc $(rc_of dev-debug)"
 
-# argv-contract: exactly what eco hands to eco-run.
+# argv-contract: exactly what eco hands to eco-run. An optimized-mode build at the mode's default
+# level hands --optimize, not -O2 (SYS_010; plans/eco-run-tiering-10-switch-on.md): eco-run then
+# starts every unit at -O0 and lowers hot units again at -O2, or lowers every unit at -O2 when
+# tiering is off.
 rm -f "$P/spy-ac"*
 run argv-contract env ECO_RUN="$SPY" SPY_OUT="$P/spy-ac" "$ECO" run --optimize "$LOCAL" src/Args.elm -- z
-want=$(printf '%s\n' "$P/spy.py" -O2 --program-name=src/Args.elm "--cache-dir=$P/eco-stuff/$V/jit-cache" --delete-input)
+want=$(printf '%s\n' "$P/spy.py" --optimize --program-name=src/Args.elm "--cache-dir=$P/eco-stuff/$V/jit-cache" --delete-input)
 got=$(head -n 5 "$P/spy-ac" 2>/dev/null || true)
 mlir=$(sed -n 6p "$P/spy-ac" 2>/dev/null || true)
 tail2=$(sed -n '7,$p' "$P/spy-ac" 2>/dev/null || true)
@@ -323,13 +326,40 @@ else
     result no-cache-argv 0 0 "argv: $(tr '\n' ' ' < "$P/spy-nc" 2>/dev/null || echo none)"
 fi
 
+# dev-argv: a dev-mode build at the mode's default level hands over no level option at all (user
+# ruling U8): eco-run's own default is dev mode, which starts every unit at -O0 and lowers hot
+# units again at -O2, or lowers every unit at -O0 when tiering is off. Neither -O0 (which would
+# never tier) nor --optimize (which is -O2 when tiering is off) may be sent.
 rm -f "$P/spy-dv"*
 run dev-argv env ECO_RUN="$SPY" SPY_OUT="$P/spy-dv" "$ECO" run "$LOCAL" src/Args.elm
-if grep -q -x -- '-O0' "$P/spy-dv" 2>/dev/null && grep -q -x -- "--cache-dir=$P/eco-stuff/$V/dev/jit-cache" "$P/spy-dv" \
+if [ "$(sed -n 2p "$P/spy-dv" 2>/dev/null)" = --program-name=src/Args.elm ] \
+    && ! grep -q -x -E -- '-O[0-3]|--optimize' "$P/spy-dv" \
+    && grep -q -x -- "--cache-dir=$P/eco-stuff/$V/dev/jit-cache" "$P/spy-dv" \
     && grep -q -E "^$P/eco-stuff/$V/dev/build/eco-run-Args-[0-9]+\.mlir\$" "$P/spy-dv"; then
     result dev-argv 0 1 ""
 else
     result dev-argv 0 0 "argv: $(tr '\n' ' ' < "$P/spy-dv" 2>/dev/null || echo none)"
+fi
+
+# dev-explicit-level: any other level of a dev-mode build is handed over as -O<n>, which eco-run
+# does not tier by itself.
+rm -f "$P/spy-d1"
+run dev-explicit-level env ECO_RUN="$SPY" SPY_OUT="$P/spy-d1" "$ECO" run -O1 "$LOCAL" src/Args.elm
+if [ "$(sed -n 2p "$P/spy-d1" 2>/dev/null)" = -O1 ]; then
+    result dev-explicit-level 0 1 ""
+else
+    result dev-explicit-level 0 0 "argv: $(tr '\n' ' ' < "$P/spy-d1" 2>/dev/null || echo none)"
+fi
+
+# opt-explicit-O2: the settings merge the mode's default with the flags, so --optimize -O2 cannot
+# be told from --optimize: it hands --optimize too (a documented limit; ECO_RUN_TIER=off gives -O2
+# for every unit).
+rm -f "$P/spy-o2"
+run opt-explicit-O2 env ECO_RUN="$SPY" SPY_OUT="$P/spy-o2" "$ECO" run --optimize -O2 "$LOCAL" src/Args.elm
+if [ "$(sed -n 2p "$P/spy-o2" 2>/dev/null)" = --optimize ] && ! grep -q -x -- '-O2' "$P/spy-o2" 2>/dev/null; then
+    result opt-explicit-O2 0 1 ""
+else
+    result opt-explicit-O2 0 0 "argv: $(tr '\n' ' ' < "$P/spy-o2" 2>/dev/null || echo none)"
 fi
 
 rm -f "$P/spy-sp"*

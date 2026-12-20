@@ -80,7 +80,9 @@ struct JitObjectListener {
 struct CompileThreadHooks {
     void (*threadStarted)() = nullptr;                       // first thing on a new compile thread
     void (*threadEnding)() = nullptr;                        // last thing before it ends
-    void (*unitBegins)(const char *rootFunction) = nullptr;  // a name alive for the run
+    // A name alive for the run: the unit's head function, or, around the one
+    // piece of tier work that is no unit's, `kTierSplitFactsName` (EcoTiering.h).
+    void (*unitBegins)(const char *rootFunction) = nullptr;
     void (*unitEnds)() = nullptr;                            // after publication, or failure
 };
 

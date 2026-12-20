@@ -1,6 +1,6 @@
 // Tier publication under ThreadSanitizer (plans/eco-run-tiering-03-concurrent-publication.md,
 // Step 10, HEAP_105) and hot detection beside it (plans/eco-run-tiering-05-hot-sampler.md,
-// SYS_014). Eight arms, each printing "ok <arm>":
+// SYS_014). Ten arms (swap and lazy below), each printing "ok <arm>":
 //
 // - slots: smoke only. EcoSlot.h compiles and runs here; one writer stores 10^6 values into a
 //   slot while four readers load it, and every value read is one of the two bodies. The
@@ -43,10 +43,14 @@
 #include "EcoCoreSync.h"
 #include "EcoHotSampler.h"
 #include "EcoSlot.h"
+#include "EcoLoopSwapPage.h"
 #include "EcoUnitCounters.h"
 #include "StackMap.hpp"
 
 #include <atomic>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -552,6 +556,198 @@ void armEither() {
                 bySample, byCount);
 }
 
+// ---- swap -------------------------------------------------------------------------------------
+
+// The swap page (HEAP_107, plans/eco-run-tiering-08x5-loop-swapping.md): a tier thread fills a
+// unit's swap table and then arms the unit's word with one release store, while a stand-in
+// mutator polls the word as a swap site does and, once it is not null, reads every entry of
+// the table and adds to the unit's transfers word; a third thread reads the totals meanwhile.
+// The stand-in's loads and adds are relaxed atomics: JIT code's are single instructions.
+void armSwap() {
+    constexpr uint32_t kUnits = 512, kEntries = 4;
+    auto slabOr = eco::jit::CodeSlab::create(1 << 20);
+    if (!slabOr)
+        fail("swap", llvm::toString(slabOr.takeError()));
+    std::string error;
+    auto page = eco::jit::SwapPage::create(**slabOr, kUnits, 32, error);
+    if (!page)
+        fail("swap", error);
+    std::vector<std::unique_ptr<uint64_t[]>> tables(kUnits);
+    std::atomic<bool> done{false};
+    std::atomic<uint64_t> taken{0}, bad{0}, seen{0};
+    std::thread mutator([&] {
+        bool all = false;
+        while (!all) {
+            all = true;
+            for (uint32_t u = 0; u < kUnits; ++u) {
+                auto *word = reinterpret_cast<uint64_t *>(page->wordAddress(u));
+                const auto *table = reinterpret_cast<const uint64_t *>(__atomic_load_n(word, __ATOMIC_ACQUIRE));
+                if (!table) {
+                    all = false;
+                    continue;
+                }
+                for (uint32_t k = 0; k < kEntries; ++k)
+                    if (table[k] != (uint64_t(u) << 8 | (k + 1)))
+                        bad.fetch_add(1, std::memory_order_relaxed);
+                __atomic_fetch_add(word + 1, 1, __ATOMIC_RELAXED);
+                taken.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    std::thread reader([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            uint64_t n = 0;
+            for (uint32_t u = 0; u < kUnits; ++u)
+                n += page->transfers(u) + (page->armed(u) ? 1 : 0);
+            seen.store(n, std::memory_order_relaxed);
+        }
+    });
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        auto table = std::make_unique<uint64_t[]>(kEntries);
+        for (uint32_t k = 0; k < kEntries; ++k)
+            table[k] = uint64_t(u) << 8 | (k + 1);
+        tables[u] = std::move(table);
+        page->arm(u, tables[u].get());
+    }
+    mutator.join();
+    done.store(true, std::memory_order_release);
+    reader.join();
+    uint64_t total = 0;
+    for (uint32_t u = 0; u < kUnits; ++u)
+        total += page->transfers(u);
+    if (bad.load() != 0 || total != taken.load() || total < kUnits)
+        fail("swap", "a table was read before it was complete, or transfers were lost");
+    std::printf("ok swap (%llu transfers over %u units)\n", (unsigned long long)total, kUnits);
+}
+
+// ---- lazy -------------------------------------------------------------------------------------
+
+// The lazy page (HEAP_108, plans/eco-run-tiering-11-lazy-loop-entries.md): a publisher thread
+// wants each unit's loop words with a countdown (as `publishHot` does) and adds the sites to a
+// `LoopRequestScanner`; a stand-in mutator runs each wanted site's back edges (count down,
+// request at 0, wait while the word is 0 after its request, as the wait mode does); a monitor
+// thread scans and hands each seen site to a tier thread, which fills an "entry" and arms the
+// word with one release store, or stores `never` for every seventh site. The mutator reads a
+// whole entry once its word holds the address, and adds a transfer. The stand-in's stores and
+// adds are relaxed atomics: JIT code's are single instructions.
+void armLazy() {
+    constexpr uint32_t kUnits = 64, kWords = 4, kEntryWords = 4;
+    constexpr uint64_t kNever = 65535;   // eco::kLoopWordNever (EcoObjectLowering.h, not built here)
+    auto slabOr = eco::jit::CodeSlab::create(1 << 20);
+    if (!slabOr)
+        fail("lazy", llvm::toString(slabOr.takeError()));
+    std::string error;
+    auto page = eco::jit::SwapPage::createLazy(**slabOr, 32, std::vector<uint32_t>(kUnits, kWords), error);
+    if (!page)
+        fail("lazy", error);
+    page->setWait(true);
+    eco::jit::LoopRequestScanner scanner(*page);
+    constexpr uint32_t kSites = kUnits * kWords;
+    std::vector<std::unique_ptr<uint64_t[]>> entries(kSites);
+    std::atomic<bool> published{false}, stop{false};
+    std::atomic<uint64_t> bad{0}, transfers{0}, nevers{0};
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<eco::jit::LoopRequestScanner::Site> queue;
+    std::thread publisher([&] {
+        for (uint32_t u = 0; u < kUnits; ++u)
+            for (uint32_t k = 0; k < kWords; ++k) {
+                page->wantLoop(u, k, 1 + (u + k) % 5);
+                scanner.add({u, k, u * kWords + k});
+            }
+        published.store(true, std::memory_order_release);
+    });
+    std::thread monitor([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            auto seen = scanner.scan();
+            if (seen.empty()) {
+                std::this_thread::yield();
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(qm);
+            for (const auto &site : seen) queue.push_back(site);
+            qcv.notify_one();
+        }
+    });
+    std::thread tier([&] {
+        for (;;) {
+            eco::jit::LoopRequestScanner::Site site;
+            {
+                std::unique_lock<std::mutex> lock(qm);
+                qcv.wait(lock, [&] { return !queue.empty() || stop.load(); });
+                if (queue.empty()) return;
+                site = queue.front();
+                queue.pop_front();
+            }
+            if (site.id % 7 == 0) {
+                page->neverLoop(site.unit, site.k);
+                continue;
+            }
+            auto entry = std::make_unique<uint64_t[]>(kEntryWords);
+            for (uint32_t i = 0; i < kEntryWords; ++i) entry[i] = uint64_t(site.id) << 8 | (i + 1);
+            page->armLoop(site.unit, site.k, reinterpret_cast<uint64_t>(entry.get()));
+            entries[site.id] = std::move(entry);   // only this thread touches the vector's slots
+        }
+    });
+    std::thread mutator([&] {
+        std::vector<uint8_t> state(kSites, 0);   // 0 running, 1 requested, 2 done
+        uint32_t done = 0;
+        while (done < kSites) {
+            const bool all = published.load(std::memory_order_acquire);
+            for (uint32_t id = 0; id < kSites; ++id) {
+                if (state[id] == 2) continue;
+                auto *word = reinterpret_cast<uint64_t *>(page->loopWordAddress(id / kWords, id % kWords));
+                const uint64_t w = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+                if (w == 0) {
+                    if (state[id] == 1)   // the wait: spin until the word changes
+                        while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 0) std::this_thread::yield();
+                    else if (all)
+                        bad.fetch_add(1, std::memory_order_relaxed);   // wanted, yet idle
+                    continue;
+                }
+                if (w < kNever) {
+                    __atomic_store_n(word, w - 1, __ATOMIC_RELAXED);
+                    if (w == 1) {
+                        __atomic_fetch_add(reinterpret_cast<uint64_t *>(page->requestsAddress()), 1, __ATOMIC_RELEASE);
+                        state[id] = 1;
+                    }
+                    continue;
+                }
+                if (w == kNever) {
+                    nevers.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    const auto *entry = reinterpret_cast<const uint64_t *>(w);
+                    for (uint32_t i = 0; i < kEntryWords; ++i)
+                        if (entry[i] != (uint64_t(id) << 8 | (i + 1))) bad.fetch_add(1, std::memory_order_relaxed);
+                    __atomic_fetch_add(reinterpret_cast<uint64_t *>(page->regionAddress(id / kWords)), 1,
+                                       __ATOMIC_RELAXED);
+                    transfers.fetch_add(1, std::memory_order_relaxed);
+                }
+                state[id] = 2;
+                ++done;
+            }
+        }
+    });
+    mutator.join();
+    publisher.join();
+    stop.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(qm);
+        qcv.notify_all();
+    }
+    monitor.join();
+    tier.join();
+    uint64_t counted = 0;
+    for (uint32_t u = 0; u < kUnits; ++u) counted += page->transfers(u);
+    uint32_t refused = 0;
+    for (uint32_t id = 0; id < kSites; ++id) refused += id % 7 == 0;
+    if (bad.load() != 0 || counted != transfers.load() || nevers.load() != refused ||
+        transfers.load() + nevers.load() != kSites || scanner.wanted() != 0)
+        fail("lazy", "an entry was read before it was complete, a request was lost, or the counts differ");
+    std::printf("ok lazy (%llu transfers, %llu refused, %u sites)\n", (unsigned long long)transfers.load(),
+                (unsigned long long)nevers.load(), kSites);
+}
+
 } // namespace
 
 int main() {
@@ -563,6 +759,8 @@ int main() {
     armRing();
     armCount();
     armEither();
+    armSwap();
+    armLazy();
     std::printf("ok\n");
     return 0;
 }

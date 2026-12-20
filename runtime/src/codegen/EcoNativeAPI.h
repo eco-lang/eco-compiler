@@ -82,7 +82,14 @@ int eco_jvm_lower_to_jar(const char *mlirPath, const char *jarPath,
 // `-O<optLevel> --program-name=<programName>`, then `--cache-dir=<cacheDir>`
 // when `cacheDir` is non-empty and `--no-cache` otherwise, then
 // `--delete-input <mlirPath> --` and the `guestArgCount` strings of
-// `guestArgs`; a negative level is left out and a level above 3 is 3. Nothing
+// `guestArgs`; a level above 3 is 3. Two negative level codes: -2 sends
+// `--optimize` in the place of `-O<optLevel>` (eco-run then starts every unit
+// at -O0 and lowers hot units again at -O2, or lowers every unit at -O2 when
+// tiering is off; the front end sends it for an optimized-mode build at the
+// mode's default level, `Terminal.Make.runLevel`), and any other negative
+// value leaves the level out (the front end sends -1 for a dev-mode build at
+// the mode's default level: eco-run then runs its dev mode, which tiers from
+// -O0 the same way, or lowers every unit at -O0 when tiering is off). Nothing
 // else about lowering is passed: eco-run lowers each unit on first call, on
 // its automatic thread count. Before the hand-over it removes hand-off files
 // of the same root older than a day.

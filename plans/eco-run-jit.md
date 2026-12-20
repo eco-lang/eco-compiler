@@ -265,7 +265,9 @@ while the code registers per FDE.
     executor over `SimpleRemoteEPC`.
 - **D2: `eco run` defaults to dev mode.** It works like `eco make`: dev mode (`Config.devDefaults`,
   -O0, the `dev` cache folder) without `--optimize`, and optimized mode (-O2) with it. `--debug`
-  keeps its meaning. Tests and benchmarks of `eco run` still pass `--optimize`, and dev mode gets
+  keeps its meaning. (Since the tiering series, plans/eco-run-tiering-10-switch-on.md, a run in
+  either mode starts at -O0 and tiers to -O2; only when tiering is off is a dev-mode run -O0
+  throughout and an optimized run -O2 throughout: user ruling U8, 2026-12-20.) Tests and benchmarks of `eco run` still pass `--optimize`, and dev mode gets
   its own coverage (`ECO_E2E_DEV_MODE=1` on the parity targets).
 - **D3: no non-JIT fallback.** `eco run` is never implemented as "`eco make` to a temp file and
   exec". The parity reference is the executable `eco make` builds from the same source.
@@ -588,7 +590,8 @@ From 07 ("Command line"). A hand parser, not `llvm::cl`.
 ```
 eco-run [options] <program.mlir> [-- guest-arg ...]
 
-  -O0 | -O1 | -O2 | -O3     level of every unit (default 2)
+  -O0 | -O1 | -O2 | -O3     level of every unit (default 2; later 0, and since the tiering series
+                            --optimize = start at -O0 and tier to -O2: see docs/eco-run.md)
   --jit-threads=<n>         compile threads, 0..256; 0 automatic (default 0)
   --eager                   lower and link every unit before main (also ECO_JIT_EAGER=1)
   --speculate=<p>           off | plan | refs; default 06's

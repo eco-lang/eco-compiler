@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-18
+status: partial
+updated: 2026-12-20
+remaining: "Built and measured; the decision record is plans/eco-run-tiering-decision-record.md. Open: the user's keep-or-drop and the other decisions of that record's section 7; the held gates (--target full, check, bootstrap, whole build/test/test, stress, run-jit-run-e2e-tier and run-jit-run-e2e over the whole corpus, run-eco-run-cli-tests with its new case opt-explicit-O2, the static musl Docker image, macOS, Windows); tests not written (FactsSerial, ASan DestroyWithoutFinish, fatal-in-tier-backend, the cache-store half of TierZeroAbiUnstable); three gdb tier-job cases still depend on timing; the proposed CI legs."
 ---
 
 # `eco run` tiering 10: switch it on (defaults, `--optimize`, parity legs, docs)
@@ -708,9 +709,92 @@ Ruled in the index, 2026-12-18 (Part 9):
 
 ## As built
 
-(Filled in when the step lands: 09's verdicts and figures (step 0), legs and their results, what is owed, and the final decision record (step 13).)
+Built 2026-12-20. The final decision record is `plans/eco-run-tiering-decision-record.md`
+(measurements, bars, costs, the decisions left to the user, the held gates).
 
-The final decision record has a section "Detector" (user ruling U4): phase 6.5's decision record
-(`plans/eco-run-tiering-06x5-counting-detector.md`), 09's detector rows, and whether the counting
-code is kept or removed. This step ships sampling unless the user has ruled otherwise on that
-record; a ruling for counting is a new plan before this step.
+**What differs from the plan above.**
+
+- The detector is count-loops (user ruling U6), not the sampler, so there is no timer probe in
+  the pre-flight: `tierPreflight` only registers `membarrier`. A run under a debugger tiers.
+- `chooseRunLevel` (`runtime/src/jit/EcoRunDriver.h/.cpp`) is the one place that decides: under
+  `--optimize` an undecided policy becomes on; the policy is resolved with base level 0 (options,
+  environment, platform, eager, thread count, census), then the pre-flight is asked; if tiering is
+  on the base level is 0, else 2. An explicit `-O<n>` never tiers by itself. An optimized run is
+  never at untiered `-O0` (test `JitRunLevel/optimizeNeverUntieredO0`).
+- `eco run` sends level code -2 for optimized mode at the mode's default level
+  (`Terminal.Make.runLevel`, `ecoRunRequestLevel`, `EcoRunRequest::optimize`); `eco run --optimize
+  -O2` cannot be told apart and tiers too (documented; `ECO_RUN_TIER=off` gives `-O2`).
+- No threshold option. A non-zero `ECO_RUN_TIER_HOT_MS` is ignored under counting and `--verbose`
+  says so. Chosen because 09's sweep (30,000 to 300,000) moved a long run by under 2 %.
+- Loop swapping stays off behind `ECO_RUN_TIER_TEST_SWAP` (documented as an experiment).
+- Dev mode does not tier by default (`--tier=on` opts in). Superseded on 2026-12-20 by user
+  ruling U8: see the addendum at the end of this section.
+
+**Parity legs.** `test/scripts/run-eco-run-tier-parity.sh` (legs `tier-all`, `tier-half`,
+`tier-drain`, `tier-default`, `tier-gc`, `tier-gc-caf0`, `tier-rtdyld`); target
+`run-jit-run-e2e-tier` runs them over the whole corpus (held). `aot-e2e-runner --require-hot`
+fails a program that had eligible units and ran no tier-1 code. Run in this step: the legs on the
+quick list (138 of 158 pass in every leg; the 20 others have no JIT-suite MLIR without the whole
+`build/test/test`, and fail the same with tiering off; under the tiny nursery `FlateNativeTest`
+and `WebSocketHttp2ManyTest` fail too, also with tiering off), and all 1,630 programs with
+JIT-suite MLIR under `eco-run --optimize`, `--optimize --tier=off`, and forced sync tiering with
+`--require-hot`: 1,630 pass in each.
+
+**Stack.** No program that passes under `--optimize --tier=off` fails under the new default
+(1,630 of 1,630 both ways). The limit (about two thirds of the `-O2` recursion depth while a
+function runs `-O0` code) and `--tier=off` as the way out are in `docs/eco-run.md`.
+
+**Test repairs.** The timing-based tier tooling cases of `run-eco-run-tests.sh` are deterministic
+(test host, sync mode, a one-unit list) or out of the gate (`crash-in-cold-after-redirect`,
+behind `ECO_RUN_TESTS_DEV_TIMING=1`). The forced sync leg `run-eco-run-tests-tier`, not run since
+step 06, failed four gdb cases because a run under gdb now tiers; those cases run with tiering
+off. `check-run-cache-env.py` failed since phase 8.5 on an unclassified file write in
+`EcoTierTesting.h`; classified. The test host no longer demands that tier-1 code ran under a unit
+selection.
+
+**Owed.** The held gates and the tests not written are in the front matter. Three gdb tier-job
+cases still rest on a wide timing margin. `eco-kernel`'s `KernelExports.h` and
+`NativeDriver.hpp` comments still say "the level `optLevel`" without naming the code -2.
+
+### Addendum 2026-12-20: dev mode tiers too (user ruling U8)
+
+The user: "Since tiering is a win on wall time and performance, lets change what --optimize does.
+For `eco run` --optimize mode means to run the same front-end optimizations that `eco make` does,
+LSS and so on, and to run tiered JIT. And `eco run` without optimize, so dev mode, means to run the
+same dev mode level that `eco make` does, but also with tiered JIT." This replaces "Dev mode does
+not tier by default" above (and U1's reading of dev mode).
+
+- `eco::run::Options::levelGiven` (true after `-O<n>`, false with no level option and after
+  `--optimize`). `chooseRunLevel`: a run with no `-O<n>` is in a mode, and an undecided policy is
+  on in both modes; tiering on gives base `-O0`; tiering off gives `-O0` in dev mode and `-O2`
+  under `--optimize`. An explicit `-O<n>` keeps `kDefaultTierPolicy` (`Off`) and never tiers by
+  itself. Every off-reason (flag, environment, eager, one thread, platform, census, membarrier)
+  is reported by `--verbose` as `tier: off (<reason>)` in both modes.
+- `eco run`: `Terminal.Make.runLevel` sends level code -1 (no level option) for a dev- or
+  debug-mode build at the mode's default level (`-O0`); -2 (`--optimize`) as before; `-O<n>`
+  for any other level. `eco run -O0` in dev mode cannot be told from `eco run` and tiers too
+  (documented, like `--optimize -O2`). No C++ change was needed for the hand-over: a negative
+  level other than -2 already left the level out.
+- Cache: a tiered dev run looks up counted tier-0 objects (their own key line), so the first dev
+  run after this change lowers its units once more (docs/eco-run.md). `--tier=off` dev keys equal
+  `-O0 --tier=off` keys (cache case `count-keys-apart`).
+- Stack depth: unchanged for dev mode (it ran at `-O0` before it tiered).
+- Flows: no test, script or build flow had to be pinned to `ECO_RUN_TIER=off`; every
+  `run-eco-run-tests.sh` and `run_cache_test.py` run already names a level. Test hosts
+  (`build/test/test`, `aot-e2e-runner`, which always sends `-O0`/`-O2`) and every benchmark
+  harness pass explicit levels: their defaults do not change. Changed to expect the new default:
+  `run-eco-run-tests.sh` `opt-level` (7 new runs without a level or at `-O0`), `run_cache_test.py`
+  `count-keys-apart`, `check-eco-run-cli.sh` `dev-argv` and new `dev-explicit-level`,
+  `JitRunLevel` (table, environment, process reasons, the every-combination test now covers no
+  level), `MakeModeTest` `runLevel`.
+- Tests (once each, /tmp/ecorun/tier-build/u8/): JitRunLevel 7/7, EcoRunLaunch 22/22, `--filter
+  Jit` 198/198, `--filter Unit` 71/71, elm-tests 22,739 pass, `run-eco-run-tests` / `-tiered` 137
+  cases, `-tier` / `-tier-drain` 112 cases, 0 failed; cache test 45/45; cache-env checks 3/3;
+  `run-eco-run-cli-tests` 25/25 on the rebuilt `eco`. Whole corpus, `eco-run` with no flags
+  against `--tier=off`: 1,702 of 1,703 each (the one failure in both is
+  TestRunThunkStackOverflowTest, which has no current JIT-suite MLIR).
+- Measured (one run per row, 12 CPUs, `--no-cache`, quiet gate 0.03-0.12): self-compile on the
+  dev-MLIR compiler 130.49 s tiered / 178.36 s `--tier=off`; on the optimized-MLIR compiler
+  103.99 s / 141.29 s; Bench jit-core geomean, dev-mode Bench 108.11 / 218.89 ms, optimized Bench
+  88.40 / 88.06 ms. `eco run` end to end: Hello 0.33 s dev / 0.37 s optimized; Bench (three
+  workloads) 8.28 s dev / 8.62 s optimized. Report: /tmp/ecorun/tier-build/reports/u8.md.

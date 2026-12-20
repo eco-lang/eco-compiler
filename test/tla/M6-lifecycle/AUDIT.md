@@ -803,3 +803,56 @@ only: they never touch the heap, a collector structure or a lock a collection ta
 asked for, prints the lowering report (`LoweringStats`, its own mutex). It takes no gang, registry, pool or allocator
 lock and touches no heap object, like the other handlers of MAPPING.md's row. No atomic step, lock, shared location
 of a modelled protocol or memory order changes. **Verdict: no model change needed.**
+
+## 2026-12-20: the tiering test hosts' exit checks and the signal storm's exit report (plans/eco-run-tiering-04-mutator-signals.md, plans/eco-run-tiering-06-tier-scheduler.md) — grep F.atexit `160838b203cc`
+
+Pin fired in the end-of-series gates of the tiering series (steps 04 and 06 landed without this entry). Three
+`std::atexit` registrations, all in test-only code, none in a shipped host:
+- `runtime/src/platform/ProgramStart.cpp`: `std::atexit(stormReportAtExit)` (step 04; `ECO_SIGNAL_STORM_HOOK`
+  builds, and only when `ECO_TEST_SIGNAL_STORM_HZ` asks for a storm). Registered once (`std::call_once`) by
+  `SignalStormScope::arm` on the program's thread, AFTER `Allocator::initialize`. The handler makes one atomic
+  exchange of `g_stormReportOwed` and, when a report is owed, `open`/`read`/`write`/`close` and
+  `pthread_sigmask`/`sigtimedwait` with a zero timeout (`writeStormReport`): no wait.
+- `runtime/src/codegen/ecoc.cpp`: a lambda (step 06; `ECO_RUN_TIER_TESTING` builds, JIT mode), registered on the
+  main thread after `loadProgram` and before `eco::runProgram`, so before the allocator exists. It calls
+  `tierTestCheck` (a copy of the process-wide `TierTestSnapshot` under `gSnapshotMutex`, EcoTiering.cpp, a leaf
+  mutex held only for that copy and for `setTierTestSnapshot` in `finishForExit`; optionally one `fopen`/`fprintf`
+  of the swap log), prints one line and, when the check failed, calls `std::_Exit(125)`.
+- `runtime/src/jit/EcoTierTesting.h`: `installTierExitChecker`'s lambda (step 06; the same builds:
+  `eco-run-tiertest`, `EcoRunner`, `ecoc`), registered before the program is loaded. It reads the relaxed atomic
+  `gTierWorkInFlight` and calls `std::_Exit(125)` when tier work is in flight. The grep did not see this one: its
+  globs named `*.cpp` and `*.hpp` only, and `runtime/src/jit` and `runtime/src/codegen` use `.h`. Canary row fix:
+  `F.atexit`, `F.atfork` and `F.fork` in `footprint-greps.txt` now also glob `runtime/src/*/*.h` (45 files).
+  `F.atfork` and `F.fork` did not change (no `pthread_atfork` or `fork(` in those headers).
+
+Re-audit against M6b (`ExitGangs`, `X_Reg` ... `X_Done`), as for the eco/system handlers of 2026-11-04:
+- Ordering. The storm's handler is registered after the allocator is initialised, so it can come after the first
+  gang's constructor registered `stopAllAtExit` and then runs BEFORE it, while gang members may still run. The two
+  tier handlers are registered before the allocator exists and run after `stopAllAtExit`. Either order is harmless:
+  none of the three takes the registry mutex, a gang's `m_` or `run_m_`, the pool's `m_`, `thread_mutex_` or any
+  allocator lock, reads or writes gang, pool or allocator state, or touches a heap object. They commute with every
+  M6 step; `ExitSafe` is about the state `stopAllAtExit` leaves, which they do not touch.
+- `std::_Exit(125)` from a handler. It ends the process at once (`exit_group`): no later handler, no static
+  destructor, no `~Allocator`, `~OldGenSpace` or `tenureTeardown` runs, and every thread ends with the process, as
+  for `abort`, a fatal signal, and eco-run's own `exitHostFailure` (EcoRunDriver.cpp). M6's exit obligation is about what
+  runs AFTER `stopAllAtExit` in an `exit()` that continues; after `_Exit` nothing runs, so it holds vacuously
+  whether `stopAllAtExit` had run or not. No GC thread is waited for and none can be left waiting on the mutator
+  by it.
+- Blocking. No handler waits for a thread. `gSnapshotMutex` is a leaf taken only for one copy of the snapshot, by
+  the thread that runs the engine's `finishForExit` and by the handler; never by a GC thread, and never while a GC
+  lock is held (`exit()` is called between pauses).
+- The storm's sender thread keeps signalling the mutator while `exit()` runs handlers. That is step 04's hook as it
+  was before the handler was added (SYS_013): the sender takes no lock and touches no modelled state, and the
+  handler of signal 61 only counts.
+- Fork: none is a fork handler; the runtime and the kernels have no `fork(` call (`F.fork` is empty). In a child of
+  a host or test `fork` that calls `exit()`, the storm handler writes a line (no lock), the checker reads one
+  atomic. `ecoc`, the one host whose handler takes `gSnapshotMutex`, is never forked.
+- Heap-touching exit work (the exit major, `finishTenureForExit`, `drainHelperWork`) is still registered at startup
+  by `installStatsHandlers` where a host installs it, and runs after `stopAllAtExit`, as MAPPING.md §3 states.
+
+Choices considered: removing the registrations. Not done: `ecoc` and `EcoRunner` install no other exit handler the
+check could ride on (only `eco-run` has `atExit`), and the storm's report must also be written in hosts that never
+call `installExitStatistics` and for a program that calls `exit`, which no scope destructor sees.
+
+MAPPING.md's row of other `std::atexit` handlers now names the three. No atomic step, lock, shared location of a
+modelled protocol or memory order changes; no model was re-run. **Verdict: no model change needed.**

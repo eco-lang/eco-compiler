@@ -80,7 +80,7 @@ extern "C" int eco_native_run_jit(const char *mlirPath, const char *programName,
     req.mlirPath = mlirPath ? mlirPath : "";
     req.programName = programName ? programName : "";
     req.cacheDir = cacheDir ? cacheDir : "";
-    req.optLevel = optLevel;
+    ecoRunRequestLevel(optLevel, req);
     for (size_t i = 0; i < guestArgCount; ++i)
         req.guestArgs.emplace_back(guestArgs[i] ? guestArgs[i] : "");
 
