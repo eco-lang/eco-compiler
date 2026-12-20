@@ -46,7 +46,8 @@ by default (`kDefaultTierPolicy = TierPolicy::Off`, owned by 05; step 10 keeps i
 `--optimize` tier, D4 as ruled).
 
 **Non-goals.** Any change to *when* units tier (hotness is in-run only, index Part 1 non-goals: a
-cached tier-1 object is used only once its unit is hot **in this run**); preloading or seeding
+cached tier-1 object is used only once its unit is hot **in this run**; for this step: since U15,
+`plans/jit-runtime-opt-02-cached-profiles.md` adds profile-predicted tier-ups and lookups); preloading or seeding
 tier-1 entries before `main`; a separate cache directory or cap for tier-1 entries; caching the
 tier split facts; any change to 13's file format beyond accepting kind 3.
 

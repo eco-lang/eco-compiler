@@ -112,7 +112,7 @@ removed, whatever it saves.
   7). This plan records the findings (Design B5) and proposes it as a separate later step, on the
   user's word only (Open decision 1).
 - **Cross-run hotness prediction** stays forbidden (index Part 1, Non-goals: "hotness is static and
-  in-run only"). Caching the prepared set is not hotness prediction: the set is a deterministic
+  in-run only") for step 12; `plans/jit-runtime-opt-02-cached-profiles.md` adds prediction under U15. Caching the prepared set is not hotness prediction: the set is a deterministic
   function of the program and the settings, it is the same whatever the earlier run did, and it says
   nothing about which units are hot. The cached tier facts are used only once a unit is hot in this
   run (HEAP_106's facts build, at the same moment). Manifest entries of kind `hot` are consulted only
