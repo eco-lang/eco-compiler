@@ -1,5 +1,5 @@
 ---
-status: not-started
+status: done
 updated: 2026-12-20
 ---
 
@@ -1465,6 +1465,123 @@ compile threads, whose stacks are registered), SYS_010.
    signal); (c) write the module item only from a run that is still far from its exit, which no run can
    know. Recommendation: (a) if S3's write time is under about 1 s, else decide with the figure. This
    is the coordinator's or the user's call before S4 is built; S2 and S3 do not depend on it.
+
+## As built (2026-12-20)
+
+Every figure is from the Hello build (`H-*`, quiet gate, one run per arm). The reports are
+`/tmp/ecorun/tier-build/reports/step12-<substep>.md`. "main" is the time from process start to
+guest `main`; the times are in seconds. The binaries are kept in `keep/step12/<substep>-after/`.
+
+### Technique by technique
+
+| sub-step | technique | kept | effect on the Hello build |
+|---|---|---|---|
+| S0 | timer rows and baseline | - | H-cold main 16.41, wall 29.44; H-warm main 16.85, wall 21.50 |
+| S1 | B1: data slices built from their own globals, lowered in parallel | yes | data unit 6.53 → 0.88; H-cold main 16.41 → 11.48 |
+| S10 (cold) | B4: external-name check on its own thread, joined before main | yes | H-cold main 11.48 → 9.27 |
+| S6 | B2: stub, slot and counter symbols from a definition generator | yes | stub symbols 0.45 → 0.04; at first the saving moved into the check join (cold) |
+| S2-S4 | A1-A3: program cache (module bytecode, plan, facts, externs) | yes | H-warm main 9.97 → 3.94, wall 14.86 → 8.44; fill RSS +8 % |
+| S5 + R-B36 | A4: unit manifest; module item streamed into the cache file | yes | H-warm main 3.94 → 3.69, wall 8.44 → 6.69 |
+| R-B37 | manifest-miss key reuse (verified: 2,804 keys, 0 differ) | yes | warm `cache digest` 0.66 → 0.11; wall 6.69 → 6.52 |
+| S7 | A5: background module load behind a latch; facts carry local linkage | yes | H-warm main 3.73 → 0.77, wall 6.52 → 3.64; warm RSS +350 MB (accepted) |
+| R-B38 | cold-path fallback when the background parse or bind fails | yes | rows within noise; kept input ≤ its size until the latch |
+| S10 (warm) | externs item read instead of the walk | yes | check 0.000 on warm |
+| S6b | B2 extended to the per-unit swap words | yes | H-warm main 0.78 → 0.59 |
+| S8 | B3: lazy base facts | not built | cold `split facts (base)` 0.237 < 0.3 threshold |
+| R-B39 | parallel cold external-name walk on the context's pool (modules of 4,096 top-level ops or more) | yes | H-cold main 9.71 → 9.38; check job 1.83 → 0.39 |
+| S9 | A5: cached tier facts | yes | tier facts loaded in 0.08-0.11 instead of built in 1.4-1.5 (tier thread); wall unchanged |
+| - | B5: the per-unit MLIR pipeline | not built (out of scope, M32 (1)) | - |
+
+### Deviations from the plan
+
+- **R-B37.** A manifest hit whose object is absent stores under the manifest's key ("a miss takes
+  today's path" no longer holds for that case). The test host's
+  `ECO_RUN_TIER_TEST_MANIFEST_VERIFY=1` recomputes and compares the key.
+- **R-B38.** The input is kept until the latch opens, and a bad set falls back to the cold path in
+  the same run.
+- **R-B39 and S6b.** Two extensions beyond the plan, each kept by the 0.1 s rule.
+- **Item versions.** facts and tierfacts are at 2 since S7 (the local-global node bit).
+- **A failing start stores no program set.** S10's "warm cache gives the same message" therefore
+  holds trivially: there is never a set for such a program.
+- **End-gate fix.** `LazyEngine::create` joined the background check only after the engine it had
+  built (owning the context, module and JIT) was destroyed. After R-B39 this crashed every time on
+  a `create` failure (`JitTier/Select`). The engine is now declared before the guard, and the loader
+  loads every dialect before the check thread starts.
+- **End-gate test fixes.**
+  - Three stale unit tests: the facts magic is now 2, and the check job counts as a registered
+    thread.
+  - `crash-extern-check` runs on the test host with its hold. gdb lost processes that died while
+    start-up threads were being created.
+  - The gate harness keys loop-entry objects by loop id.
+
+### Correctness gates (end of step, binary `da3623da…`)
+
+| gate | result |
+|---|---|
+| 1, object identity | identical on all 31 comparisons: eager start-up `--no-cache` vs lazy `--no-cache`, cold and warm; on Bench `--list` and binary-trees, HttpEcho, Hello and the self-compile; tier on and `--tier=off`; Bench `--list` under rtdyld |
+| 2, prepared-set equivalence | `--data-slices-check` and `--program-items-check` `identical` on the optimized and dev compilers |
+| 3, suites | `full` (unit tests 0 failed after the fixes above), the four script legs, run-eco-run-cache-test 54/54, run-eco-unit-digest-test 17/17, check-run-cache-env and fixtures, jit-scheduler-tsan, jit-tier-tsan, elm-core walk leg 114/114, tier-0/count/tier-1/sites/entries/AOT hashes identical to step 11's |
+| 4, corpus | cold and warm on one fresh `--cache-dir` (`--no-cache` pass not repeated): warm failure set equals today's 9; cold adds `FileWatchNewTreeTest` (an inotify timing failure under load, which passes 3/3 alone) |
+| 5, R-B9 pair | `-O2` 136.6 s, `-O0 --tier=off` 141.7 s (R-B23 medians: 142.2 and 150.6); outputs equal |
+| 6, benchmark output | every Hello row's output equals the reference |
+| also | bootstrap, stress, run-max-smoke |
+
+- One occasional gdb flake was seen: `crash-tier-facts`, a pre-existing case, failed in 1 of 3
+  tiered legs and passes 8/8 alone on both the old and the new binary.
+
+### Final round (S11; old = `keep/step12/before`, new = `keep/step12/final`)
+
+| workload | arm | old | new |
+|---|---|---|---|
+| Hello build | H-cold main / wall | 16.43 / 29.76 | **8.68 / 22.24** |
+| | H-fill main / wall / RSS GiB | 17.06 / 31.66 / 3.42 | 8.69 / 24.60 / 3.65 |
+| | H-warm main / wall / RSS GiB | 16.32 / 20.79 / 3.12 | **0.60 / 3.54** / 2.48 |
+| self-compile | `--no-cache` main / wall | 16.74 / 107.67 | 9.60 / 98.96 |
+| | fill main / wall | 18.42 / 108.56 | 9.88 / 102.21 |
+| | warm main / wall | 17.89 / 91.16 | **0.77 / 72.62** |
+| Bench jit-core (W4) | geomean ms | 77.88 | 77.61 |
+| `eco run --optimize` Hello | cold / warm wall | 0.35 / 0.24 | 0.33 / 0.22 |
+| R-B9 pair (new only) | `-O2`, `-O0 --tier=off` wall | | 136.58, 141.74 |
+
+- **Self-compile tier-ups:** new no-cache 2,408 units, 38.1 s lowering; warm 2,422 units, 1.0 s
+  (cache hits), facts loaded in 0.08 s.
+- **One program set on disk:** about 115 MB for the compiler. The module is 82.2 MB, the plan 9.8 MB
+  and each of the two facts items 10.6 MB; the externs and manifest items are small.
+
+**Targets.**
+- **Met:**
+  - H-cold time to main ≤ 12.0 s (8.68).
+  - H-warm time to main ≤ 1.5 s with A5 (0.60).
+  - H-warm wall ≤ 8 s (3.54).
+  - New vs old H-warm main (16.32 → 0.60).
+  - H-fill wall not over 2 % beyond the cold saving (+0.46 s, 1.5 %).
+  - Self-compile `--no-cache` at least 5 s less (−8.7 s).
+  - Self-compile warm at least 12 s less (−18.5 s).
+  - `eco run` within ±2 % or ±10 ms: it is 20 ms faster, never slower.
+  - Bench within ±1 % (−0.35 %).
+- **Missed: H-fill peak RSS ≤ +5 % (+6.7 %).** The cause is the program-set store after start (the
+  module's serialisation and the tier facts), as reported at S4. The fill is a one-off run per
+  program and settings.
+
+## Decision record (2026-12-20)
+
+1. **Kept:** B1, B4 (cold and warm), B2 (with the swap words), A1-A5 (program cache, manifest,
+   background load, tier facts). Also kept: the coordinator's extensions R-B36 to R-B39.
+2. **Not built:**
+   - B3 (lazy base facts), below its 0.3 s threshold.
+   - B5 (the per-unit pipeline), out of scope by M32 (1); findings only, for a later step on the
+     user's word.
+3. **Accepted costs:**
+   - Warm peak RSS: the background load holds the parse beside the start-up, about +350 MB over S5's
+     warm run, though warm RSS is still 0.6 GiB below the pre-step warm run.
+   - The fill run's peak RSS is +6.7 % (target +5 %).
+   - About 115 MB per program set on disk, at most four sets per cache directory.
+4. **Open:**
+   - **Cold path** (8.7 s to main on the Hello build): parse 0.9 s, pipeline 5.9 s, data unit
+     0.8 s, engine create 0.5 s (base facts 0.4 s), plan 0.4 s. Only B5 removes the pipeline.
+   - **Warm path** (0.6 s to main): the data unit's cached slices 0.34 s and the program cache's
+     items 0.16 s. The background module load (3.1 s) is waited on by misses after main: 10.5 s
+     summed over all waits on the Hello build.
 
 ## Adversarial review (2026-12-20)
 

@@ -357,7 +357,7 @@ background after a run started its program, and they are only kept for the exact
 input and the same `eco-run` binary. A later run of the same input then skips parsing and
 optimising the module before `main`: it starts from the plan and the facts, reads the module in the
 background, and finds each unit's entry without rebuilding the unit first. On the compiler running
-a small build this brings the time to `main` from about 9.5 s to about 0.6 s.
+a small build this brings the time to `main` from about 9 s to about 0.6 s.
 
 A prepared program that is damaged or of another build is deleted and the program is prepared
 again; it never changes what the program does. At most four prepared programs are kept per cache
