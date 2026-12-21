@@ -63,6 +63,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.Borrow as Borrow
@@ -436,7 +437,9 @@ than a closure that calls the CAF and applies what it returns. The new defines
 are appended to `nodes` and the registry's `reverseMapping`, numbered from its
 `nextId`, under the original's name with `_caf` added; the forward `mapping`,
 `countByGlobal` and `callEdges` are not extended, as for
-`Compiler.MonoOpt.CafHoist`.
+`Compiler.MonoOpt.CafHoist`. A new define's stable symbol (NAME\_001) is the
+original's with `_caf` before its `_$_` (`StableNames.cafSymbols`), or none
+when the original has none.
 
 -}
 wrapTopLevelCallables : Mono.MonoGraph -> Mono.MonoGraph
@@ -523,6 +526,12 @@ wrapTopLevelCallables (Mono.MonoGraph record0) =
                         List.foldl (\c acc -> Array.push (Just ( c.global, c.tipe )) acc)
                             registry0.reverseMapping
                             cafsInOrder
+
+                    -- A CAF's stable symbol is its define's with `_caf` (NAME_001).
+                    , symbols =
+                        StableNames.cafSymbols registry0
+                            (List.map (\c -> ( c.specId, c.cafId )) cafsInOrder)
+                            registry0.symbols
                 }
             , nextLambdaIndex = finalCtx.lambdaCounter
         }

@@ -56,12 +56,14 @@ An `Err` from the original engine is returned as it is. An `Err` from the
 solver engine is returned prefixed with `ECO_MONO_DIFF` and a space. When the graphs
 differ, the `Err` is `ECO_MONO_DIFF MISMATCH` followed by the index of the
 first differing line and that line from each graph; when `dump` is `True`,
-both full serializations are appended.
+both full serializations are appended. `stableNames` names the returned
+graph's specs stably (NAME\_001) as the original engine does; the serialization
+does not read `registry.symbols`, and the solver engine runs without it.
 
 -}
-runAssigned : Bool -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
-runAssigned dump entryPointName globalTypeEnv assigned =
-    case Monomorphize.monomorphizeWithLimitsAssigned Config.defaultLimits entryPointName globalTypeEnv assigned of
+runAssigned : Bool -> Bool -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
+runAssigned stableNames dump entryPointName globalTypeEnv assigned =
+    case Monomorphize.monomorphizeWithLimitsAssigned stableNames Config.defaultLimits entryPointName globalTypeEnv assigned of
         Err e ->
             Err e
 
@@ -70,7 +72,7 @@ runAssigned dump entryPointName globalTypeEnv assigned =
                 lssOff =
                     Config.defaultLss
             in
-            case MonoSolver.monomorphizeWithReportAssigned { lssOff | enabled = False } Config.defaultLimits entryPointName globalTypeEnv assigned of
+            case MonoSolver.monomorphizeWithReportAssigned False { lssOff | enabled = False } Config.defaultLimits entryPointName globalTypeEnv assigned of
                 Err e ->
                     Err ("ECO_MONO_DIFF " ++ e)
 

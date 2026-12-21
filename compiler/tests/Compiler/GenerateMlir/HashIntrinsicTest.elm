@@ -118,6 +118,8 @@ generate cfg literal argType =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
                 , repr = Mono.emptyReprInfo
                 }

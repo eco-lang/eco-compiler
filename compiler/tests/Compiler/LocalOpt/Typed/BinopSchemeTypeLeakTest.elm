@@ -110,7 +110,7 @@ suite =
                             ( forwardedGraph, forwardedState, _ ) =
                                 AliasForward.run Config.default.inline assigned.mvarState assigned.graph
                         in
-                        case Monomorphize.monomorphizeWithLimitsAssigned Config.defaultLimits "main" artifacts.globalTypeEnv { assigned | graph = forwardedGraph, mvarState = forwardedState } of
+                        case Monomorphize.monomorphizeWithLimitsAssigned False Config.defaultLimits "main" artifacts.globalTypeEnv { assigned | graph = forwardedGraph, mvarState = forwardedState } of
                             Err msg ->
                                 Expect.fail msg
 

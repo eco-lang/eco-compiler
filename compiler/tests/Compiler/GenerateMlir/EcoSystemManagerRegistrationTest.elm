@@ -77,15 +77,15 @@ suite =
                                 Expect.equal
                                     [ "Eco_System_registerManager_System", "Elm_Kernel_Platform_registerFlagsInit" ]
                                     (callees b)
-                            , \b -> Expect.equal True (String.contains "function = @System_command_$_0" b)
+                            , \b -> Expect.equal True (String.contains "function = @System_command_$_" b)
                             ]
                             body
         , Test.test "the main entry calls the preamble when only a manager needs it" <|
             \_ ->
                 generate [ ecoSystemLeaf "System" "command" ] False
                     |> funcBody "main"
-                    |> Maybe.map callees
-                    |> Expect.equal (Just [ "__eco_register_ports", "Main_main_$_1" ])
+                    |> Maybe.map (List.map specBase << callees)
+                    |> Expect.equal (Just [ "__eco_register_ports", "Main_main_$_" ])
         , Test.test "a non-eco/system leaf (elm/time Time) emits no registration and no preamble" <|
             \_ ->
                 let
@@ -95,7 +95,7 @@ suite =
                 Expect.all
                     [ \t -> Expect.equal [] (String.indexes "Eco_System_registerManager_" t)
                     , \t -> Expect.equal Nothing (registerPortsBody t)
-                    , \t -> Expect.equal (Just [ "Main_main_$_1" ]) (Maybe.map callees (funcBody "main" t))
+                    , \t -> Expect.equal (Just [ "Main_main_$_" ]) (Maybe.map (List.map specBase << callees) (funcBody "main" t))
                     ]
                     text
         ]
@@ -193,6 +193,8 @@ generate leaves withFlags =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
                 , repr = Mono.emptyReprInfo
                 }
@@ -202,6 +204,20 @@ generate leaves withFlags =
 
 
 -- ====== TEXT HELPERS ======
+
+
+{-| Returns a symbol up to and including its first `_$_`, so that a spec's
+symbol is compared without its suffix (the stable hash of its key, or its
+SpecId: NAME\_001); any other symbol is returned unchanged.
+-}
+specBase : String -> String
+specBase sym =
+    case String.indexes "_$_" sym of
+        i :: _ ->
+            String.left (i + 3) sym
+
+        [] ->
+            sym
 
 
 {-| Returns the printed text of the function whose `sym_name` is `name`, or

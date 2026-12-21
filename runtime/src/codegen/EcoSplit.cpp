@@ -32,6 +32,7 @@
 
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
@@ -725,6 +726,19 @@ struct SplitPlan {
 // the source then still holds every definition. With `ECO_MLIR_SPLIT_STATS`
 // set to a value other than empty or `0`, prints a summary of the split to
 // stderr.
+// Whether `name` is a type descriptor global (`__eco_type_<13 hex>_<13 hex>`,
+// CGEN_109) or the descriptors' roots or their count (`lowerTypeDescs`).
+bool isTypeDescriptorGlobalName(llvm::StringRef name) {
+    if (name == "__eco_type_roots" || name == "__eco_type_root_count")
+        return true;
+    if (!name.consume_front("__eco_type_") || name.size() != 27 || name[13] != '_')
+        return false;
+    for (size_t k = 0; k < name.size(); ++k)
+        if (k != 13 && !llvm::isHexDigit(name[k]))
+            return false;
+    return true;
+}
+
 llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
     ModuleOp src = F.src;
     MLIRContext *ctx = src.getContext();
@@ -771,13 +785,16 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         }
     }
     // Globals: the owner of their first already-placed referrer in module
-    // order, else 0.
+    // order, else 0. Type descriptors and their roots are pinned to 0
+    // (CGEN_110): placed by referrer, they would move between partitions as
+    // code is edited.
     for (uint32_t i = 0; i < n; ++i) {
         if (owner[i] < 0)
             continue;
         for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
             uint32_t t = g.outTarget[e];
-            if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0)
+            if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0 &&
+                !isTypeDescriptorGlobalName(g.nodes[t].name.getValue()))
                 owner[t] = owner[i];
         }
     }

@@ -42,10 +42,12 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
+import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.State as State exposing (WorkItem(..))
 import Compiler.Monomorphize.Subst.Specialize as Specialize
 import Compiler.Monomorphize.TypeSubst as TypeSubst
@@ -73,9 +75,14 @@ entry's flags and synthesized the flags init of an `Environment` program.
 Returns `Err ("No " ++ name ++ " function found")` when the graph has no
 `Define` or `TrackedDefine` of that name.
 
+With `stableNames` (`names.stable`), every spec that survives pruning gets its
+stable symbol (NAME\_001), from its key before pruning; this engine interns no
+lambda-set members, so its types are expected to hold none
+(`MemberNames.nameSpecsWithoutMembers`).
+
 -}
-monomorphizeWithLimitsAssigned : Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
-monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
+monomorphizeWithLimitsAssigned : Bool -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
+monomorphizeWithLimitsAssigned stableNames limits entryPointName globalTypeEnv assigned =
     let
         (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
@@ -88,7 +95,7 @@ monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
             Err ("No " ++ entryPointName ++ " function found")
 
         Just ( mainGlobal, mainType ) ->
-            monomorphizeFromEntryWith limits assigned.flags mainGlobal mainType globalTypeEnv nodesWithIds annotationsWithIds mvarEnv
+            monomorphizeFromEntryWith stableNames limits assigned.flags mainGlobal mainType globalTypeEnv nodesWithIds annotationsWithIds mvarEnv
 
 
 {-| Seeds the worklist with `mainGlobal` and, for an `Environment` program, the
@@ -101,8 +108,8 @@ substitution, so a type variable left in either stays a variable. They are
 created before draining starts and are never checked against the limits.
 
 -}
-monomorphizeFromEntryWith : Config.SpecLimits -> EntryPrep.Flags -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
-monomorphizeFromEntryWith limits flags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
+monomorphizeFromEntryWith : Bool -> Config.SpecLimits -> EntryPrep.Flags -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
+monomorphizeFromEntryWith stableNames limits flags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
     let
         ( stateWithMain, mainSpecIdVal ) =
             initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv
@@ -158,7 +165,11 @@ monomorphizeFromEntryWith limits flags mainGlobal mainType globalTypeEnv nodes a
                 prunedGraph =
                     Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv rawGraph
             in
-            Ok prunedGraph
+            if stableNames then
+                Ok (MemberNames.nameSpecsWithoutMembers (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
+
+            else
+                Ok prunedGraph
 
 
 {-| Creates the initial state with the spec for `mainGlobal` at its annotated
@@ -279,7 +290,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter
@@ -292,6 +303,8 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty
+        , lssMemberHashes = Dict.empty
+        , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , repr = Mono.emptyReprInfo
         }

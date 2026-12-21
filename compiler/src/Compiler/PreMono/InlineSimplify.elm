@@ -1,6 +1,6 @@
 module Compiler.PreMono.InlineSimplify exposing
     ( Metrics, emptyMetrics
-    , optimize
+    , optimize, optimizeWith
     )
 
 {-| Inlining a small function once, before monomorphization, saves doing it
@@ -53,7 +53,7 @@ code, the `Metrics` counters, most of which are filled only when inline
 reporting is on.
 
 @docs Metrics, emptyMetrics
-@docs optimize
+@docs optimize, optimizeWith
 
 -}
 
@@ -178,6 +178,7 @@ type alias Ctx =
     { candidates : CoreDict.Dict String Candidate
     , metrics : Metrics
     , fresh : Int -- the N of the next copy's `_piN` suffix
+    , perDefFresh : Maybe (CoreDict.Dict String Int) -- with names.monoKeys: each definition's own next N, kept across rounds
     , fuel : Int -- rounds left
     , state : AssignMVarIds.GlobalMVarState
     , censusOn : Bool
@@ -221,7 +222,18 @@ runs at all is decided by the caller; this function does not read that flag.
 
 -}
 optimize : Config.InlineConfig -> AssignMVarIds.GlobalMVarState -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-optimize cfg state graph =
+optimize =
+    optimizeWith False
+
+
+{-| `optimize`, with the `_piN` counter kept per definition when
+`perDefinition` is set (`names.monoKeys`, NAME\_002): each node starts from
+the count its own earlier rounds reached, never from another definition's, so
+two copies spliced into one definition still get two suffixes, and a copy's
+names do not depend on how many copies the definitions before it took.
+-}
+optimizeWith : Bool -> Config.InlineConfig -> AssignMVarIds.GlobalMVarState -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+optimizeWith perDefinition cfg state graph =
     let
         cands =
             buildCandidates cfg state graph
@@ -246,6 +258,12 @@ optimize cfg state graph =
                     , superVarNames = cands.superVarNames
                 }
             , fresh = 0
+            , perDefFresh =
+                if perDefinition then
+                    Just CoreDict.empty
+
+                else
+                    Nothing
             , fuel = max 1 cfg.preMonoFixpointIterations
             , state = state
             , censusOn = cfg.report
@@ -1201,7 +1219,14 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
                             else
                                 c
                     in
-                    rewriteNode cIn node
+                    case cIn.perDefFresh of
+                        Nothing ->
+                            rewriteNode cIn node
+
+                        Just counts ->
+                            case rewriteNode { cIn | fresh = Maybe.withDefault 0 (CoreDict.get key counts) } node of
+                                ( node1, c1 ) ->
+                                    ( node1, { c1 | perDefFresh = Just (CoreDict.insert key c1.fresh counts) } )
                 )
                 ctx
                 nodes

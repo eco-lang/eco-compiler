@@ -6,9 +6,23 @@
 
 #include "TypeGraph.hpp"
 #include "RuntimeExports.h"
+#include "TypeDesc.hpp"
 
 #include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstddef>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace Elm {
 namespace tg {
@@ -567,4 +581,413 @@ void appendTypeName(uint32_t id, std::string& out, bool nested, int depth) {
 
 extern "C" void eco_register_type_graph(const void* graph) {
     Elm::tg::setGraph(static_cast<const Elm::EcoTypeGraph*>(graph));
+    Elm::tg::dumpGraphIfRequested(static_cast<const Elm::EcoTypeGraph*>(graph));
 }
+
+//===----------------------------------------------------------------------===//
+// Type descriptors (TypeDesc.hpp, HEAP_107)
+//===----------------------------------------------------------------------===//
+
+namespace Elm {
+namespace tg {
+namespace {
+
+// Reports a malformed or clashing descriptor set and aborts: the program's type information would be wrong.
+[[noreturn]] void descFatal(const EcoTypeDesc* d, const char* what) {
+    std::fprintf(stderr, "eco: fatal: %s (type descriptor __eco_type_%013" PRIx64 "_%013" PRIx64 ")\n", what,
+                 d ? d->key_a : 0, d ? d->key_b : 0);
+    std::fflush(stderr);
+    std::abort();
+}
+
+bool isCustomFamily(EcoTypeKind k) {
+    return k == EcoTypeKind::Custom || k == EcoTypeKind::Wrapper || k == EcoTypeKind::Tagged ||
+           k == EcoTypeKind::Nullable;
+}
+
+bool hasCtors(EcoTypeKind k) {
+    return k == EcoTypeKind::Custom || k == EcoTypeKind::Wrapper || k == EcoTypeKind::Tagged;
+}
+
+// Calls `f` on every descriptor `d` refers to, in a fixed order; a null child is fatal.
+template <class F>
+void forEachChild(const EcoTypeDesc* d, F&& f) {
+    auto child = [&](const void* p) {
+        if (!p) descFatal(d, "a type descriptor has a null child");
+        f(static_cast<const EcoTypeDesc*>(p));
+    };
+    auto array = [&](const void* p) {
+        if (d->n > 0 && !p) descFatal(d, "a type descriptor has a null array");
+    };
+    switch (static_cast<EcoTypeKind>(d->kind)) {
+    case EcoTypeKind::Primitive:
+    case EcoTypeKind::Polymorphic:
+        break;
+    case EcoTypeKind::List:
+        child(d->a);
+        break;
+    case EcoTypeKind::Tuple:
+    case EcoTypeKind::Record: {
+        array(d->a);
+        const auto* fs = static_cast<const EcoFieldDesc*>(d->a);
+        for (uint32_t i = 0; i < d->n; ++i) child(fs[i].type);
+        break;
+    }
+    case EcoTypeKind::Custom:
+    case EcoTypeKind::Wrapper:
+    case EcoTypeKind::Tagged: {
+        array(d->a);
+        const auto* cs = static_cast<const EcoCtorDesc*>(d->a);
+        for (uint32_t i = 0; i < d->n; ++i) {
+            uint32_t nf = cs[i].field_count & 0x7FFFFFFFu;
+            if (nf > 0 && !cs[i].fields) descFatal(d, "a type descriptor's constructor has a null field array");
+            for (uint32_t j = 0; j < nf; ++j) child(cs[i].fields[j].type);
+        }
+        break;
+    }
+    case EcoTypeKind::Nullable:
+        child(d->a);
+        break;
+    case EcoTypeKind::Function: {
+        array(d->a);
+        const auto* as = static_cast<const EcoTypeDesc* const*>(d->a);
+        for (uint32_t i = 0; i < d->n; ++i) child(as[i]);
+        child(d->b);
+        break;
+    }
+    }  // `registerTypeDescs` rejected an unknown kind before calling this
+    if ((d->flags & kDescHasMeta) && isCustomFamily(static_cast<EcoTypeKind>(d->kind)) && d->n_items > 0) {
+        if (!d->items) descFatal(d, "a type descriptor has a null type-argument array");
+        const auto* args = static_cast<const EcoTypeDesc* const*>(d->items);
+        for (uint32_t i = 0; i < d->n_items; ++i) child(args[i]);
+    }
+}
+
+// A graph built from descriptors, with the arrays it points to. Never freed: the graph lives as long as the
+// process, as a compiled table does.
+struct DescGraph {
+    std::vector<EcoTypeInfo> types;
+    std::vector<EcoFieldInfo> fields;
+    std::vector<EcoCtorInfo> ctors;
+    std::vector<uint32_t> funcArgs;
+    std::vector<const char*> strings;
+    std::vector<EcoTypeMeta> meta;
+    std::vector<uint32_t> metaItems;
+    std::unordered_map<std::string_view, uint32_t> stringIndex;
+    EcoTypeGraph graph{};
+
+    // The index of `s` in `strings`, adding it at the end the first time its content is seen.
+    uint32_t str(const char* s) {
+        if (!s) s = "";
+        auto [it, added] = stringIndex.try_emplace(std::string_view(s), static_cast<uint32_t>(strings.size()));
+        if (added) strings.push_back(s);
+        return it->second;
+    }
+};
+
+// Builds `out` from `canon`, the distinct descriptors in id order, whose copies all hold their ids already.
+void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
+    bool anyMeta = false;
+    for (const EcoTypeDesc* d : canon) anyMeta = anyMeta || (d->flags & kDescHasMeta);
+    auto idOf = [](const void* p) { return static_cast<const EcoTypeDesc*>(p)->runtime_id; };
+    out.types.reserve(canon.size());
+    for (uint32_t id = 0; id < canon.size(); ++id) {
+        const EcoTypeDesc* d = canon[id];
+        EcoTypeKind kind = static_cast<EcoTypeKind>(d->kind);
+        EcoTypeInfo t;
+        std::memset(&t, 0, sizeof t);  // all bytes, as the table lowering writes them (`{}` leaves the union tail)
+        t.type_id = id;
+        t.kind = kind;
+        switch (kind) {
+        case EcoTypeKind::Primitive:
+            t.data.primitive.prim_kind = static_cast<EcoPrimKind>(d->n);
+            break;
+        case EcoTypeKind::Polymorphic:
+            t.data.polymorphic.constraint = static_cast<EcoConstraintKind>(d->n);
+            break;
+        case EcoTypeKind::List:
+            t.data.list.elem_type_id = idOf(d->a);
+            break;
+        case EcoTypeKind::Tuple: {
+            const auto* fs = static_cast<const EcoFieldDesc*>(d->a);
+            t.data.tuple.arity = static_cast<uint16_t>(d->n);
+            t.data.tuple.first_field = static_cast<uint32_t>(out.fields.size());
+            for (uint32_t i = 0; i < d->n; ++i) out.fields.push_back(EcoFieldInfo{0, idOf(fs[i].type)});
+            break;
+        }
+        case EcoTypeKind::Record: {
+            const auto* fs = static_cast<const EcoFieldDesc*>(d->a);
+            t.data.record.first_field = static_cast<uint32_t>(out.fields.size());
+            t.data.record.field_count = d->n;
+            for (uint32_t i = 0; i < d->n; ++i) {
+                uint32_t name = out.str(fs[i].name);
+                out.fields.push_back(EcoFieldInfo{name, idOf(fs[i].type)});
+            }
+            break;
+        }
+        case EcoTypeKind::Custom:
+        case EcoTypeKind::Wrapper:
+        case EcoTypeKind::Tagged: {
+            const auto* cs = static_cast<const EcoCtorDesc*>(d->a);
+            t.data.custom.first_ctor = static_cast<uint32_t>(out.ctors.size());
+            t.data.custom.ctor_count = d->n;
+            for (uint32_t i = 0; i < d->n; ++i) {
+                EcoCtorInfo c{};
+                c.ctor_id = cs[i].tag;
+                c.name_index = out.str(cs[i].name);
+                c.first_field = static_cast<uint32_t>(out.fields.size());
+                c.field_count = cs[i].field_count;
+                uint32_t nf = cs[i].field_count & 0x7FFFFFFFu;
+                for (uint32_t j = 0; j < nf; ++j) {
+                    uint32_t name = out.str(cs[i].fields[j].name);
+                    out.fields.push_back(EcoFieldInfo{name, idOf(cs[i].fields[j].type)});
+                }
+                out.ctors.push_back(c);
+            }
+            break;
+        }
+        case EcoTypeKind::Nullable: {
+            const auto* names = static_cast<const char* const*>(d->b);
+            uint32_t nullName = out.str(names ? names[0] : nullptr);
+            uint32_t valueName = out.str(names ? names[1] : nullptr);
+            if (nullName >= (1u << 20)) descFatal(d, "a nullable type's constructor name index does not fit 20 bits");
+            t.data.nullable.field_type_id = idOf(d->a);
+            t.data.nullable.null_name = nullName | ((d->n & 0x7FFu) << 20);
+            t.data.nullable.value_name = valueName;
+            break;
+        }
+        case EcoTypeKind::Function: {
+            const auto* as = static_cast<const EcoTypeDesc* const*>(d->a);
+            t.data.function.first_arg_type = static_cast<uint32_t>(out.funcArgs.size());
+            t.data.function.arg_count = static_cast<uint16_t>(d->n);
+            for (uint32_t i = 0; i < d->n; ++i) out.funcArgs.push_back(as[i]->runtime_id);
+            t.data.function.result_type_id = idOf(d->b);
+            break;
+        }
+        }
+        out.types.push_back(t);
+
+        if (!anyMeta) continue;
+        EcoTypeMeta m{0xFFFFFFFFu, static_cast<uint32_t>(out.metaItems.size()), 0, 0, 0};
+        if (d->flags & kDescHasMeta) {
+            if (d->name) m.name_index = out.str(d->name);
+            m.builtin = d->builtin;
+            m.flags = static_cast<uint8_t>(d->flags & ~kDescHasMeta);
+            if (d->n_items > 0xFFFF) descFatal(d, "a type has more than 65535 metadata items");
+            if (kind == EcoTypeKind::Record) {
+                const auto* slots = static_cast<const uint32_t*>(d->items);
+                for (uint32_t i = 0; i < d->n_items; ++i) out.metaItems.push_back(slots[i]);
+                m.item_count = static_cast<uint16_t>(d->n_items);
+            } else if (isCustomFamily(kind)) {
+                const auto* args = static_cast<const EcoTypeDesc* const*>(d->items);
+                for (uint32_t i = 0; i < d->n_items; ++i) out.metaItems.push_back(args[i]->runtime_id);
+                m.item_count = static_cast<uint16_t>(d->n_items);
+            }
+        }
+        out.meta.push_back(m);
+    }
+
+    auto ptr = [](const auto& v) { return v.empty() ? nullptr : v.data(); };
+    EcoTypeGraph& g = out.graph;
+    g.types = ptr(out.types);
+    g.type_count = static_cast<uint32_t>(out.types.size());
+    g.fields = ptr(out.fields);
+    g.field_count = static_cast<uint32_t>(out.fields.size());
+    g.ctors = ptr(out.ctors);
+    g.ctor_count = static_cast<uint32_t>(out.ctors.size());
+    g.function_arg_type_ids = ptr(out.funcArgs);
+    g.function_arg_type_count = static_cast<uint32_t>(out.funcArgs.size());
+    g.strings = ptr(out.strings);
+    g.string_count = static_cast<uint32_t>(out.strings.size());
+    g.meta = ptr(out.meta);
+    g.meta_count = static_cast<uint32_t>(out.meta.size());
+    g.meta_items = ptr(out.metaItems);
+    g.meta_item_count = static_cast<uint32_t>(out.metaItems.size());
+}
+
+// One entry per roots array registered: the root list it held and the graph built for it.
+struct DescRegistration {
+    std::vector<const EcoTypeDesc*> roots;
+    std::unique_ptr<DescGraph> graph;
+};
+
+// The registrations and their lock. Function-local, so they are constructed on first use: the embedding
+// library registers at load time (eco_embed.cpp `ensureGraph`), from a static initializer of another
+// translation unit, possibly before this one's namespace-scope objects are constructed.
+std::mutex& descMutex() {
+    static std::mutex m;
+    return m;
+}
+std::map<const void*, DescRegistration>& descGraphs() {
+    static auto* m = new std::map<const void*, DescRegistration>();  // never destroyed: graphs outlive exit
+    return *m;
+}
+
+}  // namespace
+
+const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t n) {
+    std::lock_guard<std::mutex> lock(descMutex());
+    // A second registration of the same root list (the same array, holding the same pointers, each still holding
+    // its id) reuses its graph. An array whose contents changed, or whose descriptors are unregistered again (a
+    // test's array at a reused address; a JIT program loaded where an earlier one was, in a process that runs
+    // several), is built afresh.
+    DescRegistration& reg = descGraphs()[static_cast<const void*>(roots)];
+    std::vector<const EcoTypeDesc*> rootList(roots, roots + n);
+    bool stillRegistered = true;
+    for (const EcoTypeDesc* d : rootList)
+        if (d && d->runtime_id == kTypeDescUnregistered) stillRegistered = false;
+    if (reg.graph && reg.roots == rootList && stillRegistered) {
+        setGraph(&reg.graph->graph);
+        return &reg.graph->graph;
+    }
+    reg.roots = std::move(rootList);
+    // A replaced graph may still be registered or read; it is kept, as every graph lives until the process ends.
+    if (reg.graph) (void)reg.graph.release();
+    std::unique_ptr<DescGraph>& slot = reg.graph;
+
+    // 1. Close the roots over their children.
+    std::vector<const EcoTypeDesc*> all;
+    std::unordered_set<const EcoTypeDesc*> seen;
+    std::vector<const EcoTypeDesc*> work;
+    auto visit = [&](const EcoTypeDesc* d) {
+        if (seen.insert(d).second) {
+            all.push_back(d);
+            work.push_back(d);
+        }
+    };
+    for (uint32_t i = 0; i < n; ++i)
+        if (roots[i]) visit(roots[i]);
+    while (!work.empty()) {
+        const EcoTypeDesc* d = work.back();
+        work.pop_back();
+        if (d->version != kTypeDescVersion) descFatal(d, "a type descriptor has an unknown layout version");
+        if (d->kind > static_cast<uint8_t>(EcoTypeKind::Tagged)) descFatal(d, "a type descriptor has an unknown kind");
+        forEachChild(d, visit);
+    }
+
+    // 2. Merge copies by key; 3. number the keys in ascending order.
+    std::map<std::pair<uint64_t, uint64_t>, const EcoTypeDesc*> byKey;
+    for (const EcoTypeDesc* d : all) {
+        auto [it, added] = byKey.try_emplace({d->key_a, d->key_b}, d);
+        if (!added && it->second->shape_hash != d->shape_hash) descFatal(d, "type descriptor ODR clash");
+    }
+    std::vector<const EcoTypeDesc*> canon;
+    canon.reserve(byKey.size());
+    for (const auto& [key, d] : byKey) {
+        d->runtime_id = static_cast<uint32_t>(canon.size());
+        canon.push_back(d);
+    }
+
+    // 4. Every copy gets its key's id.
+    for (const EcoTypeDesc* d : all) d->runtime_id = byKey[{d->key_a, d->key_b}]->runtime_id;
+
+    // 5. The flat graph; 6. publish it.
+    slot = std::make_unique<DescGraph>();
+    buildGraph(canon, *slot);
+    setGraph(&slot->graph);
+    return &slot->graph;
+}
+
+}  // namespace tg
+}  // namespace Elm
+
+extern "C" void eco_register_type_descs(const void* const* roots, uint32_t n) {
+    const Elm::EcoTypeGraph* g = Elm::tg::registerTypeDescs(reinterpret_cast<const Elm::EcoTypeDesc* const*>(roots), n);
+    Elm::tg::dumpGraphIfRequested(g);
+}
+
+//===----------------------------------------------------------------------===//
+// ECO_DUMP_TYPE_GRAPH
+//===----------------------------------------------------------------------===//
+
+namespace Elm {
+namespace tg {
+
+std::string dumpText(const EcoTypeGraph* g) {
+    std::string out = "eco-type-graph 1\n";
+    char buf[160];
+    if (!g) return out + "none\n";
+    std::snprintf(buf, sizeof buf, "counts types=%u fields=%u ctors=%u func_args=%u strings=%u meta=%u meta_items=%u\n",
+                  g->type_count, g->field_count, g->ctor_count, g->function_arg_type_count, g->string_count,
+                  g->meta ? g->meta_count : 0u, g->meta_items ? g->meta_item_count : 0u);
+    out += buf;
+    for (uint32_t i = 0; g->types && i < g->type_count; ++i) {
+        const EcoTypeInfo& t = g->types[i];
+        // The 12 bytes of `data` exactly as stored, padding included: the two registration paths must agree
+        // byte for byte (CGEN_110).
+        const auto* d = reinterpret_cast<const unsigned char*>(&t) + offsetof(EcoTypeInfo, data);
+        std::snprintf(buf, sizeof buf, "t %u id=%u kind=%u data=", i, t.type_id, static_cast<unsigned>(t.kind));
+        out += buf;
+        for (size_t k = 0; k < sizeof t.data; ++k) {
+            std::snprintf(buf, sizeof buf, "%02x", d[k]);
+            out += buf;
+        }
+        out += '\n';
+    }
+    for (uint32_t i = 0; g->fields && i < g->field_count; ++i) {
+        std::snprintf(buf, sizeof buf, "f %u name=%u type=%u\n", i, g->fields[i].name_index, g->fields[i].type_id);
+        out += buf;
+    }
+    for (uint32_t i = 0; g->ctors && i < g->ctor_count; ++i) {
+        const EcoCtorInfo& c = g->ctors[i];
+        std::snprintf(buf, sizeof buf, "c %u tag=%u name=%u first=%u count=%u\n", i, c.ctor_id, c.name_index,
+                      c.first_field, c.field_count);
+        out += buf;
+    }
+    for (uint32_t i = 0; g->function_arg_type_ids && i < g->function_arg_type_count; ++i) {
+        std::snprintf(buf, sizeof buf, "a %u type=%u\n", i, g->function_arg_type_ids[i]);
+        out += buf;
+    }
+    for (uint32_t i = 0; g->strings && i < g->string_count; ++i) {
+        std::snprintf(buf, sizeof buf, "s %u \"", i);
+        out += buf;
+        for (const char* p = g->strings[i] ? g->strings[i] : ""; *p; ++p) {
+            unsigned char ch = static_cast<unsigned char>(*p);
+            if (ch == '"' || ch == '\\') {
+                out += '\\';
+                out += static_cast<char>(ch);
+            } else if (ch < 0x20 || ch >= 0x7F) {
+                std::snprintf(buf, sizeof buf, "\\x%02x", ch);
+                out += buf;
+            } else {
+                out += static_cast<char>(ch);
+            }
+        }
+        out += "\"\n";
+    }
+    for (uint32_t i = 0; g->meta && i < g->meta_count; ++i) {
+        const EcoTypeMeta& m = g->meta[i];
+        std::snprintf(buf, sizeof buf, "m %u name=%u first=%u count=%u builtin=%u flags=%u\n", i, m.name_index,
+                      m.first_item, static_cast<unsigned>(m.item_count), static_cast<unsigned>(m.builtin),
+                      static_cast<unsigned>(m.flags));
+        out += buf;
+    }
+    for (uint32_t i = 0; g->meta_items && i < g->meta_item_count; ++i) {
+        std::snprintf(buf, sizeof buf, "i %u %u\n", i, g->meta_items[i]);
+        out += buf;
+    }
+    return out;
+}
+
+void dumpGraphIfRequested(const EcoTypeGraph* g) {
+    const char* path = std::getenv("ECO_DUMP_TYPE_GRAPH");
+    if (!path || !*path) return;
+    // Once per graph: the embedding registers at load time and again from `__eco_init_globals`.
+    static std::atomic<const EcoTypeGraph*> last{nullptr};
+    if (last.exchange(g) == g) return;
+    std::string text = dumpText(g);
+    bool toStderr = std::strcmp(path, "stderr") == 0;
+    std::FILE* f = toStderr ? stderr : std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "eco: ECO_DUMP_TYPE_GRAPH: cannot write %s\n", path);
+        return;
+    }
+    std::fwrite(text.data(), 1, text.size(), f);
+    if (toStderr)
+        std::fflush(f);
+    else
+        std::fclose(f);
+}
+
+}  // namespace tg
+}  // namespace Elm

@@ -548,6 +548,32 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
     }
 };
 
+//===----------------------------------------------------------------------===//
+// eco.type_id -> load of the descriptor's runtime id (CGEN_110)
+//===----------------------------------------------------------------------===//
+
+/**
+ * The pattern that replaces `eco.type_id @K` with a 32-bit load of word 0 of
+ * the descriptor global `@K` (`EcoTypeDesc::runtime_id`, written by
+ * `eco_register_type_descs` before any Elm code runs, HEAP_107), zero-extended
+ * to i64. The id is never a constant of the code (FORBID_DBG_002).
+ */
+struct TypeIdOpLowering : public OpConversionPattern<TypeIdOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult
+    matchAndRewrite(TypeIdOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto *ctx = rewriter.getContext();
+        auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+        Value addr = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, op.getDesc());
+        Value id = LLVM::LoadOp::create(rewriter, loc, IntegerType::get(ctx, 32), addr, /*alignment=*/8);
+        rewriter.replaceOpWithNewOp<LLVM::ZExtOp>(op, op.getType(), id);
+        return success();
+    }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -563,6 +589,7 @@ void eco::detail::populateEcoGlobalPatterns(
     patterns.add<LoadGlobalOpLowering>(typeConverter, ctx);
     patterns.add<StoreGlobalOpLowering>(typeConverter, ctx);
     patterns.add<TypeTableOpLowering>(typeConverter, ctx);
+    patterns.add<TypeIdOpLowering>(typeConverter, ctx);
 }
 
 //===----------------------------------------------------------------------===//
@@ -594,8 +621,9 @@ void eco::detail::createGlobalRootInitFunction(
     if (auto sym = module.lookupSymbol<LLVM::GlobalOp>("__eco_type_graph")) {
         typeGraphGlobal = sym;
     }
+    LLVM::GlobalOp typeRootsGlobal = module.lookupSymbol<LLVM::GlobalOp>(kTypeRootsName);
 
-    if (ecoGlobals.empty() && !typeGraphGlobal)
+    if (ecoGlobals.empty() && !typeGraphGlobal && !typeRootsGlobal)
         return;
 
     auto *ctx = runtime.ctx;
@@ -620,6 +648,14 @@ void eco::detail::createGlobalRootInitFunction(
             loc, ptrTy, typeGraphGlobal.getSymName());
         LLVM::CallOp::create(builder, loc, regFunc, ValueRange{typeGraphAddr});
     }
+    if (typeRootsGlobal) {
+        // The count is loaded, not written here, so this function does not change when a type is added.
+        auto regFunc = runtime.getOrCreateRegisterTypeDescs(builder);
+        Value roots = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootsName);
+        Value countAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootCountName);
+        Value count = LLVM::LoadOp::create(builder, loc, IntegerType::get(ctx, 32), countAddr);
+        LLVM::CallOp::create(builder, loc, regFunc, ValueRange{roots, count});
+    }
 
     if (!ecoGlobals.empty()) {
         auto addRootFunc = runtime.getOrCreateGcAddRoot(builder);
@@ -633,13 +669,39 @@ void eco::detail::createGlobalRootInitFunction(
     LLVM::ReturnOp::create(builder, loc, ValueRange{});
 }
 
-void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
+void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType, StringRef flagsDesc) {
     auto *ctx = module.getContext();
     auto loc = module.getLoc();
     OpBuilder builder(ctx);
     builder.setInsertionPointToEnd(module.getBody());
     auto ptrTy = LLVM::LLVMPointerType::get(ctx);
     auto i32Ty = IntegerType::get(ctx, 32);
+    auto i32 = [&](int64_t v) -> Value {
+        return LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(static_cast<int32_t>(v)));
+    };
+
+    if (auto roots = module.lookupSymbol<LLVM::GlobalOp>(kTypeRootsName)) {
+        // Version 2 (CGEN_101, CGEN_110): { 2, root count, &__eco_type_roots, flags descriptor or null }.
+        auto rootsTy = dyn_cast<LLVM::LLVMArrayType>(roots.getGlobalType());
+        int64_t count = rootsTy ? static_cast<int64_t>(rootsTy.getNumElements()) : 0;
+        auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {i32Ty, i32Ty, ptrTy, ptrTy});
+        auto global = LLVM::GlobalOp::create(builder, loc, infoTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                             "__eco_program_info", Attribute());
+        global.setAlignment(8);
+        Block *init = builder.createBlock(&global.getInitializerRegion());
+        builder.setInsertionPointToStart(init);
+        Value info = LLVM::UndefOp::create(builder, loc, infoTy);
+        info = LLVM::InsertValueOp::create(builder, loc, info, i32(2), ArrayRef<int64_t>{0});
+        info = LLVM::InsertValueOp::create(builder, loc, info, i32(count), ArrayRef<int64_t>{1});
+        Value rootsAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootsName);
+        info = LLVM::InsertValueOp::create(builder, loc, info, rootsAddr, ArrayRef<int64_t>{2});
+        Value flags = flagsDesc.empty() ? Value(LLVM::ZeroOp::create(builder, loc, ptrTy))
+                                        : Value(LLVM::AddressOfOp::create(builder, loc, ptrTy, flagsDesc));
+        info = LLVM::InsertValueOp::create(builder, loc, info, flags, ArrayRef<int64_t>{3});
+        LLVM::ReturnOp::create(builder, loc, ValueRange{info});
+        return;
+    }
+
     auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {ptrTy, i32Ty, i32Ty});
     auto global = LLVM::GlobalOp::create(builder, loc, infoTy, /*isConstant=*/true, LLVM::Linkage::External,
                                          "__eco_program_info", Attribute());
@@ -652,11 +714,342 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
         graph = LLVM::ZeroOp::create(builder, loc, ptrTy);
     Value info = LLVM::UndefOp::create(builder, loc, infoTy);
     info = LLVM::InsertValueOp::create(builder, loc, info, graph, ArrayRef<int64_t>{0});
-    Value ft = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(static_cast<int32_t>(flagsType)));
-    info = LLVM::InsertValueOp::create(builder, loc, info, ft, ArrayRef<int64_t>{1});
-    Value zero = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(0));
-    info = LLVM::InsertValueOp::create(builder, loc, info, zero, ArrayRef<int64_t>{2});
+    info = LLVM::InsertValueOp::create(builder, loc, info, i32(flagsType), ArrayRef<int64_t>{1});
+    info = LLVM::InsertValueOp::create(builder, loc, info, i32(0), ArrayRef<int64_t>{2});
     LLVM::ReturnOp::create(builder, loc, ValueRange{info});
+}
+
+//===----------------------------------------------------------------------===//
+// eco.type_desc -> one self-contained global per type (CGEN_110)
+//===----------------------------------------------------------------------===//
+//
+// A descriptor global is one literal struct:
+//
+//   { header, [k x field], [m x ctor], [p x ptr], [q x i32], [b x i8] }
+//
+// where each array after the header is present only when non-empty, and
+//
+//   header = { i32 runtime_id, i8 kind, i8 builtin, i8 flags, i8 version, i64 key_a, i64 key_b, i64 shape,
+//              ptr name, i32 n, i32 n_items, ptr a, ptr b, ptr items }        (EcoTypeDesc, 72 bytes)
+//   field  = { ptr name, ptr type }                                            (EcoFieldDesc, 16 bytes)
+//   ctor   = { i32 tag, i32 field_count | bare << 31, ptr name, ptr fields }  (EcoCtorDesc, 24 bytes)
+//
+// with natural alignment, which is the C layout of TypeDesc.hpp on every 64-bit target eco supports (the
+// type_desc_* lit tests read lowered descriptors back through the runtime). The ptr array holds a function's
+// argument types, a Nullable's two constructor names, then a custom-family type's type arguments; the i32 array a
+// record's slots in field-name order; the bytes every name, NUL-terminated, each distinct name once. `a`, `b`,
+// `items`, `name` and the fields' and constructors' name and field pointers are GEPs into the global itself.
+
+namespace {
+
+// `EcoTypeDesc::flags` bit: the descriptor carries metadata. The lowering always sets it, as the front end always
+// writes `type_meta` (TypeDesc.hpp `kDescHasMeta`).
+constexpr int64_t kDescHasMeta = 0x80;
+constexpr int64_t kTypeDescVersion = 1;
+
+// Lowers one descriptor; `builder` is at the module level, where the global goes.
+LogicalResult lowerOneTypeDesc(TypeDescOp d, OpBuilder &builder) {
+    MLIRContext *ctx = builder.getContext();
+    Location loc = d.getLoc();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i8Ty = IntegerType::get(ctx, 8);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto i64Ty = IntegerType::get(ctx, 64);
+    auto headerTy = LLVM::LLVMStructType::getLiteral(
+        ctx, {i32Ty, i8Ty, i8Ty, i8Ty, i8Ty, i64Ty, i64Ty, i64Ty, ptrTy, i32Ty, i32Ty, ptrTy, ptrTy, ptrTy});
+    auto fieldTy = LLVM::LLVMStructType::getLiteral(ctx, {ptrTy, ptrTy});
+    auto ctorTy = LLVM::LLVMStructType::getLiteral(ctx, {i32Ty, i32Ty, ptrTy, ptrTy});
+
+    const int32_t kind = d.getKind();
+    auto symOf = [](Attribute a) { return cast<FlatSymbolRefAttr>(a).getValue(); };
+
+    // Collect the arrays. A pointer entry is a name (an offset into the bytes), a type (a symbol) or null.
+    struct PtrRef {
+        enum { Null, Name, Type, Self } what = Null;
+        uint64_t name = 0;      // offset in `bytes`
+        StringRef type;         // a descriptor symbol
+        unsigned member = 0;    // Self: struct member and element index
+        uint64_t index = 0;
+    };
+    std::string bytes;
+    llvm::StringMap<uint64_t> nameAt;
+    auto name = [&](StringRef s) {
+        PtrRef r;
+        r.what = PtrRef::Name;
+        auto [it, added] = nameAt.try_emplace(s, bytes.size());
+        if (added) {
+            bytes.append(s.data(), s.size());
+            bytes.push_back('\0');
+        }
+        r.name = it->second;
+        return r;
+    };
+    auto type = [&](StringRef sym) {
+        PtrRef r;
+        r.what = PtrRef::Type;
+        r.type = sym;
+        return r;
+    };
+    struct Field { PtrRef name, type; };
+    struct Ctor { int64_t tag, count; PtrRef name; uint64_t firstField; uint64_t nFields; };
+    std::vector<Field> fields;
+    std::vector<Ctor> ctors;
+    std::vector<PtrRef> ptrs;
+    std::vector<int64_t> items;
+
+    int64_t n = 0;
+    PtrRef a, b, itemsRef, typeName;
+    enum { None, Fields, Ctors, Ptrs, Items } aIs = None, bIs = None, itemsIs = None;
+    uint64_t bIndex = 0, itemsIndex = 0;
+    int64_t nItems = 0;
+
+    auto addNamedFields = [&](ArrayAttr list) {
+        for (Attribute e : list) {
+            auto pair = cast<ArrayAttr>(e);
+            fields.push_back({name(cast<StringAttr>(pair[0]).getValue()), type(symOf(pair[1]))});
+        }
+    };
+    const bool customFamily = kind == 4 || kind == 7 || kind == 8 || kind == 9;
+    switch (kind) {
+    case 0: // Primitive
+        n = d.getPrim().value_or(0);
+        break;
+    case 6: // Polymorphic
+        n = d.getConstraint().value_or(0);
+        break;
+    case 1: // List
+        a = type(d.getElemAttr().getValue());
+        break;
+    case 2: { // Tuple
+        ArrayAttr elems = d.getElemsAttr();
+        for (Attribute e : elems)
+            fields.push_back({PtrRef(), type(symOf(e))});
+        n = static_cast<int64_t>(elems.size());
+        aIs = Fields;
+        break;
+    }
+    case 3: { // Record
+        addNamedFields(d.getFieldsAttr());
+        n = static_cast<int64_t>(d.getFieldsAttr().size());
+        aIs = Fields;
+        for (int32_t slot : d.getNameOrder().value_or(ArrayRef<int32_t>()))
+            items.push_back(slot);
+        nItems = static_cast<int64_t>(items.size());
+        if (nItems) itemsIs = Items;
+        break;
+    }
+    case 4:   // Custom
+    case 7:   // Wrapper
+    case 9: { // Tagged
+        ArrayAttr cs = d.getCtorsAttr();
+        for (Attribute c : cs) {
+            auto e = cast<ArrayAttr>(c);
+            auto fs = cast<ArrayAttr>(e[3]);
+            Ctor ctor;
+            ctor.tag = cast<IntegerAttr>(e[0]).getInt();
+            ctor.name = name(cast<StringAttr>(e[1]).getValue());
+            ctor.firstField = fields.size();
+            ctor.nFields = fs.size();
+            ctor.count = static_cast<int64_t>(fs.size()) | (cast<IntegerAttr>(e[2]).getInt() ? (int64_t(1) << 31) : 0);
+            addNamedFields(fs);
+            ctors.push_back(ctor);
+        }
+        n = static_cast<int64_t>(cs.size());
+        aIs = Ctors;
+        break;
+    }
+    case 8: { // Nullable
+        a = type(d.getFieldAttr().getValue());
+        n = d.getNullWord().value_or(0);
+        bIs = Ptrs;
+        bIndex = ptrs.size();
+        ptrs.push_back(name(d.getNullName().value_or("")));
+        ptrs.push_back(name(d.getValueName().value_or("")));
+        break;
+    }
+    case 5: { // Function
+        ArrayAttr args = d.getArgsAttr();
+        for (Attribute x : args)
+            ptrs.push_back(type(symOf(x)));
+        n = static_cast<int64_t>(args.size());
+        aIs = Ptrs;
+        b = type(d.getRetAttr().getValue());
+        break;
+    }
+    default:
+        return d.emitError("type descriptor lowering: unknown kind ") << kind;
+    }
+    if (customFamily) {
+        if (std::optional<StringRef> tn = d.getTypeName())
+            typeName = name(*tn);
+        if (ArrayAttr args = d.getTypeArgsAttr(); args && !args.empty()) {
+            itemsIs = Ptrs;
+            itemsIndex = ptrs.size();
+            for (Attribute x : args)
+                ptrs.push_back(type(symOf(x)));
+            nItems = static_cast<int64_t>(args.size());
+        }
+    }
+
+    // The global's type: the header, then each non-empty array.
+    SmallVector<Type> members{headerTy};
+    unsigned fieldsMember = 0, ctorsMember = 0, ptrsMember = 0, itemsMember = 0, bytesMember = 0;
+    if (!fields.empty()) {
+        fieldsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(fieldTy, fields.size()));
+    }
+    if (!ctors.empty()) {
+        ctorsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(ctorTy, ctors.size()));
+    }
+    if (!ptrs.empty()) {
+        ptrsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(ptrTy, ptrs.size()));
+    }
+    if (!items.empty()) {
+        itemsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(i32Ty, items.size()));
+    }
+    if (!bytes.empty()) {
+        bytesMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(i8Ty, bytes.size()));
+    }
+    auto descTy = LLVM::LLVMStructType::getLiteral(ctx, members);
+
+    StringRef self = d.getSymName();
+    auto global = LLVM::GlobalOp::create(builder, loc, descTy, /*isConstant=*/false, LLVM::Linkage::External, self,
+                                         Attribute());
+    global.setAlignment(8);
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(builder.createBlock(&global.getInitializerRegion()));
+
+    Value selfAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, self);
+    Value nullPtr = LLVM::ZeroOp::create(builder, loc, ptrTy);
+    auto gep = [&](unsigned member, uint64_t index) -> Value {
+        SmallVector<LLVM::GEPArg> idx{0, static_cast<int32_t>(member), static_cast<int32_t>(index)};
+        return LLVM::GEPOp::create(builder, loc, ptrTy, descTy, selfAddr, idx);
+    };
+    auto ptrValue = [&](const PtrRef &r) -> Value {
+        switch (r.what) {
+        case PtrRef::Null:
+            return nullPtr;
+        case PtrRef::Name:
+            return gep(bytesMember, r.name);
+        case PtrRef::Type:
+            return LLVM::AddressOfOp::create(builder, loc, ptrTy, r.type);
+        case PtrRef::Self:
+            return gep(r.member, r.index);
+        }
+        return nullPtr;
+    };
+    // Truncating to the width: 0xFFFFFFFF in an i32 and a flags byte with bit 7 are not signed values of it.
+    auto cst = [&](Type t, int64_t v) -> Value {
+        llvm::APInt bits(t.getIntOrFloatBitWidth(), static_cast<uint64_t>(v), /*isSigned=*/false,
+                         /*implicitTrunc=*/true);
+        return LLVM::ConstantOp::create(builder, loc, t, builder.getIntegerAttr(t, bits));
+    };
+    auto arrayRef = [&](int which, uint64_t index) -> Value {
+        switch (which) {
+        case Fields: return gep(fieldsMember, index);
+        case Ctors: return gep(ctorsMember, index);
+        case Ptrs: return gep(ptrsMember, index);
+        case Items: return gep(itemsMember, index);
+        default: return Value();
+        }
+    };
+
+    ArrayRef<int64_t> key = d.getKey();
+    Value v = LLVM::UndefOp::create(builder, loc, descTy);
+    auto put = [&](Value x, ArrayRef<int64_t> pos) { v = LLVM::InsertValueOp::create(builder, loc, v, x, pos); };
+    put(cst(i32Ty, static_cast<int64_t>(0xFFFFFFFFu)), {0, 0});
+    put(cst(i8Ty, kind), {0, 1});
+    put(cst(i8Ty, d.getBuiltin()), {0, 2});
+    put(cst(i8Ty, (d.getFlags() & 0x7F) | kDescHasMeta), {0, 3});
+    put(cst(i8Ty, kTypeDescVersion), {0, 4});
+    put(cst(i64Ty, key.size() > 0 ? key[0] : 0), {0, 5});
+    put(cst(i64Ty, key.size() > 1 ? key[1] : 0), {0, 6});
+    put(cst(i64Ty, d.getShape()), {0, 7});
+    put(ptrValue(typeName), {0, 8});
+    put(cst(i32Ty, n), {0, 9});
+    put(cst(i32Ty, nItems), {0, 10});
+    put(aIs != None ? arrayRef(aIs, 0) : ptrValue(a), {0, 11});
+    put(bIs != None ? arrayRef(bIs, bIndex) : ptrValue(b), {0, 12});
+    put(itemsIs != None ? arrayRef(itemsIs, itemsIndex) : nullPtr, {0, 13});
+
+    for (size_t i = 0; i < fields.size(); ++i) {
+        put(ptrValue(fields[i].name), {fieldsMember, static_cast<int64_t>(i), 0});
+        put(ptrValue(fields[i].type), {fieldsMember, static_cast<int64_t>(i), 1});
+    }
+    for (size_t i = 0; i < ctors.size(); ++i) {
+        const Ctor &c = ctors[i];
+        put(cst(i32Ty, c.tag), {ctorsMember, static_cast<int64_t>(i), 0});
+        put(cst(i32Ty, c.count), {ctorsMember, static_cast<int64_t>(i), 1});
+        put(ptrValue(c.name), {ctorsMember, static_cast<int64_t>(i), 2});
+        put(c.nFields ? gep(fieldsMember, c.firstField) : nullPtr, {ctorsMember, static_cast<int64_t>(i), 3});
+    }
+    for (size_t i = 0; i < ptrs.size(); ++i)
+        put(ptrValue(ptrs[i]), {ptrsMember, static_cast<int64_t>(i)});
+    for (size_t i = 0; i < items.size(); ++i)
+        put(cst(i32Ty, items[i]), {itemsMember, static_cast<int64_t>(i)});
+    if (!bytes.empty()) {
+        auto bytesTy = LLVM::LLVMArrayType::get(i8Ty, bytes.size());
+        Value str = LLVM::ConstantOp::create(builder, loc, bytesTy, builder.getStringAttr(bytes));
+        put(str, {bytesMember});
+    }
+    LLVM::ReturnOp::create(builder, loc, ValueRange{v});
+    return success();
+}
+
+} // namespace
+
+LogicalResult eco::detail::lowerTypeDescs(ModuleOp module) {
+    SmallVector<TypeDescOp> descs(module.getOps<TypeDescOp>());
+    if (descs.empty())
+        return success();
+    for (TypeTableOp t : module.getOps<TypeTableOp>())
+        return t.emitError("type descriptor lowering: the module holds both eco.type_table and eco.type_desc ops "
+                           "(CGEN_035)");
+    MLIRContext *ctx = module.getContext();
+    auto keyOf = [](TypeDescOp d) {
+        ArrayRef<int64_t> k = d.getKey();
+        return std::make_pair(k.size() > 0 ? uint64_t(k[0]) : 0, k.size() > 1 ? uint64_t(k[1]) : 0);
+    };
+    llvm::stable_sort(descs, [&](TypeDescOp a, TypeDescOp b) { return keyOf(a) < keyOf(b); });
+
+    // The globals take the descriptors' places, in key order, at the first descriptor's position, followed by the
+    // roots and their count; the descriptors are erased last.
+    TypeDescOp firstInModule = *module.getOps<TypeDescOp>().begin();
+    OpBuilder builder(ctx);
+    builder.setInsertionPoint(firstInModule);
+    SmallVector<std::string> names;
+    for (TypeDescOp d : descs) {
+        names.push_back(d.getSymName().str());
+        if (failed(lowerOneTypeDesc(d, builder)))
+            return failure();
+    }
+    Location loc = descs.front().getLoc();
+
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto rootsTy = LLVM::LLVMArrayType::get(ptrTy, names.size());
+    auto roots = LLVM::GlobalOp::create(builder, loc, rootsTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                        kTypeRootsName, Attribute());
+    roots.setAlignment(8);
+    {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(builder.createBlock(&roots.getInitializerRegion()));
+        Value arr = LLVM::UndefOp::create(builder, loc, rootsTy);
+        for (size_t i = 0; i < names.size(); ++i) {
+            Value addr = LLVM::AddressOfOp::create(builder, loc, ptrTy, names[i]);
+            arr = LLVM::InsertValueOp::create(builder, loc, arr, addr, ArrayRef<int64_t>{static_cast<int64_t>(i)});
+        }
+        LLVM::ReturnOp::create(builder, loc, ValueRange{arr});
+    }
+    LLVM::GlobalOp::create(builder, loc, i32Ty, /*isConstant=*/true, LLVM::Linkage::External, kTypeRootCountName,
+                           builder.getI32IntegerAttr(static_cast<int32_t>(names.size())));
+    for (TypeDescOp d : descs)
+        d.erase();
+    return success();
 }
 
 //===----------------------------------------------------------------------===//

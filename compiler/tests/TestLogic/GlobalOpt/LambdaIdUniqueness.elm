@@ -6,8 +6,9 @@ module TestLogic.GlobalOpt.LambdaIdUniqueness exposing
 {-| `MONO_019` says that within one `MonoGraph` each `lambdaId` names one logical
 lambda: no two `MonoClosure` nodes share a `lambdaId`. Code generation emits a
 nested closure as a function named after its `lambdaId`
-(`Compiler.GenerateMlir.Expr.lambdaIdToString`), so two closures sharing one
-would be two functions under one symbol. This module holds the check for that,
+(`Compiler.GenerateMlir.Expr.lambdaSymbolOf`, which looks the uid up in the
+stable lambda symbols of NAME\_001), so two closures sharing one would be two
+functions under one symbol. This module holds the check for that,
 run on the graphs a test program goes through.
 
 `expectLambdaIdUniqueness` takes a source module and runs it through

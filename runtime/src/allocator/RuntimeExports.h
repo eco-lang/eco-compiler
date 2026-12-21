@@ -833,6 +833,11 @@ void eco_dbg_print_typed(uint64_t* values, uint32_t* type_ids, uint32_t num_args
 // must outlive every later print.
 void eco_register_type_graph(const void* graph);
 
+// Builds the type graph from the program's type descriptors `roots[0..n)` (TypeDesc.hpp: closed over children,
+// merged by key, numbered in key order, each copy's runtime id written) and registers it as
+// `eco_register_type_graph` does. Idempotent per `roots` (HEAP_107).
+void eco_register_type_descs(const void* const* roots, uint32_t n);
+
 // Writes the C string `text` to the calling thread's print destination.
 void eco_output_text(const char* text);
 

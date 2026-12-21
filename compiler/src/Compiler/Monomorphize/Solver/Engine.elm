@@ -1,11 +1,12 @@
 module Compiler.Monomorphize.Solver.Engine exposing
     ( S, Step, Failure(..), WorkItem(..)
+    , MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
     , traverse, traverseNonempty, foldlS, liftIO
     , freshVar, enqueueSpec
     , freshStore, resetItem
     , mvarIdKey, pointKey
     , GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken(..), SigMember(..), membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
     )
 
 {-| The state the solver-based monomorphizer threads through all of its work,
@@ -80,7 +81,7 @@ always. Two fields of `LssStats` are also read by the engine (see `LssStats`).
 @docs freshStore, resetItem
 @docs mvarIdKey, pointKey
 @docs GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NodeResolution, NumberInstance, NumberMultiEntry, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, harvestSuperTableExcept, insertVar, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, markFlexCtorSpec, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken, SigMember, membersClass, memoizedSignatureTrivial, mixTag, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
 
 -}
 
@@ -566,6 +567,12 @@ interns family keys to those numbers in order of first use, `familyCount` being
 the size of `families`; a capture signature names a captured lambda member by
 its family number (`memberTokens`).
 
+`internLog` and `familyLog` list the members and families interned since they
+were last emptied, newest first, with their keys: `byKey` and `families` are
+not cheap to invert, and `names.monoKeys` (`Compiler.Monomorphize.Solver.MonoKeys`)
+reads the inversions at the end of every work item, so it drains the logs
+there. Nothing else reads them; with the experiment off they only grow.
+
 -}
 type alias LssMemberTable =
     { byKey : Kv MemberKey Int
@@ -579,6 +586,8 @@ type alias LssMemberTable =
     , familyOf : Kv Int Int
     , families : Kv FamilyKey Int
     , familyCount : Int
+    , internLog : List ( Int, MemberKey )
+    , familyLog : List ( Int, FamilyKey )
     }
 
 
@@ -651,14 +660,14 @@ putAliasVerdict key v s =
 -}
 emptyMemberTable : LssMemberTable
 emptyMemberTable =
-    { byKey = Kv.empty, sources = Kv.empty, lambdaQualified = Kv.empty, muTied = CoreDict.empty, provisionalStandalone = Kv.empty, specWidenedKeys = Array.empty, rootLamOf = Kv.empty, firstMint = Kv.empty, familyOf = Kv.empty, families = Kv.empty, familyCount = 0 }
+    { byKey = Kv.empty, sources = Kv.empty, lambdaQualified = Kv.empty, muTied = CoreDict.empty, provisionalStandalone = Kv.empty, specWidenedKeys = Array.empty, rootLamOf = Kv.empty, firstMint = Kv.empty, familyOf = Kv.empty, families = Kv.empty, familyCount = 0, internLog = [], familyLog = [] }
 
 
 {-| Adds a key and its member id to the interning table.
 -}
 insertMemberKey : MemberKey -> Int -> LssMemberTable -> LssMemberTable
 insertMemberKey key mid t =
-    { t | byKey = Kv.insert key mid t.byKey }
+    { t | byKey = Kv.insert key mid t.byKey, internLog = ( mid, key ) :: t.internLog }
 
 
 {-| Records that a member id stands for a global, replacing any earlier source.
@@ -1048,6 +1057,7 @@ recordFirstMint mk qrk specId ( mid, s ) =
                                 | families = Kv.insert mk.familyKey fam table1.families
                                 , familyCount = fam + 1
                                 , familyOf = Kv.insert mid fam table1.familyOf
+                                , familyLog = ( fam, mk.familyKey ) :: table1.familyLog
                             }
 
         s1 =
@@ -1227,6 +1237,162 @@ memberTokens familyOf ms =
                 )
                 ms
             )
+        )
+
+
+{-| One entry of a parsed capture signature (`parseCaptureSig`): a captured
+local's name and the tokens of its arrows, in order.
+-}
+type alias CaptureSigEntry =
+    ( String, List SigToken )
+
+
+{-| One arrow's token in a capture signature: `?` (`SigUnknown`), or a set of
+members, `[...]` (`SigSet False`) or `~[...]` (`SigSet True`), as `annoToken`
+writes them.
+-}
+type SigToken
+    = SigUnknown
+    | SigSet Bool (List SigMember)
+
+
+{-| One member in a capture signature's set: `f<family>` (`SigFamily`) or a
+member id (`SigMember`), as `memberTokens` writes them.
+-}
+type SigMember
+    = SigFamily Int
+    | SigMember Int
+
+
+{-| Parses a capture signature as `renderCaptureSig` writes it:
+`name=tok,tok;name=tok`, where each `tok` is `?`, `[ms]` or `~[ms]` and `ms`
+is `f<family>` or `<member id>` items joined by `,`. The empty string is the
+empty signature. Returns `Nothing` for a string not of that form.
+`printCaptureSig` writes a parsed signature back as the same string.
+
+The stable names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`)
+read a lambda member's signature through this, to name its members by their
+keys instead of by their ids.
+
+-}
+parseCaptureSig : String -> Maybe (List CaptureSigEntry)
+parseCaptureSig sig =
+    if sig == "" then
+        Just []
+
+    else
+        String.split ";" sig
+            |> List.map parseSigEntry
+            |> List.foldr (Maybe.map2 (::)) (Just [])
+
+
+parseSigEntry : String -> Maybe CaptureSigEntry
+parseSigEntry entry =
+    case String.indexes "=" entry of
+        i :: _ ->
+            Maybe.map (\toks -> ( String.left i entry, toks ))
+                (parseSigTokens (String.dropLeft (i + 1) entry) [])
+
+        [] ->
+            Nothing
+
+
+parseSigTokens : String -> List SigToken -> Maybe (List SigToken)
+parseSigTokens rest acc =
+    let
+        next tok after =
+            if after == "" then
+                Just (List.reverse (tok :: acc))
+
+            else if String.startsWith "," after then
+                parseSigTokens (String.dropLeft 1 after) (tok :: acc)
+
+            else
+                Nothing
+
+        set partial body =
+            case String.indexes "]" body of
+                j :: _ ->
+                    Maybe.andThen (\ms -> next (SigSet partial ms) (String.dropLeft (j + 1) body))
+                        (parseSigMembers (String.left j body))
+
+                [] ->
+                    Nothing
+    in
+    if String.startsWith "?" rest then
+        next SigUnknown (String.dropLeft 1 rest)
+
+    else if String.startsWith "~[" rest then
+        set True (String.dropLeft 2 rest)
+
+    else if String.startsWith "[" rest then
+        set False (String.dropLeft 1 rest)
+
+    else
+        Nothing
+
+
+parseSigMembers : String -> Maybe (List SigMember)
+parseSigMembers body =
+    if body == "" then
+        Just []
+
+    else
+        String.split "," body
+            |> List.map
+                (\item ->
+                    if String.startsWith "f" item then
+                        Maybe.map SigFamily (String.toInt (String.dropLeft 1 item))
+
+                    else
+                        Maybe.map SigMember (String.toInt item)
+                )
+            |> List.foldr (Maybe.map2 (::)) (Just [])
+
+
+{-| Writes a parsed capture signature back in `renderCaptureSig`'s form, so
+that `parseCaptureSig s |> Maybe.map printCaptureSig` is `Just s` for every
+signature `renderCaptureSig` writes.
+-}
+printCaptureSig : List CaptureSigEntry -> String
+printCaptureSig entries =
+    String.join ";"
+        (List.map
+            (\( name, toks ) ->
+                name
+                    ++ "="
+                    ++ String.join ","
+                        (List.map
+                            (\tok ->
+                                case tok of
+                                    SigUnknown ->
+                                        "?"
+
+                                    SigSet partial ms ->
+                                        (if partial then
+                                            "~["
+
+                                         else
+                                            "["
+                                        )
+                                            ++ String.join ","
+                                                (List.map
+                                                    (\m ->
+                                                        case m of
+                                                            SigFamily f ->
+                                                                "f" ++ String.fromInt f
+
+                                                            SigMember id ->
+                                                                String.fromInt id
+                                                    )
+                                                    ms
+                                                )
+                                            ++ "]"
+                            )
+                            toks
+                        )
+            )
+            entries
         )
 
 
@@ -2061,6 +2227,7 @@ type alias S =
     , intern : Intern
     , env : Env
     , currentGlobal : Maybe Mono.Global
+    , monoKeys : MonoKeys -- names.monoKeys (NAME_002); `disabledMonoKeys` when off
 
     -- Per work item
     , store : IO.State
@@ -2856,7 +3023,7 @@ enqueueSpec global monoType s0 =
             -- the registry's next id advancing.
             ( watchdog, sw ) =
                 if reg1.nextId > s0.registry.nextId then
-                    checkCreatedSpec global monoType specId reg1 s0
+                    checkCreatedSpec global monoType specId reg1 (recordFilingType specId monoType s0)
 
                 else
                     ( Nothing, s0 )
@@ -3059,7 +3226,17 @@ enqueueSpecKeyed global monoType sIn =
         s2 =
             case ( created, maybeWidened ) of
                 ( True, Just keyType ) ->
-                    recordSpecWidenedKey specId (specWidenedKeyOf keyType) s1
+                    recordSpecWidenedKey specId
+                        (specWidenedKeyOf keyType)
+                        (recordFilingType specId
+                            (if underBudget then
+                                monoType
+
+                             else
+                                keyType
+                            )
+                            s1
+                        )
 
                 _ ->
                     s1
@@ -3522,3 +3699,120 @@ arraySetGrowing index value arr =
 
     else
         Array.set index value (Array.append arr (Array.repeat (index - len + 1) Nothing))
+
+
+
+-- ====== MONOMORPHIZATION KEYS (names.monoKeys, NAME_002) ======
+
+
+{-| The state of the monomorphization keys experiment
+(`Compiler.Monomorphize.Solver.MonoKeys`, NAME\_002), kept in `S` so that it
+can be updated at the end of every work item.
+
+`parts` chooses what runs (`Config.NamesConfig.monoKeysParts`). `holders` names
+each source lambda by its holder (`FreeLocals.lambdaHolders`). `filing` holds,
+at each `SpecId`, the type the registry filed the spec under when it was
+created (`recordFilingType`). `keyOf` and `familyKeyOf` invert the member
+table, drained from its logs. `memberKeys`, `familyKeys` and `specKeys` memoize
+the member, family and filing keys (two-lane hashes); `keyTypes` and
+`nodeTypes` memoize the hashes of hash-consed types, as spec keys and, for a
+type with no type variable, exactly. `visiting` holds the members whose key is
+being computed. `memberOwner` and `specOwner` map a key back to the first id
+that had it, to count collisions. `records` holds each spec's record. `bodies`
+holds the definitions' body hashes.
+-}
+type alias MonoKeys =
+    { enabled : Bool
+    , parts : Int
+    , holders : Dict Int String
+    , filing : Array (Maybe Mono.MonoType)
+    , keyOf : Dict Int MemberKey
+    , familyKeyOf : Dict Int FamilyKey
+    , memberKeys : Dict Int ( Int, Int )
+    , familyKeys : Dict Int ( Int, Int )
+    , specKeys : Dict Int ( Int, Int )
+    , keyTypes : Kv (Hashed Mono.MonoType) ( Int, Int )
+    , nodeTypes : Kv (Hashed Mono.MonoType) ( Int, Int )
+    , visiting : Dict Int ()
+    , memberOwner : Dict ( Int, Int ) Int
+    , specOwner : Dict ( Int, Int ) Int
+    , records : Dict Int MonoKeysRecord
+    , bodies : Dict String ( Int, Int )
+    , census : MonoKeysCensus
+    }
+
+
+{-| One spec's stable record (NAME\_002): its global's name, its filing key,
+the hash of its record form and the filing keys of the specs its node
+references, sorted and without repeats.
+-}
+type alias MonoKeysRecord =
+    { global : String
+    , key : ( Int, Int )
+    , hash : ( Int, Int )
+    , refs : List ( Int, Int )
+    }
+
+
+{-| The counts of the experiment (`MonoKeys.finish`).
+-}
+type alias MonoKeysCensus =
+    { defs : Int
+    , defFallbacks : Int
+    , members : Int
+    , specs : Int
+    , records : Int
+    , retranslated : Int
+    , collisions : Int
+    , fallbacks : Int
+    , memberCycles : Int
+    }
+
+
+{-| The experiment's state when it is off.
+-}
+disabledMonoKeys : MonoKeys
+disabledMonoKeys =
+    { enabled = False
+    , parts = 0
+    , holders = CoreDict.empty
+    , filing = Array.empty
+    , keyOf = CoreDict.empty
+    , familyKeyOf = CoreDict.empty
+    , memberKeys = CoreDict.empty
+    , familyKeys = CoreDict.empty
+    , specKeys = CoreDict.empty
+    , keyTypes = Kv.empty
+    , nodeTypes = Kv.empty
+    , visiting = CoreDict.empty
+    , memberOwner = CoreDict.empty
+    , specOwner = CoreDict.empty
+    , records = CoreDict.empty
+    , bodies = CoreDict.empty
+    , census = { defs = 0, defFallbacks = 0, members = 0, specs = 0, records = 0, retranslated = 0, collisions = 0, fallbacks = 0, memberCycles = 0 }
+    }
+
+
+{-| Records `keyType` as the type spec `specId` was filed under at its
+creation, when the experiment is on: the K2 filing key is its global and this
+type. Every creation goes through here: `enqueueSpec` (with the key the
+registry probe used) and the seeds.
+-}
+recordFilingType : Mono.SpecId -> Mono.MonoType -> S -> S
+recordFilingType specId keyType s =
+    if s.monoKeys.enabled then
+        let
+            mk =
+                s.monoKeys
+
+            filing =
+                if specId < Array.length mk.filing then
+                    Array.set specId (Just keyType) mk.filing
+
+                else
+                    Array.push (Just keyType) (Array.append mk.filing (Array.repeat (specId - Array.length mk.filing) Nothing))
+        in
+        { s | monoKeys = { mk | filing = filing } }
+
+    else
+        s

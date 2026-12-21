@@ -10,7 +10,8 @@ The expectation compiles a program with `TestLogic.TestPipeline.runToMlir` and
 reads both the monomorphized graph MLIR was generated from and the MLIR. For
 each function node of the graph (a `MonoTailFunc`, or a `MonoDefine` whose
 expression is a closure) it finds the top-level `func.func` generated for it,
-the one whose `sym_name` ends in `_$_<SpecId>`, and checks its
+the one whose `sym_name` is the node's symbol in the registry
+(`StableNames.symbolOf`, NAME\_001), and checks its
 `function_type`:
 
   - when the function has as many inputs as the node has parameters, every
@@ -34,6 +35,7 @@ and SSA values inside function bodies.
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
@@ -72,24 +74,15 @@ function in `mlirModule`.
 checkCEcoValueLowering : Mono.MonoGraph -> MlirModule -> List Violation
 checkCEcoValueLowering (Mono.MonoGraph data) mlirModule =
     let
-        funcsBySpec =
+        funcsByName =
             findSymbolOps mlirModule
                 |> List.filter (\( _, op ) -> op.name == "func.func")
-                |> List.filterMap
-                    (\( name, op ) ->
-                        case String.split "_$_" name |> List.reverse of
-                            last :: _ :: _ ->
-                                String.toInt last |> Maybe.map (\specId -> ( specId, op ))
-
-                            _ ->
-                                Nothing
-                    )
                 |> Dict.fromList
     in
     Array.toIndexedList data.nodes
         |> List.concatMap
             (\( specId, maybeNode ) ->
-                case ( maybeNode, Dict.get specId funcsBySpec ) of
+                case ( maybeNode, Maybe.andThen (\_ -> Dict.get (StableNames.symbolOf data.registry specId) funcsByName) maybeNode ) of
                     ( Just node, Just funcOp ) ->
                         checkNode node funcOp
 

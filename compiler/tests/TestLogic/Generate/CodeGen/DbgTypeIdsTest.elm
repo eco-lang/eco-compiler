@@ -5,7 +5,8 @@ type ID pointing outside the module's type table, across a wide range of
 programs.
 
 The type table is the `eco.type_table` op in the module's top-level body, and a
-type ID is a position in its `types` array, as
+type ID is a position in its `types` array, or, with `names.stable` on, a stable
+key listed in its `type_keys` (CGEN\_099), as
 `TestLogic.Generate.CodeGen.DbgTypeIds` describes.
 
 The fixture is the standard catalogue of `SourceIR` test programs that
@@ -18,7 +19,7 @@ What the tests establish:
     `TestLogic.Generate.CodeGen.DbgTypeIds.expectDbgTypeIds`, which passes when
     the program compiles to MLIR and every entry of each `eco.dbg` op's array
     `arg_type_ids` is an integer from 0 to one less than the length of the
-    first top-level type table's `types` array. An `eco.dbg` op carrying a
+    first top-level type table's `types` array, or a key of its `type_keys`. An `eco.dbg` op carrying a
     non-empty `arg_type_ids` in a module with no type table fails.
 
 A program whose MLIR has no `eco.dbg` op carrying a non-empty `arg_type_ids`

@@ -9,8 +9,10 @@ MLIR `func.func` ops, and this module is where each of them is built.
 A _node_ is one specialization of a top-level definition: a function or value,
 a tail-recursive function, a constructor, an enum constructor, an extern, an
 effect-manager leaf or a port. `generateNode` turns one node into its function
-ops. A node's name is `<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>`
-for a record accessor), so a reference to a specialization can be named from its SpecId alone. A worker
+ops. A node's name is `<Module>_<name>_$_<H>` (`accessor_<field>_$_<H>` for a
+record accessor), where `H` is the stable hash of the specialization's key
+(NAME\_001) or, with `names.stable` off, its SpecId; the registry holds it, so a
+reference to a specialization can be named from its SpecId alone. A worker
 function appends `$sret` or `$psplit` to that name, and a `$hashed` worker
 (`Compiler.GenerateMlir.HashedSpine`) appends `$hashed`.
 `generateNode` clears `varMappings`, `sretTailLayout` and
@@ -57,6 +59,7 @@ import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.Core.Index as Index
@@ -135,7 +138,8 @@ anything to register.
 types and the host flags' type, and `flagsDecoder` the flags init of an
 eco/system program. `managers` is the set of home modules of the eco/system
 effect managers to register. `@main` carries the host flags' type id as the
-`i64` attribute `eco.flags_type`, or `noFlagsType` when there is none, and,
+`i64` attribute `eco.flags_type` (with `names.typeDescs` on, the symbol of
+the flags type's descriptor), or `noFlagsType` when there is none, and,
 under chunked lists, the `eco.list_chunks` attribute, which tells lowering that
 the program uses chunked lists. The returned context records the registration
 kernels as kernel declarations.
@@ -195,13 +199,24 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
                         mainOp0
 
                 -- The host flags' type, which lowering bakes into `__eco_program_info`
-                -- so that a host can build the flags before the program starts.
+                -- so that a host can build the flags before the program starts. With
+                -- names.typeDescs on, the flags type's descriptor symbol (CGEN_101, CGEN_109).
+                flagsTypeAttr =
+                    case typeIds.flags of
+                        Just flagsId ->
+                            if Ctx.typeDescsOn ctx then
+                                Ctx.typeIdAttr ctx flagsId
+
+                            else
+                                IntAttr (Just I64) flagsId
+
+                        Nothing ->
+                            IntAttr (Just I64) noFlagsType
+
                 mainOp =
                     { mainOp1
                         | attrs =
-                            Dict.insert "eco.flags_type"
-                                (IntAttr (Just I64) (Maybe.withDefault noFlagsType typeIds.flags))
-                                mainOp1.attrs
+                            Dict.insert "eco.flags_type" flagsTypeAttr mainOp1.attrs
                     }
             in
             ( portFnOps ++ [ mainOp ], ctx4 )
@@ -374,7 +389,7 @@ registerTypeIdCall ctx kernel args typeId =
             Ctx.freshVar ctx
 
         ( c2, idOp ) =
-            Ops.arithConstantInt c1 idVar typeId
+            Ops.arithConstantTypeId c1 idVar typeId
 
         ( resultVar, c3 ) =
             Ctx.freshVar c2
@@ -475,7 +490,7 @@ generateNode ctx specId node =
             specIdToFuncName ctx.registry specId
 
         ( nodeOps, nodeCtx ) =
-            generateNodeInner { ctx | currentFuncName = funcName }
+            generateNodeInner { ctx | currentFuncName = funcName, localFnOrdinal = 0 }
                 funcName
                 specId
                 node
@@ -635,18 +650,14 @@ generateNodeInner ctx funcName specId node =
             generateDefine ctx funcName Nothing expr monoType Nothing Nothing
 
 
-{-| Returns the function name of the specialization `specId`:
-`<Module>_<name>_$_<specId>` for a global and `accessor_<field>_$_<specId>` for
-a record accessor. An id missing from `registry` crashes (`Registry.keyOf`).
+{-| Returns the function name of the specialization `specId`: its stable
+symbol `<Module>_<name>_$_<H>` (NAME\_001), or with `names.stable` off the legacy
+`<Module>_<name>_$_<specId>` (`accessor_<field>_$_…` for a record accessor);
+see `StableNames.symbolOf`. An id missing from `registry` crashes.
 -}
 specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName =
+    StableNames.symbolOf
 
 
 {-| Returns `op` with the `eco.shadow_roots` attribute. It is applied to the

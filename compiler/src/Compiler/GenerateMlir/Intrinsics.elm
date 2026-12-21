@@ -742,6 +742,8 @@ emitEqMaybeNegated ctx opName operandTy negate resultVar lhs rhs =
 type table id of `operandType`, the Mono type both operands of the equality
 have, when the `valueEqTypes` switch is on (plans/jvm-phase5-05, H14); `ops`
 and `ctx` unchanged when it is off, so nothing is registered in the type table.
+With `names.typeDescs` on the attribute is `type`, the symbol of the type's
+descriptor, instead (CGEN\_109, JVM\_EQ\_002).
 -}
 withValueEqType : Mono.MonoType -> Ctx.Context -> List MlirOp -> ( Ctx.Context, List MlirOp )
 withValueEqType operandType ctx ops =
@@ -752,7 +754,11 @@ withValueEqType operandType ctx ops =
 
             tag op =
                 if op.name == "eco.value.eq" then
-                    { op | attrs = Dict.insert "type_id" (IntAttr Nothing typeId) op.attrs }
+                    if Ctx.typeDescsOn ctx1 then
+                        { op | attrs = Dict.insert "type" (Ctx.typeIdAttr ctx1 typeId) op.attrs }
+
+                    else
+                        { op | attrs = Dict.insert "type_id" (IntAttr Nothing typeId) op.attrs }
 
                 else
                     op

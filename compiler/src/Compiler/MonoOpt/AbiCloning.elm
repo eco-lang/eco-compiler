@@ -701,8 +701,11 @@ instanceMember closureInfo tipe =
 {-| The state threaded through the walk: the closure kind numbers given out so
 far, the statistics, and the tables the post-settle path and the census read.
 
-`kindIds` gives each stamped member a `ClosureKindId` number, in the order
-members are first stamped, and `nextKind` is the next number to give.
+`kindIds` gives each stamped member a `ClosureKindId` number. It starts as the
+graph's `lssMemberHashes`, so with `names.stable` on a member's number is the
+stable hash of its key (NAME\_001, CGEN\_CLOSURE\_006); a member without one
+(every member, with `names.stable` off) gets `nextKind`, the next number in the
+order members are first stamped.
 `hostGlobal` and `hostSpecId` name the node being walked, for the census.
 
 -}
@@ -828,7 +831,9 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                                 ( ( Array.push Nothing accNodes, specId + 1 ), accCtx )
                     )
                     ( ( Array.empty, 0 )
-                    , { kindIds = Dict.empty
+                    , { -- With names.stable on, a member's kind is the stable hash
+                        -- of its key (NAME_001); lssMemberHashes is empty off.
+                        kindIds = record.lssMemberHashes
                       , nextKind = 0
                       , stats = stats0
                       , origins = record.lssMemberOrigins
@@ -3091,8 +3096,9 @@ papScan fargs fret argCount groups noMatch =
                 papScan fargs fret argCount rest noMatch
 
 
-{-| Returns the `ClosureKindId` number of member `m`, giving it the next unused
-one on first use, and records a `stamp` row for the site on census.
+{-| Returns the `ClosureKindId` number of member `m`: its stable hash when
+`kindIds` was seeded with one, otherwise the next unused number on first use.
+Records a `stamp` row for the site on census.
 -}
 kindIdFor : Int -> StampCtx -> ( Int, StampCtx )
 kindIdFor m ctx0 =

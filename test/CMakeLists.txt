@@ -206,6 +206,7 @@ add_executable(test
         allocator/TensorObjectTest.cpp
         allocator/RootedSlotsTest.cpp
         allocator/TypeGraphTest.cpp
+        allocator/TypeDescTest.cpp
         allocator/SnapshotTest.cpp
         allocator/StackUnwindTest.cpp
         allocator/StackUnwindFpTest.cpp

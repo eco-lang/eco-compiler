@@ -43,6 +43,7 @@ open questions are:
 | `10-thin-link-design.md` | Thin linking (ThinLTO pattern): the three link points (settles/taint, AbiCloning/sret/psplit, back end), the per-unit summary schemas, solves, slices, cutoff keys and what re-runs |
 | `11-reuse-mechanics.md` | Concrete reuse between builds: the artifact ladder (what to cache: `.ecot`, mono, MLIR bytecode, stage-1 MLIR, objects), metadata/traces, when to write and read (verifying traces + early cutoff), object reuse at link and the link unit, the cache store, adoption stages A-D |
 | `exp-x11-object-reuse.md` | Measured: with module-aligned units, per-unit objects are deterministic; under stable naming at most 5 of 272 objects (≤ 2.9 % of lowering) change per edit |
+| `exp-x13-fact-db.md` | Prototype (2026-12-20): global-phase facts as keyed SQLite tables with declared merges, checked strata and canonical order; per-module slice hashes give early cutoff. Over 11 edits, stable names dirty 0-14 of 312 units vs 0-293 with counters. §5: which minted identities need stable names (SpecId first: alone −76 % of churn; the rest only after it), the real compiler's counter audit, and a locality gate (R4) |
 | `exp-x1` … `exp-x8` | Results of the eight experiments (2026-10-06); `experiments/` holds patches and scripts |
 
 ## Summary of the main ideas

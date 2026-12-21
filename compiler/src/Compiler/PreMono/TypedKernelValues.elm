@@ -1,6 +1,6 @@
 module Compiler.PreMono.TypedKernelValues exposing
     ( Metrics, emptyMetrics
-    , run
+    , run, runWith
     )
 
 {-| Rewrites a polymorphic kernel used as a function value into a lambda around
@@ -64,7 +64,7 @@ this pass builds goes through `Fresh.mintNewNode`, and a type it places at a new
 position has its arrow slots cleared first.
 
 @docs Metrics, emptyMetrics
-@docs run
+@docs run, runWith
 
 -}
 
@@ -127,7 +127,21 @@ run :
     -> AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run etaKernels state graph =
+run =
+    runWith False
+
+
+{-| `run`, with the `_kv<n>` counter restarted at 0 for every node when
+`perDefinition` is set (`names.monoKeys`, NAME\_002), so that a definition's
+fresh binders do not depend on the definitions before it.
+-}
+runWith :
+    Bool
+    -> Bool
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWith perDefinition etaKernels state graph =
     let
         (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
             graph
@@ -149,7 +163,17 @@ run etaKernels state graph =
                 aliases
 
         ( newNodes, ctx1 ) =
-            Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
+            Dict.mapAccumL
+                (\_ _ node c ->
+                    rewriteNode
+                        (if perDefinition then
+                            { c | fresh = 0 }
+
+                         else
+                            c
+                        )
+                        node
+                )
                 { state = state
                 , fresh = 0
                 , metrics = emptyMetrics

@@ -17,6 +17,7 @@ by default.
 | `x7c-settle-ablation.diff`, `x7c/` | X7c | X7b's census plus `ECO_EXP_SETTLE=global\|spanTop\|off` (option (b) gate). `x7c/make_edits.py` builds edits e1-e14; `mlir_funcs.py` is the name-normalized per-function MLIR diff; `step3_analyze.py` the churn analysis; `gatecheck.py` verifies the gate. Results: `step3-table.tsv`, `step3-result.json`, `step1/*.json`, `gatecheck.report.txt`, `added-functions.mlir.txt`. Scripts carry `/tmp/x7k` paths. |
 | `x7b-owner-census.diff`, `x7b/` | X7b | X7's census ported to master `7d2b5e8` (2026-12-06) plus rule K (ownership by key), owner validity, per-owner reachability, settle consumers. `x7b/INSTRUMENTATION.md` documents the dump and the rules; `x7b/analyze.py` is the offline analysis; `x7b/*.report.txt` are the raw reports. |
 | `x8-repeat-mode.diff` | X8 | `ECO_EXP_REPEAT`, `_GC`, `_EDIT` and `_RETAIN` repeat mode in `Terminal/Make.elm` |
+| `x13-factdb/` | X13 | Standalone Python + SQLite prototype: `elmfacts.py` (source-level facts), `factdb.py` (lattices, law/strata checks), `globalphase.py` (strata and slices), `run_x13.py` (baseline, 11 edits × 17 naming configurations, contract, determinism and locality checks). Writes to `/tmp/x13-factdb/`. |
 | `inliner-bug-repro/` | (side finding) | Reproduces `lookupVar: unbound variable mono_inline_…` in the stock compiler |
 
 The large raw data (e.g. the 1.1 GB X1 census) stayed in `/tmp/inc-exp/results/`, which is not

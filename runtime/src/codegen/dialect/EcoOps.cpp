@@ -5,7 +5,10 @@
 
 #include "EcoOps.h"
 
+#include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
 #include "EcoDialect.h"
 #include "../../allocator/Heap.hpp"  // NULL_CONS_MAX and the field and arity limits
 
@@ -2186,3 +2189,213 @@ LogicalResult ListFilterMapOp::verify() {
     return success();
 }
 
+
+//===----------------------------------------------------------------------===//
+// Type descriptors (CGEN_109) and the ops that name them
+//===----------------------------------------------------------------------===//
+
+// Checks that `sym` names an `eco.type_desc`, reporting `what` on `op` if it does not.
+static LogicalResult verifyTypeDescRef(Operation *op, FlatSymbolRefAttr sym, SymbolTableCollection &symbolTable,
+                                       StringRef what) {
+    if (!sym) return success();
+    Operation *target = symbolTable.lookupNearestSymbolFrom(op, sym.getAttr());
+    if (!target) return op->emitOpError(what) << " names undefined type descriptor '" << sym.getValue() << "'";
+    if (!isa<TypeDescOp>(target))
+        return op->emitOpError(what) << " '" << sym.getValue() << "' is not an eco.type_desc";
+    return success();
+}
+
+// `verifyTypeDescRef` on every element of `syms`, an array of symbol references.
+static LogicalResult verifyTypeDescRefs(Operation *op, ArrayAttr syms, SymbolTableCollection &symbolTable,
+                                        StringRef what) {
+    if (!syms) return success();
+    for (Attribute a : syms)
+        if (failed(verifyTypeDescRef(op, dyn_cast<FlatSymbolRefAttr>(a), symbolTable, what))) return failure();
+    return success();
+}
+
+// The symbol name of the descriptor of key (`a`, `b`): `__eco_type_<13 hex of a>_<13 hex of b>`.
+static std::string typeDescSymbol(uint64_t a, uint64_t b) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "__eco_type_%013llx_%013llx", static_cast<unsigned long long>(a),
+                  static_cast<unsigned long long>(b));
+    return buf;
+}
+
+// Checks a `[[name, @type], ...]` list (a record's fields, a constructor's fields); `what` names it.
+static LogicalResult verifyNamedFields(Operation *op, Attribute list, StringRef what) {
+    auto arr = dyn_cast<ArrayAttr>(list);
+    if (!arr) return op->emitOpError(what) << " must be an array";
+    for (Attribute e : arr) {
+        auto pair = dyn_cast<ArrayAttr>(e);
+        if (!pair || pair.size() != 2 || !isa<StringAttr>(pair[0]) || !isa<FlatSymbolRefAttr>(pair[1]))
+            return op->emitOpError(what) << " entries must be [name, @type]";
+    }
+    return success();
+}
+
+// Checks an `eco.type_desc`: its name is its key's, and it has exactly the attributes its kind takes, each
+// well formed. That its symbols name descriptors is checked in `verifySymbolUses`.
+LogicalResult TypeDescOp::verify() {
+    ArrayRef<int64_t> key = getKey();
+    if (key.size() != 2) return emitOpError("key must have two lanes");
+    for (int64_t k : key)
+        if (k < 0 || k >= (int64_t(1) << 52)) return emitOpError("key lanes must be in [0, 2^52)");
+    std::string expected = typeDescSymbol(uint64_t(key[0]), uint64_t(key[1]));
+    if (getSymName() != expected)
+        return emitOpError("symbol must be '@") << expected << "', the name of its key";
+    uint32_t kind = getKind();
+    if (kind > 9) return emitOpError("kind ") << kind << " is not an EcoTypeKind (0-9)";
+    if (getBuiltin() > 10) return emitOpError("builtin must be an EcoBuiltin (0-10)");
+    if (getFlags() & ~3) return emitOpError("flags may only hold kTypeOpaque (1) and kTypeFunctionBearing (2)");
+
+    bool customFamily = kind == 4 || kind == 7 || kind == 8 || kind == 9;
+    // Each optional attribute with the kinds that take it; every other kind must not carry it.
+    struct Use {
+        StringRef name;
+        bool present;
+        bool allowed;
+    };
+    Use uses[] = {
+        {"type_name", bool(getTypeNameAttr()), customFamily},
+        {"type_args", bool(getTypeArgsAttr()), customFamily},
+        {"prim", bool(getPrimAttr()), kind == 0},
+        {"constraint", bool(getConstraintAttr()), kind == 6},
+        {"elem", bool(getElemAttr()), kind == 1},
+        {"elems", bool(getElemsAttr()), kind == 2},
+        {"fields", bool(getFieldsAttr()), kind == 3},
+        {"name_order", bool(getNameOrderAttr()), kind == 3},
+        {"ctors", bool(getCtorsAttr()), kind == 4 || kind == 7 || kind == 9},
+        {"args", bool(getArgsAttr()), kind == 5},
+        {"ret", bool(getRetAttr()), kind == 5},
+        {"field", bool(getFieldAttr()), kind == 8},
+        {"null_name", bool(getNullNameAttr()), kind == 8},
+        {"value_name", bool(getValueNameAttr()), kind == 8},
+        {"null_word", bool(getNullWordAttr()), kind == 8},
+    };
+    for (const Use &u : uses) {
+        if (u.present && !u.allowed) return emitOpError("'") << u.name << "' is not used by kind " << kind;
+        if (!u.present && u.allowed && u.name != "type_name" && u.name != "type_args")
+            return emitOpError("kind ") << kind << " needs '" << u.name << "'";
+    }
+
+    switch (kind) {
+    case 0:
+        if (*getPrim() > 5) return emitOpError("prim must be an EcoPrimKind (0-5)");
+        break;
+    case 6:
+        if (*getConstraint() > 1)
+            return emitOpError("constraint must be an EcoConstraintKind (0-1)");
+        break;
+    case 2:
+        if (getElemsAttr().size() < 2) return emitOpError("a tuple needs at least two elems");
+        break;
+    case 3: {
+        if (failed(verifyNamedFields(*this, getFieldsAttr(), "fields"))) return failure();
+        ArrayRef<int32_t> order = getNameOrder().value();
+        size_t n = getFieldsAttr().size();
+        if (order.size() != n) return emitOpError("name_order must have one entry per field");
+        std::vector<bool> seen(n, false);
+        for (int32_t i : order) {
+            if (i < 0 || size_t(i) >= n || seen[size_t(i)])
+                return emitOpError("name_order must be a permutation of the field slots");
+            seen[size_t(i)] = true;
+        }
+        break;
+    }
+    case 4:
+    case 7:
+    case 9: {
+        ArrayAttr ctors = getCtorsAttr();
+        if (kind == 7 && ctors.size() != 1) return emitOpError("a Wrapper has exactly one constructor");
+        int64_t prevTag = -1;
+        for (Attribute c : ctors) {
+            auto e = dyn_cast<ArrayAttr>(c);
+            if (!e || e.size() != 4 || !isa<IntegerAttr>(e[0]) || !isa<StringAttr>(e[1]) || !isa<IntegerAttr>(e[2]))
+                return emitOpError("ctors entries must be [tag, name, bare, fields]");
+            int64_t tag = cast<IntegerAttr>(e[0]).getInt();
+            if (tag <= prevTag || tag > int64_t(0xFFFFFFFF))
+                return emitOpError("constructor tags must be strictly ascending 32-bit values");
+            prevTag = tag;
+            if (failed(verifyNamedFields(*this, e[3], "constructor fields"))) return failure();
+            size_t nf = cast<ArrayAttr>(e[3]).size();
+            int64_t bare = cast<IntegerAttr>(e[2]).getInt();
+            if (bare != 0 && bare != 1) return emitOpError("a constructor's bare flag must be 0 or 1");
+            if (bare && (kind != 9 || nf != 1))
+                return emitOpError("only a Tagged type's constructor of one field may be bare");
+            if (kind == 7 && nf != 1) return emitOpError("a Wrapper's constructor has exactly one field");
+        }
+        break;
+    }
+    case 5:
+        if (getArgsAttr().empty()) return emitOpError("a function type needs at least one argument");
+        break;
+    case 8:
+        if (*getNullWord() > 2047)
+            return emitOpError("null_word must be bit 0 null-cons and bits 1-10 the index (HEAP_085)");
+        break;
+    default:
+        break;
+    }
+    return success();
+}
+
+// Checks that every type the descriptor refers to is an `eco.type_desc`.
+LogicalResult TypeDescOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+    Operation *op = *this;
+    if (failed(verifyTypeDescRefs(op, getTypeArgsAttr(), symbolTable, "type_args")) ||
+        failed(verifyTypeDescRef(op, getElemAttr(), symbolTable, "elem")) ||
+        failed(verifyTypeDescRefs(op, getElemsAttr(), symbolTable, "elems")) ||
+        failed(verifyTypeDescRefs(op, getArgsAttr(), symbolTable, "args")) ||
+        failed(verifyTypeDescRef(op, getRetAttr(), symbolTable, "ret")) ||
+        failed(verifyTypeDescRef(op, getFieldAttr(), symbolTable, "field")))
+        return failure();
+    auto namedFields = [&](Attribute list) -> LogicalResult {
+        for (Attribute e : cast<ArrayAttr>(list))
+            if (failed(verifyTypeDescRef(op, cast<FlatSymbolRefAttr>(cast<ArrayAttr>(e)[1]), symbolTable, "field type")))
+                return failure();
+        return success();
+    };
+    if (ArrayAttr fields = getFieldsAttr(); fields && failed(namedFields(fields))) return failure();
+    if (ArrayAttr ctors = getCtorsAttr())
+        for (Attribute c : ctors)
+            if (failed(namedFields(cast<ArrayAttr>(c)[3]))) return failure();
+    return success();
+}
+
+// Checks that `desc` names an `eco.type_desc`.
+LogicalResult TypeIdOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+    return verifyTypeDescRef(*this, getDescAttr(), symbolTable, "desc");
+}
+
+// Checks an `eco.dbg`: at most one of `arg_type_ids` and `arg_types`, and `arg_types` has one entry per operand.
+LogicalResult DbgOp::verify() {
+    if (getArgTypeIdsAttr() && getArgTypesAttr())
+        return emitOpError("carries both arg_type_ids and arg_types");
+    if (ArrayAttr types = getArgTypesAttr(); types && types.size() != getArgs().size())
+        return emitOpError("arg_types has ") << types.size() << " entries for " << getArgs().size() << " operands";
+    return success();
+}
+
+// Checks that every `arg_types` entry names an `eco.type_desc` (CGEN_036).
+LogicalResult DbgOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+    return verifyTypeDescRefs(*this, getArgTypesAttr(), symbolTable, "arg_types entry");
+}
+
+// Checks that a discardable `type`, when present, is a symbol naming an `eco.type_desc` (JVM_EQ_002).
+LogicalResult ValueEqOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+    Attribute a = (*this)->getDiscardableAttr("type");
+    if (!a) return success();
+    auto sym = dyn_cast<FlatSymbolRefAttr>(a);
+    if (!sym) return emitOpError("type must be a symbol naming an eco.type_desc");
+    return verifyTypeDescRef(*this, sym, symbolTable, "type");
+}
+
+// Checks that the module does not also hold `eco.type_desc` ops (CGEN_035): the backends take one form or the
+// other, never both.
+LogicalResult TypeTableOp::verify() {
+    auto module = (*this)->getParentOfType<ModuleOp>();
+    if (module && !module.getOps<TypeDescOp>().empty())
+        return emitOpError("a module holds either an eco.type_table or eco.type_desc ops, not both");
+    return success();
+}

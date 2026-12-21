@@ -88,6 +88,18 @@ struct EcoPipelineOptions {
     // the environment variable `ECO_REACH_MLIR` set to exactly `0` suppresses
     // it.
     bool reachability = false;
+    // Whether to lower type descriptors (`eco.type_desc`, CGEN_109) the
+    // compile-time-ranks way: `EcoTypeDescsToTable` first, so the module is
+    // lowered exactly as the equivalent `eco.type_table` would be. Off, the
+    // default, descriptors are lowered natively (CGEN_110): one global each,
+    // read by symbol, ids assigned at startup. The fallback for diagnosis;
+    // `--type-descs=table` on ecoc and eco-boot, or `ECO_TYPE_DESCS=table`
+    // in the environment of any driver, sets it (`typeDescsTableDefault`).
+    bool typeDescsTable = typeDescsTableDefault();
+
+    // Reads `ECO_TYPE_DESCS`: `table` gives true; unset, empty or `native`
+    // gives false; any other value gives false after a warning on stderr.
+    static bool typeDescsTableDefault();
 };
 
 // Adds the Stage 1 passes to `pm`, in order: `RCElimination`, which fails
@@ -137,6 +149,13 @@ void buildEcoToOptPipeline(mlir::PassManager &pm,
 // it, so the planners see only live functions.
 void buildEcoToLLVMPipeline(mlir::PassManager &pm,
                             const EcoPipelineOptions &opts = {});
+
+// Applies a driver's `--type-descs=<mode>` (`table` or `native`) by setting
+// `ECO_TYPE_DESCS` in this process's environment, so every pipeline it builds,
+// including the JIT's and any child lowering, sees it (and the eco-run object
+// cache keys it). An empty `mode` changes nothing. Returns false, with nothing
+// changed, for any other value.
+bool applyTypeDescsFlag(const std::string &mode);
 
 class LoweringStats;
 

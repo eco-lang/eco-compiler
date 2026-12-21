@@ -1144,6 +1144,8 @@ struct EcoRuntime {
     mlir::LLVM::LLVMFuncOp getOrCreateGcRestoreStackRangePoint(mlir::OpBuilder &builder) const;
     // Declares `eco_register_type_graph`, gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateRegisterTypeGraph(mlir::OpBuilder &builder) const;
+    // Declares `eco_register_type_descs(roots, n)`, gc-leaf (TypeDesc.hpp, HEAP_107).
+    mlir::LLVM::LLVMFuncOp getOrCreateRegisterTypeDescs(mlir::OpBuilder &builder) const;
     // Declares `eco_dispatch_stats_fast`, gc-leaf, a statistics counter.
     mlir::LLVM::LLVMFuncOp getOrCreateDispatchStatsFast(mlir::OpBuilder &builder) const;
     // Declares `eco_gencall_stats`, gc-leaf, a statistics counter.
@@ -1823,19 +1825,37 @@ void emitShadowRootEpilogues(
     const EcoRuntime &runtime);
 
 // Adds the function `__eco_init_globals`, with external linkage, at the end of
-// the module. It registers `__eco_type_graph`, if the module has one, and
+// the module. It registers `__eco_type_graph`, if the module has one, or the
+// type descriptors, `eco_register_type_descs(&__eco_type_roots,
+// load __eco_type_root_count)`, if it has `__eco_type_roots` (HEAP_107), and
 // registers as a root each internal i64 global, except the CAF slots
 // (`__eco_caf$`, and the scalar `__eco_cafs$` ones with their flags, see
 // `isScalarCafGlobalName`) and the `__eco_strlit$` slots. Adds nothing if there
-// is neither.
+// is none of these.
 void createGlobalRootInitFunction(
     mlir::ModuleOp module,
     EcoRuntime &runtime);
 
-// Adds the constant `__eco_program_info = { &__eco_type_graph (or null), flagsType, 0 }`, with external linkage,
-// at the end of the module (struct EcoProgramInfo, embed/eco_embed.cpp): what an embedding host needs before the
-// program starts (plans/native-port-values.md, "Flags"). `flagsType` is 0xFFFFFFFF for no host flags.
-void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType);
+// Adds the constant `__eco_program_info`, with external linkage, at the end of the module (embed/eco_embed.cpp):
+// what an embedding host needs before the program starts (plans/native-port-values.md, "Flags", CGEN_101). For a
+// module lowered from an `eco.type_table` (or without type information) it is version 1,
+// `{ &__eco_type_graph (or null), flagsType, 0 }`, `flagsType` being 0xFFFFFFFF for no host flags. For a module
+// whose `eco.type_desc` ops `lowerTypeDescs` lowered (it has `__eco_type_roots`) it is version 2,
+// `{ i32 2, i32 root count, &__eco_type_roots, &<flagsDesc> or null }` (CGEN_110); `flagsDesc` is the symbol of
+// `@main`'s `eco.flags_type`, or empty for none.
+void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType, llvm::StringRef flagsDesc);
+
+// Lowers every `eco.type_desc` of `module` (CGEN_110), before Stage 0: each becomes one writable global of the same
+// name, laid out as `EcoTypeDesc` (allocator/TypeDesc.hpp) followed by its own arrays and names, which its header
+// points into through GEPs on itself, other types being the addresses of their globals; `runtime_id` (word 0) is
+// 0xFFFFFFFF. Then adds `__eco_type_roots`, a constant array of every descriptor's address in ascending key order,
+// and the i32 constant `__eco_type_root_count`. Does nothing to a module without descriptors. Fails, with an error
+// at the op, on a module that also holds an `eco.type_table`.
+mlir::LogicalResult lowerTypeDescs(mlir::ModuleOp module);
+
+// The names `lowerTypeDescs` adds besides the descriptors.
+inline constexpr const char *kTypeRootsName = "__eco_type_roots";
+inline constexpr const char *kTypeRootCountName = "__eco_type_root_count";
 
 // Declares the runtime function `eco_caf_promote`, gc-leaf, at the end of
 // `module`, unless the module already has it.

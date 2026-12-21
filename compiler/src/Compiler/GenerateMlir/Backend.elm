@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.Backend exposing
     ( streamMlirToWriter, streamMlirBytecode
-    , buildContext, generateNodeOps, Trailer, generateTrailer
+    , buildContext, generateNodeOps, Trailer, TypeCensus, generateTrailer
     , constThunkReport, ctorCensusText, hashedCensusReport
     )
 
@@ -69,6 +69,7 @@ import Compiler.GenerateMlir.Lambdas as Lambdas
 import Compiler.GenerateMlir.TypeTable as TypeTable
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
@@ -149,8 +150,25 @@ buildContext ecoConfig monoGraph0 =
                 withNullCons
                 (buildNullWordBySpec repr.nullable nodes)
     in
-    Ctx.initContext registry signatures ctorShapes
+    Ctx.initContext
+        (if ecoConfig.names.stable then
+            -- Every emitted spec symbol is unique (NAME_001).
+            StableNames.checkUnique nodes registry
+
+         else
+            registry
+        )
+        signatures
+        ctorShapes
         |> Ctx.withInlineBodies (MonoInlineSimplify.buildBodyLookup monoGraph0)
+        |> Ctx.withLambdaSymbols
+            (if ecoConfig.names.stable then
+                -- Every closure of the final graph, named once (NAME_001).
+                (StableNames.lambdaSymbols registry nodes).symbols
+
+             else
+                Dict.empty
+            )
         |> Ctx.withEcoConfig ecoConfig
         |> Ctx.withCtorBySpec ctorBySpec
         |> Ctx.withArity0BySpec arity0BySpec
@@ -192,13 +210,28 @@ generateNodeOps ctx specId node =
 
 {-| The ops that follow the nodes, in the order they are emitted: the lifted
 lambdas, the main entry, the kernel declarations collected along the way, and
-the type table.
+the type information, `typeOps`: the one `eco.type_table`, or with
+`names.typeDescs` on one `eco.type_desc` per type in key order (CGEN\_109).
 -}
 type alias Trailer =
     { lambdaOps : List MlirOp
     , mainOps : List MlirOp
     , kernelDeclOps : List MlirOp
-    , typeTableOp : MlirOp
+    , typeOps : List MlirOp
+    , typeCensus : TypeCensus
+    }
+
+
+{-| What the type table holds, for the `NAMES` line of `--stats`: the number of
+registered types, and how many of them took a stable type key other than their
+own because another type held it (`Ctx.TypeRegistry`, expected 0). With
+`names.typeDescs` on nothing is probed, and the second count is the number of
+types whose descriptor key's first lane another type's also has (expected 0;
+the second lane tells them apart).
+-}
+type alias TypeCensus =
+    { typeKeys : Int
+    , typeKeyCollisions : Int
     }
 
 
@@ -239,7 +272,16 @@ generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
     { lambdaOps = lambdaOps
     , mainOps = mainOps
     , kernelDeclOps = List.reverse kernelDeclOps
-    , typeTableOp = TypeTable.generateTypeTable ctxTyped
+    , typeOps =
+        if Ctx.typeDescsOn ctxTyped then
+            TypeTable.generateTypeDescs ctxTyped
+
+        else
+            [ TypeTable.generateTypeTable ctxTyped ]
+    , typeCensus =
+        { typeKeys = ctxTyped.typeRegistry.nextTypeId
+        , typeKeyCollisions = ctxTyped.typeRegistry.typeKeyCollisions
+        }
     }
 
 
@@ -249,13 +291,13 @@ generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
 
 {-| Writes the module's MLIR text through `writeChunk`: the header, then one
 chunk per node that produces ops, then the lambdas, main entry, kernel
-declarations and type table, then the footer.
+declarations and type table, then the footer, and returns the type census.
 -}
 streamMlirToWriter :
     Config.EcoConfig
     -> Mono.MonoGraph
     -> (String -> Task Never ())
-    -> Task Never ()
+    -> Task Never TypeCensus
 streamMlirToWriter ecoConfig monoGraph0 writeChunk =
     let
         (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
@@ -278,8 +320,9 @@ streamMlirToWriter ecoConfig monoGraph0 writeChunk =
                 writeOps trailer.lambdaOps writeChunk
                     |> Task.andThen (\_ -> writeOps trailer.mainOps writeChunk)
                     |> Task.andThen (\_ -> writeOps trailer.kernelDeclOps writeChunk)
-                    |> Task.andThen (\_ -> writeOps [ trailer.typeTableOp ] writeChunk)
+                    |> Task.andThen (\_ -> writeOps trailer.typeOps writeChunk)
                     |> Task.andThen (\_ -> writeChunk Pretty.ppModuleFooter)
+                    |> Task.map (\_ -> trailer.typeCensus)
             )
 
 
@@ -329,7 +372,7 @@ writeOps ops writeChunk =
 
 
 {-| Generates the module as MLIR bytecode and writes it to the file `target`,
-creating its directory if it is missing.
+creating its directory if it is missing, and returns the type census.
 
 The nodes are generated in a chain of Task steps, `codegenBatchSize` nodes per
 step. Calling this function only builds the context and the list of nodes. The
@@ -343,7 +386,7 @@ streamMlirBytecode :
     Config.EcoConfig
     -> Mono.MonoGraph
     -> String
-    -> Task Never ()
+    -> Task Never TypeCensus
 streamMlirBytecode ecoConfig monoGraph0 target =
     let
         (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
@@ -424,8 +467,8 @@ encodeNodeBatch budget ctx0 remaining tables =
 
 {-| Encodes what follows the nodes (the lambdas, the main entry, the kernel
 declarations and the type table), assembles the bytecode module and writes it to
-`target`, creating its directory if it is missing. It crashes on a write
-error.
+`target`, creating its directory if it is missing, and returns the type
+census. It crashes on a write error.
 
 It is a top-level function so that the step waiting on the node loop holds
 only these arguments, not the `MonoGraph`.
@@ -438,24 +481,28 @@ finishBytecode :
     -> Maybe Mono.MonoType
     -> String
     -> ( Ctx.Context, StreamEncode.StreamTables )
-    -> Task Never ()
+    -> Task Never TypeCensus
 finishBytecode main ports flagsDecoder flagsType target ( ctxAfterNodes, tablesAfterNodes ) =
     let
         trailer =
             generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
+
+        typeCensus =
+            trailer.typeCensus
 
         finalTables =
             tablesAfterNodes
                 |> StreamEncode.collectAndEncodeOps trailer.lambdaOps
                 |> StreamEncode.collectAndEncodeOps trailer.mainOps
                 |> StreamEncode.collectAndEncodeOps trailer.kernelDeclOps
-                |> StreamEncode.collectAndEncodeOps [ trailer.typeTableOp ]
+                |> StreamEncode.collectAndEncodeOps trailer.typeOps
 
         bytecodeBytes =
             StreamEncode.assembleModule "eco" finalTables Loc.unknown
     in
     Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory target)
         |> Task.andThen (\_ -> IO.writeBytes target bytecodeBytes |> IO.crashOnError)
+        |> Task.map (\_ -> typeCensus)
 
 
 {-| What the result-promotion rules need to know about constructors: the

@@ -66,6 +66,7 @@ import Builder.File as File
 import Builder.GraphAssembly as GA
 import Builder.Reporting.Exit as Exit
 import Builder.Stuff as Stuff
+import Bytes.Encode
 import Compiler.Config as Config
 import Compiler.Core.Name as N exposing (Name)
 import Compiler.Docs.Type.Extract as Extract
@@ -79,6 +80,7 @@ import Compiler.GenerateMlir.Names as MLIRNames
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Kernel.Chunk as Chunk
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Typed.ModuleArtifact as TMod
@@ -1005,11 +1007,11 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
     FEStats.withPhaseLazy stats
         FEStats.PhaseMono
         (\() ->
-            case Steps.monomorphize ecoConfig globalTypeEnv assigned of
+            case Steps.monomorphizeWithDump ecoConfig globalTypeEnv assigned of
                 Err err ->
                     Task.throw (Exit.GenerateMonomorphizationError err)
 
-                Ok ( monoGraph0, maybeLssReport ) ->
+                Ok ( monoGraph0, maybeLssReport, maybeKeysDump ) ->
                     (case maybeLssReport of
                         Just report ->
                             Task.io (System.IO.writeLn System.IO.stderr report)
@@ -1018,6 +1020,18 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                         Nothing ->
                             Task.succeed monoGraph0
                     )
+                        -- names.monoKeysDump (NAME_002): the stable monomorphization keys, one line per definition and spec.
+                        |> Task.andThen
+                            (\g ->
+                                case maybeKeysDump of
+                                    Just text ->
+                                        File.writeBinary Bytes.Encode.string ecoConfig.names.monoKeysDump text
+                                            |> Task.mapError never
+                                            |> Task.map (\_ -> g)
+
+                                    Nothing ->
+                                        Task.succeed g
+                            )
                         -- Not behind mono.validate.
                         |> Task.andThen validateStageArityLimit
                         |> Task.andThen
@@ -2188,6 +2202,10 @@ writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPacka
                 constThunkCensus ecoConfig monoGraph
                     |> Task.andThen
                         (\_ ->
+                            let
+                                namesLine =
+                                    namesCensusLine ecoConfig stats monoGraph
+                            in
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
@@ -2197,6 +2215,7 @@ writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPacka
                                         )
                                         |> Task.mapError never
                                 )
+                                |> Task.andThen (writeNamesCensus namesLine)
                         )
             )
 
@@ -2222,12 +2241,17 @@ writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir lo
                 constThunkCensus ecoConfig monoGraph
                     |> Task.andThen
                         (\_ ->
+                            let
+                                namesLine =
+                                    namesCensusLine ecoConfig stats monoGraph
+                            in
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
                                     MLIR.streamMlirBytecode ecoConfig monoGraph target
                                         |> Task.mapError never
                                 )
+                                |> Task.andThen (writeNamesCensus namesLine)
                         )
             )
 
@@ -2245,6 +2269,93 @@ constThunkCensus ecoConfig monoGraph =
     )
         |> Task.andThen (\_ -> ctorCensusTable ecoConfig monoGraph)
         |> Task.andThen (\_ -> hashedCensus ecoConfig monoGraph)
+
+
+{-| The stable-names census (NAME\_001) under `--stats`, as the start of one
+`NAMES` line: `legacySymbols`, the specs with a node that have no stable symbol
+(`StableNames.legacySymbolCount`), then the graph's `nameCensus`
+(`Compiler.Monomorphize.Solver.MemberNames`), then the lambda counts
+(`lambdaNamesCensus`); `Nothing` without `--stats`. `typeDescs` after `stable`
+says whether types are emitted as descriptors (`names.typeDescs`, CGEN\_109).
+It is computed from the
+graph before code generation, and `writeNamesCensus` writes it after, with the
+type counts code generation returns. Every count but `namedSpecs`, `members`,
+`lambdaSymbols` and `typeKeys` is expected to be 0 with `names.stable` on.
+-}
+namesCensusLine : Config.EcoConfig -> FEStats.Handle -> Mono.MonoGraph -> Maybe String
+namesCensusLine ecoConfig stats (Mono.MonoGraph g) =
+    if FEStats.isEnabled stats then
+        Just
+            ("NAMES stable="
+                ++ (if ecoConfig.names.stable then
+                        "1"
+
+                    else
+                        "0"
+                   )
+                ++ " typeDescs="
+                ++ (if ecoConfig.names.typeDescs then
+                        "1"
+
+                    else
+                        "0"
+                   )
+                ++ " legacySymbols="
+                ++ String.fromInt (StableNames.legacySymbolCount g.nodes g.registry)
+                ++ String.concat (List.map (\( k, v ) -> " " ++ k ++ "=" ++ String.fromInt v) (Dict.toList g.nameCensus))
+                ++ lambdaNamesCensus ecoConfig g.registry g.nodes
+            )
+
+    else
+        Nothing
+
+
+{-| Writes the `NAMES` line (`namesCensusLine`) to stderr, when there is one,
+ending with the type table's counts (`MLIR.TypeCensus`): `typeKeys`, the
+registered types, and `typeKeyCollisions`, the types whose stable key another
+type already held (expected 0).
+-}
+writeNamesCensus : Maybe String -> MLIR.TypeCensus -> Task x ()
+writeNamesCensus namesLine typeCensus =
+    case namesLine of
+        Just line ->
+            Task.io
+                (System.IO.writeLn System.IO.stderr
+                    (line
+                        ++ " typeKeys="
+                        ++ String.fromInt typeCensus.typeKeys
+                        ++ " typeKeyCollisions="
+                        ++ String.fromInt typeCensus.typeKeyCollisions
+                    )
+                )
+
+        Nothing ->
+            Task.succeed ()
+
+
+{-| The lambda part of the `NAMES` line: `lambdaSymbols`, the closures the
+stable naming names (`StableNames.lambdaSymbols`, as code generation builds
+it), `lambdaDupOwners`, the closures found under two owners, and
+`legacyLambdaSymbols`, the closures code generation will name by their legacy
+`<home>_lambda_<uid>` (`StableNames.lambdaCensus`). With `names.stable` on the
+last two are expected to be 0; with it off every closure is legacy.
+-}
+lambdaNamesCensus : Config.EcoConfig -> Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> String
+lambdaNamesCensus ecoConfig registry nodes =
+    let
+        naming =
+            if ecoConfig.names.stable then
+                StableNames.lambdaSymbols registry nodes
+
+            else
+                { symbols = Dict.empty, dupOwners = 0 }
+    in
+    " lambdaSymbols="
+        ++ String.fromInt (Dict.size naming.symbols)
+        ++ " lambdaDupOwners="
+        ++ String.fromInt naming.dupOwners
+        ++ " legacyLambdaSymbols="
+        ++ String.fromInt (StableNames.lambdaCensus naming.symbols nodes)
 
 
 {-| Writes the `Hash.hashed` census (`Compiler.GenerateMlir.Backend.hashedCensusReport`)

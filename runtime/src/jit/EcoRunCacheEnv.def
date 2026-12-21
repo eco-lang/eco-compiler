@@ -59,6 +59,9 @@ ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_JIT_EAGER")
 // writes a report, and changes no object.
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_HZ")
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_REPORT")
+// The runtime's dump of the registered type graph (TypeGraph.cpp, HEAP_107): written at startup by the
+// runtime, never read by lowering.
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_DUMP_TYPE_GRAPH")
 
 // Run-only although lowering code names them: report outputs (M12).
 ECO_RUN_CACHE_ENV_RUN_ONLY_AUDITED("ECO_LOWERING_STATS_CSV", "LoweringStats::print writes the totals as CSV")

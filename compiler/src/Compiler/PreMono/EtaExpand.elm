@@ -1,6 +1,6 @@
 module Compiler.PreMono.EtaExpand exposing
     ( Metrics, emptyMetrics
-    , run
+    , run, runWith
     )
 
 {-| Rewrites definitions and callback lambdas written at a type alias's arity
@@ -70,7 +70,7 @@ theirs.
 and returns the metrics.
 
 @docs Metrics, emptyMetrics
-@docs run
+@docs run, runWith
 
 -}
 
@@ -189,6 +189,7 @@ type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , metrics : Metrics
     , fresh : Int
+    , perDefinition : Bool -- `_eta<n>` counted per definition (names.monoKeys) rather than per run
 
     -- A global with no entry here is neither judged cheap nor merged into.
     , gate : Gate
@@ -217,7 +218,23 @@ run :
     -> AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run cfg state graph =
+run =
+    runWith False
+
+
+{-| `run`, with the `_eta<n>` counter restarted at 0 for every node when
+`perDefinition` is set (`names.monoKeys`, NAME\_002), so that a definition's
+fresh binders do not depend on the definitions before it. A node is rewritten
+once, so its binders are still distinct within it; they need not be distinct
+across definitions, whose bodies nothing here merges.
+-}
+runWith :
+    Bool
+    -> Config.InlineConfig
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWith perDefinition cfg state graph =
     let
         index : Kv TOpt.Global Callee
         index =
@@ -243,6 +260,7 @@ run cfg state graph =
             { state = state
             , metrics = emptyMetrics
             , fresh = 0
+            , perDefinition = perDefinition
             , gate = gate1
             , who = ""
             , only = cfg.etaOnly
@@ -293,6 +311,12 @@ rewriteGraph ctx (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
 
                                     else
                                         ""
+                                , fresh =
+                                    if c.perDefinition then
+                                        0
+
+                                    else
+                                        c.fresh
                             }
                             g
                             node

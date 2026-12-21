@@ -4,7 +4,7 @@ module Compiler.GenerateMlir.Expr exposing
     , coerceResultToType
     , createDummyValue
     , collectLetBoundNames, addPlaceholderMappings
-    , lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+    , lambdaSymbolOf, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
     , fastRefBaseName
     )
 
@@ -88,7 +88,7 @@ rebuilds the tuple after the case.
 # Let-binding Helpers
 
 @docs collectLetBoundNames, addPlaceholderMappings
-@docs lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+@docs lambdaSymbolOf, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
 @docs fastRefBaseName
 
 -}
@@ -117,6 +117,7 @@ import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.LetGroup as LetGroup exposing (ClosureBinding)
 import Compiler.IR.Source.StringLiteral as StringLiteral
@@ -333,7 +334,7 @@ lambda id, and the specialization whose top-level closure it is, if it is one.
 The two are needed because the function is emitted under different names. A
 specialization's top-level closure is emitted under the specialization's
 function name, never under its lambda id; every other closure is emitted under
-`lambdaIdToString` of its lambda id.
+`lambdaSymbolOf` of its lambda id.
 
 -}
 type alias FastRef =
@@ -350,22 +351,17 @@ fastRefBaseName ctx ( lambdaId, maybeSpec ) =
             specIdToFuncName ctx.registry specId
 
         Nothing ->
-            lambdaIdToString lambdaId
+            lambdaSymbolOf ctx lambdaId
 
 
 {-| Returns the MLIR function name of a specialization: the global's mangled
-home and name (or `accessor_` and the field name), then `_$_` and the
-specialization id. An id missing from the registry crashes
-(`Registry.keyOf`).
+home and name (or `accessor_` and the field name), then `_$_` and the stable
+hash of its key (NAME\_001), or with `names.stable` off the specialization id
+(`StableNames.symbolOf`). An id missing from the registry crashes.
 -}
 specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName =
+    StableNames.symbolOf
 
 
 {-| Creates a placeholder value of `mlirType`, for a place that needs a value
@@ -1190,7 +1186,7 @@ generateClosure ctx closureInfo body monoType =
 
         pendingLambda : Ctx.PendingLambda
         pendingLambda =
-            { name = lambdaIdToString closureInfo.lambdaId
+            { name = lambdaSymbolOf ctx closureInfo.lambdaId
             , captures = captureTypes
             , params = closureInfo.params
             , body = body
@@ -1210,7 +1206,7 @@ generateClosure ctx closureInfo body monoType =
                 Types.monoTypeToAbi monoType
 
             ( ctx4, callOp ) =
-                Ops.ecoCallNamed ctx3 resultVar (lambdaIdToString closureInfo.lambdaId) [] closureResultType
+                Ops.ecoCallNamed ctx3 resultVar (lambdaSymbolOf ctx closureInfo.lambdaId) [] closureResultType
         in
         { ops = captureOps ++ boxOps ++ [ callOp ]
         , resultVar = resultVar
@@ -1224,7 +1220,7 @@ generateClosure ctx closureInfo body monoType =
                 not (List.isEmpty closureInfo.captures)
 
             baseFuncName =
-                lambdaIdToString closureInfo.lambdaId
+                lambdaSymbolOf ctx closureInfo.lambdaId
 
             functionName =
                 if hasCaptures then
@@ -1303,14 +1299,20 @@ generateClosure ctx closureInfo body monoType =
         }
 
 
-{-| Returns the MLIR function name of an anonymous lambda: its home module's
-MLIR name, then `_lambda_` and the lambda's unique id.
+{-| Returns the MLIR function name of an anonymous lambda: with `names.stable`
+on, its stable symbol `<owner>_lambda_<k>` from `Ctx.lambdaSymbols`, which is
+built once at the start of code generation (NAME\_001); otherwise, and for a
+lambda the table does not name, the legacy `<home>_lambda_<uid>`
+(`StableNames.legacyLambdaSymbol`).
 -}
-lambdaIdToString : Mono.LambdaId -> String
-lambdaIdToString lambdaId =
-    case lambdaId of
-        Mono.AnonymousLambda home uid ->
-            Names.canonicalToMLIRName home ++ "_lambda_" ++ String.fromInt uid
+lambdaSymbolOf : Ctx.Context -> Mono.LambdaId -> String
+lambdaSymbolOf ctx ((Mono.AnonymousLambda _ uid) as lambdaId) =
+    case Dict.get uid ctx.lambdaSymbols of
+        Just sym ->
+            sym
+
+        Nothing ->
+            StableNames.legacyLambdaSymbol lambdaId
 
 
 
@@ -3542,8 +3544,8 @@ queueSkippedLambdas exprs ctx =
                 (\e found ->
                     case e of
                         Mono.MonoClosure info body _ ->
-                            Dict.insert (lambdaIdToString info.lambdaId)
-                                { name = lambdaIdToString info.lambdaId
+                            Dict.insert (lambdaSymbolOf ctx info.lambdaId)
+                                { name = lambdaSymbolOf ctx info.lambdaId
                                 , captures = List.map (\( name, capture, _ ) -> ( name, Mono.typeOf capture )) info.captures
                                 , params = info.params
                                 , body = body
@@ -4510,12 +4512,22 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                         [ ( "_operand_types"
                                           , ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr loggedType ]
                                           )
-                                        , ( "arg_type_ids"
-                                          , ArrayAttr (Just I64)
+                                        , if Ctx.typeDescsOn ctx1c then
+                                            -- CGEN_109: the descriptors' symbols, never numbers.
+                                            ( "arg_types"
+                                            , ArrayAttr Nothing
+                                                [ Ctx.typeIdAttr ctx1c labelTypeId
+                                                , Ctx.typeIdAttr ctx1c typeId
+                                                ]
+                                            )
+
+                                          else
+                                            ( "arg_type_ids"
+                                            , ArrayAttr (Just I64)
                                                 [ IntAttr Nothing labelTypeId
                                                 , IntAttr Nothing typeId
                                                 ]
-                                          )
+                                            )
                                         ]
                                     )
                                 |> Ops.opBuilder.build
@@ -4648,7 +4660,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             Ctx.freshVar ctx1c
 
                         ( ctx2b, typeIdOp ) =
-                            Ops.arithConstantInt ctx2a typeIdVar typeId
+                            Ops.arithConstantTypeId ctx2a typeIdVar typeId
 
                         ( resultVar, ctx2c ) =
                             Ctx.freshVar ctx2b
@@ -5040,13 +5052,59 @@ lazyArity name =
                 Nothing
 
 
+{-| Returns the symbol of a local function minted in the function being
+generated (a `_tail_` function or a `_lazy` thunk), and the context after it.
+
+With `names.stable` on, the symbol is `stable ordinal enclosing`, where
+`enclosing` is `currentFuncName` without a diagnostic tag (`enclosingSymbol`)
+and `ordinal` is `localFnOrdinal`, which this
+increments: the count of local functions minted so far in that function
+(NAME\_001, `Compiler.IR.Mono.StableNames`). A body generated with no
+enclosing function crashes. With it off, the symbol is `legacy`, today's name
+numbered by the op counter, and the context is unchanged.
+
+-}
+localFnSymbol : Ctx.Context -> String -> (Int -> String -> String) -> ( String, Ctx.Context )
+localFnSymbol ctx legacy stable =
+    if ctx.ecoConfig.names.stable then
+        if String.isEmpty ctx.currentFuncName then
+            crash "localFnSymbol: a local function minted outside any enclosing function (NAME_001)"
+
+        else
+            ( stable ctx.localFnOrdinal (enclosingSymbol ctx.currentFuncName)
+            , { ctx | localFnOrdinal = ctx.localFnOrdinal + 1 }
+            )
+
+    else
+        ( legacy, ctx )
+
+
+{-| Returns the symbol of the function being generated, given its
+`currentFuncName`: the name up to its first `/`. Bytes encoder fusion appends
+`/bf-enc` to `currentFuncName` for crash messages
+(`Compiler.GenerateMlir.BytesFusion.Emit.emitFusedEncoder`), and the context it
+returns keeps the tag for the rest of the body; a symbol never holds a `/`
+(`StableNames.sanitizeName`), so dropping from the first `/` on gives the
+enclosing symbol back, and a local function minted after an encoder is named
+like one minted before it.
+-}
+enclosingSymbol : String -> String
+enclosingSymbol currentFuncName =
+    case String.indexes "/" currentFuncName of
+        i :: _ ->
+            String.left i currentFuncName
+
+        [] ->
+            currentFuncName
+
+
 {-| Generates a saturated `VirtualDom.lazyN f a1 … an` (plans/primitive-boxing-zero.md §4, D2) as
 `Elm_Kernel_VirtualDom_lazyThunk thunk`, where `thunk` is `lazyApplyN f a1 … an`: a partial application
 with one `()` parameter left, whose captures are `[f, a1, …, an]` in that order, each in its own kind
 (REP_CLOSURE_003, CGEN_049). Applying the thunk to `()` makes the call `f a1 … an`.
 
 `argOps` and `argsWithTypes` are the already generated `f` and arguments, in that order. The thunk's code is
-a pending lambda named after the enclosing function, generated with the other lambdas; its body applies the
+a pending lambda named after the enclosing function (`localFnSymbol`), generated with the other lambdas; its body applies the
 captured `f` through the generic apply that handles any staging (`CallSegmentationUnknown`), as the kernel's
 own application used to. An Int, Float or Char argument is captured raw, so nothing is boxed; a Bool is
 captured as its embedded constant (`boxArgsForClosureBoundary`). `lazyThunk`'s type has no type variable an
@@ -5102,9 +5160,10 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
             in
             { info | callKind = Mono.CallSegmentationUnknown }
 
-        thunkName : String
-        thunkName =
-            "_lazy" ++ String.fromInt (List.length args - 1) ++ "_" ++ ctx2.currentFuncName ++ "_" ++ String.fromInt ctx2.nextOpId
+        ( thunkName, ctx2Named ) =
+            localFnSymbol ctx2
+                (StableNames.legacyLazySymbol (List.length args - 1) ctx2.currentFuncName ctx2.nextOpId)
+                (StableNames.lazySymbol (List.length args - 1))
 
         functionName : String
         functionName =
@@ -5140,7 +5199,7 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
                 )
 
         ( thunkVar, ctx3 ) =
-            Ctx.freshVar { ctx2 | pendingLambdas = pendingLambda :: ctx2.pendingLambdas }
+            Ctx.freshVar { ctx2Named | pendingLambdas = pendingLambda :: ctx2Named.pendingLambdas }
 
         ( ctx4, papOp ) =
             Ops.mlirOp ctx3 "eco.papCreate"
@@ -5433,7 +5492,7 @@ the same name was bound twice on the chain, crashes the compiler. Names bound
 only inside the bound expression are dropped from the context afterwards.
 
 A tail-recursive definition is queued as a tail-recursive `PendingLambda`
-named `_tail_<name>_<n>`, and its value is an `eco.papCreate` defining the
+named by `localFnSymbol`, and its value is an `eco.papCreate` defining the
 placeholder. Its captures are the free locals of its body that are not
 siblings; one held as scalar slots is rebuilt as a value first, a Bool is
 boxed, and a free local with no mapping is left out.
@@ -5697,8 +5756,10 @@ generateLetSingle ctx def body =
                 captureMlirTypes =
                     List.map Tuple.second boxedCaptures
 
-                tailFuncName =
-                    "_tail_" ++ name ++ "_" ++ String.fromInt ctxWithPlaceholders.nextOpId
+                ( tailFuncName, ctxNamed ) =
+                    localFnSymbol ctxBoxed
+                        (StableNames.legacyTailSymbol name ctxWithPlaceholders.nextOpId)
+                        (StableNames.tailSymbol name)
 
                 pendingLambda : Ctx.PendingLambda
                 pendingLambda =
@@ -5712,8 +5773,8 @@ generateLetSingle ctx def body =
                     }
 
                 ctx1 =
-                    { ctxBoxed
-                        | pendingLambdas = pendingLambda :: ctxBoxed.pendingLambdas
+                    { ctxNamed
+                        | pendingLambdas = pendingLambda :: ctxNamed.pendingLambdas
                     }
 
                 hasCaptures =
@@ -5940,7 +6001,7 @@ generateLetGroup ctx members body =
                     captureTypes ++ List.repeat (List.length siblingCaptures) Types.ecoValue
 
                 baseFuncName =
-                    lambdaIdToString closureInfo.lambdaId
+                    lambdaSymbolOf ctx closureInfo.lambdaId
 
                 bodyAbi =
                     Types.monoTypeToAbi (Mono.typeOf member.lambdaBody)
@@ -6013,7 +6074,7 @@ generateLetGroup ctx members body =
                         capturesOrdered =
                             List.map (\( name, captureExpr, _ ) -> ( name, Mono.typeOf captureExpr )) closureInfo.captures
                     in
-                    { name = lambdaIdToString closureInfo.lambdaId
+                    { name = lambdaSymbolOf ctx closureInfo.lambdaId
                     , captures = capturesOrdered
                     , params = closureInfo.params
                     , body = member.lambdaBody
@@ -8121,7 +8182,7 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
             Ctx.freshVar ctx1c
 
         ( ctx2b, typeIdOp ) =
-            Ops.arithConstantInt ctx2a typeIdVar typeId
+            Ops.arithConstantTypeId ctx2a typeIdVar typeId
 
         ( resultVar, ctx2c ) =
             Ctx.freshVar ctx2b

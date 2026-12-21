@@ -87,6 +87,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.CsePurity as CsePurity
 import Data.BitSet as BitSet exposing (BitSet)
@@ -94,6 +95,7 @@ import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash
 import Set exposing (Set)
+import System.Crash exposing (crash)
 
 
 {-| Counts describing what one `run` did.
@@ -315,11 +317,19 @@ run cfg (Mono.MonoGraph g) =
                 ( g.registry.reverseMapping, 0 )
                 mintedInOrder
 
+        registry0 =
+            g.registry
+
         registry1 =
-            { nextId = ctxFinal.nextId
-            , mapping = g.registry.mapping
-            , reverseMapping = reverseMappingWithHoists
-            , countByGlobal = g.registry.countByGlobal
+            { registry0
+                | nextId = ctxFinal.nextId
+                , reverseMapping = reverseMappingWithHoists
+                , symbols =
+                    if List.isEmpty mintedInOrder || Array.isEmpty registry0.symbols then
+                        registry0.symbols
+
+                    else
+                        hoistSymbols g.registry.nextId ctxFinal.nextId newNodes registry0
             }
     in
     ( Mono.MonoGraph
@@ -329,6 +339,140 @@ run cfg (Mono.MonoGraph g) =
         }
     , ctxFinal.stats
     )
+
+
+{-| Returns the registry's symbols with a stable symbol (NAME\_001) for each
+hoisted spec, `firstHoist` up to `endHoist`, given `nodes`, the graph's nodes
+after hoisting and before the hoisted nodes are appended.
+
+A hoisted spec's _owner_ is the spec, among those referring to it, with the
+least symbol (`StableNames.symbolOf`), which does not depend on SpecId order.
+Its symbol is `<owner's symbol>_hoist_<k>`, where `k` counts the hoisted specs
+the owner owns in the order the owner's body first refers to them
+(`MonoTraverse.foldExpr`), from 0; when the owner has no stable symbol, it has
+none either (`StableNames.derivedSymbol`). A hoisted body never refers to
+another hoisted spec (a candidate swallows the candidates inside it), so every
+hoisted spec is referred to by an original one; one that is not crashes.
+
+-}
+hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> Mono.SpecializationRegistry -> Array.Array String
+hoistSymbols firstHoist endHoist nodes registry =
+    let
+        -- Each spec with the hoisted specs it refers to, in first-reference order.
+        refsInOrder : List ( Int, List Int )
+        refsInOrder =
+            Array.foldl
+                (\maybeNode ( i, acc ) ->
+                    case maybeNode |> Maybe.andThen nodeBody of
+                        Just body ->
+                            let
+                                hoists =
+                                    MonoTraverse.foldExpr
+                                        (\e hs ->
+                                            case e of
+                                                Mono.MonoVarGlobal _ h _ ->
+                                                    if h >= firstHoist && not (List.member h hs) then
+                                                        h :: hs
+
+                                                    else
+                                                        hs
+
+                                                _ ->
+                                                    hs
+                                        )
+                                        []
+                                        body
+                            in
+                            if List.isEmpty hoists then
+                                ( i + 1, acc )
+
+                            else
+                                ( i + 1, ( i, List.reverse hoists ) :: acc )
+
+                        Nothing ->
+                            ( i + 1, acc )
+                )
+                ( 0, [] )
+                nodes
+                |> Tuple.second
+                |> List.reverse
+
+        ownerOf : Dict Int ( String, Int )
+        ownerOf =
+            List.foldl
+                (\( i, hs ) acc ->
+                    let
+                        sym =
+                            StableNames.symbolOf registry i
+                    in
+                    List.foldl
+                        (\h a ->
+                            case Dict.get h a of
+                                Just ( best, _ ) ->
+                                    if sym < best then
+                                        Dict.insert h ( sym, i ) a
+
+                                    else
+                                        a
+
+                                Nothing ->
+                                    Dict.insert h ( sym, i ) a
+                        )
+                        acc
+                        hs
+                )
+                Dict.empty
+                refsInOrder
+
+        orphans =
+            List.filter (\h -> not (Dict.member h ownerOf)) (List.range firstHoist (endHoist - 1))
+    in
+    case orphans of
+        h :: _ ->
+            crash ("CafHoist: orphan hoist " ++ String.fromInt h ++ ": no spec refers to it (NAME_001)")
+
+        [] ->
+            hoistSymbolsByOwner ownerOf refsInOrder registry
+
+
+{-| Numbers each owner's hoisted specs, as `hoistSymbols` describes.
+-}
+hoistSymbolsByOwner : Dict Int ( String, Int ) -> List ( Int, List Int ) -> Mono.SpecializationRegistry -> Array.Array String
+hoistSymbolsByOwner ownerOf refsInOrder registry =
+    List.foldl
+        (\( i, hs ) symbols ->
+            hs
+                |> List.filter (\h -> Maybe.map Tuple.second (Dict.get h ownerOf) == Just i)
+                |> List.indexedMap Tuple.pair
+                |> List.foldl
+                    (\( k, h ) acc ->
+                        StableNames.setSymbol h (StableNames.derivedSymbol registry i (\sym -> sym ++ "_hoist_" ++ String.fromInt k)) acc
+                    )
+                    symbols
+        )
+        registry.symbols
+        refsInOrder
+
+
+{-| The expression of a node with a body: a define, a tail function or a port.
+-}
+nodeBody : Mono.MonoNode -> Maybe Mono.MonoExpr
+nodeBody node =
+    case node of
+        Mono.MonoDefine e _ ->
+            Just e
+
+        Mono.MonoTailFunc _ e _ ->
+            Just e
+
+        Mono.MonoPortIncoming e _ ->
+            Just e
+
+        Mono.MonoPortOutgoing e _ ->
+            Just e
+
+        _ ->
+            Nothing
 
 
 {-| Returns `node` with candidates hoisted from the body and capture

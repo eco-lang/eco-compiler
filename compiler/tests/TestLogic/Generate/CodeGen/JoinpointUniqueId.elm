@@ -15,7 +15,7 @@ joinpoint that does appear.
 
   - for each `MonoTailFunc` node of the monomorphized graph whose body holds a
     `MonoTailCall`, when the module has a top-level `func.func` named for it
-    (`sym_name` ending in `_$_<SpecId>`, or, for a function whose result is
+    (`sym_name` the spec's symbol in the registry, `StableNames.symbolOf`, or, for a function whose result is
     promoted, its `$sret` worker, since the function so named is then a shim
     that calls the worker): that function holds no `scf.while`
     (the tail call was not lowered to a loop), or holds an `eco.jump` (the
@@ -34,6 +34,7 @@ checks every `eco.jump` against its enclosing joinpoints.
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
 import Dict
@@ -81,20 +82,13 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
 
         -- A tail function whose result is promoted is a shim named for the
         -- spec that calls its `$sret` worker, and the worker holds the loop.
-        funcsBySpec =
-            funcsByName
-                |> Dict.toList
-                |> List.filterMap
-                    (\( name, op ) ->
-                        specIdOf name
-                            |> Maybe.map
-                                (\specId ->
-                                    ( specId
-                                    , Dict.get (name ++ "$sret") funcsByName |> Maybe.withDefault op
-                                    )
-                                )
-                    )
-                |> Dict.fromList
+        funcOfSpec specId =
+            let
+                name =
+                    StableNames.symbolOf data.registry specId
+            in
+            Dict.get name funcsByName
+                |> Maybe.map (\op -> Dict.get (name ++ "$sret") funcsByName |> Maybe.withDefault op)
 
         isTailRecursive body =
             MonoTraverse.foldExpr
@@ -112,7 +106,7 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
     Array.toIndexedList data.nodes
         |> List.filterMap
             (\( specId, maybeNode ) ->
-                case ( maybeNode, Dict.get specId funcsBySpec ) of
+                case ( maybeNode, Maybe.andThen (\_ -> funcOfSpec specId) maybeNode ) of
                     ( Just (Mono.MonoTailFunc _ body _), Just funcOp ) ->
                         if isTailRecursive body then
                             let
@@ -137,18 +131,6 @@ checkTailLoops (Mono.MonoGraph data) mlirModule =
                     _ ->
                         Nothing
             )
-
-
-{-| The SpecId after the last `_$_` of a symbol, if it is a number.
--}
-specIdOf : String -> Maybe Int
-specIdOf name =
-    case List.reverse (String.split "_$_" name) of
-        last :: _ :: _ ->
-            String.toInt last
-
-        _ ->
-            Nothing
 
 
 {-| Returns the joinpoint violations found in the top-level `func.func` ops of

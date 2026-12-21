@@ -73,7 +73,7 @@ set(ECO_TABLEGEN_OUTPUTS
 )
 
 set_source_files_properties(
-    EcoDialect.cpp EcoOps.cpp
+    EcoDialect.cpp EcoOps.cpp EcoTypeKeys.cpp
     PROPERTIES OBJECT_DEPENDS "${ECO_TABLEGEN_OUTPUTS}"
 )
 set(ECO_TABLEGEN_OUTPUTS "${ECO_TABLEGEN_OUTPUTS}" PARENT_SCOPE)
@@ -89,6 +89,8 @@ set(ECO_ECODIALECT_MLIR_LIBS
 add_mlir_dialect_library(EcoDialect
     EcoDialect.cpp
     EcoOps.cpp
+    # eco::densifyTypeIds (CGEN_099): here, not in EcoPasses, because the JVM lowering links only the dialect.
+    EcoTypeKeys.cpp
 
     PARTIAL_SOURCES_INTENDED
 

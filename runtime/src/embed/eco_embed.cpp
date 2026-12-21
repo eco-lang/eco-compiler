@@ -34,6 +34,7 @@
 #include "../platform/ProgramStart.hpp"
 #include "../platform/Scheduler.hpp"
 #include "../allocator/SnapshotSpace.hpp"
+#include "../allocator/TypeDesc.hpp"
 #include "../allocator/TypeGraph.hpp"
 #include "EcoValue.hpp"
 
@@ -68,21 +69,66 @@ static_assert(ECO_FILL_CANCEL == Elm::Platform::kFillCancel);
 // on whatever thread calls it, and releases it.
 static std::atomic<Elm::Platform::HoldToken> g_lifetime{Elm::Platform::kNoHold};
 
-// What lowering bakes into every program (EcoToLLVM createProgramInfo, plans/native-port-values.md "Flags"): its
-// type graph and its host flags type, known before the eco thread exists, so that a host can build and check flags
-// before it starts the program. This file is linked only with AOT programs, as its reference to `eco_main` shows.
-struct EcoProgramInfo {
+// What lowering bakes into every program (EcoToLLVM createProgramInfo, plans/native-port-values.md "Flags",
+// CGEN_101): its type information and its host flags type, known before the eco thread exists, so that a host
+// can build and check flags before it starts the program. This file is linked only with AOT programs, as its
+// reference to `eco_main` shows. Two layouts:
+//
+//   version 1 (a program lowered from an `eco.type_table`): { &__eco_type_graph or null, flags type id, 0 }
+//   version 2 (a program lowered from `eco.type_desc` ops, CGEN_110):
+//             { u32 2, u32 root count, &__eco_type_roots, flags descriptor or null }
+//
+// Version 1 begins with a pointer that is null or 8-aligned, so its first 32-bit word (little-endian, the only
+// byte order eco targets) is never 2: that word tells the two apart.
+struct EcoProgramInfoV1 {
     const Elm::EcoTypeGraph* graph;
     uint32_t flags_type;
     uint32_t reserved;
 };
-extern "C" const EcoProgramInfo __eco_program_info;
+struct EcoProgramInfoV2 {
+    uint32_t version;  // 2
+    uint32_t root_count;
+    const void* const* roots;
+    const Elm::EcoTypeDesc* flags_desc;
+};
+extern "C" const EcoProgramInfoV1 __eco_program_info;
+
+static bool programInfoIsV2() {
+    uint32_t first;
+    std::memcpy(&first, &__eco_program_info, sizeof first);
+    return first == 2;
+}
+static const EcoProgramInfoV2& programInfoV2() {
+    return *reinterpret_cast<const EcoProgramInfoV2*>(&__eco_program_info);
+}
 
 // Makes the program's type graph the registered one, so the type and builder functions work before start. Run at
-// load time; `__eco_init_globals` registers the same graph again later, which changes nothing.
+// load time; `__eco_init_globals` registers the same graph again later, which changes nothing (version 2:
+// `eco_register_type_descs` is idempotent per roots array, HEAP_107).
 static bool ensureGraph() {
-    if (__eco_program_info.graph && Elm::tg::graph() == nullptr) Elm::tg::setGraph(__eco_program_info.graph);
+    if (programInfoIsV2()) {
+        const EcoProgramInfoV2& info = programInfoV2();
+        if (info.roots && info.root_count > 0) eco_register_type_descs(info.roots, info.root_count);
+    } else if (__eco_program_info.graph && Elm::tg::graph() == nullptr) {
+        Elm::tg::setGraph(__eco_program_info.graph);
+    }
     return true;
+}
+
+// The program's type graph: version 1's static one, or the one registered from version 2's descriptors.
+static const Elm::EcoTypeGraph* programGraph() {
+    if (!programInfoIsV2()) return __eco_program_info.graph;
+    ensureGraph();
+    return Elm::tg::graph();
+}
+
+// The program's host flags type id, or ECO_TYPE_NONE: version 1's constant, or the runtime id of version 2's flags
+// descriptor, written when the descriptors were registered.
+static uint32_t programFlagsType() {
+    if (!programInfoIsV2()) return __eco_program_info.flags_type;
+    ensureGraph();
+    const Elm::EcoTypeDesc* d = programInfoV2().flags_desc;
+    return d ? d->runtime_id : ECO_TYPE_NONE;
 }
 [[maybe_unused]] static const bool g_graphAtLoad = ensureGraph();
 
@@ -276,7 +322,7 @@ void* ecoEmbedThread(void* /*arg*/) {
 // Returns why `given` (null for none) cannot be the program's flags, or an empty string if it can: the table of
 // plans/native-port-values.md, "Flags".
 static std::string checkFlags(const Elm::snapshot::Snapshot* given) {
-    const uint32_t t = __eco_program_info.flags_type;
+    const uint32_t t = programFlagsType();
     if (t == ECO_TYPE_NONE) return {};   // no host flags: anything is ignored
     const int kind = Elm::embedapi::typeKind(t);
     if (kind == ECO_UNIT) return {};
@@ -284,7 +330,7 @@ static std::string checkFlags(const Elm::snapshot::Snapshot* given) {
         if (kind == ECO_MAYBE || kind == ECO_JSON) return {};
         return "Expecting " + Elm::embedapi::typePrint(t) + ", but no flags were given";
     }
-    if (given->graph != __eco_program_info.graph || given->root.type != t)
+    if (given->graph != programGraph() || given->root.type != t)
         return "Expecting " + Elm::embedapi::typePrint(t) + ", not " + Elm::embedapi::typePrint(given->root.type);
     return {};
 }
@@ -409,7 +455,7 @@ void eco_set_idle_hook(void (*cb)(int busy, void* user), void* user) {
 // Left out on Windows, where the PortRuntime.cpp copies are not weak and two definitions would clash.
 #if !defined(_WIN32)
 
-uint32_t eco_flags_type(void) { return __eco_program_info.flags_type; }
+uint32_t eco_flags_type(void) { return programFlagsType(); }
 
 #endif  // !defined(_WIN32)
 

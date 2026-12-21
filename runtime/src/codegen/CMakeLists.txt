@@ -195,6 +195,7 @@ endif()
 # the dependency explicitly guards against stale ninja depfiles after .td edits.
 set_source_files_properties(
     Passes/RCElimination.cpp
+    Passes/EcoDensifyTypeIds.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp
@@ -240,6 +241,7 @@ set(ECO_ECOPASSES_MLIR_LIBS
 
 add_mlir_library(EcoPasses
     Passes/RCElimination.cpp
+    Passes/EcoDensifyTypeIds.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp

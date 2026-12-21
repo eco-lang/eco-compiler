@@ -363,6 +363,7 @@ statsWithSwitches report exprs =
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
                     , countByGlobal = Kv.empty
+                    , symbols = Array.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
                 , nextLambdaIndex = 100
@@ -375,6 +376,8 @@ statsWithSwitches report exprs =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
                 , repr = Mono.emptyReprInfo
                 }

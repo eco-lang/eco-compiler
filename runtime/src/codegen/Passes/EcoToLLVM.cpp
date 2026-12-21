@@ -336,12 +336,37 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 
         // The program's host flags type (`eco.flags_type` on @main, PORT_007), read before Stage 0 erases @main
         // and emitted with the type graph as `__eco_program_info` (createProgramInfo).
+        // With type descriptors (CGEN_109) it is a symbol naming the flags type's descriptor, which goes into
+        // `__eco_program_info` version 2; the attribute is removed then, as the descriptor op it names is about to
+        // become an LLVM global.
         bool hasMain = false;
         uint32_t programFlagsType = 0xFFFFFFFFu;
+        std::string programFlagsDesc;
         if (auto mainFn = module.lookupSymbol<func::FuncOp>("main")) {
             hasMain = true;
             if (auto ft = mainFn->getAttrOfType<IntegerAttr>("eco.flags_type"))
                 programFlagsType = static_cast<uint32_t>(ft.getValue().getZExtValue());
+            if (auto fs = mainFn->getAttrOfType<FlatSymbolRefAttr>("eco.flags_type"))
+                programFlagsDesc = fs.getValue().str();
+        }
+        // A symbol-valued `eco.flags_type` would name a descriptor that no longer is one (on @main or, in
+        // hand-written modules, elsewhere): removed from every function.
+        for (func::FuncOp f : module.getOps<func::FuncOp>())
+            if (f->getAttrOfType<FlatSymbolRefAttr>("eco.flags_type"))
+                f->removeAttr("eco.flags_type");
+        const bool hasTypeDescs = !module.getOps<eco::TypeDescOp>().empty();
+        if (hasTypeDescs && programFlagsType != 0xFFFFFFFFu) {
+            module.emitError("eco.flags_type is an integer type id in a module with type descriptors; it must be "
+                             "the flags type's descriptor symbol (CGEN_101, CGEN_109)");
+            signalPassFailure();
+            return;
+        }
+
+        // Type descriptors become their globals, the roots array and its count (CGEN_110), before anything is
+        // converted: the bodies' eco.type_id and eco.dbg arg_types name them.
+        if (failed(lowerTypeDescs(module))) {
+            signalPassFailure();
+            return;
         }
 
         // lowerAllocGroups walks the func::FuncOps, so it must run before Stage 0 erases them. Allocations not
@@ -775,7 +800,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         ecoStageReport("4. GC-strategy + shadow-root walks");
 
         createGlobalRootInitFunction(module, runtime);
-        if (hasMain) createProgramInfo(module, programFlagsType);
+        if (hasMain) createProgramInfo(module, programFlagsType, programFlagsDesc);
 
         // Erases every external llvm.func that no op refers to. Pre-materialization declared every runtime
         // function, and this leaves only those that are used.

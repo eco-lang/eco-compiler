@@ -159,11 +159,12 @@ sameLambda a b =
 
 
 {-| Builds the function definition of `lambda`, with the context's current
-function name set to the lambda's name.
+function name set to the lambda's name and its count of local functions
+(`localFnOrdinal`) reset.
 -}
 generateLambdaFunc : Ctx.Context -> Ctx.PendingLambda -> ( List MlirOp, Ctx.Context )
 generateLambdaFunc ctxIn lambda =
-    generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name } lambda
+    generateLambdaFuncNamed { ctxIn | currentFuncName = lambda.name, localFnOrdinal = 0 } lambda
 
 
 {-| Builds the function definition of `lambda`: one `func.func`, carrying

@@ -47,6 +47,8 @@ namespace {
  * operand, it emits a single `eco_dbg_print_typed(values, type_ids, count)`
  * call over two stack arrays: each i64 or ptr(1) operand as an i64 word
  * (other types are stored unconverted), and each type id truncated to i32.
+ * With `arg_types` instead (CGEN_110), each type word is a 32-bit load of the
+ * named descriptor's runtime id with the operand's kind or'ed into bits 31:30.
  * Otherwise it emits one call per operand: an i64 operand goes to
  * `eco_dbg_print_int`, an f64 to `eco_dbg_print_float`, an i32 (a Char) to
  * `eco_dbg_print_char`, and any other type to `eco_dbg_print` as a
@@ -79,7 +81,12 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
         auto args = adaptor.getArgs();
 
         auto argTypeIds = op.getArgTypeIds();
-        if (argTypeIds && argTypeIds->size() == args.size() && !args.empty()) {
+        // `arg_types` (CGEN_036, CGEN_110): one type descriptor symbol per operand, whose runtime id is loaded
+        // from word 0 of the descriptor global; never a constant of the code (FORBID_DBG_002).
+        ArrayAttr argTypes = op.getArgTypesAttr();
+        const bool typed = (argTypeIds && argTypeIds->size() == args.size()) ||
+                           (argTypes && argTypes.size() == args.size());
+        if (typed && !args.empty()) {
             auto func = runtime.getOrCreateDbgPrintTyped(rewriter);
             uint32_t numArgs = args.size();
 
@@ -91,7 +98,6 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
 
             for (size_t i = 0; i < numArgs; i++) {
                 Value arg = args[i];
-                int64_t typeId = (*argTypeIds)[i];
 
                 // The operand's slot kind, from its original type (plans/primitive-boxing-elimination.md step
                 // 7b): an Int (i64), Float (f64) or Char (i32) is passed raw, its kind in bits 31:30 of the type
@@ -119,10 +125,24 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
                                                           ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, valAsI64, valGep);
 
-                auto typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
-                                                          static_cast<int64_t>(static_cast<int32_t>(
-                                                              (static_cast<uint32_t>(kind) << 30) |
-                                                              (static_cast<uint32_t>(typeId) & 0x3FFFFFFFu))));
+                Value typeIdCst;
+                if (argTypes) {
+                    auto sym = cast<FlatSymbolRefAttr>(argTypes[i]);
+                    Value desc = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, sym.getValue());
+                    typeIdCst = LLVM::LoadOp::create(rewriter, loc, i32Ty, desc, /*alignment=*/8);
+                    if (kind != 0) {
+                        Value kindBits = LLVM::ConstantOp::create(
+                            rewriter, loc, i32Ty,
+                            static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(kind) << 30)));
+                        typeIdCst = LLVM::OrOp::create(rewriter, loc, typeIdCst, kindBits);
+                    }
+                } else {
+                    int64_t typeId = (*argTypeIds)[i];
+                    typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                                         static_cast<int64_t>(static_cast<int32_t>(
+                                                             (static_cast<uint32_t>(kind) << 30) |
+                                                             (static_cast<uint32_t>(typeId) & 0x3FFFFFFFu))));
+                }
                 auto typeGep = LLVM::GEPOp::create(rewriter, loc, ptrTy, typeArrayTy, typesAlloca,
                                                            ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, typeIdCst, typeGep);

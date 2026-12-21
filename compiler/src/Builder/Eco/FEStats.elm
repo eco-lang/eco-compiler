@@ -1,7 +1,7 @@
 module Builder.Eco.FEStats exposing
     ( Handle
     , PhaseName(..), ModuleStage(..)
-    , init, finalize, disabled
+    , init, finalize, disabled, isEnabled
     , withPhase, withPhaseLazy, withModuleStage
     , prettyPrint
     )
@@ -26,7 +26,7 @@ report to stderr.
 
 @docs Handle
 @docs PhaseName, ModuleStage
-@docs init, finalize, disabled
+@docs init, finalize, disabled, isEnabled
 @docs withPhase, withPhaseLazy, withModuleStage
 @docs prettyPrint
 
@@ -66,6 +66,18 @@ type Handle
 disabled : Handle
 disabled =
     Disabled
+
+
+{-| Whether the handle records, that is, whether `--stats` is on.
+-}
+isEnabled : Handle -> Bool
+isEnabled handle =
+    case handle of
+        Disabled ->
+            False
+
+        Enabled _ ->
+            True
 
 
 {-| One of the six front-end phases that are each timed as a whole. A phase

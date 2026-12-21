@@ -30,7 +30,7 @@ The results are checked too.
 -- CHECK-MLIR: "eco.list.filter"({{[^)]*}}) <{callee = @String_startsWith_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @Basics_modBy_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.string.filter"({{[^)]*}}) <{callee = @Basics_neq_$_{{[0-9]+}}
--- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_lambda_{{[0-9]+}}$cap
+-- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}$cap
 -- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_tag_$_{{[0-9]+}}
 
 

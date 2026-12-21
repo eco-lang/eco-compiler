@@ -851,6 +851,12 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeGraph(OpBuilder &builder) co
     return getOrCreateFunc(builder, "eco_register_type_graph", funcTy, /*gcLeaf=*/true);
 }
 
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeDescs(OpBuilder &builder) const {
+    // eco_register_type_descs(roots: ptr, n: i32) -> void (TypeDesc.hpp, HEAP_107)
+    auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY, I32_TY});
+    return getOrCreateFunc(builder, "eco_register_type_descs", funcTy, /*gcLeaf=*/true);
+}
+
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateDispatchStatsFast(OpBuilder &builder) const {
     // eco_dispatch_stats_fast(evaluator_fp: ptr) -> void
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY});
@@ -1221,7 +1227,7 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateCrash(b); getOrCreateGcAddRoot(b); getOrCreateGcStackRangePoint(b);
     getOrCreateGcPushStackRange(b); getOrCreateGcRestoreStackRangePoint(b);
     getOrCreateSatBeginMarker(b); getOrCreateSatEndMarker(b);
-    getOrCreateRegisterTypeGraph(b); getOrCreateDispatchStatsFast(b); getOrCreateGencallStats(b);
+    getOrCreateRegisterTypeGraph(b); getOrCreateRegisterTypeDescs(b); getOrCreateDispatchStatsFast(b); getOrCreateGencallStats(b);
     getOrCreateCtorCensusCount(b); getOrCreateCtorCensusMark(b);
     getOrCreateSlotToHPtr(b); getOrCreateHPtrToSlot(b);
     getOrCreateIntPow(b); getOrCreateUtilsEqual(b);

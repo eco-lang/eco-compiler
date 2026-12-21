@@ -72,6 +72,7 @@
 #include "kernel/TensorOpsTest.hpp"
 #include "allocator/RootedSlotsTest.hpp"
 #include "allocator/TypeGraphTest.hpp"
+#include "allocator/TypeDescTest.hpp"
 #include "allocator/SnapshotTest.hpp"
 #include "allocator/StackUnwindTest.hpp"
 #include "allocator/StackUnwindFpTest.hpp"
@@ -1457,6 +1458,8 @@ int main(int argc, char* argv[]) {
     // The type-graph readers, container builders and Dynamic heap object (plans/dynamic.md)
     Testing::TestSuite typeGraphTests("TypeGraph");
     registerTypeGraphTests(typeGraphTests);
+    // Type descriptors and their registration (TypeDesc.hpp, HEAP_107)
+    registerTypeDescTests(typeGraphTests);
 
     // Snapshot space, retain and materialize (plans/native-port-values.md step 1)
     Testing::TestSuite snapshotTests("Snapshot");

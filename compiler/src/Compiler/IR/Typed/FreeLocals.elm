@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.FreeLocals exposing
     ( freeLocals, children
-    , lambdaTable
+    , lambdaTable, lambdaHolders
     )
 
 {-| Free local names of typed optimized (`TOpt`) expressions, and the table of
@@ -18,8 +18,11 @@ sets of those names (`Compiler.Monomorphize.Solver.Engine.captureSigFor`,
 plans/lss-capture-qualified-members.md), and it needs them at mint sites that
 hold only the lambda's id, so they are computed once per run, here.
 
+`lambdaHolders` names each source lambda by where it is in the source, for the
+stable emitted names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`).
+
 @docs freeLocals, children
-@docs lambdaTable
+@docs lambdaTable, lambdaHolders
 
 -}
 
@@ -27,6 +30,7 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Typed.Optimized as TOpt
 import Data.Map as Dict
 import Data.NonEmptyList as NE
@@ -89,6 +93,103 @@ tableExpr expr acc =
     in
     List.foldl tableExpr acc1 (children expr)
 
+
+
+{-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
+in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to a name that
+says where the lambda is in the source: `<author>/<project>/<Module>.<holder>#<ordinal>`.
+
+The holder is the global whose node contains the lambda; in a `Cycle`, it is the
+cycle's own definition (value or function) that contains it, named by the
+definition's name in the module of the cycle's key. The ordinal is the lambda's
+position among the lambdas of that holder in the pre-order walk `lambdaTable`
+makes (a lambda before the lambdas inside it, children in `children` order),
+from 0.
+
+So the name depends only on the holder's own body, never on the run-wide
+source-lambda id supply, and two lambdas never share a name: a global, and a
+definition in a module, has one node. Should an id occur twice, its first
+occurrence in global order wins.
+
+-}
+lambdaHolders : Dict.Dict comparable TOpt.Global (TOpt.Node TypeIds.MVarId) -> CoreDict.Dict Int String
+lambdaHolders nodes =
+    Dict.foldl
+        (\(TOpt.Global home name) node acc ->
+            case node of
+                TOpt.Define body _ _ ->
+                    holdersOf (holderPrefix home name) [ body ] acc
+
+                TOpt.TrackedDefine _ body _ _ ->
+                    holdersOf (holderPrefix home name) [ body ] acc
+
+                TOpt.Cycle _ valueDefs funcDefs _ ->
+                    List.foldl
+                        (\def a ->
+                            case def of
+                                TOpt.Def _ n _ _ ->
+                                    holdersOf (holderPrefix home n) (defChildren def) a
+
+                                TOpt.TailDef _ n _ _ _ _ ->
+                                    holdersOf (holderPrefix home n) (defChildren def) a
+                        )
+                        (List.foldl (\( n, e ) a -> holdersOf (holderPrefix home n) [ e ] a) acc valueDefs)
+                        funcDefs
+
+                _ ->
+                    acc
+        )
+        CoreDict.empty
+        nodes
+
+
+{-| Returns `<author>/<project>/<Module>.<name>#`, the part of a lambda's holder
+name before its ordinal.
+-}
+holderPrefix : ModuleName.Canonical -> Name -> String
+holderPrefix (ModuleName.Canonical ( author, project ) moduleName) name =
+    author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name ++ "#"
+
+
+{-| Returns `acc` with the lambdas of `exprs`, walked in order, named after
+`prefix` with their ordinals from 0.
+-}
+holdersOf : String -> List (TOpt.Expr TypeIds.MVarId) -> CoreDict.Dict Int String -> CoreDict.Dict Int String
+holdersOf prefix exprs acc =
+    Tuple.second (List.foldl (holderExpr prefix) ( 0, acc ) exprs)
+
+
+{-| Returns the next ordinal and `acc` with every lambda in `expr`, `expr`
+included, named in pre-order.
+-}
+holderExpr : String -> TOpt.Expr TypeIds.MVarId -> ( Int, CoreDict.Dict Int String ) -> ( Int, CoreDict.Dict Int String )
+holderExpr prefix expr ( ord, acc ) =
+    let
+        named lam =
+            let
+                raw =
+                    Id.toComparable lam
+            in
+            ( ord + 1
+            , if CoreDict.member raw acc then
+                acc
+
+              else
+                CoreDict.insert raw (prefix ++ String.fromInt ord) acc
+            )
+
+        next =
+            case expr of
+                TOpt.Function (Just lam) _ _ _ ->
+                    named lam
+
+                TOpt.TrackedFunction (Just lam) _ _ _ ->
+                    named lam
+
+                _ ->
+                    ( ord, acc )
+    in
+    List.foldl (holderExpr prefix) next (children expr)
 
 
 -- ============================================================================

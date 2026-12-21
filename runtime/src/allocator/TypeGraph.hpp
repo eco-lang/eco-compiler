@@ -55,6 +55,16 @@ void setGraph(const EcoTypeGraph* g);
 /// Returns a count that rises whenever a different graph is registered.
 uint32_t graphGeneration();
 
+/// The text form of `g` (null gives a "none" form): every count, every entry of every array, `data` of each type
+/// as its 12 raw bytes and each string escaped, one line per entry. Two graphs are equal for every reader iff
+/// their texts are equal; the type-descriptor oracle compares the graph registered from descriptors with the one
+/// from the table form of the same program (CGEN_110, HEAP_107).
+std::string dumpText(const EcoTypeGraph* g);
+
+/// With `ECO_DUMP_TYPE_GRAPH` set to a path, or to `stderr`, writes `dumpText(g)` there, once per graph. Called by
+/// the two registration entry points compiled code uses (`eco_register_type_graph`, `eco_register_type_descs`).
+void dumpGraphIfRequested(const EcoTypeGraph* g);
+
 /// Returns whether a graph is registered and `id` is one of its type ids.
 inline bool valid(uint32_t id) {
     const EcoTypeGraph* g = graph();

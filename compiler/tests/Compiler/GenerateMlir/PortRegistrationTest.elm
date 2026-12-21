@@ -24,13 +24,26 @@ the given ports and flags, and generated with
     `Elm_Kernel_Platform_registerOutgoingPort`, and nothing else.
   - Each of those calls ends with an `i64` operand defined by an
     `arith.constant`, whose value is the id of an entry of the type table of
-    the right kind (record, list, tuple), and the port calls start with the
-    port's name.
+    the right kind (record, list, tuple): with `names.stable` on (the default)
+    the entry's stable key from the table's `type_keys` (CGEN\_099), and the
+    port calls start with the port's name.
   - `@main`'s `eco.flags_type` is the flags call's id.
   - A program with no flags gives `@main` an `eco.flags_type` of `0xFFFFFFFF`
     and no `registerFlagsType` call.
   - The old registration kernels (`registerFlagsDecoder` and the bytes-port
     kernels) are never called.
+
+With `names.typeDescs` on (CGEN\_109) the same program is checked again:
+
+  - each registration call's last operand is an `eco.type_id` naming an
+    `eco.type_desc` of the module of the payload's kind, in the same order;
+  - `@main`'s `eco.flags_type` is the symbol the flags call's `eco.type_id`
+    names, and `0xFFFFFFFF` without host flags;
+  - the module has no `eco.type_table` and no `eco.type_key` constant;
+  - two port payloads whose types collide in the first lane of their key (two
+    records whose field names `StableHash` hashes alike) get two descriptors,
+    distinct symbols with one first lane, and each port names its own; under
+    `names.stable` alone the second is probed to the next key.
 
 Among what is not tested: a payload of a custom type (whose entry needs the
 graph's constructor shapes), the flags init of an eco/system program (see
@@ -109,6 +122,86 @@ suite =
                     , \m -> Expect.equal [ "Elm_Kernel_Platform_registerOutgoingPort" ] (List.map .callee (registerCalls m))
                     ]
                     mlirModule
+        , Test.test "names.typeDescs: every registration names a type descriptor of the payload's kind" <|
+            \_ ->
+                let
+                    mlirModule =
+                        generateWith typeDescsConfig [ incomingPort, outgoingPort ] (Just flagsType)
+
+                    kinds =
+                        descKinds mlirModule
+                in
+                Expect.all
+                    [ \m ->
+                        registerDescs m
+                            |> List.map (\( _, d ) -> d |> Maybe.andThen (\sym -> Dict.get sym kinds))
+                            |> Expect.equal [ Just tupleKind, Just recordKind, Just listKind ]
+                    , \m -> Expect.equal [] (List.filter (\op -> op.name == "eco.type_table") m.body)
+                    , \m ->
+                        Expect.equal []
+                            (List.filter (\op -> Dict.member "eco.type_key" op.attrs)
+                                (List.concatMap walkOpAndChildren m.body)
+                            )
+                    ]
+                    mlirModule
+        , Test.test "names.typeDescs: @main's eco.flags_type is the flags descriptor, or 0xFFFFFFFF" <|
+            \_ ->
+                let
+                    withFlags =
+                        generateWith typeDescsConfig [ incomingPort ] (Just flagsType)
+
+                    flagsDesc =
+                        registerDescs withFlags
+                            |> List.filter (\( callee, _ ) -> callee == "Elm_Kernel_Platform_registerFlagsType")
+                            |> List.map (\( _, d ) -> Maybe.map SymbolRefAttr d)
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (List.map Just (mainFlagsAttr withFlags)) flagsDesc
+                    , \_ -> Expect.equal [ IntAttr (Just I64) 4294967295 ] (mainFlagsAttr (generateWith typeDescsConfig [ outgoingPort ] Nothing))
+                    ]
+                    ()
+        , Test.test "names.typeDescs: a first-lane clash gives two descriptors, one per port" <|
+            \_ ->
+                let
+                    mlirModule =
+                        generateWith typeDescsConfig [ clashPortU, clashPortV ] Nothing
+
+                    recordDescs =
+                        mlirModule.body
+                            |> List.filter (\op -> op.name == "eco.type_desc" && Dict.get "kind" op.attrs == Just (IntAttr (Just I32) recordKind))
+                            |> List.filterMap
+                                (\op ->
+                                    case ( Dict.get "sym_name" op.attrs, getArrayAttr "key" op ) of
+                                        ( Just (StringAttr sym), Just [ IntAttr _ a, _ ] ) ->
+                                            Just ( sym, a )
+
+                                        _ ->
+                                            Nothing
+                                )
+
+                    portDescs =
+                        registerDescs mlirModule |> List.filterMap Tuple.second
+                in
+                Expect.all
+                    [ \_ -> Expect.equal 2 (List.length recordDescs)
+                    , \_ -> Expect.equal 1 (List.length (List.foldl (\( _, a ) acc -> if List.member a acc then acc else a :: acc) [] recordDescs))
+                    , \_ -> Expect.equal (List.sort (List.map Tuple.first recordDescs)) (List.sort portDescs)
+                    ]
+                    ()
+        , Test.test "names.stable alone probes the second of two clashing type keys" <|
+            \_ ->
+                let
+                    keys =
+                        generate [ clashPortU, clashPortV ] Nothing
+                            |> registerCalls
+                            |> List.filterMap .typeId
+                in
+                case keys of
+                    [ ku, kv ] ->
+                        Expect.equal 1 (abs (ku - kv))
+
+                    _ ->
+                        Expect.fail "expected two registered type keys"
         , Test.test "the decoder and bytes-port registration kernels are gone" <|
             \_ ->
                 allCallees (generate [ incomingPort, outgoingPort ] (Just flagsType))
@@ -139,6 +232,28 @@ incomingPort =
     }
 
 
+{-| Two outgoing ports carrying one-field records whose field names
+`StableHash` hashes alike (`Compiler.IR.Mono.StableNamesTest`), so the two
+types share the first lane of their key.
+-}
+clashPortU : Mono.PortRegistration
+clashPortU =
+    { name = "clashU"
+    , key = "Gauthor\u{0000}project\u{0000}Main\u{0000}clashU"
+    , incoming = False
+    , payloadType = Mono.mRecord (Dict.fromList [ ( "\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}", Mono.MInt ) ])
+    }
+
+
+clashPortV : Mono.PortRegistration
+clashPortV =
+    { name = "clashV"
+    , key = "Gauthor\u{0000}project\u{0000}Main\u{0000}clashV"
+    , incoming = False
+    , payloadType = Mono.mRecord (Dict.fromList [ ( "\u{9CC9}\u{9C06}\u{9BDB}\u{9B08}\u{9CA2}\u{9BE1}", Mono.MInt ) ])
+    }
+
+
 {-| An outgoing port carrying `List Int`.
 -}
 outgoingPort : Mono.PortRegistration
@@ -157,11 +272,29 @@ flagsType =
     Mono.mTuple (Mono.tupleOf Mono.MInt Mono.MFloat Nothing)
 
 
+{-| `Config.default` with `names.typeDescs` on.
+-}
+typeDescsConfig : Config.EcoConfig
+typeDescsConfig =
+    let
+        d =
+            Config.default
+    in
+    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 } }
+
+
 {-| Returns the MLIR module for a graph holding only an extern `Main.main`, with
 `ports` and the host flags' type `maybeFlags`.
 -}
 generate : List Mono.PortRegistration -> Maybe Mono.MonoType -> MlirModule
-generate ports maybeFlags =
+generate =
+    generateWith Config.default
+
+
+{-| `generate` under `ecoConfig`.
+-}
+generateWith : Config.EcoConfig -> List Mono.PortRegistration -> Maybe Mono.MonoType -> MlirModule
+generateWith ecoConfig ports maybeFlags =
     let
         ( mainId, registry ) =
             Registry.getOrCreateSpecId
@@ -172,7 +305,7 @@ generate ports maybeFlags =
         nodes =
             Array.fromList [ Just (Mono.MonoExtern Mono.MUnit) ]
     in
-    Backend.generateMlirModule Config.default
+    Backend.generateMlirModule ecoConfig
         (Mono.MonoGraph
             { nodes = nodes
             , main = Mono.StaticMain mainId
@@ -188,6 +321,8 @@ generate ports maybeFlags =
             , lssMemberOrigins = Dict.empty
             , lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , lssMemberHashes = Dict.empty
+            , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
             , repr = Mono.emptyReprInfo
             }
@@ -207,6 +342,73 @@ type alias RegisterCall =
     , typeId : Maybe Int
     , nameLiteral : Maybe String
     }
+
+
+{-| The calls of `Elm_Kernel_Platform_register*` kernels in
+`@__eco_register_ports`, in order, each with the descriptor symbol of the
+`eco.type_id` that defines its last operand (`names.typeDescs`), if it is one.
+-}
+registerDescs : MlirModule -> List ( String, Maybe String )
+registerDescs mlirModule =
+    let
+        ops =
+            funcOps "__eco_register_ports" mlirModule
+
+        typeIdDesc var =
+            ops
+                |> List.filter (\op -> op.name == "eco.type_id" && List.any (\( result, _ ) -> result == var) op.results)
+                |> List.head
+                |> Maybe.andThen
+                    (\op ->
+                        case Dict.get "desc" op.attrs of
+                            Just (SymbolRefAttr sym) ->
+                                Just sym
+
+                            _ ->
+                                Nothing
+                    )
+    in
+    List.filterMap
+        (\op ->
+            case calleeOf op of
+                Just callee ->
+                    if String.startsWith "Elm_Kernel_Platform_register" callee then
+                        Just ( callee, List.reverse op.operands |> List.head |> Maybe.andThen typeIdDesc )
+
+                    else
+                        Nothing
+
+                Nothing ->
+                    Nothing
+        )
+        ops
+
+
+{-| The kind of each `eco.type_desc` of the module, by its symbol.
+-}
+descKinds : MlirModule -> Dict.Dict String Int
+descKinds mlirModule =
+    mlirModule.body
+        |> List.filterMap
+            (\op ->
+                case ( op.name, Dict.get "sym_name" op.attrs, Dict.get "kind" op.attrs ) of
+                    ( "eco.type_desc", Just (StringAttr sym), Just (IntAttr _ kind) ) ->
+                        Just ( sym, kind )
+
+                    _ ->
+                        Nothing
+            )
+        |> Dict.fromList
+
+
+{-| The `eco.flags_type` attribute of `@main`, as a list of its one value
+(empty when the attribute is missing).
+-}
+mainFlagsAttr : MlirModule -> List MlirAttr
+mainFlagsAttr mlirModule =
+    mlirModule.body
+        |> List.filter (\op -> op.name == "func.func" && Dict.get "sym_name" op.attrs == Just (StringAttr "main"))
+        |> List.filterMap (\op -> Dict.get "eco.flags_type" op.attrs)
 
 
 {-| The calls of `Elm_Kernel_Platform_register*` kernels in
@@ -317,15 +519,35 @@ mainFlagsType mlirModule =
             )
 
 
-{-| The kind tag of each entry of the module's type table, by type id. An
-entry is listed only when its first element is its own position, so an id
-that is out of range, or names an entry with another id, finds nothing.
+{-| The kind tag of each entry of the module's type table, by the type id
+written outside the table: the entry's position, or, when the table has
+`type_keys` (`names.stable`, CGEN\_099), the key at that position. An entry is
+listed only when its first element is its own position, so an id that is out
+of range, or names an entry with another id, finds nothing.
 -}
 typeEntries : MlirModule -> Dict.Dict Int Int
 typeEntries mlirModule =
-    mlirModule.body
-        |> List.filter (\op -> op.name == "eco.type_table")
-        |> List.head
+    let
+        table =
+            mlirModule.body
+                |> List.filter (\op -> op.name == "eco.type_table")
+                |> List.head
+
+        keyAt : Int -> Int
+        keyAt position =
+            case table |> Maybe.andThen (getArrayAttr "type_keys") of
+                Just keys ->
+                    case List.drop position keys of
+                        (IntAttr _ key) :: _ ->
+                            key
+
+                        _ ->
+                            -1
+
+                Nothing ->
+                    position
+    in
+    table
         |> Maybe.andThen (getArrayAttr "types")
         |> Maybe.withDefault []
         |> List.indexedMap
@@ -333,7 +555,7 @@ typeEntries mlirModule =
                 case entry of
                     ArrayAttr _ ((IntAttr _ id) :: (IntAttr _ kind) :: _) ->
                         if id == position then
-                            Just ( id, kind )
+                            Just ( keyAt position, kind )
 
                         else
                             Nothing

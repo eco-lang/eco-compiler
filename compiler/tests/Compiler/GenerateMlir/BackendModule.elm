@@ -21,7 +21,7 @@ import Mlir.Pretty as Pretty
 
 {-| Generates the whole program as one `MlirModule`: the lambdas, then every
 node in SpecId order, then the main entry, the kernel declarations and the
-type table.
+type table (or, with `names.typeDescs` on, the type descriptors).
 -}
 generateMlirModule : Config.EcoConfig -> Mono.MonoGraph -> MlirModule
 generateMlirModule ecoConfig monoGraph =
@@ -54,7 +54,7 @@ generateMlirModule ecoConfig monoGraph =
             ++ List.concat (List.reverse revOpChunks)
             ++ trailer.mainOps
             ++ trailer.kernelDeclOps
-            ++ [ trailer.typeTableOp ]
+            ++ trailer.typeOps
     , loc = Loc.unknown
     }
 

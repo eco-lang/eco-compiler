@@ -142,6 +142,15 @@ namespace cl = llvm::cl;
 // Command Line Options
 //===----------------------------------------------------------------------===//
 
+// The `--type-descs=<mode>` option (CGEN_110): `table` lowers type descriptors through the
+// compile-time-ranks table form (`EcoTypeDescsToTable` first), the diagnosis fallback; `native`, the
+// default, lowers each descriptor to its own global. Applied as `ECO_TYPE_DESCS` (eco::applyTypeDescsFlag).
+static cl::opt<std::string> typeDescsMode(
+    "type-descs",
+    cl::desc("Lowering of eco.type_desc: native (default) or table (compile-time ranks)"),
+    cl::value_desc("native|table"),
+    cl::init(""));
+
 // The input file, which must hold one MLIR module.
 static cl::opt<std::string> inputFilename(
     cl::Positional,
@@ -559,6 +568,10 @@ int main(int argc, char **argv) {
     cl::ParseCommandLineOptions(argc, argv, "Eco dialect compiler\n\n"
         "This tool compiles MLIR files containing the Eco dialect,\n"
         "lowering them to LLVM IR and optionally JIT-executing them.\n");
+    if (!eco::applyTypeDescsFlag(typeDescsMode)) {
+        llvm::errs() << "Error: --type-descs must be 'table' or 'native', not '" << typeDescsMode << "'\n";
+        return 1;
+    }
 #if ECO_FORBID_PRIMITIVE_BOXES
     if (forbidPrimitiveBoxes) eco_primitive_boxes_permitted = false;
 #endif

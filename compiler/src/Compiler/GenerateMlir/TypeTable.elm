@@ -1,4 +1,4 @@
-module Compiler.GenerateMlir.TypeTable exposing (generateTypeTable, TypeKind, PrimKind)
+module Compiler.GenerateMlir.TypeTable exposing (generateTypeTable, generateTypeDescs, TypeKind, PrimKind)
 
 {-| A program's runtime can print an Elm value only if it knows the value's type,
 and this module writes down every type the generated code refers to, in a form
@@ -10,6 +10,12 @@ Debug printing names a value's type by that id. The _type table_ is one
 module-level `eco.type_table` op that says what each id means. `generateTypeTable`
 builds it from the registry as it stands when called, so a type registered
 afterwards is missing from it.
+
+With `names.stable` on (NAME\_001, CGEN\_099), the id code generation writes in
+a function body is the type's stable key (`StableNames.typeKey`, at least
+2^32), not an index; the table lists its types in key order, its own ids are
+indices in that order, and its `type_keys` attribute lists the keys, which the
+backend's first pass (`EcoDensifyTypeIds`) replaces by indices everywhere else.
 
 The table is five flat array attributes, and an entry refers to entries of
 the other arrays by position:
@@ -45,22 +51,58 @@ gives them, `field0`, `field1` and so on, and a custom type's constructors are
 listed by tag. Every type an entry refers to must be in the registry; a missing
 one crashes the compile (a type id must never name another type's entry).
 
-@docs generateTypeTable, TypeKind, PrimKind
+
+# Type descriptors
+
+With `names.typeDescs` on (CGEN\_109) the table is not emitted.
+`generateTypeDescs` emits instead one module-level `eco.type_desc` op per
+registered type, named `__eco_type_<A>_<B>` after the type's two-lane key
+(`StableNames.typeKeyPair`), in ascending key order. A descriptor holds what
+the type's `types` entry, its fields, constructors, function arguments, names
+and `type_meta` entry hold, and names every other type by its descriptor
+symbol, never by number:
+
+  - `kind`, the same `TypeKind` tag; a primitive's `prim`; a type variable's
+    `constraint` (1);
+  - a list's `elem`; a tuple's `elems`, in layout order;
+  - a record's `fields`, `[[name, @type], ...]` in heap layout order, and
+    `name_order`, its slot indices in field-name order (the table's metadata
+    items);
+  - a custom type's (`TKCustom`, `TKWrapper`, `TKTagged`) `ctors`,
+    `[[tag, name, bare, [[field name, @type], ...]], ...]` by tag, `bare` 1 for
+    a bare constructor of a tagged union;
+  - a nullable type's `field`, `null_name`, `value_name` and `null_word`
+    (bit 0 null-cons, bits 1-10 its index);
+  - a function's `args` and `ret`;
+  - a custom-family type's `type_name`, `builtin` and `flags` (each written
+    only when not 0) and `type_args` (only when it has some).
+
+`shape` is the `StableHash` of the op's own text without `shape`, which writes
+its children by symbol, so it is a function of the descriptor's content.
+Adding a type to a program adds one descriptor and changes no other: there is
+no rank, no shared string table and no position anywhere. The runtime rebuilds
+the type table of the same types from the descriptors (HEAP\_107), with the
+same ids as the table this module would write for them under `names.stable`.
+
+@docs generateTypeTable, generateTypeDescs, TypeKind, PrimKind
 
 -}
 
 import Compiler.Core.Name as Name
+import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Dict
 import Hash
 import Set
 import Mlir.Loc as Loc
-import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
+import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType(..))
+import Mlir.Pretty as Pretty
 import System.Crash
 
 
@@ -212,17 +254,58 @@ type alias TypeTableAccum =
 
 {-| Builds the `eco.type_table` op describing every type in the context's type
 registry, as the module docstring lays it out.
+
+With `names.stable` on the registry's ids are stable type keys
+(`Ctx.TypeRegistry`, CGEN\_099). The table then lists the types in ascending
+key order, writes every id inside it as the type's rank in that order, and adds
+`type_keys`, the keys in that order (a dense `i64` array, as `arg_type_ids`),
+from which the backend's `EcoDensifyTypeIds` maps the keys written in function
+bodies to ranks. With it off the ids are already dense, in registration order,
+and there is no `type_keys`.
+
 -}
 generateTypeTable : Ctx.Context -> MlirOp
 generateTypeTable ctx =
     let
-        sortedTypes : List ( Int, Mono.MonoType )
-        sortedTypes =
+        stable =
+            ctx.ecoConfig.names.stable
+
+        byKey : List ( Int, Mono.MonoType )
+        byKey =
             ctx.typeRegistry.typeInfos
                 |> List.sortBy Tuple.first
 
+        -- Key -> rank, with names.stable on.
+        rankOf : Dict.Dict Int Int
+        rankOf =
+            if stable then
+                Dict.fromList (List.indexedMap (\rank ( key, _ ) -> ( key, rank )) byKey)
+
+            else
+                Dict.empty
+
+        toRank key =
+            case Dict.get key rankOf of
+                Just rank ->
+                    rank
+
+                Nothing ->
+                    System.Crash.crash "TypeTable.generateTypeTable: a registered type key has no rank"
+
+        sortedTypes : List ( Int, Mono.MonoType )
+        sortedTypes =
+            if stable then
+                List.indexedMap (\rank ( _, mt ) -> ( rank, mt )) byKey
+
+            else
+                byKey
+
         typeIds =
-            ctx.typeRegistry.typeIds
+            if stable then
+                Mono.layoutMapMap (\_ key -> toRank key) ctx.typeRegistry.typeIds
+
+            else
+                ctx.typeRegistry.typeIds
 
         emptyAccum =
             { strings = Dict.empty
@@ -275,6 +358,12 @@ generateTypeTable ctx =
             |> Dict.insert "func_args" funcArgsAttr
             |> Dict.insert "strings" stringsAttr
             |> Dict.insert "type_meta" metaAttr
+            |> (if stable then
+                    Dict.insert "type_keys" (ArrayAttr (Just I64) (List.map (\( key, _ ) -> IntAttr Nothing key) byKey))
+
+                else
+                    identity
+               )
     , regions = []
     , isTerminator = False
     , loc = Loc.unknown
@@ -883,3 +972,265 @@ addFunctionType typeIds typeId argTypes resultType accum =
                 ]
     in
     { accumWithArgs | typeAttrs = typeAttr :: accumWithArgs.typeAttrs }
+
+
+
+-- ====== TYPE DESCRIPTORS ======
+
+
+{-| Builds the `eco.type_desc` ops describing every type in the context's type
+registry, in ascending key order, as the module docs lay them out
+(`names.typeDescs`, CGEN\_109).
+-}
+generateTypeDescs : Ctx.Context -> List MlirOp
+generateTypeDescs ctx =
+    let
+        registry =
+            ctx.typeRegistry
+
+        pairOf : Int -> ( Int, Int )
+        pairOf typeId =
+            case Dict.get typeId registry.typeDescPairs of
+                Just pair ->
+                    pair
+
+                Nothing ->
+                    System.Crash.crash "TypeTable.generateTypeDescs: a registered type has no descriptor key (CGEN_109)"
+
+        ref : Mono.MonoType -> MlirAttr
+        ref monoType =
+            SymbolRefAttr (StableNames.typeDescSymbol (pairOf (lookupTypeId registry.typeIds monoType)))
+    in
+    registry.typeInfos
+        |> List.map (\( typeId, monoType ) -> ( pairOf typeId, monoType ))
+        |> List.sortBy Tuple.first
+        |> List.map (typeDescOp registry ref)
+
+
+{-| The `eco.type_desc` of one type, given its key and the way to name another
+type (`ref`).
+-}
+typeDescOp : Ctx.TypeRegistry -> (Mono.MonoType -> MlirAttr) -> ( ( Int, Int ), Mono.MonoType ) -> MlirOp
+typeDescOp registry ref ( ( laneA, laneB ) as pair, monoType ) =
+    let
+        i32 n =
+            IntAttr (Just I32) n
+
+        ( kind, kindAttrs ) =
+            typeDescContent registry ref monoType
+
+        metaAttrs =
+            case monoType of
+                Mono.MCustom home name args ->
+                    let
+                        (ModuleName.Canonical _ moduleName) =
+                            home
+
+                        typeRef =
+                            ( ModuleName.toComparableCanonical home, name )
+
+                        flags =
+                            (if Set.member typeRef Visibility.opaqueTypes then
+                                1
+
+                             else
+                                0
+                            )
+                                + (if Set.member typeRef Visibility.functionBearingTypes then
+                                    2
+
+                                   else
+                                    0
+                                  )
+
+                        builtin =
+                            builtinTag typeRef
+                    in
+                    List.filterMap identity
+                        [ Just ( "type_name", StringAttr (moduleName ++ "." ++ name) )
+                        , if builtin /= 0 then
+                            Just ( "builtin", i32 builtin )
+
+                          else
+                            Nothing
+                        , if flags /= 0 then
+                            Just ( "flags", i32 flags )
+
+                          else
+                            Nothing
+                        , if List.isEmpty args then
+                            Nothing
+
+                          else
+                            Just ( "type_args", ArrayAttr Nothing (List.map (\a -> ref (Hash.value a)) args) )
+                        ]
+
+                _ ->
+                    []
+
+        content =
+            Dict.fromList
+                (( "sym_name", StringAttr (StableNames.typeDescSymbol pair) )
+                    :: ( "key", ArrayAttr (Just I64) [ IntAttr Nothing laneA, IntAttr Nothing laneB ] )
+                    :: ( "kind", i32 (typeKindToTag kind) )
+                    :: kindAttrs
+                    ++ metaAttrs
+                )
+
+        op =
+            { name = "eco.type_desc"
+            , id = ""
+            , operands = []
+            , results = []
+            , attrs = content
+            , regions = []
+            , isTerminator = False
+            , loc = Loc.unknown
+            , successors = []
+            }
+
+        shape =
+            StableHash.finish (StableHash.string (Pretty.ppTopLevelOp op) StableHash.init)
+    in
+    { op | attrs = Dict.insert "shape" (IntAttr (Just I64) shape) content }
+
+
+{-| The kind of a type's descriptor and the attributes that kind takes, as
+`addTypeDescriptor` classifies the type for the table.
+-}
+typeDescContent : Ctx.TypeRegistry -> (Mono.MonoType -> MlirAttr) -> Mono.MonoType -> ( TypeKind, List ( String, MlirAttr ) )
+typeDescContent registry ref monoType =
+    let
+        prim p =
+            ( TKPrimitive, [ ( "prim", IntAttr (Just I32) (primKindToTag p) ) ] )
+
+        named name t =
+            ArrayAttr Nothing [ StringAttr name, ref t ]
+
+        ctorsAttr isBare =
+            Ctx.printShapesOf registry monoType
+                |> List.sortBy .tag
+                |> List.map
+                    (\shape ->
+                        let
+                            layout =
+                                Types.computeCtorLayout shape
+                        in
+                        ArrayAttr Nothing
+                            [ IntAttr Nothing layout.tag
+                            , StringAttr (Name.toElmString layout.name)
+                            , IntAttr Nothing
+                                (if isBare shape then
+                                    1
+
+                                 else
+                                    0
+                                )
+                            , ArrayAttr Nothing (List.map (\fi -> named (Name.toElmString fi.name) fi.monoType) layout.fields)
+                            ]
+                    )
+                |> ArrayAttr Nothing
+    in
+    case monoType of
+        Mono.MInt ->
+            prim PKInt
+
+        Mono.MFloat ->
+            prim PKFloat
+
+        Mono.MChar ->
+            prim PKChar
+
+        Mono.MBool ->
+            prim PKBool
+
+        Mono.MString ->
+            prim PKString
+
+        Mono.MUnit ->
+            prim PKUnit
+
+        Mono.MVar _ constraint ->
+            case constraint of
+                Mono.CNumber ->
+                    System.Crash.crash "TypeTable.typeDescContent: MONO_002 a number type variable reached MLIR code generation"
+
+                Mono.CEcoValue ->
+                    ( TKPolymorphic, [ ( "constraint", IntAttr (Just I32) 1 ) ] )
+
+        Mono.MList elemType ->
+            ( TKList, [ ( "elem", ref (Hash.value elemType) ) ] )
+
+        Mono.MTuple elementTypes ->
+            let
+                layout =
+                    Types.computeTupleLayout (Mono.tupleMap Hash.value elementTypes)
+            in
+            ( TKTuple, [ ( "elems", ArrayAttr Nothing (List.map (\( t, _ ) -> ref t) (Mono.tupleToList layout.elements)) ) ] )
+
+        Mono.MRecord fields ->
+            let
+                layout =
+                    heapRecordLayout registry fields
+
+                nameOrder =
+                    layout.fields
+                        |> List.sortBy (\fi -> Name.toElmString fi.name)
+                        |> List.map (\fi -> IntAttr Nothing fi.index)
+            in
+            ( TKRecord
+            , [ ( "fields", ArrayAttr Nothing (List.map (\fi -> named (Name.toElmString fi.name) fi.monoType) layout.fields) )
+              , ( "name_order", ArrayAttr (Just I32) nameOrder )
+              ]
+            )
+
+        Mono.MCustom _ _ _ ->
+            case Ctx.nullableOfPrintType registry monoType of
+                Just info ->
+                    let
+                        fieldType =
+                            Ctx.printShapesOf registry monoType
+                                |> List.filter (\s -> s.name == info.valueCtor)
+                                |> List.concatMap .fieldTypes
+                                |> List.head
+                                |> Maybe.withDefault Mono.MUnit
+                    in
+                    ( TKNullable
+                    , [ ( "field", ref fieldType )
+                      , ( "null_name", StringAttr (Name.toElmString info.nullCtor) )
+                      , ( "value_name", StringAttr (Name.toElmString info.valueCtor) )
+                      , ( "null_word"
+                        , IntAttr (Just I32)
+                            ((if info.nullWord.nullCons then
+                                1
+
+                              else
+                                0
+                             )
+                                + 2
+                                * info.nullWord.index
+                            )
+                        )
+                      ]
+                    )
+
+                Nothing ->
+                    case Ctx.taggedOfPrintType registry monoType of
+                        Just forms ->
+                            ( TKTagged, [ ( "ctors", ctorsAttr (\shape -> List.member ( shape.name, Mono.TagBare ) forms) ) ] )
+
+                        Nothing ->
+                            ( if Mono.layoutMapMember monoType registry.erasedKeys then
+                                TKWrapper
+
+                              else
+                                TKCustom
+                            , [ ( "ctors", ctorsAttr (\_ -> False) ) ]
+                            )
+
+        Mono.MFunction _ argTypes resultType ->
+            ( TKFunction
+            , [ ( "args", ArrayAttr Nothing (List.map (\t -> ref (Hash.value t)) argTypes) )
+              , ( "ret", ref (Hash.value resultType) )
+              ]
+            )

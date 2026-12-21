@@ -40,3 +40,25 @@ void EcoDialect::initialize() {
 #include "eco/EcoOps.cpp.inc"
       >();
 }
+
+//===----------------------------------------------------------------------===//
+// Discardable attributes
+//===----------------------------------------------------------------------===//
+
+// Checks the discardable `eco.*` attributes the dialect gives a meaning to; any other passes.
+//
+// `eco.flags_type` (on `@main`, CGEN_101): an integer type id (a key or a rank, or 0xFFFFFFFF for no flags), or
+// with type descriptors a symbol naming an `eco.type_desc` (CGEN_109).
+LogicalResult EcoDialect::verifyOperationAttribute(Operation *op, NamedAttribute attr) {
+  if (attr.getName().getValue() != "eco.flags_type")
+    return success();
+  if (isa<IntegerAttr>(attr.getValue()))
+    return success();
+  auto sym = dyn_cast<FlatSymbolRefAttr>(attr.getValue());
+  if (!sym)
+    return op->emitOpError("eco.flags_type must be an integer type id or a symbol naming an eco.type_desc");
+  Operation *target = SymbolTable::lookupNearestSymbolFrom(op, sym.getAttr());
+  if (!target || !isa<TypeDescOp>(target))
+    return op->emitOpError("eco.flags_type '") << sym.getValue() << "' does not name an eco.type_desc";
+  return success();
+}

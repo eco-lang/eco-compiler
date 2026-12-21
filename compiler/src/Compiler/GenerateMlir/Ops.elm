@@ -4,7 +4,7 @@ module Compiler.GenerateMlir.Ops exposing
     , ecoConstructList, ecoConstructTuple2, ecoConstructTuple3, ecoConstructRecord, ecoConstructCustom, withCensusId
     , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom, layoutAttrs, projectionLayout
     , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
-    , arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
+    , arithConstantInt, arithConstantTypeId, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
     , scfWhile, scfCondition
     , ecoCaseMany, ecoCaseStringMany, ecoYieldMany, scfYieldMany
     , ecoPapCreateGroup, GroupSibling, slotKindsAttr, withSlotKinds, assertStageArity
@@ -69,7 +69,7 @@ Several facts recur across the builders:
 
 # Arith Operations
 
-@docs arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred, arithCmpI
+@docs arithConstantInt, arithConstantTypeId, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred, arithCmpI
 
 
 # SCF Operations
@@ -880,6 +880,37 @@ arithConstantInt ctx resultVar value =
         |> opBuilder.withResults [ ( resultVar, I64 ) ]
         |> opBuilder.withAttrs (Dict.singleton "value" (IntAttr (Just I64) value))
         |> opBuilder.build
+
+
+{-| Builds the `i64` type id operand of `Debug.toString`'s, the Dynamic
+kernels' and the registration preamble's typed calls, for the type whose
+TypeId (`Ctx.getOrCreateTypeIdForMonoType`) is `typeId`.
+
+With `names.typeDescs` on it is `eco.type_id @__eco_type_<A>_<B>`, which names
+the type's descriptor and becomes a load of the runtime id (CGEN\_109,
+FORBID\_DBG\_002): no number is written. Otherwise it is an `arith.constant`:
+with `names.stable` on the id is a stable type key (CGEN\_099), and the
+constant carries the unit attribute `eco.type_key`, which tells the backend's
+`EcoDensifyTypeIds` to rewrite its value to the type's index; with it off it is
+`arithConstantInt`.
+-}
+arithConstantTypeId : Ctx.Context -> String -> Int -> ( Ctx.Context, MlirOp )
+arithConstantTypeId ctx resultVar typeId =
+    let
+        ( ctx1, op ) =
+            arithConstantInt ctx resultVar typeId
+    in
+    if Ctx.typeDescsOn ctx then
+        mlirOp ctx "eco.type_id"
+            |> opBuilder.withResults [ ( resultVar, I64 ) ]
+            |> opBuilder.withAttrs (Dict.singleton "desc" (SymbolRefAttr (Ctx.typeDescSymbolOf ctx typeId)))
+            |> opBuilder.build
+
+    else if ctx.ecoConfig.names.stable then
+        ( ctx1, { op | attrs = Dict.insert "eco.type_key" UnitAttr op.attrs } )
+
+    else
+        ( ctx1, op )
 
 
 {-| Builds an `i32` `arith.constant`.

@@ -9,7 +9,7 @@ module Compiler.IR.Mono exposing
     , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm(..), emptyReprInfo
     , annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
     , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-    , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
+    , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
     , getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
     , portPayloadType, portLeafValueType, programFlagsType
     , joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
@@ -100,7 +100,7 @@ made.
 
 @docs annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
 @docs containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-@docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
+@docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
 @docs getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
 @docs portPayloadType, portLeafValueType, programFlagsType
 @docs joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
@@ -3308,12 +3308,18 @@ it is only read and updated per global, never listed.
 `mapping` and `countByGlobal` may be empty in a finished graph, where only
 `reverseMapping` is kept (`clearLssTables` empties them too).
 
+`symbols` holds, at each SpecId's index, the spec's stable emitted symbol
+(NAME\_001), or `""` when the spec has none yet; `Compiler.IR.Mono.StableNames.symbolOf`
+then falls back to the legacy `<Mod>_<name>_$_<specId>` name. It may be shorter
+than `reverseMapping`: a missing index is the same as `""`.
+
 -}
 type alias SpecializationRegistry =
     { nextId : Int
     , mapping : SpecKeyMap SpecId
     , reverseMapping : Array (Maybe ( Global, MonoType ))
     , countByGlobal : Kv Global Int
+    , symbols : Array String
     }
 
 
@@ -3357,9 +3363,12 @@ when the graph is built, and not every later pass keeps them up to date; a
 pass may empty them. `callEdges` holds, at each SpecId's index, the SpecIds its
 node refers to.
 
-`lssMemberOrigins`, `lssMemberKinds` and `lssBlockedMembers` are tables about
-lambda-set members. They are empty when the program was monomorphized by the
-substitution engine.
+`lssMemberOrigins`, `lssMemberKinds`, `lssBlockedMembers` and
+`lssMemberHashes` are tables about lambda-set members. They are empty when the
+program was monomorphized by the substitution engine. `lssMemberHashes` holds
+the `StableHash` of each member's stable key (NAME\_001), filled only with
+`names.stable` on. `nameCensus` holds the counts the stable naming of specs
+made (`Compiler.Monomorphize.Solver.MemberNames`), reported under `--stats`.
 
 -}
 type MonoGraph
@@ -3378,6 +3387,8 @@ type MonoGraph
         , lssMemberOrigins : Dict Int MemberOrigin -- for members that are not lambdas
         , lssMemberKinds : Dict Int String -- member id to its interned key, for reports
         , lssBlockedMembers : Dict Int () -- members ABI cloning must not stamp
+        , lssMemberHashes : Dict Int Int -- member id to the stable hash of its key (NAME_001), with names.stable
+        , nameCensus : Dict String Int -- the stable-names census (NAME_001), for --stats
         , listCallbacks : Dict Int CallbackStamp -- the callback a List template spec's function parameter can only be (AbiCloning)
         , repr : ReprInfo -- what the representation passes changed (plans/constructor-representation-levels.md)
         }
@@ -3476,7 +3487,7 @@ emptyReprInfo =
 
 
 {-| Returns the graph with these tables emptied, to free memory:
-`lssMemberKinds`, `lssBlockedMembers`, the registry's `mapping` and
+`lssMemberKinds`, `lssBlockedMembers`, `lssMemberHashes`, the registry's `mapping` and
 `countByGlobal`, and the `specHasEffects` and `specValueUsed` sets.
 `lssMemberOrigins` is emptied too, unless `keepOrigins` is set.
 
@@ -3494,6 +3505,7 @@ clearLssTables { keepOrigins } (MonoGraph record) =
         { record
             | lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , lssMemberHashes = Dict.empty
             , lssMemberOrigins =
                 if keepOrigins then
                     record.lssMemberOrigins

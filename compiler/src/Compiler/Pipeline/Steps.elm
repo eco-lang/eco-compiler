@@ -1,7 +1,7 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
-    , monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+    , monomorphize, monomorphizeEntry, monomorphizeWithDump, checkStageArity, checkDynamic, checkPortTypes, checkLayout
     , representation
     , inline, knownCtorCase, prune, checkPruned
     , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
@@ -45,7 +45,7 @@ under `mono.validate`.
 
 # Monomorphization
 
-@docs monomorphize, monomorphizeEntry, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+@docs monomorphize, monomorphizeEntry, monomorphizeWithDump, checkStageArity, checkDynamic, checkPortTypes, checkLayout
 
 
 # Representation
@@ -213,7 +213,7 @@ preMono ecoConfig assignedRaw =
             if ecoConfig.inline.etaExpand || ecoConfig.inline.report then
                 let
                     ( gEta, stateEta, metrics ) =
-                        EtaExpand.run ecoConfig.inline assigned0.mvarState assigned0.graph
+                        EtaExpand.runWith ecoConfig.names.monoKeys ecoConfig.inline assigned0.mvarState assigned0.graph
                 in
                 ( { assigned0 | graph = gEta, mvarState = stateEta }, metrics )
 
@@ -230,7 +230,7 @@ preMono ecoConfig assignedRaw =
         ( assignedKernel, kernelMetrics ) =
             let
                 ( gKernel, stateKernel, metrics ) =
-                    TypedKernelValues.run ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
+                    TypedKernelValues.runWith ecoConfig.names.monoKeys ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
             in
             ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
 
@@ -238,7 +238,7 @@ preMono ecoConfig assignedRaw =
             if ecoConfig.inline.preMono then
                 let
                     ( g1, state1, metrics ) =
-                        InlineSimplify.optimize ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
+                        InlineSimplify.optimizeWith ecoConfig.names.monoKeys ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
                 in
                 ( { assignedKernel | graph = g1, mvarState = state1 }, metrics )
 
@@ -299,15 +299,35 @@ monomorphize ecoConfig globalTypeEnv assigned =
 -}
 monomorphizeEntry : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
 monomorphizeEntry ecoConfig entry globalTypeEnv assigned =
-    case ecoConfig.mono.engine of
-        Config.EngineSubst ->
-            Result.map (\g -> ( g, Nothing )) (Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.mono.limits entry globalTypeEnv assigned)
+    monomorphizeEntryWithKeys ecoConfig entry globalTypeEnv assigned
+        |> Result.map (\( g, report, _ ) -> ( g, report ))
 
-        Config.EngineSolver ->
-            MonoSolver.monomorphizeWithReportAssigned ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
 
-        Config.EngineDiff ->
-            Result.map (\g -> ( g, Nothing )) (MonoDiff.runAssigned ecoConfig.mono.diffDump entry globalTypeEnv assigned)
+{-| `monomorphize`, also returning the dump of the monomorphization keys
+(`names.monoKeys` with a `names.monoKeysDump` file, NAME\_002), which only the
+solver engine computes. `names.monoKeys` requires `names.stable`: with it on
+and `names.stable` off this is an `Err`.
+-}
+monomorphizeWithDump : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
+monomorphizeWithDump ecoConfig globalTypeEnv assigned =
+    monomorphizeEntryWithKeys ecoConfig "main" globalTypeEnv assigned
+
+
+monomorphizeEntryWithKeys : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
+monomorphizeEntryWithKeys ecoConfig entry globalTypeEnv assigned =
+    if ecoConfig.names.monoKeys && not ecoConfig.names.stable then
+        Err "names.monoKeys requires names.stable (NAME_002)"
+
+    else
+        case ecoConfig.mono.engine of
+            Config.EngineSubst ->
+                Result.map (\g -> ( g, Nothing, Nothing )) (Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.names.stable ecoConfig.mono.limits entry globalTypeEnv assigned)
+
+            Config.EngineSolver ->
+                MonoSolver.monomorphizeWithKeys ecoConfig.names ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
+
+            Config.EngineDiff ->
+                Result.map (\g -> ( g, Nothing, Nothing )) (MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
 
 
 {-| Returns the graph unchanged, or `Err` with a `STAGE ARITY LIMIT` message

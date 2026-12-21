@@ -16,6 +16,7 @@ module TestLogic.TestPipeline exposing
     , interfaceAnnotations
     , interfacesTypeEnv
     , productionConfig
+    , runSolverMonoKeys
     , runSolverMonoWithLimits
     , runSolverMonoWithLimitsNoPreMono
     , runSolverMonoWithReport
@@ -892,6 +893,33 @@ runSolverMonoWithReportNoPreMono : Config.SpecLimits -> Config.LssConfig -> Src.
 runSolverMonoWithReportNoPreMono limits lssConfig =
     monoWith (withMono Config.EngineSolver limits { lssConfig | report = True }) WithoutPreMono
         >> Result.map (Tuple.mapFirst .monoGraph)
+
+
+{-| The solver engine's monomorphization (after the pre-monomorphization
+passes) under `productionConfig` with the given `names` settings, returning the
+graph as the engine gives it (before the representation passes) and the
+monomorphization keys dump (`names.monoKeys` with a non-empty
+`names.monoKeysDump`, NAME\_002).
+-}
+runSolverMonoKeys : Config.NamesConfig -> Src.Module -> Result String ( Mono.MonoGraph, Maybe String )
+runSolverMonoKeys names srcModule =
+    let
+        d =
+            productionConfig
+
+        ecoConfig =
+            { d | names = names }
+    in
+    runToTypedOpt srcModule
+        |> Result.andThen
+            (\{ canonical, localGraph } ->
+                let
+                    assigned =
+                        (Steps.preMono ecoConfig (Steps.prepareRoot ecoConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))).assigned
+                in
+                Steps.monomorphizeWithDump ecoConfig (buildGlobalTypeEnv canonical) assigned
+                    |> Result.map (\( g, _, dump ) -> ( g, dump ))
+            )
 
 
 {-| `runToMonoStage5` (the substitution engine) under the given watchdog

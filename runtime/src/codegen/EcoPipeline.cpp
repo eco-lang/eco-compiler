@@ -4,6 +4,10 @@
 #include "Passes.h"
 
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#include "llvm/Support/raw_ostream.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
@@ -78,7 +82,42 @@ void loadRequiredDialects(MLIRContext &context) {
     context.getOrLoadDialect<LLVM::LLVMDialect>();
 }
 
+bool EcoPipelineOptions::typeDescsTableDefault() {
+    const char *e = ::getenv("ECO_TYPE_DESCS");
+    if (!e || !*e || std::strcmp(e, "native") == 0)
+        return false;
+    if (std::strcmp(e, "table") == 0)
+        return true;
+    static std::once_flag warned;
+    std::call_once(warned, [e] {
+        llvm::errs() << "warning: ECO_TYPE_DESCS=" << e
+                     << " is neither 'native' nor 'table'; using native\n";
+    });
+    return false;
+}
+
+bool applyTypeDescsFlag(const std::string &mode) {
+    if (mode.empty())
+        return true;
+    if (mode != "table" && mode != "native")
+        return false;
+#if defined(_WIN32)
+    _putenv_s("ECO_TYPE_DESCS", mode.c_str());
+#else
+    ::setenv("ECO_TYPE_DESCS", mode.c_str(), 1);
+#endif
+    return true;
+}
+
 void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    // First, only under the fallback (`typeDescsTable`): type descriptors to
+    // the table form with compile-time ranks (CGEN_109); by default EcoToLLVM
+    // lowers them natively (CGEN_110). Then stable type keys to type-table
+    // indices (CGEN_099), before any pass reads a type id or could fold a
+    // marked constant.
+    if (opts.typeDescsTable)
+        pm.addPass(eco::createEcoTypeDescsToTablePass());
+    pm.addPass(eco::createEcoDensifyTypeIdsPass());
     pm.addPass(eco::createRCEliminationPass());
 
 #ifdef ECO_LOWERING_VALIDATION

@@ -20,6 +20,7 @@
 
 #include "../dialect/EcoDialect.h"
 #include "../dialect/EcoOps.h"
+#include "../dialect/EcoTypeKeys.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -231,6 +232,18 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
     // Eco-level rewrites before the conversion: H9 uncons fusion and tuple scrutinee forwarding
     // (EcoToJvmUncons.cpp).
     if (eco_input) {
+        // First: type descriptors to the dense table with compile-time ranks (CGEN_109; the jar has no per-unit
+        // caching, so ranks cost no locality), then stable type keys to type-table indices (CGEN_099), before
+        // every reader of type ids (eq$<id>, the type-table payload, eco.dbg; JVM_EQ_002, JVM_DBG_001) and before
+        // the rewrites below. A module holds one form or the other.
+        if (mlir::failed(eco::lowerTypeDescsToTable(*module))) {
+            report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
+            return fail("type descriptor lowering failed for " + job.input);
+        }
+        if (mlir::failed(eco::densifyTypeIds(*module))) {
+            report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
+            return fail("type key densification failed for " + job.input);
+        }
         fuseUncons(*module);
         forwardTupleProjections(*module);
     }

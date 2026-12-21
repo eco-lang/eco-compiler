@@ -148,6 +148,15 @@ namespace cl = llvm::cl;
 // Command Line Options
 //===----------------------------------------------------------------------===//
 
+// The `--type-descs=<mode>` option (CGEN_110): `table` lowers type descriptors through the
+// compile-time-ranks table form (`EcoTypeDescsToTable` first), the diagnosis fallback; `native`, the
+// default, lowers each descriptor to its own global. Applied as `ECO_TYPE_DESCS` (eco::applyTypeDescsFlag).
+static cl::opt<std::string> typeDescsMode(
+    "type-descs",
+    cl::desc("Lowering of eco.type_desc: native (default) or table (compile-time ranks)"),
+    cl::value_desc("native|table"),
+    cl::init(""));
+
 static cl::opt<std::string> inputFilename(
     cl::Positional,
     cl::desc("<input .elm, .mlir, or .o file>"),
@@ -679,6 +688,10 @@ int main(int argc, char **argv) {
     cl::ParseCommandLineOptions((int)args.size(), args.data(),
         "Eco native compiler\n\n"
         "Compiles Elm source files or MLIR to native x86-64 Linux executables.\n");
+    if (!eco::applyTypeDescsFlag(typeDescsMode)) {
+        llvm::errs() << "Error: --type-descs must be 'table' or 'native', not '" << typeDescsMode << "'\n";
+        return 1;
+    }
 
     std::string output = getOutputPath();
 

@@ -1053,3 +1053,15 @@ nested call from the hook return at once. The atomic still guards no heap object
 a marker, a sweeper, a helper or a gang; it runs on exiting threads only, before any flush or `std::exit`. No atomic
 step, lock, shared location of a modelled protocol or memory order of the collector is added, removed or reordered.
 **Verdict: no model change needed.**
+
+## 2026-12-21: type-descriptor registry and graph dump (typeinfo design §2.10 step 5) — census TypeGraph.cpp `e53e1dcc4bff`
+
+Change: the descriptor registry behind `eco_register_type_descs` moves from namespace-scope statics to function-local
+ones (`descMutex()` returns a function-local `std::mutex`; the graph map is a leaked function-local `new std::map`), so
+registration from a static initializer or an embedder's load is safe from static-init order. The reuse check also
+requires each root's `runtime_id` to be set. `dumpGraphIfRequested` adds a function-local
+`std::atomic<const EcoTypeGraph*>` exchanged once per graph so `ECO_DUMP_TYPE_GRAPH` writes each graph once. The mutex
+is a leaf taken only by the registering thread at program or embed start, never by a collection, a marker, a sweeper,
+a helper or a gang, and is not a GCFork layer; the dump atomic guards no heap object. Publication of the graph still
+goes through the existing `g_graph` release store. No atomic step, lock, shared location of a modelled protocol or
+memory order of the collector is added, removed or reordered. **Verdict: no model change needed.**

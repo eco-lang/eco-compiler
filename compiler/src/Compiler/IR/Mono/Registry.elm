@@ -97,6 +97,7 @@ emptyRegistry =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.empty
     , countByGlobal = Kv.empty
+    , symbols = Array.empty
     }
 
 
@@ -142,10 +143,11 @@ getOrCreateSpecId global monoType registry =
                     registry.nextId
             in
             ( specId
-            , { nextId = specId + 1
-              , mapping = Mono.specKeyMapInsert key specId registry.mapping
-              , reverseMapping = Array.push (Just ( global, monoType )) registry.reverseMapping
-              , countByGlobal = bumpCountByGlobal global registry
+            , { registry
+                | nextId = specId + 1
+                , mapping = Mono.specKeyMapInsert key specId registry.mapping
+                , reverseMapping = Array.push (Just ( global, monoType )) registry.reverseMapping
+                , countByGlobal = bumpCountByGlobal global registry
               }
             )
 
@@ -202,10 +204,11 @@ getOrCreateSpecIdKeyed global keyType storeType registry =
                     registry.nextId
             in
             ( specId
-            , { nextId = specId + 1
-              , mapping = Mono.specKeyMapInsert key specId registry.mapping
-              , reverseMapping = Array.push (Just ( global, storeType )) registry.reverseMapping
-              , countByGlobal = bumpCountByGlobal global registry
+            , { registry
+                | nextId = specId + 1
+                , mapping = Mono.specKeyMapInsert key specId registry.mapping
+                , reverseMapping = Array.push (Just ( global, storeType )) registry.reverseMapping
+                , countByGlobal = bumpCountByGlobal global registry
               }
             , CreatedNew
             )

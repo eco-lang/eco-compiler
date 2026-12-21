@@ -52,6 +52,20 @@ inline bool isClosureWrapperName(llvm::StringRef name) {
 // ops, so their presence is an error.
 std::unique_ptr<mlir::Pass> createRCEliminationPass();
 
+// Creates a pass that rewrites every stable type key outside the module's eco.type_table (eco.dbg arg_type_ids, a
+// type_id attribute, an arith.constant marked eco.type_key, eco.flags_type) to the index of its table entry and
+// removes the table's type_keys (CGEN_099, NAME_001; eco::densifyTypeIds in dialect/EcoTypeKeys.h). A no-op when the
+// table has no type_keys; fails on a site whose value is not one of the keys. It must be the first pass of every
+// pipeline, so that no reader of type ids, and no canonicalization or CSE, sees a key.
+std::unique_ptr<mlir::Pass> createEcoDensifyTypeIdsPass();
+
+// Creates a pass that replaces the module's eco.type_desc ops (CGEN_109) by the equivalent eco.type_table and every
+// use of them (eco.type_id, eco.dbg arg_types, eco.value.eq type, an eco.flags_type symbol) by the descriptor's rank
+// in key order (eco::lowerTypeDescsToTable in dialect/EcoTypeKeys.h). A no-op on a module without descriptors. It runs
+// first, before EcoDensifyTypeIds, only under the --type-descs=table fallback (EcoPipelineOptions::typeDescsTable); by
+// default EcoToLLVM lowers descriptors natively (CGEN_110).
+std::unique_ptr<mlir::Pass> createEcoTypeDescsToTablePass();
+
 // Creates a pass that fails if a direct eco.call names a function the module neither defines nor declares
 // (invariant CGEN_011). It checks names only, not signatures, and inserts no declarations.
 std::unique_ptr<mlir::Pass> createUndefinedFunctionPass();

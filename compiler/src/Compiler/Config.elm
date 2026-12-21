@@ -5,7 +5,7 @@ module Compiler.Config exposing
     , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
-    , BorrowConfig, BorrowReify(..), CafHoistConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
     )
 
 {-| The compiler's tunable settings live here: their defaults, the decoder for
@@ -20,7 +20,8 @@ memoization (`CafMemoConfig`), borrow inference (`BorrowConfig`), chunked lists
 (`ListConfig`), common-subexpression elimination (`CseConfig`), the garbage
 collection before linking (`GcConfig`), bytes fusion (`BytesFusionConfig`),
 the logical-type descriptions (`LogicalTypesConfig`), the native backend that
-lowers the MLIR and links the binary (`NativeConfig`), and a set of switches on
+lowers the MLIR and links the binary (`NativeConfig`), the names the MLIR code
+generator emits (`NamesConfig`), and a set of switches on
 `EcoConfig` itself, most of them each gating one rewrite in the MLIR code
 generator.
 
@@ -55,7 +56,7 @@ order swap their values and still compile.
 @docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
-@docs BorrowConfig, BorrowReify, CafHoistConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
 
 -}
 
@@ -189,6 +190,7 @@ type alias EcoConfig =
     , gc : GcConfig
     , repr : ReprConfig
     , native : NativeConfig
+    , names : NamesConfig
     }
 
 
@@ -235,6 +237,53 @@ type alias ReprConfig =
     , taggedUnions : Bool
     , census : Maybe String
     , validate : Bool
+    }
+
+
+{-| The settings of the names the MLIR code generator emits.
+
+`stable` makes the names that the front end mints for functions it emits depend
+only on each function's own key and its owner, never on a counter over the
+whole run, so that an edit to one function does not rename unrelated ones
+(NAME\_001, `Compiler.IR.Mono.StableNames`). So far it covers local
+tail-recursive functions (`_tail_`) and `VirtualDom.lazy` thunks (`_lazy`).
+Off, every name is the one the compiler emitted before the switch existed, byte
+for byte; the switch is kept to measure the cost of stable names on one binary.
+On in `default`; it has the token `nst=0` only when off, so the default's `hash`
+is unchanged. In `eco-config.json` it is `{ "names": { "stable": false } }`.
+
+`typeDescs` replaces the program's one `eco.type_table` by one `eco.type_desc`
+per type, named `__eco_type_<A>_<B>` after the type's two-lane stable key
+(`StableNames.typeKeyPair`) and emitted in key order, and names a type
+everywhere code uses one by that symbol (`eco.type_id`, `eco.dbg`'s
+`arg_types`, `eco.value.eq`'s `type`, `@main`'s `eco.flags_type`), so that
+adding a type to a program adds one op and changes no other text (CGEN\_109,
+NAME\_001). It requires `stable` (code generation crashes with `typeDescs` on
+and `stable` off). The runtime rebuilds the same type graph from the
+descriptors (HEAP\_107). Off in `default`, with the token `ntd=1` when on; set
+only by the file, as `{ "names": { "typeDescs": true } }`.
+
+`monoKeys` is an experiment (NAME\_002, `Compiler.Monomorphize.Solver.MonoKeys`):
+it computes, without changing what is emitted, the stable identifiers that
+incremental monomorphization would need: a normalised hash of every definition
+the monomorphizer reads, a filing key per spec, member keys, and per work item
+a record hash of its node with every run-wide id written by its key. It also
+numbers the pre-mono passes' fresh locals (`_eta<n>`, `_kv<n>`, `_pi<n>`) per
+definition instead of per run. It requires `stable` (monomorphization fails
+with it on and `stable` off). Off in `default`, with the token `nmk=1` when on;
+set only by the file. `monoKeysDump`, when not empty, is a file the keys are
+written to, one line per definition and one per spec. `monoKeysParts` chooses,
+for measuring, which parts run: 1 the definition hashes, 2 the member keys of
+every interned member at each item end, 4 the per-item record forms; the
+default 7 runs all three.
+
+-}
+type alias NamesConfig =
+    { stable : Bool
+    , typeDescs : Bool
+    , monoKeys : Bool
+    , monoKeysDump : String
+    , monoKeysParts : Int
     }
 
 
@@ -804,6 +853,7 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
+    , names = { stable = True, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 }
     }
 
 
@@ -1057,6 +1107,19 @@ decoderWith base =
         |> D.apply (D.optionalField "gc" (gcDecoder base.gc) base.gc)
         |> D.apply (D.optionalField "repr" (reprDecoder base.repr) base.repr)
         |> D.apply (D.optionalField "native" (nativeDecoder base.native) base.native)
+        |> D.apply (D.optionalField "names" (namesDecoder base.names) base.names)
+
+
+{-| A decoder for the `names` object, each key falling back to `base`.
+-}
+namesDecoder : NamesConfig -> D.Decoder x NamesConfig
+namesDecoder base =
+    D.pure NamesConfig
+        |> D.apply (D.optionalField "stable" D.bool base.stable)
+        |> D.apply (D.optionalField "typeDescs" D.bool base.typeDescs)
+        |> D.apply (D.optionalField "monoKeys" D.bool base.monoKeys)
+        |> D.apply (D.optionalField "monoKeysDump" D.string base.monoKeysDump)
+        |> D.apply (D.optionalField "monoKeysParts" D.int base.monoKeysParts)
 
 
 {-| A decoder for the `native` object, each key falling back to `base`. A
@@ -1912,6 +1975,24 @@ hash cfg =
                )
             ++ (if cfg.kernelGcLeaf then
                     [ "kgcl=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.names.stable then
+                    []
+
+                else
+                    [ "nst=0" ]
+               )
+            ++ (if cfg.names.typeDescs then
+                    [ "ntd=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.names.monoKeys then
+                    [ "nmk=1" ]
 
                 else
                     []

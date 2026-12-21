@@ -909,7 +909,7 @@ copied closure. Every other field of the graph is passed through.
 optimize : Config.InlineConfig -> MonoGraph -> ( MonoGraph, Metrics )
 optimize inlineConfig graph =
     let
-        (MonoGraph { nodes, main, registry, ctorShapes, nextLambdaIndex, callEdges, ports, flagsDecoder, flagsType, lssMemberOrigins, lssMemberKinds, lssBlockedMembers, repr }) =
+        (MonoGraph { nodes, main, registry, ctorShapes, nextLambdaIndex, callEdges, ports, flagsDecoder, flagsType, lssMemberOrigins, lssMemberKinds, lssBlockedMembers, lssMemberHashes, nameCensus, repr }) =
             graph
 
         ( raisedNodes, raiseCounters ) =
@@ -952,7 +952,7 @@ optimize inlineConfig graph =
     in
     -- A separate function, so that the input array is out of scope while the
     -- nodes are rewritten.
-    optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers repr
+    optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers ( lssMemberHashes, nameCensus ) repr
         |> Tuple.mapSecond
             (\m ->
                 { m
@@ -978,9 +978,10 @@ optimizeNodes :
     -> Dict Int Mono.MemberOrigin
     -> Dict Int String
     -> Dict Int ()
+    -> ( Dict Int Int, Dict String Int )
     -> Mono.ReprInfo
     -> ( MonoGraph, Metrics )
-optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers repr =
+optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers ( lssMemberHashes, nameCensus ) repr =
     let
         ( optimizedNodesList, finalCtx, _ ) =
             List.foldl
@@ -1020,6 +1021,8 @@ optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsTyp
         , lssMemberOrigins = lssMemberOrigins
         , lssMemberKinds = lssMemberKinds
         , lssBlockedMembers = lssBlockedMembers
+        , lssMemberHashes = lssMemberHashes
+        , nameCensus = nameCensus
         , listCallbacks = Dict.empty
         , repr = repr
         }

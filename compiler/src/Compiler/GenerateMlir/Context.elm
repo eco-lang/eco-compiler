@@ -1,8 +1,8 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
-    , initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
+    , initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
-    , getOrCreateTypeIdForMonoType, registerKernelCall
+    , getOrCreateTypeIdForMonoType, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
@@ -44,7 +44,9 @@ compile.
 
 The debug type graph gives every `MonoType` printed by `eco.dbg` a numeric
 TypeId; `getOrCreateTypeIdForMonoType` registers the types reached from a
-type before the type itself.
+type before the type itself. With `names.typeDescs` on, the TypeId is only a
+handle inside code generation: what the output names a type by is its
+descriptor symbol (`typeDescSymbolOf`, `typeIdAttr`).
 
 
 # Types
@@ -54,7 +56,7 @@ type before the type itself.
 
 # Building a context
 
-@docs initContext, withInlineBodies, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
+@docs initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
 
 
 # Names and scope
@@ -64,7 +66,7 @@ type before the type itself.
 
 # Type graph and kernel calls
 
-@docs getOrCreateTypeIdForMonoType, registerKernelCall
+@docs getOrCreateTypeIdForMonoType, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
 
 
 # Signatures
@@ -97,12 +99,13 @@ import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
 import Kv exposing (Kv)
-import Mlir.Mlir exposing (MlirOp, MlirType)
+import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType)
 import Set
 import System.Crash exposing (crash)
 
@@ -319,9 +322,11 @@ type alias Context =
     , ecoSystemManagers : Set.Set String -- home modules of the eco/system effect-manager leaves reached
     , typeRegistry : TypeRegistry
     , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for decoder fusion
-    , currentFuncName : String -- for crash messages only
+    , currentFuncName : String -- for crash messages, and the enclosing symbol of stable `_tail_`/`_lazy` names
+    , localFnOrdinal : Int -- the next ordinal of a `_tail_`/`_lazy` name in `currentFuncName` (NAME_001)
     , localEvaluatorParams : Dict.Dict String (List MlirType) -- a local naming a known function -> its evaluator\'s parameter types
     , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
+    , lambdaSymbols : Dict.Dict Int String -- LambdaId uid -> stable lambda symbol (NAME_001); empty with names.stable off
     , ctorBySpec : Kv Int Mono.CtorShape
     , arity0BySpec : Kv Int Arity0Ref
     , fwdRefdLetNames : Set.Set String
@@ -344,6 +349,24 @@ type alias Context =
 {-| The debug type graph built so far: a TypeId for every registered
 `MonoType`, as `eco.dbg` uses for typed printing.
 
+With `names.stable` on (NAME\_001, CGEN\_099) a TypeId is the type's stable
+key, `StableNames.typeKey` (at least 2^32), probed upward past a key another
+type already holds (`typeKeysUsed`; each type that had to move counts once in
+`typeKeyCollisions`). `Compiler.GenerateMlir.TypeTable` writes the table's own
+ids as ranks in key order and lists the keys in `type_keys`, and the backend's
+`EcoDensifyTypeIds` rewrites the keys written in function bodies to those
+ranks. With it off a TypeId is the dense first-use index, `nextTypeId`, which
+counts the registered types either way.
+
+With `names.typeDescs` on as well (CGEN\_109) a TypeId is the dense first-use
+index again, but it never reaches the output: it is a handle for
+`typeDescPairs`, which maps it to the type's descriptor key
+(`StableNames.typeKeyPair`), and every site writes the key's symbol
+(`typeIdAttr`, `typeDescSymbolOf`). There is no probing: a second layout key
+with a pair another type holds (`typePairsUsed`) crashes the compile, and
+`typeKeyCollisions` counts the types whose first lane alone another type
+already holds (`typeKeysUsed` then holds first lanes), for information.
+
 `typeInfos` lists the registered types newest first. `ctorShapes` gives the
 constructors of each custom type, so that their field types are registered
 too.
@@ -360,6 +383,10 @@ type alias TypeRegistry =
     { nextTypeId : Int
     , typeIds : Mono.LayoutMap Int
     , typeInfos : List ( Int, Mono.MonoType )
+    , typeKeysUsed : Set.Set Int
+    , typeKeyCollisions : Int
+    , typeDescPairs : Dict.Dict Int ( Int, Int )
+    , typePairsUsed : Dict.Dict ( Int, Int ) Mono.MonoType
     , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
     , printShapes : Mono.LayoutMap (List Mono.CtorShape)
     , erasedKeys : Mono.LayoutMap ()
@@ -410,8 +437,10 @@ initContext registry signatures initialCtorShapes =
         }
     , decoderExprs = Dict.empty
     , currentFuncName = ""
+    , localFnOrdinal = 0
     , localEvaluatorParams = Dict.empty
     , inlineBodies = Dict.empty
+    , lambdaSymbols = Dict.empty
     , ctorBySpec = Kv.empty
     , arity0BySpec = Kv.empty
     , fwdRefdLetNames = Set.empty
@@ -438,6 +467,16 @@ encoder fusion reads it to see into the functions an encoder calls.
 withInlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr ) -> Context -> Context
 withInlineBodies bodies ctx =
     { ctx | inlineBodies = bodies }
+
+
+{-| Returns the context with the stable lambda symbols installed: for each
+closure's LambdaId uid, the symbol `<owner>_lambda_<k>` it is emitted under
+(`Compiler.IR.Mono.StableNames.lambdaSymbols`, NAME\_001). A uid missing from
+the table is emitted under its legacy name `<home>_lambda_<uid>`.
+-}
+withLambdaSymbols : Dict.Dict Int String -> Context -> Context
+withLambdaSymbols symbols ctx =
+    { ctx | lambdaSymbols = symbols }
 
 
 {-| Returns the context with the constructor census table installed
@@ -492,6 +531,10 @@ emptyTypeRegistry =
     { nextTypeId = 0
     , typeIds = Mono.layoutMapEmpty
     , typeInfos = []
+    , typeKeysUsed = Set.empty
+    , typeKeyCollisions = 0
+    , typeDescPairs = Dict.empty
+    , typePairsUsed = Dict.empty
     , ctorShapes = Mono.layoutMapEmpty
     , printShapes = Mono.layoutMapEmpty
     , erasedKeys = Mono.layoutMapEmpty
@@ -726,19 +769,91 @@ getOrCreateTypeIdForMonoType monoType ctx =
                 reg =
                     c.typeRegistry
 
-                typeId =
-                    reg.nextTypeId
+                -- With names.typeDescs: the descriptor key, never probed
+                -- (CGEN_109). Else the stable key, probed upward past keys
+                -- other types hold (NAME_001), or the dense first-use index.
+                descPair =
+                    if c.ecoConfig.names.typeDescs then
+                        let
+                            pair =
+                                StableNames.typeKeyPair mt
+                        in
+                        case Dict.get pair reg.typePairsUsed of
+                            Just other ->
+                                crash
+                                    ("Context.getOrCreateTypeIdForMonoType: stable type key clash: "
+                                        ++ StableNames.typeDescSymbol pair
+                                        ++ " is the key of two types, "
+                                        ++ Mono.monoTypeToDebugString other
+                                        ++ " and "
+                                        ++ Mono.monoTypeToDebugString mt
+                                        ++ " (CGEN_109)"
+                                    )
+
+                            Nothing ->
+                                Just pair
+
+                    else
+                        Nothing
+
+                ( typeId, keysUsed, collisions ) =
+                    case descPair of
+                        Just ( laneA, _ ) ->
+                            ( reg.nextTypeId
+                            , Set.insert laneA reg.typeKeysUsed
+                            , if Set.member laneA reg.typeKeysUsed then
+                                reg.typeKeyCollisions + 1
+
+                              else
+                                reg.typeKeyCollisions
+                            )
+
+                        Nothing ->
+                            typeIdNoDesc ()
+
+                -- A function, so that it is not evaluated with names.typeDescs on.
+                typeIdNoDesc () =
+                    if c.ecoConfig.names.stable then
+                        let
+                            wanted =
+                                StableNames.typeKey mt
+
+                            key =
+                                probeTypeKey reg.typeKeysUsed wanted
+                        in
+                        ( key
+                        , Set.insert key reg.typeKeysUsed
+                        , if key == wanted then
+                            reg.typeKeyCollisions
+
+                          else
+                            reg.typeKeyCollisions + 1
+                        )
+
+                    else
+                        ( reg.nextTypeId, reg.typeKeysUsed, reg.typeKeyCollisions )
 
                 newReg =
-                    { nextTypeId = typeId + 1
-                    , typeIds = Mono.layoutMapInsert mt typeId reg.typeIds
-                    , typeInfos = ( typeId, mt ) :: reg.typeInfos
-                    , ctorShapes = reg.ctorShapes
-                    , printShapes = reg.printShapes
-                    , erasedKeys = reg.erasedKeys
-                    , erasable = reg.erasable
-                    , nullable = reg.nullable
-                    , tagged = reg.tagged
+                    { reg
+                        | nextTypeId = reg.nextTypeId + 1
+                        , typeIds = Mono.layoutMapInsert mt typeId reg.typeIds
+                        , typeInfos = ( typeId, mt ) :: reg.typeInfos
+                        , typeKeysUsed = keysUsed
+                        , typeKeyCollisions = collisions
+                        , typeDescPairs =
+                            case descPair of
+                                Just pair ->
+                                    Dict.insert typeId pair reg.typeDescPairs
+
+                                Nothing ->
+                                    reg.typeDescPairs
+                        , typePairsUsed =
+                            case descPair of
+                                Just pair ->
+                                    Dict.insert pair mt reg.typePairsUsed
+
+                                Nothing ->
+                                    reg.typePairsUsed
                     }
             in
             { c | typeRegistry = newReg }
@@ -777,9 +892,69 @@ getOrCreateTypeIdForMonoType monoType ctx =
                 finalCtx =
                     processWorklist [ monoType ] [] Mono.layoutMapEmpty ctx
             in
-            -- monoType was not registered, so processWorklist registered it,
-            -- last.
-            ( finalCtx.typeRegistry.nextTypeId - 1, finalCtx )
+            -- monoType was not registered, so processWorklist registered it.
+            case Mono.layoutMapGet monoType finalCtx.typeRegistry.typeIds of
+                Just typeId ->
+                    ( typeId, finalCtx )
+
+                Nothing ->
+                    crash "Context.getOrCreateTypeIdForMonoType: a type was not registered by its own registration"
+
+
+{-| Whether code generation writes type descriptors (`names.typeDescs`,
+CGEN\_109) rather than a type table. Crashes when `names.typeDescs` is on and
+`names.stable` off, a combination the flag does not allow.
+-}
+typeDescsOn : Context -> Bool
+typeDescsOn ctx =
+    if ctx.ecoConfig.names.typeDescs then
+        if ctx.ecoConfig.names.stable then
+            True
+
+        else
+            crash "names.typeDescs requires names.stable (CGEN_109): switch names.stable on or names.typeDescs off"
+
+    else
+        False
+
+
+{-| The descriptor symbol (`__eco_type_<A>_<B>`, CGEN\_109) of the type whose
+TypeId is `typeId`, with `names.typeDescs` on. Crashes on a TypeId that has no
+descriptor key: one not from `getOrCreateTypeIdForMonoType`, or any TypeId
+with the flag off.
+-}
+typeDescSymbolOf : Context -> Int -> String
+typeDescSymbolOf ctx typeId =
+    case Dict.get typeId ctx.typeRegistry.typeDescPairs of
+        Just pair ->
+            StableNames.typeDescSymbol pair
+
+        Nothing ->
+            crash ("Context.typeDescSymbolOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_109)")
+
+
+{-| How an attribute names the type whose TypeId is `typeId`: its descriptor
+symbol with `names.typeDescs` on (CGEN\_109), otherwise the TypeId itself as
+an untyped integer (a key with `names.stable` on, CGEN\_099).
+-}
+typeIdAttr : Context -> Int -> MlirAttr
+typeIdAttr ctx typeId =
+    if typeDescsOn ctx then
+        SymbolRefAttr (typeDescSymbolOf ctx typeId)
+
+    else
+        IntAttr Nothing typeId
+
+
+{-| Returns `key`, or the first key above it that is not in `used`.
+-}
+probeTypeKey : Set.Set Int -> Int -> Int
+probeTypeKey used key =
+    if Set.member key used then
+        probeTypeKey used (key + 1)
+
+    else
+        key
 
 
 {-| Returns the context in which to generate the next alternative region of

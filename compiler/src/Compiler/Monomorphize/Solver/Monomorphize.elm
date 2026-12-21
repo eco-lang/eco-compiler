@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned)
+module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned, monomorphizeWithKeys)
 
 {-| The driver of the solver-based monomorphizer: it turns a typed optimized
 program graph into a monomorphized one, in which every function is used at one
@@ -56,7 +56,7 @@ Nearly half of the file is `renderLssReport`, which renders census counters as
 text when `lss.report` is on. It reads the final state and the pruned graph and
 changes neither.
 
-@docs monomorphizeWithReportAssigned
+@docs monomorphizeWithReportAssigned, monomorphizeWithKeys
 
 -}
 
@@ -83,6 +83,8 @@ import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), S, W
 import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
+import Compiler.Monomorphize.Solver.MemberNames as MemberNames
+import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Translate as Translate
 import Compiler.Monomorphize.Solver.Zonk as Zonk
@@ -105,6 +107,10 @@ definition named `entryPointName` in the root module `assigned.entryHome`,
 together with the LSS census text, which is `Just` exactly when `lss.report` is
 on.
 
+With `stableNames` (`names.stable`), every spec that survives pruning gets its
+stable symbol (NAME\_001, `Compiler.Monomorphize.Solver.MemberNames`), from
+its key before pruning.
+
 The entry point, and the flags init `assigned` carries when the entry is a
 `Program` whose flags are eco/system's `Environment`, are seeded as specs at
 their annotation types, read with an empty super table. A `Program` whose flags
@@ -113,9 +119,25 @@ come from the host records their type, the first argument of the entry's
 drain fails as the module docstring describes.
 
 -}
-monomorphizeWithReportAssigned : Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
-monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv assigned =
+monomorphizeWithReportAssigned : Bool -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
+monomorphizeWithReportAssigned stableNames lssConfig limits entryPointName globalTypeEnv assigned =
+    monomorphizeWithKeys { stable = stableNames, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 0 } lssConfig limits entryPointName globalTypeEnv assigned
+        |> Result.map (\( graph, report, _ ) -> ( graph, report ))
+
+
+{-| `monomorphizeWithReportAssigned`, with the `names` settings: `stable` as
+there, and `monoKeys` (NAME\_002), which computes the stable monomorphization
+keys of `Compiler.Monomorphize.Solver.MonoKeys` alongside the run, adds their
+census (`mk*`) to the graph's `nameCensus`, and returns the keys dump as the
+third component when `monoKeysDump` is not empty. Nothing the run decides
+depends on the keys.
+-}
+monomorphizeWithKeys : Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
+monomorphizeWithKeys names lssConfig limits entryPointName globalTypeEnv assigned =
     let
+        stableNames =
+            names.stable
+
         (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
 
@@ -139,6 +161,14 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
 
                 s0 : S
                 s0 =
+                    if names.monoKeys then
+                        { s0plain | monoKeys = MonoKeys.init names nodesWithIds }
+
+                    else
+                        s0plain
+
+                s0plain : S
+                s0plain =
                     initState lssConfig limits mainHome nodesWithIds annotationsWithIds globalTypeEnv mvarState
 
                 mainMonoType : Mono.MonoType
@@ -170,8 +200,24 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
                         ( ( finalMainSpecId, finalFlagsSpecId ), sFinal ) =
                             mergeConvergedSpecs mainSpecId maybeFlagsSpecId sSettled
 
+                        rawGraph =
+                            assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsType
+
                         graph =
-                            pruneGraph sFinal (assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsType)
+                            if stableNames then
+                                MemberNames.nameSpecs
+                                    (if names.monoKeys then
+                                        sFinal.monoKeys.holders
+
+                                     else
+                                        FreeLocals.lambdaHolders nodesWithIds
+                                    )
+                                    sFinal.lssMemberTable
+                                    rawGraph
+                                    (pruneGraph sFinal rawGraph)
+
+                            else
+                                pruneGraph sFinal rawGraph
 
                         flagsType =
                             case flags of
@@ -188,7 +234,15 @@ monomorphizeWithReportAssigned lssConfig limits entryPointName globalTypeEnv ass
                             else
                                 Nothing
                     in
-                    Ok ( graph, report )
+                    if names.monoKeys then
+                        case MonoKeys.finish (names.monoKeysDump /= "") sDrained.registry nodesWithIds sDrained.monoKeys of
+                            ( entries, dump ) ->
+                                case graph of
+                                    Mono.MonoGraph gr ->
+                                        Ok ( Mono.MonoGraph { gr | nameCensus = Dict.union entries gr.nameCensus }, report, dump )
+
+                    else
+                        Ok ( graph, report, Nothing )
 
 
 {-| Merges every spec whose registry entry has become the same specialization
@@ -3580,6 +3634,7 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
         , kernelAliasArities = LssInfer.kernelAliasArities (DMap.toList nodes)
         }
     , currentGlobal = Nothing
+    , monoKeys = Engine.disabledMonoKeys
     , store = Engine.freshStore
     , memo = Dict.empty
     , revMemo = Array.empty
@@ -3653,10 +3708,10 @@ seedSpec global monoType s =
             if s.env.lss.enabled then
                 Engine.recordSpecWidenedKey specId
                     (Engine.specWidenedKeyOf (Mono.widenSets monoType))
-                    s
+                    (Engine.recordFilingType specId monoType s)
 
             else
-                s
+                Engine.recordFilingType specId monoType s
     in
     ( specId
     , { s1
@@ -4333,7 +4388,8 @@ licensedKernelAliasNode nd s =
 
 {-| Returns the state with `monoNode` stored as the node of `specId` and the
 item closed: no global or spec is current,
-and `qLog` is empty. First the item's read-backs are replayed
+and `qLog` is empty; with `names.monoKeys` on the item's record is taken
+(`MonoKeys.endItem`). First the item's read-backs are replayed
 (`Store.rezonkSettled`) and its constraints checked against the store
 (`Store.qShadowCensus`); both only add to the census, and both must run now,
 since the next item starts with a fresh store.
@@ -4351,13 +4407,16 @@ finishNode specId monoNode s =
         aux =
             sQ.itemAux
     in
-    { sQ
-        | nodes = arraySetGrowing specId (Just monoNode) sQ.nodes
-        , currentGlobal = Nothing
+    -- With names.monoKeys on, the item's stable record is taken here (NAME_002).
+    MonoKeys.endItem specId
+        monoNode
+        { sQ
+            | nodes = arraySetGrowing specId (Just monoNode) sQ.nodes
+            , currentGlobal = Nothing
 
-        -- So a member minted between items is not qualified by this spec.
-        , itemAux = { aux | currentSpecId = Nothing, qLog = [] }
-    }
+            -- So a member minted between items is not qualified by this spec.
+            , itemAux = { aux | currentSpecId = Nothing, qLog = [] }
+        }
 
 
 {-| Tells whether a read-back recorded in this item, which gave an erased type
@@ -4513,7 +4572,7 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsType =
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty }
+        , registry = { nextId = nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = s.registry.reverseMapping, countByGlobal = Kv.empty, symbols = s.registry.symbols }
         , main = Mono.StaticMain mainSpecId
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = s.lambdaCounter
@@ -4531,6 +4590,8 @@ assembleRawGraph s mainSpecId flagsDecoderSpecId flagsType =
             else
                 Dict.empty
         , lssBlockedMembers = s.lssMemberTable.muTied
+        , lssMemberHashes = Dict.empty
+        , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , repr = Mono.emptyReprInfo
         }
