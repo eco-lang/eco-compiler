@@ -437,6 +437,9 @@ canonicalizeNode env state0 region expression =
         Src.Parens ( _, expr ) ->
             canonicalizeWithIds env state0 expr
 
+        Src.BadSyntax _ ->
+            ReportingResult.throw (Error.BadSyntax region)
+
 
 {-| Canonicalizes the elements of a tuple after its second: none, or a third
 alone. Any more is a `TupleLargerThanThree` error at `region`, the tuple's.
@@ -977,6 +980,9 @@ addBindings (A.At _ def) andThenings =
         Src.Destruct pattern _ ->
             addBindingsHelp andThenings pattern
 
+        Src.BadDefinition _ ->
+            andThenings
+
 
 {-| Adds every name `pattern` binds, each with its region, to the tracker of
 duplicates.
@@ -1031,6 +1037,9 @@ addBindingsHelp andThenings (A.At region pattern) =
         Src.PParens ( _, parensPattern ) ->
             addBindingsHelp andThenings parensPattern
 
+        Src.PBadSyntax _ ->
+            andThenings
+
 
 {-| A node of the `let` dependency graph: the binding, the key that names it,
 and the keys of the names it depends on, which include names that are not
@@ -1068,7 +1077,7 @@ map as they are.
 
 -}
 addDefNodesWithIds : Env.Env -> IdState -> List Node -> A.Located Src.Def -> EResult FreeLocals w ( List Node, IdState )
-addDefNodesWithIds env state nodes (A.At _ def) =
+addDefNodesWithIds env state nodes (A.At defRegion def) =
     case def of
         Src.Define ((A.At nameRegion name) as aname) srcArgs ( _, body ) maybeType ->
             case tooManyParams nameRegion (Error.TooManyParams name) srcArgs of
@@ -1111,6 +1120,9 @@ addDefNodesWithIds env state nodes (A.At _ def) =
                                                 ReportingResult.RErr (Utils.dictUnionWith combineUses freeLocals fs) warnings errors
                             )
                     )
+
+        Src.BadDefinition _ ->
+            ReportingResult.throw (Error.BadSyntax defRegion)
 
 
 {-| Canonicalizes a `let` definition whose parameter count is within
@@ -1315,6 +1327,9 @@ getPatternNames names (A.At region pattern) =
 
         Src.PParens ( _, parensPattern ) ->
             getPatternNames names parensPattern
+
+        Src.PBadSyntax _ ->
+            names
 
 
 {-| Canonicalizes the parameter patterns `srcArgs` of the annotated definition

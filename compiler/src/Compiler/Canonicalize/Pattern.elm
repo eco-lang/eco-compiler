@@ -255,6 +255,9 @@ canonicalizeWithIds env state0 (A.At region pattern) =
             ReportingResult.ok (Can.PInt int)
                 |> ReportingResult.map (\pattern_ -> makePattern region state0 pattern_)
 
+        Src.PBadSyntax _ ->
+            ReportingResult.throw (Error.BadSyntax region)
+
         Src.PParens ( _, pattern_ ) ->
             canonicalizeWithIds env state0 pattern_
 

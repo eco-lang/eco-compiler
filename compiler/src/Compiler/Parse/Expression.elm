@@ -1,4 +1,4 @@
-module Compiler.Parse.Expression exposing (expression)
+module Compiler.Parse.Expression exposing (expression, badExpression)
 
 {-| Parses Elm expressions into the source AST of `Compiler.IR.Source`, keeping
 the comments found between their parts.
@@ -37,6 +37,13 @@ and the position where the expression ended, before those comments. A caller
 attaches the comments where they belong and checks the indentation of the next
 token against that position.
 
+When recovering (`P.fromByteStringRecovering`), the body of a definition, of a
+`case` branch and of a `let` after `in` that doesn't parse becomes a
+`Src.BadSyntax` (`badExpression`), and so does a `let` definition or a `case`
+branch that doesn't parse once it has started (`Src.BadDefinition`,
+`Src.PBadSyntax`); parsing goes on at the next line that starts in the indent's
+column or to its left (`P.recover`).
+
 -}
 
 import Compiler.Core.Annotation as A
@@ -53,6 +60,40 @@ import Compiler.Parse.Space as Space
 import Compiler.Parse.String as String
 import Compiler.Parse.Type as Type
 import Compiler.Parse.Variable as Var
+
+
+
+-- ====== RECOVERY ======
+
+
+{-| The text `text`, at `region`, that didn't parse where an expression should be, as
+`expression` returns an expression: with no comments after it, and where it ends.
+-}
+badExpression : String -> A.Region -> ( Src.C1 Src.Expr, A.Position )
+badExpression text ((A.Region _ end) as region) =
+    ( ( [], A.At region (Src.BadSyntax text) ), end )
+
+
+{-| `expression`, recovering from a failure (`P.recover`).
+-}
+recoveringExpression : Space.Parser E.Expr (Src.C1 Src.Expr)
+recoveringExpression =
+    P.recover badExpression expression
+
+
+{-| A `let` definition that didn't parse, as `chompLetDef` returns one.
+-}
+badDefinition : String -> A.Region -> ( Src.C1 (A.Located Src.Def), A.Position )
+badDefinition text ((A.Region _ end) as region) =
+    ( ( [], A.At region (Src.BadDefinition text) ), end )
+
+
+{-| A `case` branch that didn't parse, as `chompBranch` returns one: the text as its
+pattern, and an empty `Src.BadSyntax` where it ends as its expression.
+-}
+badBranch : String -> A.Region -> ( Src.C1 ( Src.C2 Src.Pattern, Src.C1 Src.Expr ), A.Position )
+badBranch text ((A.Region _ end) as region) =
+    ( ( [], ( ( ( [], [] ), A.At region (Src.PBadSyntax text) ), ( [], A.At (A.Region end end) (Src.BadSyntax "") ) ) ), end )
 
 
 
@@ -1059,7 +1100,7 @@ that column.
 chompCaseBranches : A.Position -> Src.FComments -> Src.FComments -> Src.Expr -> Src.FComments -> Space.Parser E.Case (Src.C1 Src.Expr)
 chompCaseBranches start preExprComments postExprComments expr comments =
     P.withIndent
-        (chompBranch comments
+        (P.recoverConsumed badBranch (chompBranch comments)
             |> P.andThen
                 (\( ( trailingComments, firstBranch ), firstEnd ) ->
                     chompCaseEnd trailingComments [ firstBranch ] firstEnd
@@ -1103,7 +1144,7 @@ chompBranchArrow prePatternComments postPatternComments pattern patternEnd =
 -}
 chompBranchExpr : Src.FComments -> Src.FComments -> Src.Pattern -> Src.FComments -> Space.Parser E.Case (Src.C1 ( Src.C2 Src.Pattern, Src.C1 Src.Expr ))
 chompBranchExpr prePatternComments postPatternComments pattern preBranchExprComments =
-    P.specialize E.CaseBranch expression
+    P.specialize E.CaseBranch recoveringExpression
         |> P.map (buildBranchResult prePatternComments postPatternComments pattern preBranchExprComments)
 
 
@@ -1135,7 +1176,7 @@ chompCaseEnd : Src.FComments -> List ( Src.C2 Src.Pattern, Src.C1 Src.Expr ) -> 
 chompCaseEnd prePatternComments branches end =
     P.oneOfWithFallback
         [ Space.checkAligned E.CasePatternAlignment
-            |> P.andThen (\_ -> chompBranch prePatternComments)
+            |> P.andThen (\_ -> P.recoverConsumed badBranch (chompBranch prePatternComments))
             |> P.andThen (\( ( comments, branch ), newEnd ) -> chompCaseEnd comments (branch :: branches) newEnd)
         ]
         ( ( prePatternComments, List.reverse branches ), end )
@@ -1171,7 +1212,7 @@ column. `preDefComments` are the comments before the first definition.
 chompLetFirstDef : Src.FComments -> Space.Parser E.Let (List (Src.C2 (A.Located Src.Def)))
 chompLetFirstDef preDefComments =
     P.withIndent <|
-        (chompLetDef
+        (P.recoverConsumed badDefinition chompLetDef
             |> P.andThen (\( ( postDefComments, def ), end ) -> chompLetDefs [ ( ( preDefComments, postDefComments ), def ) ] end)
         )
 
@@ -1191,7 +1232,7 @@ chompLetIn start defs defsEnd =
 -}
 chompLetBody : A.Position -> List (Src.C2 (A.Located Src.Def)) -> Src.FComments -> Space.Parser E.Let (Src.C1 Src.Expr)
 chompLetBody start defs bodyComments =
-    P.specialize E.LetBody expression
+    P.specialize E.LetBody recoveringExpression
         |> P.map (buildLetExpr start defs bodyComments)
 
 
@@ -1216,7 +1257,7 @@ chompLetDefs : List (Src.C2 (A.Located Src.Def)) -> A.Position -> Space.Parser E
 chompLetDefs revDefs end =
     P.oneOfWithFallback
         [ Space.checkAligned E.LetDefAlignment
-            |> P.andThen (\_ -> chompLetDef)
+            |> P.andThen (\_ -> P.recoverConsumed badDefinition chompLetDef)
             |> P.andThen (\( ( postDefComments, def ), newEnd ) -> chompLetDefs (( ( [], postDefComments ), def ) :: revDefs) newEnd)
         ]
         ( List.reverse revDefs, end )
@@ -1335,7 +1376,7 @@ chompDefArgsAndBody start name tipe trailingComments revArgs =
             |> P.andThen (\_ -> Space.chompAndCheckIndent E.DefSpace E.DefIndentBody)
             |> P.andThen
                 (\preExpressionComments ->
-                    P.specialize E.DefBody expression
+                    P.specialize E.DefBody recoveringExpression
                         |> P.map
                             (\( ( comments, body ), end ) ->
                                 ( ( comments, A.at start end (Src.Define name (List.reverse revArgs) ( trailingComments ++ preExpressionComments, body ) tipe) )
