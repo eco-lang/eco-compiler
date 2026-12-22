@@ -713,7 +713,7 @@ struct EcoRuntime {
 
     // The string globals created so far, by name (`stringGlobalName`), with
     // the text each holds: one global per distinct text, shared by literals and
-    // string-case patterns (CGEN_111). Written only by `materializeStringGlobal`,
+    // string-case patterns (CGEN_116). Written only by `materializeStringGlobal`,
     // serially, before `freeze()`. The texts point into attribute storage.
     mutable llvm::StringMap<llvm::StringRef> stringGlobals;
 
@@ -1134,7 +1134,7 @@ struct EcoRuntime {
     mlir::LLVM::LLVMFuncOp getOrCreateGcRestoreStackRangePoint(mlir::OpBuilder &builder) const;
     // Declares `eco_register_type_graph`, gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateRegisterTypeGraph(mlir::OpBuilder &builder) const;
-    // Declares `eco_register_type_descs(roots, n)`, gc-leaf (TypeDesc.hpp, HEAP_107).
+    // Declares `eco_register_type_descs(roots, n)`, gc-leaf (TypeDesc.hpp, HEAP_109).
     mlir::LLVM::LLVMFuncOp getOrCreateRegisterTypeDescs(mlir::OpBuilder &builder) const;
     // Declares `eco_dispatch_stats_fast`, gc-leaf, a statistics counter.
     mlir::LLVM::LLVMFuncOp getOrCreateDispatchStatsFast(mlir::OpBuilder &builder) const;
@@ -1530,7 +1530,7 @@ struct EcoCFContext {
 std::vector<uint16_t> utf8ToUtf16(llvm::StringRef utf8);
 
 // Returns the name of the global holding the non-empty string text `utf8`
-// (CGEN_111): `__eco_str_<h>`, `<h>` the 128-bit xxh3 of the UTF-8 bytes in 32
+// (CGEN_116): `__eco_str_<h>`, `<h>` the 128-bit xxh3 of the UTF-8 bytes in 32
 // lowercase hex digits, high half first. A pure function of the text, so a
 // literal and a string-case pattern with one text name one global, and no name
 // depends on where the text occurs. Test hook: with ECO_TEST_STRING_NAME_CLASH
@@ -1749,7 +1749,7 @@ void collectPreMatDemand(mlir::MLIRContext *ctx,
 // the module's location (nothing of the op that first needs it), at the start
 // of the module, its initializer built through `deferOrBuild`. A different text
 // already under that name is a hash clash and aborts the compiler with
-// `report_fatal_error`; there is no probing (CGEN_111).
+// `report_fatal_error`; there is no probing (CGEN_116).
 void materializeStringGlobal(mlir::OpBuilder &builder,
                              const EcoRuntime &runtime, llvm::StringRef text);
 // Creates the global of each non-empty string literal in `demand`
@@ -1832,7 +1832,7 @@ void emitShadowRootEpilogues(
 // Adds the function `__eco_init_globals`, with external linkage, at the end of
 // the module. It registers `__eco_type_graph`, if the module has one, or the
 // type descriptors, `eco_register_type_descs(&__eco_type_roots,
-// load __eco_type_root_count)`, if it has `__eco_type_roots` (HEAP_107), and
+// load __eco_type_root_count)`, if it has `__eco_type_roots` (HEAP_109), and
 // registers as a root each internal i64 global, except the CAF slots
 // (`__eco_caf$`, and the scalar `__eco_cafs$` ones with their flags, see
 // `isScalarCafGlobalName`) and the `__eco_strlit$` slots. Adds nothing if there
@@ -1846,11 +1846,11 @@ void createGlobalRootInitFunction(
 // module lowered from an `eco.type_table` (or without type information) it is version 1,
 // `{ &__eco_type_graph (or null), flagsType, 0 }`, `flagsType` being 0xFFFFFFFF for no host flags. For a module
 // whose `eco.type_desc` ops `lowerTypeDescs` lowered (it has `__eco_type_roots`) it is version 2,
-// `{ i32 2, i32 root count, &__eco_type_roots, &<flagsDesc> or null }` (CGEN_110); `flagsDesc` is the symbol of
+// `{ i32 2, i32 root count, &__eco_type_roots, &<flagsDesc> or null }` (CGEN_115); `flagsDesc` is the symbol of
 // `@main`'s `eco.flags_type`, or empty for none.
 void createProgramInfo(mlir::ModuleOp module, uint32_t flagsType, llvm::StringRef flagsDesc);
 
-// Lowers every `eco.type_desc` of `module` (CGEN_110), before Stage 0: each becomes one writable global of the same
+// Lowers every `eco.type_desc` of `module` (CGEN_115), before Stage 0: each becomes one writable global of the same
 // name, laid out as `EcoTypeDesc` (allocator/TypeDesc.hpp) followed by its own arrays and names, which its header
 // points into through GEPs on itself, other types being the addresses of their globals; `runtime_id` (word 0) is
 // 0xFFFFFFFF. Then adds `__eco_type_roots`, a constant array of every descriptor's address in ascending key order,

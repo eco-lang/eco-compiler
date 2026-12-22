@@ -1,6 +1,6 @@
 // RUN: not %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// CGEN_109: eco.type_id names an eco.type_desc of the module; nothing else has a runtime type id.
+// CGEN_114: eco.type_id names an eco.type_desc of the module; nothing else has a runtime type id.
 //
 // CHECK: error: 'eco.type_id' op desc names undefined type descriptor '__eco_type_0000000000002_0000000000001'
 

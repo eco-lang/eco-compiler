@@ -5,8 +5,8 @@
 // `eco.type_key` together with an unmarked one. A no-op on a module whose type table has no `type_keys`.
 //
 // The `eco-type-descs-to-table` module pass: `eco::lowerTypeDescsToTable` (the same header), which turns a module's
-// `eco.type_desc` ops into the equivalent `eco.type_table` with compile-time ranks (CGEN_109). It runs just before
-// densification, under the --type-descs=table fallback only (CGEN_110). A no-op on a module without descriptors.
+// `eco.type_desc` ops into the equivalent `eco.type_table` with compile-time ranks (CGEN_114). It runs just before
+// densification, under the --type-descs=table fallback only (CGEN_115). A no-op on a module without descriptors.
 //
 //===----------------------------------------------------------------------===//
 

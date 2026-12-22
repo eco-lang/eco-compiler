@@ -584,7 +584,7 @@ extern "C" void eco_register_type_graph(const void* graph) {
 }
 
 //===----------------------------------------------------------------------===//
-// Type descriptors (TypeDesc.hpp, HEAP_107)
+// Type descriptors (TypeDesc.hpp, HEAP_109)
 //===----------------------------------------------------------------------===//
 
 namespace Elm {
@@ -939,7 +939,7 @@ void checkDesc(const EcoTypeDesc* d) {
     if (d->kind > static_cast<uint8_t>(EcoTypeKind::Tagged)) descFatal(d, "a type descriptor has an unknown kind");
 }
 
-// The fast path (T10), for the root list compiled code passes (CGEN_110): every descriptor of the program once,
+// The fast path (T10), for the root list compiled code passes (CGEN_115): every descriptor of the program once,
 // in strictly ascending key order, closed over its children. Numbers each root by its position, which is the
 // id the general path gives it, and returns true. Returns false for any other list, after writing ids that the
 // general path then overwrites.
@@ -1069,7 +1069,7 @@ std::string dumpText(const EcoTypeGraph* g) {
     for (uint32_t i = 0; g->types && i < g->type_count; ++i) {
         const EcoTypeInfo& t = g->types[i];
         // The 12 bytes of `data` exactly as stored, padding included: the two registration paths must agree
-        // byte for byte (CGEN_110).
+        // byte for byte (CGEN_115).
         const auto* d = reinterpret_cast<const unsigned char*>(&t) + offsetof(EcoTypeInfo, data);
         std::snprintf(buf, sizeof buf, "t %u id=%u kind=%u data=", i, t.type_id, static_cast<unsigned>(t.kind));
         out += buf;

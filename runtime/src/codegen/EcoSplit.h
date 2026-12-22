@@ -282,7 +282,7 @@ std::vector<std::string> splitFactsCallees(const SplitFacts &facts, llvm::String
 // `spec.hiddenProgramDecls`, default otherwise), the module flags are copied.
 // With `spec.withGlobals` it also holds every global definition with its
 // initializer and the source's non-symbol operations (the data unit).
-// The members keep the source's order. Fills `info.exports` with every owned
+// The members are in canonical order (by role, then symbol name; B8b), not the source's. Fills `info.exports` with every owned
 // function and empties `info.exportsLate`. Reads `module` and `facts` only,
 // so several threads may call it at once. Returns an error if `facts` are of
 // another module, a node is not a defined function, or the fact check fails.
@@ -294,37 +294,53 @@ llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> cloneUnitModule(
 // module: the definitions the data unit's slices share out.
 uint64_t splitFactsGlobalDefinitions(const SplitFacts &facts);
 
+// The number of data slices for `definitions` global definitions at most
+// `perSlice` to a slice on average: the least power of two B with
+// B * perSlice >= definitions (1 for none). A pure function of the count, a
+// size class with no memory of an earlier build, so a clean build and an
+// incremental one slice alike (plans/incremental-front-end-03-order-free-
+// output.md B8a, CGEN_106). `perSlice` must be at least 1. Of a facts'
+// module: `dataSliceCount(splitFactsGlobalDefinitions(facts), perSlice)`.
+unsigned dataSliceCount(uint64_t definitions, unsigned perSlice);
+
+// The slice of the global named `name` among `slices` (a power of two): the
+// top log2(slices) bits of xxh3_64 of the name (B8a). A global's slice
+// depends on its name and the slice count only, so adding or removing a
+// global changes its own slice alone unless the count crosses a size class.
+unsigned dataSliceOf(llvm::StringRef name, unsigned slices);
+
 /**
  * The data unit's slices (plans/eco-run-tiering-12-lazy-cached-startup.md,
- * B1), computed once from the facts: the role set of the whole data unit as
+ * B1, with the name-hash assignment of plans/incremental-front-end-03 B8a),
+ * computed once from the facts: the role set of the whole data unit as
  * `cloneUnitModule` builds it (every global definition owned), the global
- * definitions in node order, and the symbol uses that do not depend on the
- * slice. Read-only once built; shared by threads.
+ * definitions in member (name) order with the slice each hashes to, and the
+ * symbol uses that do not depend on the slice. Read-only once built; shared
+ * by threads.
  */
 struct DataSlicePlan {
-    unsigned maxGlobals = 0;
-    std::vector<uint32_t> defs;                          // global definitions, node order
-    std::vector<std::pair<uint32_t, uint8_t>> members;   // the data unit's roles, ascending
+    unsigned maxGlobals = 0;   // per slice on average (dataSliceCount's perSlice)
+    unsigned count = 1;        // dataSliceCount(defs.size(), maxGlobals)
+    std::vector<uint32_t> defs;                          // global definitions, member (name) order
+    std::vector<uint32_t> defSlice;                      // per definition: dataSliceOf its name
+    std::vector<uint32_t> sliceBegin, sliceDefs;         // per slice, its definitions' ordinals
+    std::vector<std::pair<uint32_t, uint8_t>> members;   // the data unit's roles, member order
     std::vector<char> baseUsed;                          // per node: named whatever the slice
     std::vector<uint32_t> demotedBegin, demotedUses;     // per definition, what it names demoted
     std::vector<uint32_t> demotedCount;                  // per node: definitions naming it demoted
-    // The number of slices (at least 1).
-    unsigned slices() const {
-        return (unsigned)std::max<uint64_t>(1, (defs.size() + maxGlobals - 1) / maxGlobals);
-    }
+    // The number of slices (a power of two, at least 1).
+    unsigned slices() const { return count; }
 };
 
 // The names slice `part`'s object must define (tiering 12, A4: a manifest hit's pre-link check,
-// with no slice module built): its global definitions in node order, without private, internal
-// and available-externally ones, as the slice module defines them.
+// with no slice module built): the global definitions `dataSliceOf` puts in `part` of
+// `dataSliceCount(splitFactsGlobalDefinitions(facts), maxGlobals)`, in name order, without
+// private, internal and available-externally ones, as the slice module defines them.
 std::vector<std::string> dataSliceExportedNames(const SplitFacts &facts, unsigned maxGlobals,
                                                 unsigned part);
-// The number of data slices of at most `maxGlobals` global definitions (`DataSlicePlan::slices`),
-// from the facts alone (tiering 12, A5).
-unsigned dataSliceCount(const SplitFacts &facts, unsigned maxGlobals);
 
-// Plans the data unit's slices of at most `maxGlobals` (at least 1) global
-// definitions each. Reads `module` and `facts` only.
+// Plans the data unit's slices of `maxGlobals` (at least 1) global
+// definitions each on average. Reads `module` and `facts` only.
 llvm::Expected<DataSlicePlan> planDataSlices(mlir::ModuleOp module, const SplitFacts &facts,
                                              unsigned maxGlobals);
 

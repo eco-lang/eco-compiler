@@ -147,7 +147,7 @@ function assertHandOver(dir, r, root, where) {
   assert.match(rel, new RegExp(`^eco-stuff/[^/]+/${where}eco-run-${root}-[0-9]+\\.mlir$`));
   const abs = path.join(dir, rel);
   assert.ok(r.err.includes(abs), "the report names " + abs + ":\n" + r.err);
-  // MLIR bytecode starts with ML\xEFR; a bundle of bytecode fragments (CGEN_112, the optimized
+  // MLIR bytecode starts with ML\xEFR; a bundle of bytecode fragments (CGEN_117, the optimized
   // default) with ECOB.
   const head = [...fs.readFileSync(abs).subarray(0, 4)];
   const bytecode = [0x4d, 0x4c, 0xef, 0x52], bundle = [0x45, 0x43, 0x4f, 0x42];

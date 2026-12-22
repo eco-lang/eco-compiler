@@ -59,11 +59,11 @@ std::unique_ptr<mlir::Pass> createRCEliminationPass();
 // pipeline, so that no reader of type ids, and no canonicalization or CSE, sees a key.
 std::unique_ptr<mlir::Pass> createEcoDensifyTypeIdsPass();
 
-// Creates a pass that replaces the module's eco.type_desc ops (CGEN_109) by the equivalent eco.type_table and every
+// Creates a pass that replaces the module's eco.type_desc ops (CGEN_114) by the equivalent eco.type_table and every
 // use of them (eco.type_id, eco.dbg arg_types, eco.value.eq type, an eco.flags_type symbol) by the descriptor's rank
 // in key order (eco::lowerTypeDescsToTable in dialect/EcoTypeKeys.h). A no-op on a module without descriptors. It runs
 // first, before EcoDensifyTypeIds, only under the --type-descs=table fallback (EcoPipelineOptions::typeDescsTable); by
-// default EcoToLLVM lowers descriptors natively (CGEN_110).
+// default EcoToLLVM lowers descriptors natively (CGEN_115).
 std::unique_ptr<mlir::Pass> createEcoTypeDescsToTablePass();
 
 // Creates a pass that fails if a direct eco.call names a function the module neither defines nor declares

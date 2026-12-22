@@ -448,7 +448,7 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
         auto unbound = eco::decodeSplitFactsUnbound(lm.getContext(), factsBytes);
         if (!unbound)
             return fail("unbound facts: " + llvm::toString(unbound.takeError()));
-        if (eco::dataSliceCount(**unbound, per) != slices)
+        if (eco::dataSliceCount(eco::splitFactsGlobalDefinitions(**unbound), per) != slices)
             return fail("the data slice count from the facts differs");
         if (!forEachParallel(slices, [&](uint32_t k, std::string &w) {
                 auto m = eco::cloneDataSliceModule(module, facts, *sa, k);
@@ -512,7 +512,7 @@ int programItemsCheck(const std::string &input, mlir::ModuleOp module, const eco
             return fail("cannot read the input again");
         llvm::SourceMgr sm;
         sm.AddNewSourceBuffer(std::move(*file), llvm::SMLoc());
-        auto m2 = mlir::parseSourceFile<mlir::ModuleOp>(sm, c2.get());
+        auto m2 = eco::loadProgramModule(sm, c2.get());   // a bundle too (CGEN_117)
         if (!m2 || mlir::failed(mlir::verify(*m2)) ||
             mlir::failed(eco::runEcoToLLVMPipeline(*m2, eco::closedWorldPipelineOptions(), nullptr)))
             return fail("the second pipeline run failed");
@@ -756,8 +756,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (part == 0) {
-                const unsigned oracle =
-                    (unsigned)std::max<uint64_t>(1, (defined + dataSlicesCheck - 1) / dataSlicesCheck);
+                const unsigned oracle = eco::dataSliceCount(defined, dataSlicesCheck);
                 if (oracle != slices) {
                     llvm::outs() << "data-slices: " << slices << " slices from the facts, " << oracle
                                  << " from the clone\n";

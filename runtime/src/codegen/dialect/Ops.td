@@ -512,7 +512,7 @@ def Eco_DbgOp : Eco_Op<"dbg", [DeclareOpInterfaceMethods<SymbolUserOpInterface>]
     When `arg_type_ids` is present, uses the global type graph for
     pretty-printing with full Elm syntax (field names, constructor names).
 
-    `arg_types` is the position-independent form of `arg_type_ids` (CGEN_036, CGEN_109): one
+    `arg_types` is the position-independent form of `arg_type_ids` (CGEN_036, CGEN_114): one
     `eco.type_desc` symbol per operand. An op carries at most one of the two.
     `eco::lowerTypeDescsToTable` rewrites `arg_types` to `arg_type_ids` (the descriptors' ranks).
 
@@ -591,7 +591,7 @@ def Eco_TypeDescOp : Eco_Op<"type_desc", [
 ]> {
   let summary = "One type of the program's type graph, named by its stable key";
   let description = [{
-    The position-independent form of one entry of `eco.type_table` (CGEN_109): one module-level
+    The position-independent form of one entry of `eco.type_table` (CGEN_114): one module-level
     symbol per type, named `__eco_type_<A>_<B>` after the type's stable key, two 52-bit lanes
     written as 13 lowercase hex digits each (`key = array<i64: A, B>`; the verifier checks the
     name). It refers to other types only by their descriptor symbols, never by number, so adding
@@ -600,7 +600,7 @@ def Eco_TypeDescOp : Eco_Op<"type_desc", [
     `eco.flags_type`, all symbol references.
 
     `shape` is the hash of the descriptor's own content with its children written by key; two
-    copies of one key must have equal shapes (the runtime checks this at registration, HEAP_107).
+    copies of one key must have equal shapes (the runtime checks this at registration, HEAP_109).
     `kind` is the `EcoTypeKind` (runtime TypeInfo.hpp); `type_name` ("Module.Name" of a custom
     type), `builtin` (`EcoBuiltin`), `flags` (`kTypeOpaque` 1, `kTypeFunctionBearing` 2) and
     `type_args` are the type's metadata. The other attributes depend on the kind, and each kind
@@ -680,7 +680,7 @@ def Eco_TypeIdOp : Eco_Op<"type_id", [
     The type id of the type `desc` names (an `eco.type_desc`), as an `i64`, for the kernels that
     take a type id (`Debug.toString`, the Dynamic kernels, port and flags registration). The id
     is not known at compile time: it is the runtime's dense number for the descriptor's key
-    (HEAP_107), so it is a symbol reference here and a load of the descriptor's first word once
+    (HEAP_109), so it is a symbol reference here and a load of the descriptor's first word once
     lowered, never a constant (FORBID_DBG_002). Two `eco.type_id` of one symbol are equal, so the
     op is `Pure` and may be CSE'd; it has no folder.
 

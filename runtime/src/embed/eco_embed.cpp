@@ -75,7 +75,7 @@ static std::atomic<Elm::Platform::HoldToken> g_lifetime{Elm::Platform::kNoHold};
 // reference to `eco_main` shows. Two layouts:
 //
 //   version 1 (a program lowered from an `eco.type_table`): { &__eco_type_graph or null, flags type id, 0 }
-//   version 2 (a program lowered from `eco.type_desc` ops, CGEN_110):
+//   version 2 (a program lowered from `eco.type_desc` ops, CGEN_115):
 //             { u32 2, u32 root count, &__eco_type_roots, flags descriptor or null }
 //
 // Version 1 begins with a pointer that is null or 8-aligned, so its first 32-bit word (little-endian, the only
@@ -104,7 +104,7 @@ static const EcoProgramInfoV2& programInfoV2() {
 
 // Makes the program's type graph the registered one, so the type and builder functions work before start. Run at
 // load time; `__eco_init_globals` registers the same graph again later, which changes nothing (version 2:
-// `eco_register_type_descs` is idempotent per roots array, HEAP_107).
+// `eco_register_type_descs` is idempotent per roots array, HEAP_109).
 static bool ensureGraph() {
     if (programInfoIsV2()) {
         const EcoProgramInfoV2& info = programInfoV2();

@@ -100,7 +100,7 @@ So H1 is the only counter-named family left in native output with descriptors on
   The globals are still pushed to the module front in first-demand order; position no longer matters once 2.5's canonical unit order lands.
 - Linkage now: keep `Internal` (one module). For separately compiled units later: `linkonce_odr` + `comdat any` (ELF/COFF; weak on Mach-O),
   `hidden`, for both the bytes global and the slot. Equal names then mean equal content (ODR holds by construction), the linker keeps one, and
-  the slot is shared, so the per-address interning keeps working. This needs the same EcoReachability amendment CGEN_110 already
+  the slot is shared, so the per-address interning keeps working. This needs the same EcoReachability amendment CGEN_115 already
   anticipates for descriptors (it internalizes/rejects hidden reached definitions today) and JITLink weak-definition handling in the engine
   (today exactly one data unit defines every global, so no duplicate ever reaches the linker).
 
@@ -124,7 +124,7 @@ So H1 is the only counter-named family left in native output with descriptors on
 4. Runtime: an E2E program comparing `==` of the same literal from two modules and a pattern/literal pair (identity is not observable in Elm,
    so this only guards the interning and slot path; ECO_STRLIT_CACHE=0 and =1).
 
-### 1.5 Invariant (new row, e.g. `CGEN_111`)
+### 1.5 Invariant (new row, e.g. `CGEN_116`)
 
 > STRING GLOBALS ARE NAMED BY CONTENT. Every non-empty string literal and string-case pattern lowers to the global `__eco_str_<h>`, `<h>` the
 > 128-bit xxh3 of its UTF-8 bytes in 32 hex digits, `[n x i8]` for ASCII text and `[n x u16]` (utf8ToUtf16) otherwise, with the slot

@@ -2,9 +2,9 @@
 // RUN: %ecoc %s -emit=jit --type-descs=table 2>&1 | %FileCheck %s --check-prefix=EXEC
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s --check-prefix=EXEC
 //
-// The last line runs the same module through the native descriptor lowering (CGEN_110), which must print the same.
+// The last line runs the same module through the native descriptor lowering (CGEN_115), which must print the same.
 //
-// eco::lowerTypeDescsToTable (CGEN_109; EcoTypeDescsToTable, the --type-descs=table fallback) over every kind, written out of key order, and every use form. The table is
+// eco::lowerTypeDescsToTable (CGEN_114; EcoTypeDescsToTable, the --type-descs=table fallback) over every kind, written out of key order, and every use form. The table is
 // the front end's layout of the same types in key order (Compiler.GenerateMlir.TypeTable): per type, its fields,
 // constructors (each constructor's fields after its name) and function arguments are appended; strings are
 // deduplicated in first-use order, a type's own names before its type_name; a bare constructor's field count has

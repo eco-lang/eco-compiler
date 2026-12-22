@@ -1,5 +1,5 @@
 /**
- * Tests for the type descriptors and their registration (runtime TypeDesc.hpp, HEAP_107).
+ * Tests for the type descriptors and their registration (runtime TypeDesc.hpp, HEAP_109).
  */
 
 #ifndef TYPE_DESC_TEST_HPP

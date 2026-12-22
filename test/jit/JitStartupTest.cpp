@@ -116,7 +116,7 @@ struct Source {
         if (!plan) TEST_FAIL("planDataSlices: " + llvm::toString(plan.takeError()));
         const unsigned slices = plan->slices();
         // Tiering 12, A5: the count from the facts alone (no operation read).
-        TEST_ASSERT(eco::dataSliceCount(*facts, per) == slices);
+        TEST_ASSERT(eco::dataSliceCount(eco::splitFactsGlobalDefinitions(*facts), per) == slices);
         TEST_ASSERT(eco::splitFactsGlobalDefinitions(*facts) == plan->defs.size());
         for (unsigned part = 0; part < slices; ++part) {
             uint64_t defined = 0;
@@ -124,13 +124,19 @@ struct Source {
             if (!want) TEST_FAIL("the oracle: " + llvm::toString(want.takeError()));
             if (part == 0) {
                 // DataSliceCountFromFacts: the count the serial path finds in slice 0's clone.
-                const unsigned oracle = (unsigned)std::max<uint64_t>(1, (defined + per - 1) / per);
+                const unsigned oracle = eco::dataSliceCount(defined, per);
                 if (oracle != slices)
                     TEST_FAIL("slices: " + std::to_string(slices) + " from the facts, " +
                               std::to_string(oracle) + " from the clone");
             }
             auto got = eco::cloneDataSliceModule(*module, *facts, *plan, part);
             if (!got) TEST_FAIL("cloneDataSliceModule: " + llvm::toString(got.takeError()));
+            // B8a: every definition the slice holds is one its name hashes to.
+            for (auto g : (*got)->getOps<mlir::LLVM::GlobalOp>())
+                if ((g.getValue() || !g.getInitializerRegion().empty()) &&
+                    eco::dataSliceOf(g.getSymName(), slices) != part)
+                    TEST_FAIL(g.getSymName().str() + " is in slice " + std::to_string(part) +
+                              ", not the one its name hashes to");
             if (mlir::failed(mlir::verify(**got))) TEST_FAIL("a direct slice does not verify");
             const std::string a = generic(**want), b = generic(**got);
             if (a != b)
@@ -166,7 +172,7 @@ struct Source {
 void testDataSliceModulesEqualGlobals() {
     for (unsigned level : {0u, 2u}) {
         Source s(globalsProgram(40), level, /*pipeline=*/false);
-        TEST_ASSERT(s.compareSlices(1) == 40);   // every one of the 40 globals is a definition
+        TEST_ASSERT(s.compareSlices(1) == 64);   // 40 global definitions: the least power of two with room (B8a)
         for (unsigned per : {2u, 3u, 7u, 2000u})
             (void)s.compareSlices(per);
     }

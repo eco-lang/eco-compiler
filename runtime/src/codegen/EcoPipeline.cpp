@@ -111,8 +111,8 @@ bool applyTypeDescsFlag(const std::string &mode) {
 
 void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     // First, only under the fallback (`typeDescsTable`): type descriptors to
-    // the table form with compile-time ranks (CGEN_109); by default EcoToLLVM
-    // lowers them natively (CGEN_110). Then stable type keys to type-table
+    // the table form with compile-time ranks (CGEN_114); by default EcoToLLVM
+    // lowers them natively (CGEN_115). Then stable type keys to type-table
     // indices (CGEN_099), before any pass reads a type id or could fold a
     // marked constant.
     if (opts.typeDescsTable)

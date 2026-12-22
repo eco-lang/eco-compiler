@@ -1,13 +1,13 @@
 //===- TypeDesc.hpp - Per-type descriptors and their registration ----------===//
 //
 // A type descriptor is the position-independent form of one entry of the type graph (TypeInfo.hpp): one
-// self-contained global per type, named by the type's stable key (`__eco_type_<A>_<B>`, CGEN_109), that refers
+// self-contained global per type, named by the type's stable key (`__eco_type_<A>_<B>`, CGEN_114), that refers
 // to the types it is built from by address, never by number. No compiled artifact then holds a dense type id or
 // a table position, so adding a type to a program changes no other type's descriptor and no function's code.
 //
 // The runtime still wants the dense flat graph every reader uses (TypeGraph.hpp: the printers, Dynamic,
 // Json.Auto, ports, the embedding API). `eco_register_type_descs` builds it once at startup from the program's
-// root list (HEAP_107):
+// root list (HEAP_109):
 //
 //   1. it closes the roots over child pointers;
 //   2. it merges descriptors with equal keys (two copies of one type, e.g. from two JIT objects); a different
@@ -134,7 +134,7 @@ const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t 
 
 extern "C" {
 /// `Elm::tg::registerTypeDescs` for compiled code: `__eco_init_globals` (or the embedding's load-time setup)
-/// calls it once with the program's descriptor roots, before any Elm code runs (HEAP_107).
+/// calls it once with the program's descriptor roots, before any Elm code runs (HEAP_109).
 void eco_register_type_descs(const void* const* roots, uint32_t n);
 }
 

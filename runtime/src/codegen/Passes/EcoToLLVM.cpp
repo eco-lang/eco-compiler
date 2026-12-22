@@ -336,7 +336,7 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
 
         // The program's host flags type (`eco.flags_type` on @main, PORT_007), read before Stage 0 erases @main
         // and emitted with the type graph as `__eco_program_info` (createProgramInfo).
-        // With type descriptors (CGEN_109) it is a symbol naming the flags type's descriptor, which goes into
+        // With type descriptors (CGEN_114) it is a symbol naming the flags type's descriptor, which goes into
         // `__eco_program_info` version 2; the attribute is removed then, as the descriptor op it names is about to
         // become an LLVM global.
         bool hasMain = false;
@@ -357,12 +357,12 @@ struct EcoToLLVMPass : public PassWrapper<EcoToLLVMPass, OperationPass<ModuleOp>
         const bool hasTypeDescs = !module.getOps<eco::TypeDescOp>().empty();
         if (hasTypeDescs && programFlagsType != 0xFFFFFFFFu) {
             module.emitError("eco.flags_type is an integer type id in a module with type descriptors; it must be "
-                             "the flags type's descriptor symbol (CGEN_101, CGEN_109)");
+                             "the flags type's descriptor symbol (CGEN_101, CGEN_114)");
             signalPassFailure();
             return;
         }
 
-        // Type descriptors become their globals, the roots array and its count (CGEN_110), before anything is
+        // Type descriptors become their globals, the roots array and its count (CGEN_115), before anything is
         // converted: the bodies' eco.type_id and eco.dbg arg_types name them.
         if (failed(lowerTypeDescs(module))) {
             signalPassFailure();

@@ -200,7 +200,7 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
 
                 -- The host flags' type, which lowering bakes into `__eco_program_info`
                 -- so that a host can build the flags before the program starts. With
-                -- names.typeDescs on, the flags type's descriptor symbol (CGEN_101, CGEN_109).
+                -- names.typeDescs on, the flags type's descriptor symbol (CGEN_101, CGEN_114).
                 flagsTypeAttr =
                     case typeIds.flags of
                         Just flagsId ->

@@ -1,6 +1,6 @@
 // RUN: not %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// CGEN_109: each kind carries exactly its own attributes; a List has an `elem`, never a `prim`.
+// CGEN_114: each kind carries exactly its own attributes; a List has an `elem`, never a `prim`.
 //
 // CHECK: error: 'eco.type_desc' op 'prim' is not used by kind 1
 

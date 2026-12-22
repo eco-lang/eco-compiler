@@ -8,7 +8,7 @@ remaining: "Steps T1 to T8, T10 and T11 are implemented in the working tree (sna
 
 Part of `incremental-front-end-00-master.md`. Audit and design:
 `design_docs/incremental-builds/stable-ids/type-descriptors-design.md`. Measurements:
-`.../measurements.md`. Invariants: CGEN_109, CGEN_110, HEAP_107, FORBID_DBG_002.
+`.../measurements.md`. Invariants: CGEN_114, CGEN_115, HEAP_109, FORBID_DBG_002.
 
 ## Goal
 
@@ -128,7 +128,7 @@ expected compile errors with equal text; `jit` 97 of 97 equal, `aot` 97 of 97, `
 (`t8-t11-oracle.txt`): the same counts, 0 failing lines, 180 s.
 
 **T10, registration time.** Two changes in `TypeGraph.cpp`, no layout or ABI change:
-- A fast path for the root list compiled code passes (CGEN_110: every descriptor once, in strictly
+- A fast path for the root list compiled code passes (CGEN_115: every descriptor once, in strictly
   ascending key order, closed over children): registration checks that form and numbers the
   roots by position, skipping the closure set, the `std::map` merge and the second lookup per
   descriptor. Any other list (tests, duplicate copies, roots not closed) takes the general path,
@@ -167,7 +167,7 @@ default's `hash` changes and caches written by an older compiler are not reused.
 the table form now ask for it (`TestPipeline.typeTableConfig`, `runToMlirTable`: `DbgTypeIds`,
 `TypeTableMeta`, `PortRegistrationTest`'s table fixtures, `StableNamesLocalityTest`'s type-key
 cases, the `TypeDescs` oracle's off arm); `StringSwitchesTest` accepts the `type = @...` form of
-`eco.value.eq`. CGEN_109, HEAP_107 and the theory docs (`mlir-generation.md`, `runtime.md`) are
+`eco.value.eq`. CGEN_114, HEAP_109 and the theory docs (`mlir-generation.md`, `runtime.md`) are
 amended.
 
 Reference self-compile output (`proj-base`, the fixed source of `sid-n9`):

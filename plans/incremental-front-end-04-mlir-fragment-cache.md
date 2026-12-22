@@ -472,6 +472,55 @@ C5, where G2 can check it.
 **Garbage collection and deletes.** The sweep deletes cache files by exact path from a computed
 list, one at a time. It never deletes directories recursively.
 
+### After the rebase onto master (2026-12-22/23)
+
+The branch was rebased onto master, which had gained the JIT tiering, program cache, unit manifest
+and parallel data slices work. Repairs (snapshot `rebase-base` before, `rebase-done` after):
+- **Data slices: one design.** Master's slicer cut by position; B8a's by name hash. B8a's assignment
+  now lives in master's planner (`EcoSplit.h`: `dataSliceCount`, `dataSliceOf`, `DataSlicePlan`,
+  `cloneDataSliceModule`, `dataSliceExportedNames`); the duplicate count function is gone. Details in
+  part 03, "After the rebase onto master".
+- **Readers of a program accept bundles.** Audited every reader of front-end output: ecoc, eco-boot,
+  EcoNativeDriver, the JVM driver, ecogen, MaxVerify and EcoProgramLoader (`parseAndPrepareSource`,
+  used by eco-run, EcoRunner, `eco-jit-link-bench` and the program cache's fallback path) already
+  went through `eco::loadProgramModule`. One more was found and switched:
+  `eco-native-lower-check --program-items-check --twice` re-read its input with `parseSourceFile`.
+  Master's program cache keys a program by the BLAKE3 of the input file's bytes (`EcoRunDriver`),
+  so a bundle keys correctly, and it stores the module after the whole-program pipeline as plain
+  bytecode, which `readProgramModule` reads. No code sniffs the bytecode magic except MaxVerify
+  (accepts `ECOB`) and `eco-run-front.test.js` (accepts both); test hosts and scripts parse only
+  their own text fixtures.
+- **Merge review.** A line check of every file the branch changed against snapshot `p04-c3` found
+  nothing lost except the moved slice functions; the three B8 test fixes (JitLinkTest's slice names
+  by `dataSliceOf`, JitHotUnitsTest's per-function printing, `check-eco-run-cli.sh`'s builtin
+  status read) are in. `docs/build-targets.md` gained the missing `jit-locality` row.
+- **Invariant ids.** Master kept its ids; the branch's rows moved to CGEN_114 (TypeDescriptors),
+  CGEN_115 (TypeDescriptorLowering), CGEN_116 (StringGlobals), CGEN_117 (ModuleStructure: the
+  bundle) and HEAP_109 (TypeDescriptorRegistration). 150 references in 61 files were renumbered;
+  each was decided by whether its line came from the branch (snapshot `p04-c3` or a branch-only
+  file) or from master's tree. The 365 remaining mentions of the old numbers are all master's rows.
+
+**Gates after the rebase (logs `/tmp/stable-ids/logs/rebase-*.txt`, each run once):**
+- `full`: passed. Unit tests and JIT E2E 4,067 of 4,067, eco-run quick leg 158 of 158, JS E2E 399
+  of 399, eco-test compat 18 + 18. The TLA+ canary warns on `runtime/src/allocator/TypeGraph.cpp`
+  (M1, part 02's registry, hash `e53e1dcc4bff`), as before the rebase; `test/tla/manifest.txt` is master's, unchanged. The
+  branch did add an entry for that change to `test/tla/M1-snapshot-mark/AUDIT.md` (2026-12-21,
+  verdict "no model change needed"); it was left in place for the user to decide.
+- `full-jvm`: passed. JVM E2E 2,002 (13 skipped) + 115 stress, classfile 82, dialect 37, lowering
+  48, eco-test compat 18, `.jar` output 9 of 9.
+- `jit-locality`: PASS, the same misses as before the rebase (types 1/167 and 1/167, many 2/169
+  with 2/2 data slices, abi 9/69 and 1/63).
+- `type-descs-oracle`: 0 failing lines (jit 97, aot 97, host 19, jvm 62).
+- `bootstrap`: passed (JS and native fixed points, Stage 9b; eco run CLI 25 of 25).
+- `order-shuffle` (native `eco` of the bootstrap, seeds 1 to 3, self-compile included): PASS,
+  0 differences over 1,968 programs (115 skipped); self-compile 73,558 ops equal.
+- Master's separate gates: `run-eco-run-tests-tiered` 163 of 163; the tier legs in their quick form (`run-eco-run-tier-legs.sh ... quick`;
+  the whole-corpus target takes longer): tier-all, tier-half, tier-drain, tier-default and
+  tier-rtdyld 158 of 158; tier-gc and tier-gc-caf0 156 of 158, failing `FlateNativeTest` and
+  `WebSocketHttp2ManyTest`, master's known tiny-nursery failures (also with tiering off,
+  plans/eco-run-tiering-10-switch-on.md "Parity legs"; R-B6/R-B15/R-B23/R-B25). Not run:
+  `run-jit-run-e2e-tier` and `run-jit-run-e2e` over the whole corpus, `run-signal-storm`.
+
 ## Gates
 
 | Gate | Procedure | Passes when |

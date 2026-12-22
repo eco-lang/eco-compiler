@@ -1,6 +1,6 @@
 // RUN: not %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// CGEN_101, CGEN_109: a symbol-valued eco.flags_type names an eco.type_desc.
+// CGEN_101, CGEN_114: a symbol-valued eco.flags_type names an eco.type_desc.
 //
 // CHECK: error: 'func.func' op eco.flags_type 'other' does not name an eco.type_desc
 

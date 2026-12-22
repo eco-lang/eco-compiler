@@ -2,7 +2,7 @@
 // RUN: %ecoc %s -emit=jit --type-descs=table 2>&1 | %FileCheck %s
 //
 // The typed printer (print_typed_value, RuntimeExports.cpp) reading a graph registered from natively lowered type
-// descriptors (CGEN_110, HEAP_107): the first line lowers each eco.type_desc to its own global and registers them
+// descriptors (CGEN_115, HEAP_109): the first line lowers each eco.type_desc to its own global and registers them
 // at startup (`eco_register_type_descs`), the second takes the compile-time-ranks fallback (`--type-descs=table`,
 // EcoTypeDescsToTable), and both must print the same. The first five checks are those of
 // type_table_wrapper_nullable_print.mlir, whose hand-written table these descriptors reproduce; then a recursive

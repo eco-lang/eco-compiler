@@ -37,6 +37,8 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 
@@ -680,6 +682,9 @@ void buildModuleFromRoles(const SplitFacts &F,
             gv.setLinkage(LLVM::Linkage::External);
             gv.setVisibility_(LLVM::Visibility::Hidden);
             gv.removeComdatAttr();
+            // Declared like any lazy unit's array declaration (B8c): length 0.
+            if (auto at = dyn_cast<LLVM::LLVMArrayType>(gv.getGlobalType()))
+                gv.setGlobalType(LLVM::LLVMArrayType::get(at.getElementType(), 0));
             m.getBody()->push_back(d);
             last = d;
             break;
@@ -737,7 +742,7 @@ struct SplitPlan {
 // set to a value other than empty or `0`, prints a summary of the split to
 // stderr.
 // Whether `name` is a type descriptor global (`__eco_type_<13 hex>_<13 hex>`,
-// CGEN_109) or the descriptors' roots or their count (`lowerTypeDescs`).
+// CGEN_114) or the descriptors' roots or their count (`lowerTypeDescs`).
 bool isTypeDescriptorGlobalName(llvm::StringRef name) {
     if (name == "__eco_type_roots" || name == "__eco_type_root_count")
         return true;
@@ -796,7 +801,7 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
     }
     // Globals: the owner of their first already-placed referrer in module
     // order, else 0. Type descriptors and their roots are pinned to 0
-    // (CGEN_110): placed by referrer, they would move between partitions as
+    // (CGEN_115): placed by referrer, they would move between partitions as
     // code is edited.
     for (uint32_t i = 0; i < n; ++i) {
         if (owner[i] < 0)
@@ -1493,17 +1498,6 @@ void shallowSymbolUses(Operation *op, llvm::ArrayRef<StringRef> skip, const symg
 
 } // namespace
 
-namespace {
-// The global definitions in node order: `DataSlicePlan::defs` (the data unit owns every one).
-std::vector<uint32_t> globalDefinitions(const SplitFacts &F) {
-    std::vector<uint32_t> out;
-    for (uint32_t i = 0; i < F.n; ++i)
-        if (F.g.nodes[i].isGlobal && F.g.nodes[i].isDef)
-            out.push_back(i);
-    return out;
-}
-} // namespace
-
 bool splitFactsBound(const SplitFacts &F) { return (bool)F.src; }
 
 void forEachSplitFactsGlobal(const SplitFacts &F, llvm::function_ref<void(llvm::StringRef)> f) {
@@ -1512,20 +1506,30 @@ void forEachSplitFactsGlobal(const SplitFacts &F, llvm::function_ref<void(llvm::
             f(n.name.getValue());
 }
 
-unsigned dataSliceCount(const SplitFacts &F, unsigned maxGlobals) {
-    const uint64_t defs = globalDefinitions(F).size();
-    return (unsigned)std::max<uint64_t>(1, (defs + maxGlobals - 1) / std::max(1u, maxGlobals));
+unsigned dataSliceCount(uint64_t definitions, unsigned perSlice) {
+    perSlice = std::max(1u, perSlice);
+    uint64_t slices = 1;
+    while (slices * perSlice < definitions)
+        slices *= 2;
+    return (unsigned)slices;
+}
+
+unsigned dataSliceOf(llvm::StringRef name, unsigned slices) {
+    if (slices <= 1)
+        return 0;
+    const unsigned bits = llvm::Log2_32(slices);
+    return (unsigned)(llvm::xxh3_64bits(name) >> (64 - bits));
 }
 
 std::vector<std::string> dataSliceExportedNames(const SplitFacts &F, unsigned maxGlobals,
                                                 unsigned part) {
-    const std::vector<uint32_t> defs = globalDefinitions(F);
+    const unsigned slices = dataSliceCount(splitFactsGlobalDefinitions(F), maxGlobals);
     std::vector<std::string> out;
-    const size_t from = (size_t)part * maxGlobals;
-    const size_t to = std::min(defs.size(), from + maxGlobals);
-    for (size_t k = from; k < to; ++k)
-        if (!F.g.nodes[defs[k]].localGlobal)
-            out.push_back(F.g.nodes[defs[k]].name.getValue().str());
+    for (const symgraph::Node &node : F.g.nodes)
+        if (node.isGlobal && node.isDef && !node.localGlobal &&
+            dataSliceOf(node.name.getValue(), slices) == part)
+            out.push_back(node.name.getValue().str());
+    std::sort(out.begin(), out.end());   // the slice module's (name) order
     return out;
 }
 
@@ -1582,6 +1586,22 @@ llvm::Expected<DataSlicePlan> planDataSlices(ModuleOp module, const SplitFacts &
     }
     for (uint32_t t : g.extraRoots)
         use(t);
+    // B8a: each definition goes to the slice its name hashes to.
+    p.count = dataSliceCount(p.defs.size(), maxGlobals);
+    p.defSlice.resize(p.defs.size());
+    p.sliceBegin.assign(p.count + 1, 0);
+    for (size_t k = 0; k < p.defs.size(); ++k) {
+        p.defSlice[k] = dataSliceOf(g.nodes[p.defs[k]].name.getValue(), p.count);
+        p.sliceBegin[p.defSlice[k] + 1] += 1;
+    }
+    for (unsigned s = 0; s < p.count; ++s)
+        p.sliceBegin[s + 1] += p.sliceBegin[s];
+    p.sliceDefs.resize(p.defs.size());
+    {
+        std::vector<uint32_t> at(p.sliceBegin.begin(), p.sliceBegin.end() - 1);
+        for (size_t k = 0; k < p.defs.size(); ++k)
+            p.sliceDefs[at[p.defSlice[k]]++] = (uint32_t)k;
+    }
     return std::move(p);
 }
 
@@ -1591,14 +1611,16 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
         return llvm::createStringError(std::errc::invalid_argument,
                                        "cloneDataSliceModule: the facts are of another module");
     const symgraph::Graph &g = F.g;
-    const uint64_t lo = (uint64_t)part * p.maxGlobals;
-    const uint64_t hi = std::min<uint64_t>(lo + p.maxGlobals, p.defs.size());
+    if (part >= p.count)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "cloneDataSliceModule: no slice %u of %u", part, p.count);
     // What the module names before unused declarations go: every member's
     // part that does not depend on the slice, the demoted definitions' own
     // attributes, and the slice's definitions in full.
     std::vector<char> used(p.baseUsed);
     std::vector<uint32_t> demoted(p.demotedCount);
-    for (uint64_t k = lo; k < hi; ++k) {
+    for (uint32_t s = p.sliceBegin[part]; s < p.sliceBegin[part + 1]; ++s) {
+        const uint64_t k = p.sliceDefs[s];
         const uint32_t i = p.defs[k];
         for (uint32_t e = p.demotedBegin[k]; e < p.demotedBegin[k + 1]; ++e)
             demoted[p.demotedUses[e]] -= 1;
@@ -1614,7 +1636,7 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
     for (auto [i, role] : p.members) {
         if (role == 1) {
             const uint64_t k = def++;
-            if (k >= lo && k < hi)
+            if (p.defSlice[k] == part)
                 members.push_back({i, 1});
             else if (used[i])
                 members.push_back({i, 4});

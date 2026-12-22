@@ -1,6 +1,6 @@
 #!/bin/bash
 # check-type-descs-oracle.sh — the type-descriptor oracle (plans/incremental-front-end-02-type-descriptors.md,
-# steps T7 and T8; invariants CGEN_109, CGEN_110, HEAP_107).
+# steps T7 and T8; invariants CGEN_114, CGEN_115, HEAP_109).
 #
 #   usage: check-type-descs-oracle.sh [<repo-root> [<build-dir>]]
 #

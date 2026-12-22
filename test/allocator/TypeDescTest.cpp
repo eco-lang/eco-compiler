@@ -1,6 +1,6 @@
 /**
  * Tests for the type descriptors and their registration (runtime TypeDesc.hpp, `eco_register_type_descs`,
- * HEAP_107).
+ * HEAP_109).
  *
  * The descriptors are built by hand, as the native lowering of `eco.type_desc` lays them out, for every kind:
  * primitives, a list, a recursive custom type, two mutually recursive ones, a Nullable, a Tagged union with a
@@ -271,7 +271,7 @@ void test_descs_build_the_table_graph() {
 }
 
 void test_sorted_roots_fast_path() {
-    // Roots as compiled code passes them (CGEN_110): every type once, in ascending key order, closed over
+    // Roots as compiled code passes them (CGEN_115): every type once, in ascending key order, closed over
     // children. Registration numbers them by position (its fast path) and gives the same graph.
     const EcoTypeGraph* prev = tg::graph();
     Program p;

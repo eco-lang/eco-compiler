@@ -368,29 +368,29 @@ No linkonce is needed for the minimal version: today every AOT and JIT build low
 
 ### 2.8 Invariants (proposed wording)
 
-- **CGEN_109 (new) TYPE DESCRIPTORS.** With `names.typeDescs` on (which requires `names.stable`):
+- **CGEN_114 (new) TYPE DESCRIPTORS.** With `names.typeDescs` on (which requires `names.stable`):
   - The front end emits no `eco.type_table`. It emits one module-level `eco.type_desc @__eco_type_<A>_<B>` per registered type, in ascending (A,B) order. (A,B) are two independent 52-bit StableHash lanes of the type's layout-key walk (`StableNames.typeKeyPair`); there is no probing, and an equal pair for two layout keys crashes code generation.
   - A descriptor holds every fact the s4 table held for that type: kind, prim/constraint, builtin, flags, name, type args, record fields in heap-layout order with names and field-name order, ctors by tag with names, bare bit and fields, Nullable null word and names, function args and result.
   - It refers to other types only by descriptor symbol, never by number.
   - Every type id that code generation emits is a symbol reference: `eco.type_id`, `eco.dbg` `arg_types`, `eco.value.eq` `type`, `@main` `eco.flags_type` (or 0xFFFFFFFF).
   - `shape` is the hash of the descriptor's own content, children by key.
   - The content of a descriptor is a function of its key and the program's repr facts for that type (EraseWrappers, Nullable, Tagged, record layout). A cached unit is reusable only if those facts are part of its key.
-- **CGEN_099 (amend).** Prefix: "With `names.typeDescs` off, …" (the rest unchanged). Add: "With it on see CGEN_109; no dense id or key appears in front-end output."
+- **CGEN_099 (amend).** Prefix: "With `names.typeDescs` off, …" (the rest unchanged). Add: "With it on see CGEN_114; no dense id or key appears in front-end output."
 - **CGEN_035 (amend).** "… at most one `eco.type_table`, and never together with `eco.type_desc` ops."
 - **CGEN_036 (amend).** Add: "or, with `arg_types`, each symbol names an `eco.type_desc` of the module."
 - **CGEN_101 (amend).** "Every port/flags type id is an `eco.type_id` (typeDescs on) or a marked constant. `__eco_program_info` version 2 is `{2, root_count, roots, flags_desc}`."
-- **CGEN_110 (new) DESCRIPTOR LOWERING.**
+- **CGEN_115 (new) DESCRIPTOR LOWERING.**
   - Each `eco.type_desc` lowers to one writable global of the same name (EcoTypeDesc, TypeDesc.hpp), self-contained: internal arrays and names are GEPs into itself; other types are addresses of their globals. Word 0 is 0xFFFFFFFF.
   - All descriptors and `__eco_type_roots` are placed in partition 0 / the JIT data unit, never in a tier-1 object.
   - `eco.type_id` and `arg_types` lower to a 32-bit load of word 0; no dense id is ever a code constant.
   - Linkage is External; linkonce_odr/COMDAT only once units are compiled separately, together with an EcoReachability amendment.
-- **HEAP_107 (new) RUNTIME TYPE IDS.**
+- **HEAP_109 (new) RUNTIME TYPE IDS.**
   - `eco_register_type_descs` runs once, before any Elm code and before the eco thread (or at embed load time). It closes the roots over children, merges descriptors with equal keys (a different `shape_hash` is fatal), numbers them densely in ascending key order, writes each number into word 0 of every copy, and publishes the equivalent flat EcoTypeGraph by `setGraph`.
   - Runtime type ids are process-local and per build: never persisted, never sent across a process boundary (hosts use printed names), never compared across programs.
 - **FORBID_DBG_002 (new).**
   - With `names.typeDescs` on, no pass may fold, CSE across or duplicate-merge `eco.type_id` with constants; nothing may store a descriptor address into a heap object or an Elm-visible Int (handles are runtime ids only).
   - No code may embed a dense type id as an immediate.
-- **NAME_001 (amend, kind 5).** "With `names.typeDescs` on a type is named by its descriptor symbol `__eco_type_<A>_<B>`; nothing in front-end or object output is positional (CGEN_109/110)."
+- **NAME_001 (amend, kind 5).** "With `names.typeDescs` on a type is named by its descriptor symbol `__eco_type_<A>_<B>`; nothing in front-end or object output is positional (CGEN_114/115)."
 - **JVM_DBG_001, JVM_EQ_002 (amend).** "eco-jvmc first rebuilds the dense table from `eco.type_desc` ops in key order (`eco::lowerTypeDescsToTable`), or densifies `type_keys`; the payload equals the s4 payload for the same program."
 
 ### 2.9 Theory docs to amend
@@ -444,7 +444,7 @@ No linkonce is needed for the minimal version: today every AOT and JIT build low
    - Env `ECO_DUMP_TYPE_GRAPH=path` makes the runtime dump the registered flat graph. For each Debug/Dynamic/port E2E program, the dump with typeDescs on must equal the dump with it off (both are key-ranked). Restrict this to a CI-free local gate if it needs two builds.
    - `full`, `TEST_FILTER=` for the eco-system Dynamic/port tests, the embed tests, `full-jvm`.
    - **The minimal version is complete here.**
-8. **Measure (§2.11), then flip the default to on**, with a NAME_001/CGEN_109 status update.
+8. **Measure (§2.11), then flip the default to on**, with a NAME_001/CGEN_114 status update.
 9. **Delete the old path:** the `eco.type_table` front-end output, `type_keys`, `EcoDensifyTypeIds`, marked constants, program info v1. Keep `eco.type_table` in the dialect only for hand-written fixtures, or port the fixtures.
 10. **Separate compilation** (with the incremental build work): per-unit roots `__eco_type_roots$u`, `linkonce_odr` + COMDAT/weak_odr emission, EcoReachability acceptance, thin-link key→shape check.
 11. **JVM `eq$<A>` names** (diff-stable classes). Ports `Flags.java:105`/`PortJson.java:101,249` `(int)` casts to guarded ones regardless.

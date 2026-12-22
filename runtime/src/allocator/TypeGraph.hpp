@@ -58,7 +58,7 @@ uint32_t graphGeneration();
 /// The text form of `g` (null gives a "none" form): every count, every entry of every array, `data` of each type
 /// as its 12 raw bytes and each string escaped, one line per entry. Two graphs are equal for every reader iff
 /// their texts are equal; the type-descriptor oracle compares the graph registered from descriptors with the one
-/// from the table form of the same program (CGEN_110, HEAP_107).
+/// from the table form of the same program (CGEN_115, HEAP_109).
 std::string dumpText(const EcoTypeGraph* g);
 
 /// With `ECO_DUMP_TYPE_GRAPH` set to a path, or to `stderr`, writes `dumpText(g)` there, once per graph. Called by

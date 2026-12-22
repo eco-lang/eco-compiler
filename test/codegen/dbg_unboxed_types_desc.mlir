@@ -1,7 +1,7 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 // RUN: %ecoc %s -emit=jit --type-descs=table 2>&1 | %FileCheck %s
 //
-// eco.dbg with arg_types (CGEN_036, CGEN_110) over unboxed operands: an Int (i64), a Float (f64) and a Char (i32)
+// eco.dbg with arg_types (CGEN_036, CGEN_115) over unboxed operands: an Int (i64), a Float (f64) and a Char (i32)
 // are passed raw, their kind (1, 2, 3) or'ed into bits 31:30 of the runtime id loaded from the descriptor, and a
 // Bool boxed (kind 0). The typed printer must print each as dbg_unboxed_types.mlir's untyped calls do,
 // and the --type-descs=table fallback (the kind packed into a constant) the same.

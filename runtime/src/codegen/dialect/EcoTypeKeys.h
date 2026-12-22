@@ -9,7 +9,7 @@
 // every native pipeline (`EcoDensifyTypeIds`, `eco::buildEcoToEcoPipeline`) and the first step of eco-jvmc.
 //
 // `lowerTypeDescsToTable` turns the position-independent form of the type information (one `eco.type_desc` per type,
-// named by key, CGEN_109) back into that table form, for the readers that want compile-time dense ids.
+// named by key, CGEN_114) back into that table form, for the readers that want compile-time dense ids.
 //
 // They live in the dialect library, not with the passes, because the JVM lowering links the dialect but not the
 // native passes.
@@ -45,11 +45,11 @@ inline constexpr const char *kTypeKeyMarker = "eco.type_key";
 // the table lacks), which would otherwise index the runtime's type graph with a value of 2^32 or more.
 mlir::LogicalResult densifyTypeIds(mlir::ModuleOp module);
 
-// Replaces the module's `eco.type_desc` ops (CGEN_109) by the equivalent `eco.type_table` and every symbol use of
+// Replaces the module's `eco.type_desc` ops (CGEN_114) by the equivalent `eco.type_table` and every symbol use of
 // them by the descriptor's rank, its index in ascending (key[0], key[1]) order: the compile-time-ranks form, which
 // every reader of the table form understands unchanged. It is the first step of eco-jvmc (JVM_DBG_001, JVM_EQ_002)
 // and, under the native `--type-descs=table` fallback only, the first pass of the native pipeline
-// (`EcoTypeDescsToTable`); natively descriptors are otherwise lowered to globals (CGEN_110).
+// (`EcoTypeDescsToTable`); natively descriptors are otherwise lowered to globals (CGEN_115).
 //
 // The table is laid out exactly as the front end lays out its own (`Compiler.GenerateMlir.TypeTable`) for the same
 // types in the same order, so the result equals the table form of the same program: entry i of `types` is the

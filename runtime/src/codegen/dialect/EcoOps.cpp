@@ -2191,7 +2191,7 @@ LogicalResult ListFilterMapOp::verify() {
 
 
 //===----------------------------------------------------------------------===//
-// Type descriptors (CGEN_109) and the ops that name them
+// Type descriptors (CGEN_114) and the ops that name them
 //===----------------------------------------------------------------------===//
 
 // Checks that `sym` names an `eco.type_desc`, reporting `what` on `op` if it does not.

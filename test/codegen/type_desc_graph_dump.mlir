@@ -1,7 +1,7 @@
 // RUN: env ECO_DUMP_TYPE_GRAPH=stderr %ecoc %s -emit=jit 2>&1 | %FileCheck %s
 // RUN: env ECO_DUMP_TYPE_GRAPH=stderr %ecoc %s -emit=jit --type-descs=table 2>&1 | %FileCheck %s
 //
-// The layout oracle of the native descriptor lowering (CGEN_110, HEAP_107; TypeDesc.hpp has no static tie to the
+// The layout oracle of the native descriptor lowering (CGEN_115, HEAP_109; TypeDesc.hpp has no static tie to the
 // emitter): the descriptors of every kind (those of type_desc_to_table_kinds.mlir, written out of key order) are
 // lowered to their globals, registered at startup by eco_register_type_descs, which reads them back through the
 // EcoTypeDesc structs, and the registered flat graph is dumped (ECO_DUMP_TYPE_GRAPH, TypeGraph.cpp dumpText). The

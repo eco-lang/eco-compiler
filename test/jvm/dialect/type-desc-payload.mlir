@@ -1,5 +1,5 @@
 // The type-table payload of a program written with type descriptors equals that of the same program written with
-// the hand-written table they must give (CGEN_109, JVM_DBG_001): eco-jvmc rebuilds the table from the descriptors
+// the hand-written table they must give (CGEN_114, JVM_DBG_001): eco-jvmc rebuilds the table from the descriptors
 // (eco::lowerTypeDescsToTable) before the payload is written, so the `ecotypetable 1` text the main class hands to
 // TypeTable.register is byte-identical. The programs are test/jvm/lowering/type-desc-payload{,-table}.mlir, which
 // the lowering suite also runs (same output).

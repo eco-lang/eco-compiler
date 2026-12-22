@@ -549,13 +549,13 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// eco.type_id -> load of the descriptor's runtime id (CGEN_110)
+// eco.type_id -> load of the descriptor's runtime id (CGEN_115)
 //===----------------------------------------------------------------------===//
 
 /**
  * The pattern that replaces `eco.type_id @K` with a 32-bit load of word 0 of
  * the descriptor global `@K` (`EcoTypeDesc::runtime_id`, written by
- * `eco_register_type_descs` before any Elm code runs, HEAP_107), zero-extended
+ * `eco_register_type_descs` before any Elm code runs, HEAP_109), zero-extended
  * to i64. The id is never a constant of the code (FORBID_DBG_002).
  */
 struct TypeIdOpLowering : public OpConversionPattern<TypeIdOp> {
@@ -686,7 +686,7 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType, StringR
     };
 
     if (auto roots = module.lookupSymbol<LLVM::GlobalOp>(kTypeRootsName)) {
-        // Version 2 (CGEN_101, CGEN_110): { 2, root count, &__eco_type_roots, flags descriptor or null }.
+        // Version 2 (CGEN_101, CGEN_115): { 2, root count, &__eco_type_roots, flags descriptor or null }.
         auto rootsTy = dyn_cast<LLVM::LLVMArrayType>(roots.getGlobalType());
         int64_t count = rootsTy ? static_cast<int64_t>(rootsTy.getNumElements()) : 0;
         auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {i32Ty, i32Ty, ptrTy, ptrTy});
@@ -725,7 +725,7 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType, StringR
 }
 
 //===----------------------------------------------------------------------===//
-// eco.type_desc -> one self-contained global per type (CGEN_110)
+// eco.type_desc -> one self-contained global per type (CGEN_115)
 //===----------------------------------------------------------------------===//
 //
 // A descriptor global is one literal struct:

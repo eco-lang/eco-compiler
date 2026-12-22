@@ -1,4 +1,4 @@
-// Type descriptors on the JVM (CGEN_109, JVM_DBG_001, JVM_EQ_002): eco-jvmc first rebuilds the dense type table
+// Type descriptors on the JVM (CGEN_114, JVM_DBG_001, JVM_EQ_002): eco-jvmc first rebuilds the dense type table
 // from the module's eco.type_desc ops in key order (eco::lowerTypeDescsToTable) and rewrites eco.type_id, eco.dbg's
 // arg_types, eco.value.eq's type and eco.flags_type to the ranks. The descriptors cover every kind (those of
 // test/codegen/type_desc_to_table_kinds.mlir, written out of key order); type-desc-payload-table.mlir is the same

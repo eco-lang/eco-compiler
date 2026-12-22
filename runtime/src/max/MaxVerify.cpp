@@ -91,7 +91,7 @@ std::string verifyModule(const std::filesystem::path &file) {
     auto buffer = llvm::MemoryBuffer::getFile(file.string(), /*IsText=*/false);
     if (!buffer)
         return "cannot read " + file.string() + ": " + buffer.getError().message();
-    // A bundle of fragments (CGEN_112) is bytecode too.
+    // A bundle of fragments (CGEN_117) is bytecode too.
     const bool bytecode = mlir::isBytecode((*buffer)->getMemBufferRef()) ||
                           eco::isProgramBundle((*buffer)->getBuffer());
 

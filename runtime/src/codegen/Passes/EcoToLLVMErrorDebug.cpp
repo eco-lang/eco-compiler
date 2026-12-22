@@ -47,7 +47,7 @@ namespace {
  * operand, it emits a single `eco_dbg_print_typed(values, type_ids, count)`
  * call over two stack arrays: each i64 or ptr(1) operand as an i64 word
  * (other types are stored unconverted), and each type id truncated to i32.
- * With `arg_types` instead (CGEN_110), each type word is a 32-bit load of the
+ * With `arg_types` instead (CGEN_115), each type word is a 32-bit load of the
  * named descriptor's runtime id with the operand's kind or'ed into bits 31:30.
  * Otherwise it emits one call per operand: an i64 operand goes to
  * `eco_dbg_print_int`, an f64 to `eco_dbg_print_float`, an i32 (a Char) to
@@ -81,7 +81,7 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
         auto args = adaptor.getArgs();
 
         auto argTypeIds = op.getArgTypeIds();
-        // `arg_types` (CGEN_036, CGEN_110): one type descriptor symbol per operand, whose runtime id is loaded
+        // `arg_types` (CGEN_036, CGEN_115): one type descriptor symbol per operand, whose runtime id is loaded
         // from word 0 of the descriptor global; never a constant of the code (FORBID_DBG_002).
         ArrayAttr argTypes = op.getArgTypesAttr();
         const bool typed = (argTypeIds && argTypeIds->size() == args.size()) ||

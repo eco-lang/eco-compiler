@@ -4521,7 +4521,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                           , ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr loggedType ]
                                           )
                                         , if Ctx.typeDescsOn ctx1c then
-                                            -- CGEN_109: the descriptors' symbols, never numbers.
+                                            -- CGEN_114: the descriptors' symbols, never numbers.
                                             ( "arg_types"
                                             , ArrayAttr Nothing
                                                 [ Ctx.typeIdAttr ctx1c labelTypeId

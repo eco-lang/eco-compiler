@@ -1192,8 +1192,10 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
         return produceDataSlicesSerial(cancel, use);
     const unsigned n = lowering_.dataSliceGlobals;
     // Tiering 12, A5: the slice count from the facts alone; the full plan (roles and uses, read
-    // from the module's operations) only once a slice misses, after the module's latch.
-    const unsigned slices = dataSliceCount(*facts_, n);
+    // from the module's operations) only once a slice misses, after the module's latch. Every
+    // global definition is in the slice its name hashes to (dataSliceOf, B8a), so the manifest's
+    // slice entries, the exported names and both paths agree on which slice holds a global.
+    const unsigned slices = dataSliceCount(splitFactsGlobalDefinitions(*facts_), n);
     std::once_flag planOnce;
     std::optional<DataSlicePlan> plan;
     std::string planError;

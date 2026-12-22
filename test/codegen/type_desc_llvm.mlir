@@ -2,7 +2,7 @@
 // RUN: %ecoc %s -emit=llvm -opt -exe-reachability 2>&1 | %FileCheck %s --check-prefix=OPT
 // RUN: %ecoc %s -emit=llvm --type-descs=table 2>&1 | %FileCheck %s --check-prefix=TABLE
 //
-// The native lowering of eco.type_desc (CGEN_110). Each descriptor is ONE writable global of its own name: the
+// The native lowering of eco.type_desc (CGEN_115). Each descriptor is ONE writable global of its own name: the
 // EcoTypeDesc header (TypeDesc.hpp: runtime_id 0xFFFFFFFF, kind, builtin, flags with kDescHasMeta 0x80, version
 // 1, the two key lanes, the shape, then name, n, n_items, a, b, items), followed by its own arrays and NUL-terminated
 // names, which the header points into with GEPs on the global itself; other types are the addresses of their

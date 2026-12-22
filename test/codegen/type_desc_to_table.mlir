@@ -2,7 +2,7 @@
 // RUN: %ecoc %s -emit=llvm --type-descs=table 2>&1 | %FileCheck %s
 //
 // eco::lowerTypeDescsToTable (EcoTypeDescsToTable, the first pass of the pipeline under the --type-descs=table
-// fallback; CGEN_109): the descriptors of the three types of type_table_meta_llvm.mlir give exactly its hand-written
+// fallback; CGEN_114): the descriptors of the three types of type_table_meta_llvm.mlir give exactly its hand-written
 // table, so the same globals. The descriptors are written out of key order; the table is in key order.
 //
 //   key (1, 1): Int.  key (2, 1): "Main.T", builtin Maybe, no constructors, one type argument (Int).

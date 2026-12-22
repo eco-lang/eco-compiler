@@ -855,7 +855,7 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeGraph(OpBuilder &builder) co
 }
 
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateRegisterTypeDescs(OpBuilder &builder) const {
-    // eco_register_type_descs(roots: ptr, n: i32) -> void (TypeDesc.hpp, HEAP_107)
+    // eco_register_type_descs(roots: ptr, n: i32) -> void (TypeDesc.hpp, HEAP_109)
     auto funcTy = LLVM::LLVMFunctionType::get(VOID_TY, {PTR_TY, I32_TY});
     return getOrCreateFunc(builder, "eco_register_type_descs", funcTy, /*gcLeaf=*/true);
 }

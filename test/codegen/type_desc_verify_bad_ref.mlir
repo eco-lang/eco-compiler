@@ -1,6 +1,6 @@
 // RUN: not %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// CGEN_109: a descriptor refers to other types only by descriptor symbol; a reference to a function (or to nothing)
+// CGEN_114: a descriptor refers to other types only by descriptor symbol; a reference to a function (or to nothing)
 // is rejected.
 //
 // CHECK: error: 'eco.type_desc' op field type 'helper' is not an eco.type_desc

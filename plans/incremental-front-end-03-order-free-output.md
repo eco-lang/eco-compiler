@@ -40,7 +40,7 @@ The two groups touch different code and can be worked on in parallel.
 | B4 | **Done 2026-12-22** | Design below (under B4). Self-compile and E2E: 0 B4-class differences (seed 1: from 20 and 73). Ports are registered in key order. The solver probe (`test.shuffleSolver`) finds the solver's own order dependences, left to part 05 M7 (below). `PostSettleDevirtTest`, `CafDedupeTest`, `ShuffleTest`. |
 | B5 | **Done 2026-12-22** | Struct-return promotion is a worklist and parameter-split promotion has no cap; the self-compile output is unchanged by them. Hoists are named by content (257 renamed); a budget overrun is an error. `CafHoistTest`. |
 | B6 | **Done 2026-12-22** | Five census paths are hard failures; none fires on the self-compile or E2E. The merge census fires: 13 of 918 merged bodies differ in lambda-set annotations (part 05 M7). |
-| B7 | **Done 2026-12-22** | `__eco_str_<xxh3_128>` shared by literals and patterns, counters gone; CGEN_111; `test/codegen/string_literal_names.mlir`, `EcoSplitUnitModuleTest` (one added literal changes one unit). Object locality below. |
+| B7 | **Done 2026-12-22** | `__eco_str_<xxh3_128>` shared by literals and patterns, counters gone; CGEN_116; `test/codegen/string_literal_names.mlir`, `EcoSplitUnitModuleTest` (one added literal changes one unit). Object locality below. |
 | B8 | **Done 2026-12-22** (a to d) | Hash-bucket data slices, name-ordered unit modules, zero-length array declarations, sole-caller trees; CGEN_106 amended; `unit_plan_sole_caller.mlir`, `EcoSplitUnitModuleTest`; the object-level locality gate `jit-locality` (`test/scripts/check-jit-locality.{sh,py}`). Details under "B7 and B8 as built". |
 | B9 | Not started (optional; part 03 is done without it) | Left as written: decide after part 04's slices dump. |
 
@@ -222,10 +222,11 @@ each is now a hard failure:
   (`EcoRuntime::stringGlobals`, name to text), gives it the module's location, and aborts on another
   text under that name (no probe; test hook `ECO_TEST_STRING_NAME_CLASH`). `stringLiteralCounter`,
   `stringLiteralIndexForOp`, `caseIdForOp` and the case counter are deleted; pattern globals are now
-  built deferred like literals. Invariant CGEN_111. On the self-compile the runtime interns 441
+  built deferred like literals. Invariant CGEN_116. On the self-compile the runtime interns 441
   literal Strings at startup instead of 484 (shared globals).
 - B8a: `dataSliceCount` (least power of two with room for 2,000 definitions each on average, no
-  hysteresis) and `dataSliceOf` (top bits of `xxh3_64` of the name), `EcoUnitLowering.cpp`; the engine
+  hysteresis) and `dataSliceOf` (top bits of `xxh3_64` of the name), `EcoUnitLowering.cpp` (since the
+  rebase onto master, `EcoSplit.cpp`: see "After the rebase onto master" below); the engine
   and `eco-jit-link-bench` use the count. The self-compile has 32 slices (34 before).
 - B8b: `cloneUnitModule` orders a unit module by role, then name. B8d makes the plan's member list
   head first, then names, so the request key's `owned` order is canonical too.
@@ -387,6 +388,35 @@ it), 2026-12-22:
 `full` and `full-jvm` ran before ports were sorted and `shuffleSolver` was split off. A run of
 `full` filtered to the port programs (`TEST_FILTER=Port`) afterwards passed 53 of 53 E2E tests;
 its eco-run quick leg then stopped because no test matched the filter. No bootstrap was run.
+
+**After the rebase onto master (2026-12-22/23).** Master brought its own data slicer (tiering 12,
+B1: `planDataSlices` and `cloneDataSliceModule` for the parallel startup path, `dataSliceExportedNames`
+for the unit manifest's pre-link check, a facts-only `dataSliceCount(const SplitFacts &, n)`), which
+cut slices by position (the k-th run of 2,000 definitions in node order). Two slicers would have
+disagreed on which slice holds a global, so the manifest's slice ids, the parallel path and B8a's
+serial path would have named different objects `eco-data.<k>`. Now there is one design, B8a's:
+- `dataSliceCount(uint64_t definitions, unsigned perSlice)` and `dataSliceOf(name, slices)` moved to
+  `EcoSplit.h`/`.cpp` and are the only slice functions (the facts overload is gone; callers pass
+  `splitFactsGlobalDefinitions(facts)`).
+- `DataSlicePlan` records the count and, per definition (in member order, which B8b makes name
+  order), its name-hash slice and per-slice definition lists; `cloneDataSliceModule` keeps the
+  definitions hashing to `part` and fails on a part past the count; a demoted definition of another
+  slice is declared with array length 0 (B8c), as `buildDataUnitModuleFor` does.
+- `dataSliceExportedNames` lists the facts' exported definitions hashing to `part`, in name order.
+- `buildDataUnitModuleFor` (serial path, oracle) is unchanged. Checked equal: `eco-native-lower-check
+  --data-slices-check` at 2,000, 50 and 7 per slice on a bundle (`Bench.mlir`: 4, 128 and 1,024
+  slices identical) and `--program-items-check --twice` (6,945 units, 4 slices, unbound-facts
+  names equal); `JitStartupTest` (now also checks each held definition's hash; 40 definitions at
+  one per slice give 64 slices, not 40), `EcoSplitUnitModuleTest`, `JitLink/lazyDataSlices`.
+- B8b's role-then-name member order: the only consumers of `unitModuleRoles` are `cloneUnitModule`
+  and `planDataSlices`, which both walk the list in order; nothing assumed node order.
+- B8c, B8d and B7 survived the merge (line check against snapshot `p04-c3`); master's new code has
+  no assumption about string-global names.
+- Invariant ids renumbered (master kept its ids): CGEN_109 to CGEN_114 (TypeDescriptors), CGEN_110
+  to CGEN_115 (TypeDescriptorLowering), CGEN_111 to CGEN_116 (StringGlobals), CGEN_112 to CGEN_117
+  (ModuleStructure), HEAP_107 to HEAP_109 (TypeDescriptorRegistration). CGEN_106, CGEN_111
+  (JitPreparedModule) and JITC_006 amended to name the one slice assignment. Gates: part 04,
+  "After the rebase onto master".
 
 ## Steps
 

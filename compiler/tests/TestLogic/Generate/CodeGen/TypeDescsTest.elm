@@ -18,6 +18,6 @@ import TestLogic.Generate.CodeGen.TypeDescs exposing (expectTypeDescs)
 -}
 suite : Test
 suite =
-    Test.describe "CGEN_109: type descriptors (names.typeDescs)"
+    Test.describe "CGEN_114: type descriptors (names.typeDescs)"
         [ StandardTestSuites.expectSuite expectTypeDescs "passes the type descriptor checks and equals the type table"
         ]

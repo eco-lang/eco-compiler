@@ -88,10 +88,10 @@ struct EcoPipelineOptions {
     // the environment variable `ECO_REACH_MLIR` set to exactly `0` suppresses
     // it.
     bool reachability = false;
-    // Whether to lower type descriptors (`eco.type_desc`, CGEN_109) the
+    // Whether to lower type descriptors (`eco.type_desc`, CGEN_114) the
     // compile-time-ranks way: `EcoTypeDescsToTable` first, so the module is
     // lowered exactly as the equivalent `eco.type_table` would be. Off, the
-    // default, descriptors are lowered natively (CGEN_110): one global each,
+    // default, descriptors are lowered natively (CGEN_115): one global each,
     // read by symbol, ids assigned at startup. The fallback for diagnosis;
     // `--type-descs=table` on ecoc and eco-boot, or `ECO_TYPE_DESCS=table`
     // in the environment of any driver, sets it (`typeDescsTableDefault`).

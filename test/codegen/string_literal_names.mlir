@@ -4,7 +4,7 @@
 // RUN: %ecoc %s -emit=jit 2>&1 | %FileCheck %s --check-prefix=OUT
 // RUN: env ECO_STRLIT_CACHE=0 %ecoc %s -emit=jit 2>&1 | %FileCheck %s --check-prefix=OUT
 //
-// String globals are named by content (CGEN_111; plans/incremental-front-end-03-order-free-output.md B7):
+// String globals are named by content (CGEN_116; plans/incremental-front-end-03-order-free-output.md B7):
 // a non-empty literal or string-case pattern lowers to `__eco_str_<h>`, h the 128-bit xxh3 of its UTF-8
 // bytes in 32 hex digits, high half first. One global per distinct text in the module, shared by
 // literals and patterns, `[n x i8]` for ASCII and `[n x i16]` UTF-16 units otherwise, one
@@ -28,7 +28,7 @@
 // NOCACHE: llvm.mlir.addressof @__eco_str_a96faf705af16834e6c632b61e964e1f
 // NOCACHE-NOT: __eco_strlit$
 //
-// CLASH: string global hash clash: two texts are named __eco_str_00000000000000000000000000000000 (CGEN_111)
+// CLASH: string global hash clash: two texts are named __eco_str_00000000000000000000000000000000 (CGEN_116)
 //
 // OUT: [eco.dbg] 1
 // OUT: [eco.dbg] 2

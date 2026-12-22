@@ -769,7 +769,7 @@ getOrCreateTypeIdForMonoType monoType ctx =
                     c.typeRegistry
 
                 -- With names.typeDescs: the descriptor key, never probed
-                -- (CGEN_109). Else the stable key (NAME_001), a clash of which
+                -- (CGEN_114). Else the stable key (NAME_001), a clash of which
                 -- crashes: probing past it would make the key depend on which
                 -- type was registered first (plans/incremental-front-end-03-order-free-output.md
                 -- B6). With names.stable off, the dense first-use index.
@@ -788,7 +788,7 @@ getOrCreateTypeIdForMonoType monoType ctx =
                                         ++ Mono.monoTypeToDebugString other
                                         ++ " and "
                                         ++ Mono.monoTypeToDebugString mt
-                                        ++ " (CGEN_109)"
+                                        ++ " (CGEN_114)"
                                     )
 
                             Nothing ->
@@ -928,7 +928,7 @@ typeDescSymbolOf ctx typeId =
             StableNames.typeDescSymbol pair
 
         Nothing ->
-            crash ("Context.typeDescSymbolOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_109)")
+            crash ("Context.typeDescSymbolOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_114)")
 
 
 {-| How an attribute names the type whose TypeId is `typeId`: its descriptor

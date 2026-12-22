@@ -3,7 +3,7 @@
 // RUN: %ecoc %s -emit=llvm 2>&1 | %FileCheck %s
 // RUN: %ecoc %s -emit=llvm --type-descs=table 2>&1 | %FileCheck %s --check-prefix=TABLE
 //
-// The host flags type with type descriptors (CGEN_101, CGEN_110): @main's eco.flags_type names the flags type's
+// The host flags type with type descriptors (CGEN_101, CGEN_115): @main's eco.flags_type names the flags type's
 // descriptor, and the registration preamble passes `eco.type_id` of it to registerFlagsType. Natively the id is
 // a load of the descriptor's word 0 at run time, written by eco_register_type_descs from __eco_init_globals before
 // main runs, and __eco_program_info is version 2, whose flags pointer the embedding reads the id through after

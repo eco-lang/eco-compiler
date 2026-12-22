@@ -22,9 +22,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SmallVectorMemoryBuffer.h"
-#include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 
 #include <algorithm>
@@ -306,20 +304,6 @@ std::vector<std::string> armImportNames(const SplitFacts &facts, const UnitFeedb
                     add(c);
             }
     return out;
-}
-
-unsigned dataSliceCount(uint64_t definitions, unsigned perSlice) {
-    uint64_t slices = 1;
-    while (slices * perSlice < definitions)
-        slices *= 2;
-    return (unsigned)slices;
-}
-
-unsigned dataSliceOf(llvm::StringRef name, unsigned slices) {
-    if (slices <= 1)
-        return 0;
-    const unsigned bits = llvm::Log2_32(slices);
-    return (unsigned)(llvm::xxh3_64bits(name) >> (64 - bits));
 }
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>

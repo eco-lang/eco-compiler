@@ -362,7 +362,7 @@ void testUnitModuleOrderFree() {
     if (!multi) TEST_FAIL("the fixture has no unit of several members: it shows nothing");
 }
 
-// String globals are named by content (B7, CGEN_111): a program whose functions each hold a
+// String globals are named by content (B7, CGEN_116): a program whose functions each hold a
 // literal, then the same with one more literal in @f0. One function per unit; the only code unit
 // whose digest changes is @f0's.
 void testStringLiteralLocality() {

@@ -995,7 +995,7 @@ generateTypeDescs ctx =
                     pair
 
                 Nothing ->
-                    System.Crash.crash "TypeTable.generateTypeDescs: a registered type has no descriptor key (CGEN_109)"
+                    System.Crash.crash "TypeTable.generateTypeDescs: a registered type has no descriptor key (CGEN_114)"
 
         ref : Mono.MonoType -> MlirAttr
         ref monoType =

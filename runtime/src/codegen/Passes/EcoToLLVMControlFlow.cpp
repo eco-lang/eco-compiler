@@ -522,7 +522,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
     //
     // The comparison is the `__eco_value_eq` marker or `Elm_Kernel_Utils_equal`, as
     // `valueEqStrCaseEnabled` decides. Each non-empty pattern is built as a
-    // string from its global `__eco_str_<h>` (CGEN_111, the global a literal
+    // string from its global `__eco_str_<h>` (CGEN_116, the global a literal
     // of the same text uses); the empty pattern is the embedded Empty
     // constant. It is an error if `op` has no `string_patterns`, and
     // `preMaterializeStringCases` must have created the globals (asserted).
@@ -605,7 +605,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 // which chose the global's element type with the same test:
                 // [N x i8] UTF-8 for ASCII, [N x u16] UTF-16 units otherwise.
                 // Only read here: the global already exists, named by the
-                // text (CGEN_111), shared with literals of the same text.
+                // text (CGEN_116), shared with literals of the same text.
                 std::string globalName = stringGlobalName(pattern);
                 assert(runtime.stringGlobals.count(globalName) &&
                        "string-case global not pre-materialized");

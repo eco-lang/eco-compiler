@@ -10,7 +10,7 @@
 // and `value_enc::encodeNullCons` in EcoToLLVMInternal.h, which own the encoding.
 //
 // A non-empty string literal does need an object, built at run time by a runtime call from a constant global
-// `__eco_str_<h>`, named by its text's content (`stringGlobalName`, CGEN_111), so equal texts share a global
+// `__eco_str_<h>`, named by its text's content (`stringGlobalName`, CGEN_116), so equal texts share a global
 // and no name depends on where a literal occurs. The empty literal is the Empty constant and has no global.
 // The rest of the file follows from one constraint: the body conversion runs in parallel and may not create
 // module-level symbols, so every global is created beforehand, serially, by `preMaterializeStringLiterals`;
@@ -244,7 +244,7 @@ void eco::detail::materializeStringGlobal(OpBuilder &builder, const EcoRuntime &
     if (!inserted) {
         if (it->second != value)
             llvm::report_fatal_error(llvm::Twine("string global hash clash: two texts are named ") +
-                                     globalName + " (CGEN_111)",
+                                     globalName + " (CGEN_116)",
                                      /*gen_crash_diag=*/false);
         return;
     }

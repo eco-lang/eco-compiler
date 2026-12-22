@@ -1,4 +1,4 @@
-// eco.value.eq with a descriptor `type` (CGEN_109, JVM_EQ_002): eco-jvmc first rebuilds the dense table from the
+// eco.value.eq with a descriptor `type` (CGEN_114, JVM_EQ_002): eco-jvmc first rebuilds the dense table from the
 // module's eco.type_desc ops in key order (eco::lowerTypeDescsToTable) and rewrites `type` to the rank as `type_id`,
 // so the sites lower exactly as value-eq-types.mlir's: the types here have the ranks of that fixture's table
 // (6 P = P Float a | Q, 7 Tree = Leaf | Node Tree Int Tree, 8 List Float, 9 { x : Float, s : String },

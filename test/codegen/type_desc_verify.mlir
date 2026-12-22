@@ -1,6 +1,6 @@
 // RUN: %ecoc %s -emit=mlir 2>&1 | %FileCheck %s
 //
-// eco.type_desc (CGEN_109) of every kind, and the ops that name descriptors by symbol: eco.type_id, eco.dbg's
+// eco.type_desc (CGEN_114) of every kind, and the ops that name descriptors by symbol: eco.type_id, eco.dbg's
 // arg_types, eco.value.eq's discardable type and @main's eco.flags_type. The module parses, verifies (each symbol is
 // the name of its key, each kind carries exactly its attributes, every reference names a descriptor) and prints
 // back. The errors are in type_desc_verify_*.mlir; the conversion to the table form in type_desc_to_table*.mlir.

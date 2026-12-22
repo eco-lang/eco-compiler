@@ -149,7 +149,7 @@ namespace cl = llvm::cl;
 // Command Line Options
 //===----------------------------------------------------------------------===//
 
-// The `--type-descs=<mode>` option (CGEN_110): `table` lowers type descriptors through the
+// The `--type-descs=<mode>` option (CGEN_115): `table` lowers type descriptors through the
 // compile-time-ranks table form (`EcoTypeDescsToTable` first), the diagnosis fallback; `native`, the
 // default, lowers each descriptor to its own global. Applied as `ECO_TYPE_DESCS` (eco::applyTypeDescsFlag).
 static cl::opt<std::string> typeDescsMode(

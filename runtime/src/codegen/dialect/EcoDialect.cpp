@@ -48,7 +48,7 @@ void EcoDialect::initialize() {
 // Checks the discardable `eco.*` attributes the dialect gives a meaning to; any other passes.
 //
 // `eco.flags_type` (on `@main`, CGEN_101): an integer type id (a key or a rank, or 0xFFFFFFFF for no flags), or
-// with type descriptors a symbol naming an `eco.type_desc` (CGEN_109).
+// with type descriptors a symbol naming an `eco.type_desc` (CGEN_114).
 LogicalResult EcoDialect::verifyOperationAttribute(Operation *op, NamedAttribute attr) {
   if (attr.getName().getValue() != "eco.flags_type")
     return success();
