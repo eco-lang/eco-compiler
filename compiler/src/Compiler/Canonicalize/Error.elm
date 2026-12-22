@@ -150,6 +150,9 @@ to underline, what is too large, the actual count and the limit.
 
 `TupleLargerThanThree` is a tuple of more than three elements.
 
+`BadSyntax` is code that didn't parse, which only a recovering parse
+(`Compiler.Parse.Module.fromByteStringRecovering`) keeps in a module.
+
 `TypeVarsUnboundInUnion` is a custom type whose variants use type variables it
 does not declare. It carries the declared variables, then the undeclared ones,
 each with a region where it is used, the first split off so that there is
@@ -194,6 +197,7 @@ type Error
     | Shadowing Name A.Region A.Region
     | TooLarge A.Region TooLargeWhat Int Int
     | TupleLargerThanThree A.Region
+    | BadSyntax A.Region
     | TypeVarsUnboundInUnion A.Region Name (List Name) ( Name, A.Region ) (List ( Name, A.Region ))
     | TypeVarsMessedUpInAlias A.Region Name (List Name) (List ( Name, A.Region )) (List ( Name, A.Region ))
 
@@ -1162,6 +1166,15 @@ toReport source err =
                         ]
                     )
 
+        BadSyntax region ->
+            Report.report "SYNTAX PROBLEM" region <|
+                Code.toSnippet source
+                    region
+                    Nothing
+                    ( D.reflow "I could not parse this code:"
+                    , D.reflow "It was kept as it was written so that the rest of the module could still be parsed, but it has to be fixed before the module can be compiled."
+                    )
+
         TypeVarsUnboundInUnion unionRegion typeName allVars unbound unbounds ->
             unboundTypeVars source unionRegion [ D.fromChars "type" ] typeName allVars unbound unbounds
 
@@ -1957,6 +1970,12 @@ errorEncoder error =
                 , A.regionEncoder region
                 ]
 
+        BadSyntax region ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 37
+                , A.regionEncoder region
+                ]
+
         TypeVarsUnboundInUnion unionRegion typeName allVars unbound unbounds ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 34
@@ -2202,6 +2221,9 @@ errorDecoder =
 
                     33 ->
                         Bytes.Decode.map TupleLargerThanThree A.regionDecoder
+
+                    37 ->
+                        Bytes.Decode.map BadSyntax A.regionDecoder
 
                     34 ->
                         Bytes.Decode.map5 TypeVarsUnboundInUnion

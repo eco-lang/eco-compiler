@@ -1,6 +1,6 @@
 module Compiler.Parse.Declaration exposing
     ( Decl(..)
-    , declaration, infix_
+    , declaration, recoveringDeclaration, infix_
     )
 
 {-| Parses one top-level declaration of a module at a time, so that the module
@@ -35,7 +35,7 @@ name.
 
 # Parsing Declarations
 
-@docs declaration, infix_
+@docs declaration, recoveringDeclaration, infix_
 
 -}
 
@@ -63,7 +63,8 @@ import Compiler.Parse.Variable as Var
 
 `Value` is a value definition, with its annotation if it has one; its region
 starts at the annotation when there is one. `Union` is a custom type, `Alias` a
-type alias and `Port` a port declaration.
+type alias and `Port` a port declaration. `BadSyntax` is a declaration that didn't
+parse, kept as it was written (`recoveringDeclaration`).
 
 -}
 type Decl
@@ -71,6 +72,7 @@ type Decl
     | Union (Maybe Src.Comment) (A.Located Src.Union)
     | Alias (Maybe Src.Comment) (A.Located Src.Alias)
     | Port (Maybe Src.Comment) Src.Port
+    | BadSyntax (A.Located String)
 
 
 {-| A parser for one top-level declaration: an optional doc comment, then a
@@ -98,6 +100,20 @@ declaration =
                                 ]
                         )
             )
+
+
+
+{-| `declaration`, but when recovering (`P.fromByteStringRecovering`) a declaration
+that doesn't parse is kept as a `BadSyntax`, up to the next line that starts in column 1,
+and parsing goes on there (`P.recover`). Parts of a declaration that don't parse are
+kept in the same way inside it (`Compiler.Parse.Expression`), so this is for one whose
+start doesn't.
+-}
+recoveringDeclaration : Space.Parser E.Decl (Src.C2 Decl)
+recoveringDeclaration =
+    P.recover
+        (\text ((A.Region _ end) as region) -> ( ( ( [], [] ), BadSyntax (A.At region text) ), end ))
+        declaration
 
 
 
@@ -223,7 +239,7 @@ chompDefArgsAndBody maybeDocs docComments start name tipe preArgComments revArgs
             |> P.andThen (\_ -> Space.chompAndCheckIndent E.DeclDefSpace E.DeclDefIndentBody)
             |> P.andThen
                 (\preBodyComments ->
-                    P.specialize E.DeclDefBody Expr.expression
+                    P.specialize E.DeclDefBody (P.recover Expr.badExpression Expr.expression)
                         |> P.map
                             (\( ( trailingComments, body ), end ) ->
                                 let

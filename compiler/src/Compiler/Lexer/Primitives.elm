@@ -4,7 +4,8 @@ module Compiler.Lexer.Primitives exposing
     , Row, Col, getPosition, addLocation, addEnd
     , withIndent, withBacksetIndent
     , inContext, specialize
-    , fromByteString, fromSnippet, Snippet
+    , fromByteString, fromByteStringRecovering, fromSnippet, Snippet
+    , recover, recoverConsumed
     , word1, word2, unsafeIndex, isWord, charWidthAt, codePointAt
     , Step(..)
     )
@@ -84,7 +85,12 @@ the state instead of being built from the combinators.
 
 # Running Parsers
 
-@docs fromByteString, fromSnippet, Snippet
+@docs fromByteString, fromByteStringRecovering, fromSnippet, Snippet
+
+
+# Error Recovery
+
+@docs recover, recoverConsumed
 
 
 # Character Utilities
@@ -147,7 +153,8 @@ type PStep x a
 `pos` and `end` are indices into `src` in the units `String.slice` uses, not
 bytes. `end` is where the input stops, which for a snippet can be before the
 end of `src`. `indent` is the column a layout-sensitive construct is measured
-against. `row` and `col` count from 1.
+against. `row` and `col` count from 1. `recovering` is whether `recover` and
+`recoverConsumed` go on after a failure (`fromByteStringRecovering`).
 
 -}
 type alias StateData =
@@ -157,6 +164,7 @@ type alias StateData =
     , indent : Int
     , row : Row
     , col : Col
+    , recovering : Bool
     }
 
 
@@ -361,11 +369,28 @@ where it stopped. A failure gives its own error.
 
 -}
 fromByteString : Parser x a -> (Row -> Col -> x) -> String -> Result x a
-fromByteString (Parser parser) toBadEnd src =
+fromByteString =
+    run False
+
+
+{-| `fromByteString`, recovering from syntax errors where the parser says it can
+(`recover`, `recoverConsumed`): the text that didn't parse there is kept in the
+syntax tree (`Src.BadSyntax`, `Src.BadDefinition`, `Src.PBadSyntax`,
+`Compiler.Parse.Declaration.BadSyntax`) and parsing goes on after it. For tools that
+want a syntax tree of code that is still being typed, such as an editor; a module with
+any of these in it is not one to compile, and canonicalizing one is an error.
+-}
+fromByteStringRecovering : Parser x a -> (Row -> Col -> x) -> String -> Result x a
+fromByteStringRecovering =
+    run True
+
+
+run : Bool -> Parser x a -> (Row -> Col -> x) -> String -> Result x a
+run recovering (Parser parser) toBadEnd src =
     let
         initialState : State
         initialState =
-            State { src = src, pos = 0, end = String.length src, indent = 0, row = 1, col = 1 }
+            State { src = src, pos = 0, end = String.length src, indent = 0, row = 1, col = 1, recovering = recovering }
     in
     case parser initialState of
         Cok a state ->
@@ -426,7 +451,7 @@ fromSnippet (Parser parser) toBadEnd (Snippet.Snippet { fptr, offset, length, of
     let
         initialState : State
         initialState =
-            State { src = fptr, pos = offset, end = offset + length, indent = 0, row = offRow, col = offCol }
+            State { src = fptr, pos = offset, end = offset + length, indent = 0, row = offRow, col = offCol, recovering = False }
     in
     case parser initialState of
         Cok a state ->
@@ -538,6 +563,139 @@ withBacksetIndent backset (Parser parser) =
                 err ->
                     err
         )
+
+
+
+-- ====== RECOVERY ======
+
+
+{-| Produces a parser that runs the given parser and, when recovering
+(`fromByteStringRecovering`) and it fails, skips to the recovery point instead and
+succeeds with `bad` given the text it skipped (from where the parser started) and that
+text's region. Otherwise it is the given parser.
+
+The recovery point is the start of the next line, after the one the parser started on,
+that has something other than spaces on it and starts in the indent's column or to its
+left (column 1 at the top level): where the next `let` definition, `case` branch or
+top-level declaration would start, or the end of the text. At the end of the text there
+is nothing to skip, and the failure stands. Blank lines just before it are
+not part of the skipped text. The lines are read as text, so a line of a `{- -}` comment
+or a `"""` string that starts that far left is a recovery point too.
+
+Both kinds of failure are recovered from, so this belongs where something must follow,
+such as the body after a definition's `=`.
+
+-}
+recover : (String -> A.Region -> a) -> Parser x a -> Parser x a
+recover bad (Parser parser) =
+    Parser
+        (\((State s) as state) ->
+            case parser state of
+                (Cerr _ _ _) as err ->
+                    recoverFrom bad s err
+
+                (Eerr _ _ _) as err ->
+                    recoverFrom bad s err
+
+                ok ->
+                    ok
+        )
+
+
+{-| `recover`, but only after a failure that consumed input: one that gives `Eerr` is
+passed on, so that `oneOf` and `oneOfWithFallback` can still try what comes next. For
+the places where another construct may follow, such as the `in` after a `let`'s
+definitions.
+-}
+recoverConsumed : (String -> A.Region -> a) -> Parser x a -> Parser x a
+recoverConsumed bad (Parser parser) =
+    Parser
+        (\((State s) as state) ->
+            case parser state of
+                (Cerr _ _ _) as err ->
+                    recoverFrom bad s err
+
+                other ->
+                    other
+        )
+
+
+recoverFrom : (String -> A.Region -> a) -> StateData -> PStep x a -> PStep x a
+recoverFrom bad s err =
+    if s.recovering then
+        let
+            skip : Skip
+            skip =
+                recoveryPoint s.src s.end (max 1 s.indent) s.pos { textEnd = s.pos, textBreaks = 0, textCol = s.col } 0 s.col False
+
+            newState : State
+            newState =
+                State
+                    { s
+                        | pos = skip.next
+                        , row = s.row + skip.breaks
+                        , col = skip.col
+                    }
+
+            value : a
+            value =
+                bad (String.slice s.pos skip.text.textEnd s.src)
+                    (A.Region (A.Position s.row s.col) (A.Position (s.row + skip.text.textBreaks) skip.text.textCol))
+        in
+        if skip.next == s.pos then
+            -- At the end of the text: there is nothing to skip.
+            err
+
+        else
+            Cok value newState
+
+    else
+        err
+
+
+{-| Where the skipped text ends (just after its last character other than a space): an
+index, how many line breaks come before it, and the column after it. Then where parsing
+goes on: an index, the line breaks before it, and its column.
+-}
+type alias Skip =
+    { text : SkippedText, next : Int, breaks : Int, col : Col }
+
+
+type alias SkippedText =
+    { textEnd : Int, textBreaks : Int, textCol : Col }
+
+
+{-| Finds the recovery point (see `recover`) for `column`, going on at index `i`, after
+`breaks` line breaks, at column `c`, with the skipped text so far in `text`, and
+`atLineStart` telling whether only spaces have come since the last line break.
+-}
+recoveryPoint : String -> Int -> Col -> Int -> SkippedText -> Int -> Col -> Bool -> Skip
+recoveryPoint src end column i text breaks c atLineStart =
+    if i >= end then
+        { text = text, next = end, breaks = breaks, col = c }
+
+    else
+        let
+            char : Char
+            char =
+                unsafeIndex src i
+        in
+        if char == '\n' then
+            recoveryPoint src end column (i + 1) text (breaks + 1) 1 True
+
+        else if char == ' ' || char == '\r' then
+            recoveryPoint src end column (i + 1) text breaks (c + 1) atLineStart
+
+        else if atLineStart && breaks > 0 && c <= column then
+            { text = text, next = i, breaks = breaks, col = c }
+
+        else
+            let
+                next : Int
+                next =
+                    i + charWidthAt src i end char
+            in
+            recoveryPoint src end column next { textEnd = next, textBreaks = breaks, textCol = c + 1 } breaks (c + 1) False
 
 
 

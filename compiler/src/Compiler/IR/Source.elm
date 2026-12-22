@@ -388,6 +388,10 @@ more, its first two elements kept apart from the rest.
 `Parens` is an expression the source wrapped in parentheses, kept so that they
 can be printed again.
 
+`BadSyntax` is text that didn't parse, where an expression should be, kept as it
+was written: only `Compiler.Lexer.Primitives.fromByteStringRecovering` makes one,
+and canonicalizing one is an error.
+
 -}
 type Expr_
     = Chr String
@@ -413,6 +417,7 @@ type Expr_
     | Tuple (C2 Expr) (C2 Expr) (List (C2 Expr))
     | Shader Shader.Source Shader.Types
     | Parens (C2 Expr)
+    | BadSyntax String
 
 
 {-| Whether a variable names a lower-case value (`LowVar`) or a capitalised one,
@@ -431,12 +436,14 @@ type VarType
 
 `Define` binds a name: it holds the name, the argument patterns, the body, and
 the type annotation if one was written. `Destruct` binds the variables of a
-pattern, as in `( a, b ) = pair`.
+pattern, as in `( a, b ) = pair`. `BadDefinition` is a definition that didn't
+parse, kept as it was written (see `BadSyntax`).
 
 -}
 type Def
     = Define (A.Located Name) (List (C1 Pattern)) (C1 Expr) (Maybe (C1 (C2 Type)))
     | Destruct Pattern (C1 Expr)
+    | BadDefinition String
 
 
 
@@ -478,6 +485,9 @@ constructor's name only; the pattern's own region covers the arguments too.
 `PParens` is a pattern the source wrapped in parentheses, kept so that they can
 be printed again.
 
+`PBadSyntax` is a `case` branch that didn't parse, kept as it was written (see
+`BadSyntax`), its expression then an empty `BadSyntax`.
+
 -}
 type Pattern_
     = PAnything Name
@@ -494,6 +504,7 @@ type Pattern_
     | PStr String Bool
     | PInt Int String
     | PParens (C2 Pattern)
+    | PBadSyntax String
 
 
 
@@ -1689,6 +1700,12 @@ pattern_Encoder pattern_ =
                 , c2Encoder patternEncoder pattern
                 ]
 
+        PBadSyntax text ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 14
+                , BE.string text
+                ]
+
 
 {-| A decoder for one pattern as `pattern_Encoder` writes it.
 -}
@@ -1757,6 +1774,9 @@ pattern_Decoder =
 
                     13 ->
                         Bytes.Decode.map PParens (c2Decoder patternDecoder)
+
+                    14 ->
+                        Bytes.Decode.map PBadSyntax BD.string
 
                     _ ->
                         Bytes.Decode.fail
@@ -1950,6 +1970,12 @@ expr_Encoder expr_ =
                 , c2Encoder exprEncoder expr
                 ]
 
+        BadSyntax text ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 23
+                , BE.string text
+                ]
+
 
 {-| A decoder for one expression as `expr_Encoder` writes it.
 -}
@@ -2077,6 +2103,9 @@ expr_Decoder =
                     22 ->
                         Bytes.Decode.map Parens (c2Decoder exprDecoder)
 
+                    23 ->
+                        Bytes.Decode.map BadSyntax BD.string
+
                     _ ->
                         Bytes.Decode.fail
             )
@@ -2136,6 +2165,12 @@ defEncoder def =
                 , c1Encoder exprEncoder body
                 ]
 
+        BadDefinition text ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 2
+                , BE.string text
+                ]
+
 
 {-| A decoder for a `let` definition as `defEncoder` writes it.
 -}
@@ -2156,6 +2191,9 @@ defDecoder =
                         Bytes.Decode.map2 Destruct
                             patternDecoder
                             (c1Decoder exprDecoder)
+
+                    2 ->
+                        Bytes.Decode.map BadDefinition BD.string
 
                     _ ->
                         Bytes.Decode.fail
