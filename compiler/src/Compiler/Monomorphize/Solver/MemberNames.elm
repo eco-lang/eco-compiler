@@ -1,6 +1,7 @@
 module Compiler.Monomorphize.Solver.MemberNames exposing
     ( Census, emptyCensus, censusToDict
     , nameSpecs, nameSpecsWithoutMembers
+    , dumpRows
     )
 
 {-| The stable symbols of specializations (NAME\_001, steps S2a to S2c of the
@@ -16,8 +17,10 @@ Each member is written instead by a token derived from its interned key
   - a global, constructor, kernel, accessor or partial application by its name;
   - a ground member by its global and its qualifier;
   - a lambda instance by its source lambda's holder name
-    (`FreeLocals.lambdaHolders`: holder global and pre-order ordinal, never the
-    run-wide source-lambda id), its qualifier, its instance tag (a hash of
+    (`FreeLocals.lambdaHolders`: holder global, the names of the `let`
+    definitions around the lambda, and its position among their lambdas;
+    never the run-wide source-lambda id, so adding a lambda to one local
+    definition renames no lambda of another), its qualifier, its instance tag (a hash of
     per-spec let-instance ordinals) and its capture signature with each member
     written by its own token and each captured family by its family's token
     (`Engine.parseCaptureSig`), each set re-sorted as tokens;
@@ -30,10 +33,12 @@ Each member is written instead by a token derived from its interned key
 An interned member's token is `M` and the hash of its key's fragments, so a
 token is short whatever the member's key holds; the tokens are memoized, and a
 member reached again while its own token is being computed is written `^` and
-counted as `memberCycle` (0 expected: a captured lambda is named by its family,
-never by its signature). A member id with no key and no holder is written by
-its id and counted as `unknownMember` (0 expected). The hashes of all interned
-members are kept in the graph as `lssMemberHashes`.
+counted as `memberCycle` (a captured lambda is named by its family, never by
+its signature). A member id with no key and no holder is written by its id and
+counted as `unknownMember`. Both would depend on order, so with the solver's
+members (`nameSpecs`) either, or a spec-symbol clash, crashes. The hashes of all interned
+members, and of the holder token of every source lambda, are kept in the graph
+as `lssMemberHashes`: ABI cloning takes a member's closure kind from there.
 
 Only the specs that survive the engine's pruning are named, from their keys
 before pruning: those are the keys MONO\_005 makes unique, and pruning's
@@ -41,6 +46,7 @@ closing of residual number variables could merge two of them.
 
 @docs Census, emptyCensus, censusToDict
 @docs nameSpecs, nameSpecsWithoutMembers
+@docs dumpRows
 
 -}
 
@@ -55,6 +61,7 @@ import Dict exposing (Dict)
 import Hash
 import Kv
 import Set exposing (Set)
+import System.Crash exposing (crash)
 
 
 
@@ -139,20 +146,45 @@ hasher tables =
 before pruning, with the member tokens of the module docstring; and with
 `lssMemberHashes` and `nameCensus` filled. `holders` is
 `FreeLocals.lambdaHolders` of the program and `table` the engine's member
-table.
+table. Crashes when the census counts a member cycle (`memberCycle`), a member
+with no key (`unknownMember`) or a symbol clash (`collisionGroups`): each would
+name something by the order it was met in
+(plans/incremental-front-end-03-order-free-output.md B6).
 -}
 nameSpecs : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
-nameSpecs holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
+nameSpecs holders table raw pruned =
+    let
+        ((Mono.MonoGraph named) as graph) =
+            nameSpecsWith holders table raw pruned
+
+        census k =
+            Maybe.withDefault 0 (Dict.get k named.nameCensus)
+
+        bad =
+            List.filter (\k -> census k > 0) [ "memberCycle", "unknownMember", "collisionGroups" ]
+    in
+    case bad of
+        [] ->
+            graph
+
+        _ ->
+            -- Each of these names something by the order it was met in
+            -- (plans/incremental-front-end-03-order-free-output.md B6).
+            crash
+                ("stable spec naming: "
+                    ++ String.join ", " (List.map (\k -> k ++ "=" ++ String.fromInt (census k)) bad)
+                    ++ " (NAME_001; each is order-dependent and expected 0)"
+                )
+
+
+{-| `nameSpecs` without its checks.
+-}
+nameSpecsWith : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
+nameSpecsWith holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
     let
         tables : Tables
         tables =
-            { -- `byKey` and `families` are injective, so the fold order does not
-              -- reach the inversions.
-              keyOf = Kv.foldUnordered (\key mid acc -> Dict.insert mid key acc) Dict.empty table.byKey
-            , familyKeyOf = Kv.foldUnordered (\fk fam acc -> Dict.insert fam fk acc) Dict.empty table.families
-            , holders = holders
-            , entries = raw.registry.reverseMapping
-            }
+            buildTables holders table raw.registry
 
         -- Every interned member, in id order, so that the hashes are all kept.
         memo1 : Memo
@@ -188,28 +220,62 @@ nameSpecs holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
                 , namedSpecs = Array.foldl (\sym n -> if String.isEmpty sym then n else n + 1) 0 registry1.symbols
                 , members = Dict.size tables.keyOf
             }
+
+        internedHashes : Dict Int Int
+        internedHashes =
+            Dict.foldl
+                (\mid tok acc ->
+                    case String.toInt (String.dropLeft 1 tok) of
+                        Just h ->
+                            if Dict.member mid tables.keyOf then
+                                Dict.insert mid h acc
+
+                            else
+                                acc
+
+                        Nothing ->
+                            acc
+                )
+                Dict.empty
+                memo2.members
     in
     Mono.MonoGraph
         { pruned
             | registry = registry1
-            , lssMemberHashes =
-                Dict.foldl
-                    (\mid tok acc ->
-                        case String.toInt (String.dropLeft 1 tok) of
-                            Just h ->
-                                if Dict.member mid tables.keyOf then
-                                    Dict.insert mid h acc
-
-                                else
-                                    acc
-
-                            Nothing ->
-                                acc
-                    )
-                    Dict.empty
-                    memo2.members
+            , lssMemberHashes = Dict.foldl (addHolderHash tables.keyOf) internedHashes holders
             , nameCensus = censusToDict census
         }
+
+
+{-| The inverted member and family tables, with `holders` and the registry's
+entries.
+-}
+buildTables : Dict Int String -> Engine.LssMemberTable -> Mono.SpecializationRegistry -> Tables
+buildTables holders table registry =
+    { -- `byKey` and `families` are injective, so the fold order does not
+      -- reach the inversions.
+      keyOf = Kv.foldUnordered (\key mid acc -> Dict.insert mid key acc) Dict.empty table.byKey
+    , familyKeyOf = Kv.foldUnordered (\fk fam acc -> Dict.insert fam fk acc) Dict.empty table.families
+    , holders = holders
+    , entries = registry.reverseMapping
+    }
+
+
+{-| Adds the hash of source lambda `lam`'s holder token (`L` and its holder
+name, the token `memberToken` writes for it) unless `lam` is an interned
+member id: a source-lambda id used as a member un-interned (wherever the
+engine mints no qualified id) then has a stable closure kind too
+(`AbiCloning.kindIdFor`, NAME\_001 clause 4). The engine seeds its member
+supply above the source-lambda ids, so the two never share an id; the check
+only mirrors `memberToken`'s precedence.
+-}
+addHolderHash : Dict Int Engine.MemberKey -> Int -> String -> Dict Int Int -> Dict Int Int
+addHolderHash keyOf lam holder acc =
+    if Dict.member lam keyOf then
+        acc
+
+    else
+        Dict.insert lam (StableHash.finish (StableHash.string ("L" ++ holder) StableHash.init)) acc
 
 
 {-| `nameSpecs` for a graph whose engine interns no members (the substitution
@@ -218,7 +284,7 @@ id by its id, counted as `unknownMember`.
 -}
 nameSpecsWithoutMembers : Dict Int String -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
 nameSpecsWithoutMembers holders raw pruned =
-    nameSpecs holders Engine.emptyMemberTable raw pruned
+    nameSpecsWith holders Engine.emptyMemberTable raw pruned
 
 
 
@@ -596,3 +662,277 @@ fullKey tables member key acc =
 
                     Nothing ->
                         sig :: "|c:" :: family fk acc
+
+
+
+-- ====== NAMES DUMP ======
+
+
+{-| The monomorphization part of the names dump (`names.dump`,
+`Compiler.GenerateMlir.NamesDump`), for `named`, the graph `nameSpecs` returned
+from `raw`:
+
+  - `srclambda<TAB><token><TAB><holder><TAB><token>`: every source lambda's
+    holder token (`holders`, `FreeLocals.lambdaHolders`), and the name of the
+    global that holds it (the token up to its last `#`);
+  - `@spec<TAB><symbol><TAB>shape=<S> in=<tokens>`: for every named spec, the
+    extra column code generation appends to its `spec` row. `<S>` is the hash
+    of its key with every source lambda written by its holder alone (what is
+    left of the key when no lambda's identity within its holder counts), and
+    `<tokens>` the sorted holder tokens of the source lambdas its key names, at
+    any depth (`-` when none).
+
+So a locality check can tell a spec renamed only because a source lambda
+inside its key was renamed (equal shape, and every token still present after
+the edit) from one whose key changed.
+
+-}
+dumpRows : Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> List String
+dumpRows holders table (Mono.MonoGraph raw) (Mono.MonoGraph named) =
+    let
+        tables =
+            buildTables holders table raw.registry
+
+        erased =
+            { tables | holders = Dict.map (\_ h -> holderOnly h) holders }
+
+        memo0 =
+            { members = Dict.empty, families = Dict.empty, types = Kv.empty, visiting = Set.empty, census = emptyCensus }
+
+        srcRows =
+            Dict.foldl
+                (\_ tok acc -> String.join "\t" [ "srclambda", tok, String.dropRight 1 (holderOnly tok), tok ] :: acc)
+                []
+                holders
+
+        ( specRows, _, _ ) =
+            Array.foldl
+                (\sym ( acc, i, ( memo, inMemo ) ) ->
+                    case ( String.isEmpty sym, Array.get i raw.registry.reverseMapping |> Maybe.andThen identity ) of
+                        ( False, Just ( g, t ) ) ->
+                            let
+                                ( shape, memo1 ) =
+                                    StableNames.hashSpecKey (hasher erased) g t memo
+
+                                ( ins, inMemo1 ) =
+                                    typeInputs tables t inMemo
+
+                                inText =
+                                    if Set.isEmpty ins then
+                                        "-"
+
+                                    else
+                                        String.join "," (Set.toList ins)
+                            in
+                            ( String.join "\t" [ "@spec", sym, "shape=" ++ String.fromInt shape ++ " in=" ++ inText ] :: acc
+                            , i + 1
+                            , ( memo1, inMemo1 )
+                            )
+
+                        _ ->
+                            ( acc, i + 1, ( memo, inMemo ) )
+                )
+                ( [], 0, ( memo0, { members = Dict.empty, types = Kv.empty, visiting = Set.empty } ) )
+                named.registry.symbols
+    in
+    srcRows ++ specRows
+
+
+{-| A holder token without what follows its last `#`: the holder global's
+name and the `#`.
+-}
+holderOnly : String -> String
+holderOnly tok =
+    case List.reverse (String.indexes "#" tok) of
+        i :: _ ->
+            String.left (i + 1) tok
+
+        [] ->
+            tok
+
+
+{-| The memo of `typeInputs`: the source-lambda holder tokens of each member
+and of each hash-consed type, and the members being visited.
+-}
+type alias InMemo =
+    { members : Dict Int (Set String)
+    , types : Kv.Kv (Hash.Hashed Mono.MonoType) (Set String)
+    , visiting : Set Int
+    }
+
+
+{-| The holder tokens of the source lambdas a type names through its
+lambda-set members, at any depth.
+-}
+typeInputs : Tables -> Mono.MonoType -> InMemo -> ( Set String, InMemo )
+typeInputs tables mt memo =
+    let
+        kids ts m0 =
+            List.foldl
+                (\ht ( acc, m ) ->
+                    case childInputs tables ht m of
+                        ( s1, m1 ) ->
+                            ( Set.union s1 acc, m1 )
+                )
+                ( Set.empty, m0 )
+                ts
+
+        members ms m0 =
+            List.foldl
+                (\mid ( acc, m ) ->
+                    case memberInputs tables mid m of
+                        ( s1, m1 ) ->
+                            ( Set.union s1 acc, m1 )
+                )
+                ( Set.empty, m0 )
+                ms
+    in
+    case mt of
+        Mono.MList inner ->
+            kids [ inner ] memo
+
+        Mono.MTuple shape ->
+            kids (Mono.tupleToList shape) memo
+
+        Mono.MRecord fields ->
+            kids (Dict.values fields) memo
+
+        Mono.MCustom _ _ args ->
+            kids args memo
+
+        Mono.MFunction anno args ret ->
+            let
+                ( fromAnno, memo1 ) =
+                    case anno of
+                        Mono.LSet ms ->
+                            members ms memo
+
+                        Mono.LPartial ms ->
+                            members ms memo
+
+                        _ ->
+                            ( Set.empty, memo )
+
+                ( fromKids, memo2 ) =
+                    kids (ret :: args) memo1
+            in
+            ( Set.union fromAnno fromKids, memo2 )
+
+        _ ->
+            ( Set.empty, memo )
+
+
+childInputs : Tables -> Hash.Hashed Mono.MonoType -> InMemo -> ( Set String, InMemo )
+childInputs tables ht memo =
+    case Kv.get ht memo.types of
+        Just s ->
+            ( s, memo )
+
+        Nothing ->
+            case typeInputs tables (Hash.value ht) memo of
+                ( s, memo1 ) ->
+                    ( s, { memo1 | types = Kv.insert ht s memo1.types } )
+
+
+memberInputs : Tables -> Int -> InMemo -> ( Set String, InMemo )
+memberInputs tables mid memo =
+    case Dict.get mid memo.members of
+        Just s ->
+            ( s, memo )
+
+        Nothing ->
+            if Set.member mid memo.visiting then
+                ( Set.empty, memo )
+
+            else
+                case Dict.get mid tables.keyOf of
+                    Just key ->
+                        case keyInputs tables key { memo | visiting = Set.insert mid memo.visiting } of
+                            ( s, memo1 ) ->
+                                ( s, { memo1 | members = Dict.insert mid s memo1.members, visiting = Set.remove mid memo1.visiting } )
+
+                    Nothing ->
+                        case Dict.get mid tables.holders of
+                            Just holder ->
+                                ( Set.singleton holder, memo )
+
+                            Nothing ->
+                                ( Set.empty, memo )
+
+
+keyInputs : Tables -> Engine.MemberKey -> InMemo -> ( Set String, InMemo )
+keyInputs tables key memo =
+    let
+        qual q m =
+            case q of
+                Engine.QualType t ->
+                    childInputs tables t m
+
+                Engine.QualSpecId specId ->
+                    case Array.get specId tables.entries |> Maybe.andThen identity of
+                        Just ( _, t ) ->
+                            typeInputs tables (Mono.widenSets t) m
+
+                        Nothing ->
+                            ( Set.empty, m )
+
+        family (Engine.FamilyKey raw q _) m =
+            case qual q m of
+                ( s, m1 ) ->
+                    case Dict.get raw tables.holders of
+                        Just holder ->
+                            ( Set.insert holder s, m1 )
+
+                        Nothing ->
+                            ( s, m1 )
+
+        sigMember sm ( acc, m ) =
+            case sm of
+                Engine.SigMember id ->
+                    case memberInputs tables id m of
+                        ( s, m1 ) ->
+                            ( Set.union s acc, m1 )
+
+                Engine.SigFamily fam ->
+                    case Dict.get fam tables.familyKeyOf of
+                        Just fk ->
+                            case family fk m of
+                                ( s, m1 ) ->
+                                    ( Set.union s acc, m1 )
+
+                        Nothing ->
+                            ( acc, m )
+    in
+    case key of
+        Engine.KeyGround _ q ->
+            qual q memo
+
+        Engine.KeyLambda fk sig ->
+            let
+                ( fromFamily, memo1 ) =
+                    family fk memo
+            in
+            case Engine.parseCaptureSig sig of
+                Just entries ->
+                    List.foldl
+                        (\( _, toks ) acc ->
+                            List.foldl
+                                (\tok acc2 ->
+                                    case tok of
+                                        Engine.SigSet _ ms ->
+                                            List.foldl sigMember acc2 ms
+
+                                        Engine.SigUnknown ->
+                                            acc2
+                                )
+                                acc
+                                toks
+                        )
+                        ( fromFamily, memo1 )
+                        entries
+
+                Nothing ->
+                    ( fromFamily, memo1 )
+
+        _ ->
+            ( Set.empty, memo )

@@ -63,6 +63,7 @@
 #include "EcoBackend.h"
 #include "dialect/EcoDialect.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
 #include "EcoSplit.h"
 #include "LoweringStats.h"
 #include "Passes.h"
@@ -94,7 +95,7 @@ using namespace mlir;
 // an error and returns null.
 OwningOpRef<ModuleOp> loadMLIRFromSourceMgr(MLIRContext &context,
                                              llvm::SourceMgr &sourceMgr) {
-    auto module = parseSourceFile<ModuleOp>(sourceMgr, &context);
+    auto module = eco::loadProgramModule(sourceMgr, &context);
     if (!module)
         llvm::errs() << "Error: Failed to parse MLIR\n";
     return module;

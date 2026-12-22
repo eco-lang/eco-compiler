@@ -1,0 +1,25 @@
+--- a/Compiler/IR/Kernel/Intrinsics.elm
++++ b/Compiler/IR/Kernel/Intrinsics.elm
+@@ -27,6 +27,7 @@
+ import Compiler.Core.Name as Name
+ import Compiler.IR.Mono as Mono
+ import Compiler.IR.Mono.Abi as MonoAbi
++import Dict
+ import Hash
+ import Mlir.Mlir exposing (MlirType)
+ 
+@@ -675,7 +676,13 @@
+             Just (CharCase { upper = False } a)
+ 
+         _ ->
+-            Nothing
++            Dict.get name charIntrinsicAliases
++                |> Maybe.andThen (\other -> charIntrinsic other args)
++
++
++charIntrinsicAliases : Dict.Dict String String
++charIntrinsicAliases =
++    Dict.fromList [ ( "toCodeUnchecked", "toCode" ), ( "fromCodeUnchecked", "fromCode" ) ]
+ 
+ 
+ {-| Returns the intrinsic for a call of the `String` kernel function `name`:

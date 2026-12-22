@@ -18,6 +18,7 @@
 #include "TestHelpers.hpp"
 #include "TypeGraphFixture.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -269,6 +270,38 @@ void test_descs_build_the_table_graph() {
     tg::setGraph(prev);
 }
 
+void test_sorted_roots_fast_path() {
+    // Roots as compiled code passes them (CGEN_110): every type once, in ascending key order, closed over
+    // children. Registration numbers them by position (its fast path) and gives the same graph.
+    const EcoTypeGraph* prev = tg::graph();
+    Program p;
+    for (EcoTypeDesc& d : p.s.descs)
+        if (d.kind == static_cast<uint8_t>(EcoTypeKind::List)) d.a = p.tInt;  // no second copy of Int
+    std::vector<const EcoTypeDesc*> sorted;
+    for (const EcoTypeDesc& d : p.s.descs)
+        if (&d != p.tIntCopy) sorted.push_back(&d);
+    std::sort(sorted.begin(), sorted.end(), [](const EcoTypeDesc* a, const EcoTypeDesc* b) {
+        return a->key_a != b->key_a ? a->key_a < b->key_a : a->key_b < b->key_b;
+    });
+    TEST_ASSERT(sorted.size() == 15);
+    const EcoTypeGraph* g = tg::registerTypeDescs(sorted.data(), static_cast<uint32_t>(sorted.size()));
+    TEST_ASSERT(sameGraph(*g, *p.table));
+    for (uint32_t i = 0; i < sorted.size(); ++i) TEST_ASSERT(sorted[i]->runtime_id == i);
+
+    // Sorted but not closed (Float only a child), or sorted with a child that is a second copy of a root's
+    // key: the general path, the same graph, and the copy gets its key's id.
+    Program q;
+    std::vector<const EcoTypeDesc*> open;
+    for (const EcoTypeDesc& d : q.s.descs)
+        if (&d != q.tIntCopy && d.key_a != 2) open.push_back(&d);
+    std::sort(open.begin(), open.end(),
+              [](const EcoTypeDesc* a, const EcoTypeDesc* b) { return a->key_a < b->key_a; });
+    const EcoTypeGraph* g2 = tg::registerTypeDescs(open.data(), static_cast<uint32_t>(open.size()));
+    TEST_ASSERT(g2->type_count == 15 && sameGraph(*g2, *q.table));
+    TEST_ASSERT(q.tIntCopy->runtime_id == 0 && q.tTree->runtime_id == 4);
+    tg::setGraph(prev);
+}
+
 void test_descs_without_metadata() {
     // Hand-written descriptors without kDescHasMeta give a graph without a metadata array, as a table
     // without type_meta does.
@@ -341,6 +374,8 @@ void test_shape_mismatch_is_fatal() {
 void registerTypeDescTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("TypeDesc: registered descriptors give the table's graph; copies share an id",
                                 test_descs_build_the_table_graph));
+    suite.add(Testing::TestCase("TypeDesc: sorted closed roots (the compiled form) and other lists give the same graph",
+                                test_sorted_roots_fast_path));
     suite.add(Testing::TestCase("TypeDesc: descriptors without metadata give a graph without a meta array",
                                 test_descs_without_metadata));
 #if !defined(_WIN32)

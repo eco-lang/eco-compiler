@@ -1,0 +1,10 @@
+--- a/Compiler/IR/Mono/StableNames.elm
++++ b/Compiler/IR/Mono/StableNames.elm
+@@ -1089,6 +1089,7 @@
+ canonicalToMLIRName (ModuleName.Canonical _ moduleName) =
+     moduleName
+         |> String.replace "." "_"
++        |> String.replace "-" "_"
+ 
+ 
+ {-| Returns `name` with each of `+ - * / < > = & | ! ? : . $` spelled out as a

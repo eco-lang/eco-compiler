@@ -91,6 +91,7 @@ import Compiler.MonoOpt.Staging as Staging
 import Compiler.Monomorphize.Diff as MonoDiff
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
+import Compiler.Monomorphize.Shuffle as Shuffle
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
@@ -106,6 +107,7 @@ import Compiler.PreMono.TypedDebugValues as TypedDebugValues
 import Compiler.PreMono.TypedKernelValues as TypedKernelValues
 import Dict
 import Set
+import System.Crash exposing (crash)
 
 
 
@@ -213,7 +215,7 @@ preMono ecoConfig assignedRaw =
             if ecoConfig.inline.etaExpand || ecoConfig.inline.report then
                 let
                     ( gEta, stateEta, metrics ) =
-                        EtaExpand.runWith ecoConfig.names.monoKeys ecoConfig.inline assigned0.mvarState assigned0.graph
+                        EtaExpand.runWith ecoConfig.names.stable ecoConfig.inline assigned0.mvarState assigned0.graph
                 in
                 ( { assigned0 | graph = gEta, mvarState = stateEta }, metrics )
 
@@ -230,7 +232,7 @@ preMono ecoConfig assignedRaw =
         ( assignedKernel, kernelMetrics ) =
             let
                 ( gKernel, stateKernel, metrics ) =
-                    TypedKernelValues.runWith ecoConfig.names.monoKeys ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
+                    TypedKernelValues.runWith ecoConfig.names.stable ecoConfig.inline.etaKernels assignedDebug.mvarState assignedDebug.graph
             in
             ( { assignedDebug | graph = gKernel, mvarState = stateKernel }, metrics )
 
@@ -238,7 +240,7 @@ preMono ecoConfig assignedRaw =
             if ecoConfig.inline.preMono then
                 let
                     ( g1, state1, metrics ) =
-                        InlineSimplify.optimizeWith ecoConfig.names.monoKeys ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
+                        InlineSimplify.optimizeWith ecoConfig.names.stable ecoConfig.inline assignedKernel.mvarState assignedKernel.graph
                 in
                 ( { assignedKernel | graph = g1, mvarState = state1 }, metrics )
 
@@ -308,26 +310,47 @@ monomorphizeEntry ecoConfig entry globalTypeEnv assigned =
 solver engine computes. `names.monoKeys` requires `names.stable`: with it on
 and `names.stable` off this is an `Err`.
 -}
-monomorphizeWithDump : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
+monomorphizeWithDump : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
 monomorphizeWithDump ecoConfig globalTypeEnv assigned =
     monomorphizeEntryWithKeys ecoConfig "main" globalTypeEnv assigned
 
 
-monomorphizeEntryWithKeys : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Maybe String )
+monomorphizeEntryWithKeys : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
 monomorphizeEntryWithKeys ecoConfig entry globalTypeEnv assigned =
+    -- test.shuffle (plans/incremental-front-end-03-order-free-output.md B1): renumber SpecIds and closures.
+    monomorphizeEntryUnshuffled ecoConfig entry globalTypeEnv assigned
+        |> Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps ))
+
+
+monomorphizeEntryUnshuffled : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
+monomorphizeEntryUnshuffled ecoConfig entry globalTypeEnv assigned =
     if ecoConfig.names.monoKeys && not ecoConfig.names.stable then
         Err "names.monoKeys requires names.stable (NAME_002)"
 
     else
         case ecoConfig.mono.engine of
             Config.EngineSubst ->
-                Result.map (\g -> ( g, Nothing, Nothing )) (Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.names.stable ecoConfig.mono.limits entry globalTypeEnv assigned)
+                Result.map (\g -> ( g, Nothing, noDumps )) (Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.names.stable ecoConfig.mono.limits entry globalTypeEnv assigned)
 
             Config.EngineSolver ->
-                MonoSolver.monomorphizeWithKeys ecoConfig.names ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
+                let
+                    -- test.shuffleSolver (plans/incremental-front-end-03-order-free-output.md B4)
+                    solverSeed =
+                        if ecoConfig.test.shuffleSolver then
+                            ecoConfig.test.shuffle
+
+                        else
+                            0
+                in
+                MonoSolver.monomorphizeShuffled solverSeed ecoConfig.names ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
 
             Config.EngineDiff ->
-                Result.map (\g -> ( g, Nothing, Nothing )) (MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
+                Result.map (\g -> ( g, Nothing, noDumps )) (MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
+
+
+noDumps : MonoSolver.Dumps
+noDumps =
+    { keys = Nothing, names = [] }
 
 
 {-| Returns the graph unchanged, or `Err` with a `STAGE ARITY LIMIT` message
@@ -1016,7 +1039,19 @@ hoist ecoConfig ( optimizedGraph, carry ) =
             else
                 ( optimizedGraph, CafHoist.emptyStats )
     in
-    ( hoistedGraph, { carry | hoistStats = hoistStats } )
+    if hoistStats.skippedBudget > 0 then
+        -- Which candidates miss a full budget depends on SpecId order
+        -- (plans/incremental-front-end-03-order-free-output.md B5).
+        crash
+            ("CAF hoisting: "
+                ++ String.fromInt hoistStats.skippedBudget
+                ++ " candidates over the budget cafMemo.hoist.maxHoists = "
+                ++ String.fromInt hoistCfg.maxHoists
+                ++ "; raise it"
+            )
+
+    else
+        ( hoistedGraph, { carry | hoistStats = hoistStats } )
 
 
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every

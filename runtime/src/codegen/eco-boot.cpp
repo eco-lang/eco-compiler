@@ -112,6 +112,7 @@
 #include "Passes.h"
 #include "EcoBackend.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
 #include "EcoSplit.h"
 #include "LoweringStats.h"
 
@@ -417,7 +418,7 @@ static int compileElmToMlir(const std::string &elmFile,
 // returns it, or null after a message on stderr if parsing fails.
 static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
                                        llvm::SourceMgr &sourceMgr) {
-    auto module = parseSourceFile<ModuleOp>(sourceMgr, &context);
+    auto module = eco::loadProgramModule(sourceMgr, &context);
     if (!module)
         llvm::errs() << "Error: Failed to parse MLIR file\n";
     return module;

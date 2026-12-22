@@ -1,0 +1,12 @@
+--- a/Compiler/IR/Kernel/Intrinsics.elm
++++ b/Compiler/IR/Kernel/Intrinsics.elm
+@@ -696,6 +696,9 @@
+         ( "length", [ ( a, Mono.MString ) ] ) ->
+             Just (StringLength a)
+ 
++        ( "length", [ ( _, Mono.MChar ) ] ) ->
++            Nothing
++
+         ( "slice", [ ( start, Mono.MInt ), ( end, Mono.MInt ), ( str, Mono.MString ) ] ) ->
+             Just (StringSlice start end str)
+ 

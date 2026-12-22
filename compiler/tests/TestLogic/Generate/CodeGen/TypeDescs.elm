@@ -6,8 +6,10 @@ module TestLogic.Generate.CodeGen.TypeDescs exposing (expectTypeDescs, typeDescs
 the same program compiled with the switch off.
 
 `expectTypeDescs` compiles a source module twice with
-`TestLogic.TestPipeline.runToMlirWith`: under `typeDescsConfig` and under
-`Config.default` (`names.stable` on, `names.typeDescs` off). It passes when:
+`TestLogic.TestPipeline.runToMlirWith`: under `typeDescsConfig` (the default
+since plans/incremental-front-end-02-type-descriptors.md T11) and under
+`TestLogic.TestPipeline.typeTableConfig` (`names.typeDescs` off). It passes
+when:
 
   - uniqueness and no positions: the first module has no `eco.type_table`, no
     `type_keys`, no `arith.constant` marked `eco.type_key`, no `eco.dbg`
@@ -45,10 +47,11 @@ import Expect exposing (Expectation)
 import Mlir.Mlir exposing (MlirAttr(..), MlirModule, MlirOp)
 import Set
 import TestLogic.Generate.CodeGen.Invariants exposing (Violation, getArrayAttr, violationsToExpectation, walkAllOps)
-import TestLogic.TestPipeline exposing (runToMlirWith)
+import TestLogic.TestPipeline exposing (runToMlirWith, typeTableConfig)
 
 
-{-| `Config.default` with `names.typeDescs` on.
+{-| `Config.default` with `names.typeDescs` on, as it is by default; spelled
+out so that the check does not depend on the default.
 -}
 typeDescsConfig : Config.EcoConfig
 typeDescsConfig =
@@ -56,7 +59,7 @@ typeDescsConfig =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 } }
+    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
 
 
 {-| Returns an expectation that `srcModule` compiles both ways and passes the
@@ -64,7 +67,7 @@ checks the module docs list.
 -}
 expectTypeDescs : Src.Module -> Expectation
 expectTypeDescs srcModule =
-    case ( runToMlirWith typeDescsConfig srcModule, runToMlirWith Config.default srcModule ) of
+    case ( runToMlirWith typeDescsConfig srcModule, runToMlirWith typeTableConfig srcModule ) of
         ( Ok on, Ok off ) ->
             violationsToExpectation (checkDescModule on.mlirModule ++ checkOracle on.mlirModule off.mlirModule)
 

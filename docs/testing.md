@@ -88,6 +88,13 @@ The underlying test binary can also be run directly for finer control:
 - `run-js-e2e` — the eco-system, elm-conformance, elm-explorations and
   eco-elm-explorations E2E tests compiled to JS with Stage 1 and run under node
   (`TEST_FILTER` takes comma-separated substrings of `<project>/<Test>`).
+- `type-descs-oracle` — local only, not in `check` or `full` (about 3 minutes):
+  `test/scripts/check-type-descs-oracle.sh` compiles the ~100 Debug, Dynamic,
+  Json.Auto, port and flags programs of
+  `test/scripts/type-descs-oracle-programs.txt` with `names.typeDescs` off and
+  on and requires the same registered type graph and the same output under the
+  JIT (plus the `ECO_TYPE_DESCS=table` fallback), as executables, under the
+  port host and on the JVM (`ORACLE_MODES`, `ORACLE_FILTER`, `ORACLE_ECO`).
 
 ## 3. Stress tests (`stress`)
 

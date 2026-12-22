@@ -39,8 +39,8 @@ Three rules decide whether a group is merged.
     the binding at the LCA could not see it.
 
 Each body takes at most `maxPerDef` groups, and of groups whose occurrences
-overlap only one is kept. Names `mono_cse_N` are numbered across
-the whole graph.
+overlap only one is kept. Names `mono_cse_N` are numbered from 0 in each
+node, so a node's names do not depend on the nodes before it.
 
 Expressions are moved, never copied: one occurrence becomes the bound
 expression and the others disappear, so no local name is duplicated.
@@ -271,29 +271,32 @@ run cfg ((Mono.MonoGraph g) as graph) =
                 HashOnly ->
                     { safeSpecs = BitSet.empty, mergeableSpecs = BitSet.empty }
 
-        ( nodes1, stats1, _ ) =
+        -- `mono_cse_N` is numbered per node from 0: the pass runs once, so a
+        -- node holds no such name before it (plans/incremental-front-end-03-order-free-output.md B2).
+        ( nodes1, stats1 ) =
             Array.foldl
-                (\maybeNode ( acc, st, counter ) ->
+                (\maybeNode ( acc, st ) ->
                     case maybeNode of
                         Nothing ->
                             -- Kept so that every node keeps its index.
-                            ( Array.push Nothing acc, st, counter )
+                            ( Array.push Nothing acc, st )
 
                         Just node ->
                             let
-                                ( node1, st1, counter1 ) =
-                                    rewriteNode oracle cfg node st counter
+                                ( node1, st1, _ ) =
+                                    rewriteNode oracle cfg node st 0
                             in
-                            ( Array.push (Just node1) acc, st1, counter1 )
+                            ( Array.push (Just node1) acc, st1 )
                 )
-                ( Array.empty, emptyStats, 0 )
+                ( Array.empty, emptyStats )
                 g.nodes
     in
     ( Mono.MonoGraph { g | nodes = nodes1 }, stats1 )
 
 
 {-| Rewrites the body of a `MonoDefine` or `MonoTailFunc` node and returns any
-other node unchanged, threading the counters and the next `mono_cse_N` number.
+other node unchanged, threading the counters and the next `mono_cse_N` number
+within the node.
 -}
 rewriteNode : CsePurity.Oracle -> Config -> Mono.MonoNode -> Stats -> Int -> ( Mono.MonoNode, Stats, Int )
 rewriteNode oracle cfg node stats counter =

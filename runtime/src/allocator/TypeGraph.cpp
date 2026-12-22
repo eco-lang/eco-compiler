@@ -8,6 +8,7 @@
 #include "RuntimeExports.h"
 #include "TypeDesc.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
@@ -18,8 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -663,6 +662,62 @@ void forEachChild(const EcoTypeDesc* d, F&& f) {
     }
 }
 
+// Strings by content, each with the index of its first occurrence: an open-addressing table (linear probing,
+// power-of-two size, at most half full), so that interning the tens of thousands of names of a large program
+// allocates nothing per string (plans/incremental-front-end-02-type-descriptors.md, T10).
+class StringInterner {
+public:
+    // Room for `expected` distinct strings before the table grows.
+    void reserve(size_t expected) {
+        size_t cap = 16;
+        while (cap < 2 * expected) cap <<= 1;
+        slots_.assign(cap, Slot{});
+    }
+    // The index of `s` (null reads as ""), or `next` after recording `s` under it the first time it is seen.
+    // Returns whether `s` was added.
+    std::pair<uint32_t, bool> intern(const char* s, uint32_t next) {
+        if (!s) s = "";
+        uint32_t h = hashString(s);
+        if (2 * (count_ + 1) > slots_.size()) grow();
+        size_t mask = slots_.size() - 1;
+        for (size_t i = h & mask;; i = (i + 1) & mask) {
+            Slot& sl = slots_[i];
+            if (!sl.str) {
+                sl = Slot{s, h, next};
+                ++count_;
+                return {next, true};
+            }
+            if (sl.hash == h && std::strcmp(sl.str, s) == 0) return {sl.index, false};
+        }
+    }
+
+private:
+    struct Slot {
+        const char* str = nullptr;
+        uint32_t hash = 0;
+        uint32_t index = 0;
+    };
+    // FNV-1a over the bytes, folded to 32 bits: names are short (a word-at-a-time hash measured slower).
+    static uint32_t hashString(const char* s) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (; *s; ++s) h = (h ^ static_cast<unsigned char>(*s)) * 0x100000001b3ull;
+        return static_cast<uint32_t>(h ^ (h >> 32));
+    }
+    void grow() {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(old.empty() ? 16 : old.size() * 2, Slot{});
+        size_t mask = slots_.size() - 1;
+        for (const Slot& sl : old) {
+            if (!sl.str) continue;
+            size_t i = sl.hash & mask;
+            while (slots_[i].str) i = (i + 1) & mask;
+            slots_[i] = sl;
+        }
+    }
+    std::vector<Slot> slots_;
+    size_t count_ = 0;
+};
+
 // A graph built from descriptors, with the arrays it points to. Never freed: the graph lives as long as the
 // process, as a compiled table does.
 struct DescGraph {
@@ -673,24 +728,79 @@ struct DescGraph {
     std::vector<const char*> strings;
     std::vector<EcoTypeMeta> meta;
     std::vector<uint32_t> metaItems;
-    std::unordered_map<std::string_view, uint32_t> stringIndex;
     EcoTypeGraph graph{};
-
-    // The index of `s` in `strings`, adding it at the end the first time its content is seen.
-    uint32_t str(const char* s) {
-        if (!s) s = "";
-        auto [it, added] = stringIndex.try_emplace(std::string_view(s), static_cast<uint32_t>(strings.size()));
-        if (added) strings.push_back(s);
-        return it->second;
-    }
 };
+
+// Sizes `out`'s arrays for `canon` exactly, so that building them never reallocates, and returns the number of
+// string references (an upper bound on the distinct strings).
+size_t reserveGraph(const std::vector<const EcoTypeDesc*>& canon, bool anyMeta, DescGraph& out) {
+    size_t fields = 0, ctors = 0, funcArgs = 0, metaItems = 0, strRefs = 0;
+    for (const EcoTypeDesc* d : canon) {
+        EcoTypeKind kind = static_cast<EcoTypeKind>(d->kind);
+        switch (kind) {
+        case EcoTypeKind::Tuple:
+            fields += d->n;
+            break;
+        case EcoTypeKind::Record:
+            fields += d->n;
+            strRefs += d->n;
+            break;
+        case EcoTypeKind::Custom:
+        case EcoTypeKind::Wrapper:
+        case EcoTypeKind::Tagged: {
+            const auto* cs = static_cast<const EcoCtorDesc*>(d->a);
+            ctors += d->n;
+            strRefs += d->n;
+            for (uint32_t i = 0; i < d->n; ++i) fields += cs[i].field_count & 0x7FFFFFFFu;
+            break;
+        }
+        case EcoTypeKind::Nullable:
+            strRefs += 2;
+            break;
+        case EcoTypeKind::Function:
+            funcArgs += d->n;
+            break;
+        default:
+            break;
+        }
+        if (d->flags & kDescHasMeta) {
+            strRefs += 1;
+            if (kind == EcoTypeKind::Record || isCustomFamily(kind)) metaItems += d->n_items;
+        }
+    }
+    // Constructor fields are named too; counted with the fields.
+    strRefs += fields;
+    out.types.reserve(canon.size());
+    out.fields.reserve(fields);
+    out.ctors.reserve(ctors);
+    out.funcArgs.reserve(funcArgs);
+    if (anyMeta) {
+        out.meta.reserve(canon.size());
+        out.metaItems.reserve(metaItems);
+    }
+    return strRefs;
+}
 
 // Builds `out` from `canon`, the distinct descriptors in id order, whose copies all hold their ids already.
 void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
     bool anyMeta = false;
     for (const EcoTypeDesc* d : canon) anyMeta = anyMeta || (d->flags & kDescHasMeta);
     auto idOf = [](const void* p) { return static_cast<const EcoTypeDesc*>(p)->runtime_id; };
-    out.types.reserve(canon.size());
+    size_t strRefs = reserveGraph(canon, anyMeta, out);
+    // The index of `s` in `out.strings`, added at the end the first time its content is seen. Names repeat
+    // (field and constructor names): the compiler's own program has 4,447 distinct strings among about 35,000
+    // references to them and 10,635 types, so half the type count, as a first size, rarely grows the table.
+    StringInterner interner;
+    interner.reserve(std::min(strRefs, canon.size() / 2) + 16);
+    struct {
+        DescGraph& g;
+        StringInterner& in;
+        uint32_t str(const char* s) {
+            auto [index, added] = in.intern(s, static_cast<uint32_t>(g.strings.size()));
+            if (added) g.strings.push_back(s ? s : "");
+            return index;
+        }
+    } strs{out, interner};
     for (uint32_t id = 0; id < canon.size(); ++id) {
         const EcoTypeDesc* d = canon[id];
         EcoTypeKind kind = static_cast<EcoTypeKind>(d->kind);
@@ -720,7 +830,7 @@ void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
             t.data.record.first_field = static_cast<uint32_t>(out.fields.size());
             t.data.record.field_count = d->n;
             for (uint32_t i = 0; i < d->n; ++i) {
-                uint32_t name = out.str(fs[i].name);
+                uint32_t name = strs.str(fs[i].name);
                 out.fields.push_back(EcoFieldInfo{name, idOf(fs[i].type)});
             }
             break;
@@ -734,12 +844,12 @@ void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
             for (uint32_t i = 0; i < d->n; ++i) {
                 EcoCtorInfo c{};
                 c.ctor_id = cs[i].tag;
-                c.name_index = out.str(cs[i].name);
+                c.name_index = strs.str(cs[i].name);
                 c.first_field = static_cast<uint32_t>(out.fields.size());
                 c.field_count = cs[i].field_count;
                 uint32_t nf = cs[i].field_count & 0x7FFFFFFFu;
                 for (uint32_t j = 0; j < nf; ++j) {
-                    uint32_t name = out.str(cs[i].fields[j].name);
+                    uint32_t name = strs.str(cs[i].fields[j].name);
                     out.fields.push_back(EcoFieldInfo{name, idOf(cs[i].fields[j].type)});
                 }
                 out.ctors.push_back(c);
@@ -748,8 +858,8 @@ void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
         }
         case EcoTypeKind::Nullable: {
             const auto* names = static_cast<const char* const*>(d->b);
-            uint32_t nullName = out.str(names ? names[0] : nullptr);
-            uint32_t valueName = out.str(names ? names[1] : nullptr);
+            uint32_t nullName = strs.str(names ? names[0] : nullptr);
+            uint32_t valueName = strs.str(names ? names[1] : nullptr);
             if (nullName >= (1u << 20)) descFatal(d, "a nullable type's constructor name index does not fit 20 bits");
             t.data.nullable.field_type_id = idOf(d->a);
             t.data.nullable.null_name = nullName | ((d->n & 0x7FFu) << 20);
@@ -770,7 +880,7 @@ void buildGraph(const std::vector<const EcoTypeDesc*>& canon, DescGraph& out) {
         if (!anyMeta) continue;
         EcoTypeMeta m{0xFFFFFFFFu, static_cast<uint32_t>(out.metaItems.size()), 0, 0, 0};
         if (d->flags & kDescHasMeta) {
-            if (d->name) m.name_index = out.str(d->name);
+            if (d->name) m.name_index = strs.str(d->name);
             m.builtin = d->builtin;
             m.flags = static_cast<uint8_t>(d->flags & ~kDescHasMeta);
             if (d->n_items > 0xFFFF) descFatal(d, "a type has more than 65535 metadata items");
@@ -823,28 +933,44 @@ std::map<const void*, DescRegistration>& descGraphs() {
     return *m;
 }
 
-}  // namespace
+// Rejects a descriptor whose layout version or kind this runtime does not know.
+void checkDesc(const EcoTypeDesc* d) {
+    if (d->version != kTypeDescVersion) descFatal(d, "a type descriptor has an unknown layout version");
+    if (d->kind > static_cast<uint8_t>(EcoTypeKind::Tagged)) descFatal(d, "a type descriptor has an unknown kind");
+}
 
-const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t n) {
-    std::lock_guard<std::mutex> lock(descMutex());
-    // A second registration of the same root list (the same array, holding the same pointers, each still holding
-    // its id) reuses its graph. An array whose contents changed, or whose descriptors are unregistered again (a
-    // test's array at a reused address; a JIT program loaded where an earlier one was, in a process that runs
-    // several), is built afresh.
-    DescRegistration& reg = descGraphs()[static_cast<const void*>(roots)];
-    std::vector<const EcoTypeDesc*> rootList(roots, roots + n);
-    bool stillRegistered = true;
-    for (const EcoTypeDesc* d : rootList)
-        if (d && d->runtime_id == kTypeDescUnregistered) stillRegistered = false;
-    if (reg.graph && reg.roots == rootList && stillRegistered) {
-        setGraph(&reg.graph->graph);
-        return &reg.graph->graph;
+// The fast path (T10), for the root list compiled code passes (CGEN_110): every descriptor of the program once,
+// in strictly ascending key order, closed over its children. Numbers each root by its position, which is the
+// id the general path gives it, and returns true. Returns false for any other list, after writing ids that the
+// general path then overwrites.
+bool numberSortedRoots(const EcoTypeDesc* const* roots, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const EcoTypeDesc* d = roots[i];
+        if (!d) return false;
+        checkDesc(d);
+        if (i > 0) {
+            const EcoTypeDesc* p = roots[i - 1];
+            if (p->key_a > d->key_a || (p->key_a == d->key_a && p->key_b >= d->key_b)) return false;
+        }
+        d->runtime_id = i;
     }
-    reg.roots = std::move(rootList);
-    // A replaced graph may still be registered or read; it is kept, as every graph lives until the process ends.
-    if (reg.graph) (void)reg.graph.release();
-    std::unique_ptr<DescGraph>& slot = reg.graph;
+    // Closed: every child is the root its id names. A child outside the list, or a second copy of a root's key,
+    // fails this.
+    for (uint32_t i = 0; i < n; ++i) {
+        bool closed = true;
+        forEachChild(roots[i], [&](const EcoTypeDesc* c) {
+            if (c->runtime_id >= n || roots[c->runtime_id] != c) closed = false;
+        });
+        if (!closed) return false;
+    }
+    return true;
+}
 
+// The general path, for any root list (hand-built tests, several copies of one key, roots not closed or not in
+// key order): closes the roots over their children, merges copies by key (checking their shape hashes), numbers
+// the keys in ascending order and writes each key's id into every copy. Returns the distinct descriptors in id
+// order.
+std::vector<const EcoTypeDesc*> numberGeneral(const EcoTypeDesc* const* roots, uint32_t n) {
     // 1. Close the roots over their children.
     std::vector<const EcoTypeDesc*> all;
     std::unordered_set<const EcoTypeDesc*> seen;
@@ -860,8 +986,7 @@ const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t 
     while (!work.empty()) {
         const EcoTypeDesc* d = work.back();
         work.pop_back();
-        if (d->version != kTypeDescVersion) descFatal(d, "a type descriptor has an unknown layout version");
-        if (d->kind > static_cast<uint8_t>(EcoTypeKind::Tagged)) descFatal(d, "a type descriptor has an unknown kind");
+        checkDesc(d);
         forEachChild(d, visit);
     }
 
@@ -880,6 +1005,36 @@ const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t 
 
     // 4. Every copy gets its key's id.
     for (const EcoTypeDesc* d : all) d->runtime_id = byKey[{d->key_a, d->key_b}]->runtime_id;
+
+    return canon;
+}
+
+}  // namespace
+
+const EcoTypeGraph* registerTypeDescs(const EcoTypeDesc* const* roots, uint32_t n) {
+    std::lock_guard<std::mutex> lock(descMutex());
+    // A second registration of the same root list (the same array, holding the same pointers, each still holding
+    // its id) reuses its graph. An array whose contents changed, or whose descriptors are unregistered again (a
+    // test's array at a reused address; a JIT program loaded where an earlier one was, in a process that runs
+    // several), is built afresh.
+    DescRegistration& reg = descGraphs()[static_cast<const void*>(roots)];
+    if (reg.graph && reg.roots.size() == n && std::equal(roots, roots + n, reg.roots.begin()) &&
+        std::none_of(roots, roots + n,
+                     [](const EcoTypeDesc* d) { return d && d->runtime_id == kTypeDescUnregistered; })) {
+        setGraph(&reg.graph->graph);
+        return &reg.graph->graph;
+    }
+    reg.roots.assign(roots, roots + n);
+    // A replaced graph may still be registered or read; it is kept, as every graph lives until the process ends.
+    if (reg.graph) (void)reg.graph.release();
+    std::unique_ptr<DescGraph>& slot = reg.graph;
+
+    std::vector<const EcoTypeDesc*> canon;
+    if (numberSortedRoots(roots, n)) {
+        canon.assign(roots, roots + n);
+    } else {
+        canon = numberGeneral(roots, n);
+    }
 
     // 5. The flat graph; 6. publish it.
     slot = std::make_unique<DescGraph>();

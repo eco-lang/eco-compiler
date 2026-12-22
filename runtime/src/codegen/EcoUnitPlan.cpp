@@ -9,6 +9,7 @@
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/BuiltinTypes.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -354,14 +355,31 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
         byAttr[funcs[i].getSymNameAttr()] = i;
     }
 
-    // Per function: op count, ABI facts, direct callees and certain callees.
-    std::vector<std::vector<uint32_t>> allCallees(n), certain(n);
+    // Per function: op count, ABI facts, direct callees, certain callees, and
+    // the functions it names other than as a direct callee (address taken).
+    std::vector<std::vector<uint32_t>> allCallees(n), certain(n), named(n);
     MLIRContext *ctx = module.getContext();
+    // Every symbol an attribute of `op` names, except a call's callee.
+    auto namedBy = [&](Operation *op, std::vector<uint32_t> &out) {
+        const bool isCall = isa<LLVM::CallOp>(op);
+        for (NamedAttribute na : op->getAttrs()) {
+            if (isCall && na.getName() == "callee")
+                continue;
+            na.getValue().walk([&](SymbolRefAttr s) {
+                auto it = byAttr.find(s.getRootReference());
+                if (it != byAttr.end())
+                    out.push_back(it->second);
+            });
+        }
+    };
     eco::forEachChunk(ctx, n, [&](size_t lo, size_t hi) {
         for (size_t i = lo; i < hi; ++i) {
             LLVM::LLVMFuncOp f = funcs[i];
             uint64_t ops = 1;
-            f->walk([&](Operation *) { ++ops; });
+            f->walk([&](Operation *op) {
+                ++ops;
+                namedBy(op, named[i]);
+            });
             IndexedFunction &fn = index.functions[i];
             fn.ops = (uint32_t)std::min<uint64_t>(ops, UINT32_MAX);
             fn.abiReason = abiReason(f);
@@ -381,17 +399,128 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
         }
     });
 
-    // Heads: DFS pre-order over direct calls from __eco_init_globals, then
-    // main, then every other function in byte-wise name order.
-    std::vector<uint32_t> heads;
-    heads.reserve(n);
+    // Sole-caller trees (plans/incremental-front-end-03-order-free-output.md
+    // B8d): g's parent is f when f is the only function that calls g directly,
+    // the call is certain to run with f, nothing else names g (no address taken,
+    // no reference from a global's initialiser) and g is not a root
+    // (`__eco_init_globals`, `main`). Each fact is about g and its one caller
+    // only, so an edit elsewhere never moves g.
+    std::vector<char> taken(n, 0);
+    for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t t : named[i])
+            taken[t] = 1;
+    for (auto g : module.getOps<LLVM::GlobalOp>())
+        if (!g.getInitializerRegion().empty())
+            g.getInitializerRegion().walk([&](Operation *op) {
+                std::vector<uint32_t> refs;
+                namedBy(op, refs);
+                for (uint32_t t : refs)
+                    taken[t] = 1;
+            });
+    std::vector<int64_t> soleCaller(n, -1);   // -1 none yet, -2 two or more
+    for (uint32_t f = 0; f < n; ++f)
+        for (uint32_t g : allCallees[f])
+            soleCaller[g] = soleCaller[g] == -1 ? (int64_t)f : -2;
+    int64_t initIdx = -1, mainIdx = -1;
+    if (auto it = index.byName.find("__eco_init_globals"); it != index.byName.end())
+        initIdx = it->second;
+    if (auto it = index.byName.find("eco_main"); it != index.byName.end())
+        mainIdx = it->second;
+    std::vector<std::vector<uint32_t>> children(n);
+    std::vector<char> hasParent(n, 0);
+    for (uint32_t f = 0; f < n; ++f)
+        for (uint32_t g : certain[f])
+            if (soleCaller[g] == (int64_t)f && g != f && !taken[g] && (int64_t)g != initIdx &&
+                (int64_t)g != mainIdx) {
+                children[f].push_back(g);
+                hasParent[g] = 1;
+            }
+    auto byNameLess = [&](uint32_t a, uint32_t b) {
+        return index.functions[a].name < index.functions[b].name;
+    };
+    for (auto &ch : children)
+        std::sort(ch.begin(), ch.end(), byNameLess);
+
+    // Groups: each root's tree, breadth first with children in name order;
+    // a child that would take the group past the cap heads a group of its own
+    // with its subtree. What a tree is cut into depends on that tree alone.
+    // Functions left over sit on cycles of sole callers (no root reaches them):
+    // the least name on each heads its group.
+    std::vector<uint32_t> byName(n);
+    for (uint32_t i = 0; i < n; ++i)
+        byName[i] = i;
+    std::sort(byName.begin(), byName.end(), byNameLess);
+    std::vector<int64_t> groupOf(n, -1);
+    std::vector<std::vector<uint32_t>> groups;
+    auto grow = [&](uint32_t root) {
+        std::vector<uint32_t> heads{root};
+        while (!heads.empty()) {
+            const uint32_t h = heads.back();
+            heads.pop_back();
+            if (groupOf[h] >= 0)
+                continue;
+            const int64_t gid = (int64_t)groups.size();
+            std::vector<uint32_t> members{h};
+            groupOf[h] = gid;
+            uint64_t ops = index.functions[h].ops;
+            std::deque<uint32_t> queue{h};
+            std::vector<uint32_t> split;
+            while (!queue.empty()) {
+                const uint32_t f = queue.front();
+                queue.pop_front();
+                for (uint32_t g : children[f]) {
+                    if (groupOf[g] >= 0)
+                        continue;
+                    if (ops + index.functions[g].ops > maxOps) {
+                        split.push_back(g);
+                        continue;
+                    }
+                    groupOf[g] = gid;
+                    ops += index.functions[g].ops;
+                    members.push_back(g);
+                    queue.push_back(g);
+                }
+            }
+            groups.push_back(std::move(members));
+            for (auto it = split.rbegin(); it != split.rend(); ++it)
+                heads.push_back(*it);
+        }
+    };
+    for (uint32_t i : byName)
+        if (!hasParent[i])
+            grow(i);
+    for (uint32_t i : byName)
+        if (groupOf[i] < 0)
+            grow(i);
+
+    // Unit ids follow the heads in a depth-first pre-order over direct calls
+    // from __eco_init_globals, then main, then every other function in
+    // byte-wise name order (the order lazy and plan speculation expect), so
+    // unit 0 holds __eco_init_globals and unit 1 main. A unit's members are
+    // its head, then the others in name order.
     std::vector<char> visited(n, 0);
+    std::vector<int64_t> unitOfGroup(groups.size(), -1);
+    auto place = [&](uint32_t f) {
+        const int64_t gid = groupOf[f];
+        if (unitOfGroup[gid] >= 0)
+            return;
+        unitOfGroup[gid] = (int64_t)plan.units.size();
+        Unit unit;
+        unit.members = groups[gid];
+        std::sort(unit.members.begin() + 1, unit.members.end(), byNameLess);
+        for (uint32_t m : unit.members) {
+            unit.ops += index.functions[m].ops;
+            index.functions[m].unit = (uint32_t)unitOfGroup[gid];
+            unit.pinned |= !index.functions[m].lazyCallable;
+        }
+        plan.units.push_back(std::move(unit));
+    };
     auto dfs = [&](uint32_t root) {
         if (visited[root])
             return;
         std::vector<std::pair<uint32_t, size_t>> stack{{root, 0}};
         visited[root] = 1;
-        heads.push_back(root);
+        place(root);
         while (!stack.empty()) {
             auto &[v, k] = stack.back();
             if (k == allCallees[v].size()) {
@@ -401,54 +530,17 @@ llvm::Expected<UnitPlan> buildUnitPlan(ModuleOp module, unsigned maxOps) {
             uint32_t w = allCallees[v][k++];
             if (!visited[w]) {
                 visited[w] = 1;
-                heads.push_back(w);
+                place(w);
                 stack.push_back({w, 0});
             }
         }
     };
-    if (auto it = index.byName.find("__eco_init_globals"); it != index.byName.end())
-        dfs(it->second);
-    if (auto it = index.byName.find("eco_main"); it != index.byName.end())
-        dfs(it->second);
-    std::vector<uint32_t> byName(n);
-    for (uint32_t i = 0; i < n; ++i)
-        byName[i] = i;
-    std::sort(byName.begin(), byName.end(), [&](uint32_t a, uint32_t b) {
-        return index.functions[a].name < index.functions[b].name;
-    });
+    if (initIdx >= 0)
+        dfs((uint32_t)initIdx);
+    if (mainIdx >= 0)
+        dfs((uint32_t)mainIdx);
     for (uint32_t i : byName)
         dfs(i);
-
-    // Units: each unplaced head, then its certain callees breadth first while
-    // the unit stays within the cap.
-    std::vector<char> placed(n, 0);
-    for (uint32_t h : heads) {
-        if (placed[h])
-            continue;
-        const uint32_t u = (uint32_t)plan.units.size();
-        Unit unit;
-        unit.members.push_back(h);
-        unit.ops = index.functions[h].ops;
-        placed[h] = 1;
-        std::deque<uint32_t> queue{h};
-        while (!queue.empty()) {
-            uint32_t f = queue.front();
-            queue.pop_front();
-            for (uint32_t g : certain[f]) {
-                if (placed[g] || unit.ops + index.functions[g].ops > maxOps)
-                    continue;
-                placed[g] = 1;
-                unit.ops += index.functions[g].ops;
-                unit.members.push_back(g);
-                queue.push_back(g);
-            }
-        }
-        for (uint32_t m : unit.members) {
-            index.functions[m].unit = u;
-            unit.pinned |= !index.functions[m].lazyCallable;
-        }
-        plan.units.push_back(std::move(unit));
-    }
     return plan;
 }
 

@@ -696,6 +696,63 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_jvm_fixtures_deps)
 endif()
 
+# The type-descriptor oracle (test/scripts/check-type-descs-oracle.sh; plans/incremental-front-end-02-
+# type-descriptors.md, T8): ~100 Debug, Dynamic, Json.Auto, port and flags programs compiled with
+# names.typeDescs off and on, their registered type graphs and outputs compared under the JIT, as
+# executables, through the table fallback, under the port host and on the JVM. About 3 minutes; local
+# only, not part of check or full. ORACLE_MODES, ORACLE_FILTER, ORACLE_ECO and JOBS pass through.
+if(ECO_NATIVE_BACKEND AND NOT WIN32)
+    add_custom_target(type-descs-oracle
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-type-descs-oracle.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        DEPENDS aot-port-host
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the type-descriptor oracle (names.typeDescs off against on)"
+    )
+    function(_eco_type_descs_oracle_deps)
+        foreach(_t guida ecoc eco-boot-native eco-jvmc jvm-runtime jvm-jdk)
+            if(TARGET ${_t})
+                add_dependencies(type-descs-oracle ${_t})
+            endif()
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_type_descs_oracle_deps)
+endif()
+
+# The order-shuffle gate (test/scripts/check-order-shuffle.sh; plans/incremental-front-end-03-order-free-
+# output.md, B1): every E2E program compiled to MLIR text under test.shuffle 0 and two other seeds, the
+# outputs compared order-free. Local only, not part of check or full. SHUFFLE_ECO (a native eco; Stage 1
+# otherwise), SHUFFLE_SEEDS, SHUFFLE_FILTER, SHUFFLE_SELF, SHUFFLE_ALLOW, SHUFFLE_SOLVER and JOBS pass through.
+if(NOT WIN32)
+    add_custom_target(order-shuffle
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-order-shuffle.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the order-shuffle gate (test.shuffle 0 against other seeds)"
+    )
+    function(_eco_order_shuffle_deps)
+        if(TARGET guida)
+            add_dependencies(order-shuffle guida)
+        endif()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_order_shuffle_deps)
+endif()
+
+# The object-level locality gate (test/scripts/check-jit-locality.sh; plans/incremental-front-end-03-
+# order-free-output.md, Gates, B7 and B8): the probes of design_docs/incremental-builds/experiments/
+# object-locality built, run under eco-run on a warm object cache after each edit, every code-unit miss
+# classified. About a minute; local only, not part of check or full. LOCALITY_ECO and LOCALITY_OUT pass
+# through.
+if(ECO_NATIVE_BACKEND AND NOT WIN32)
+    add_custom_target(jit-locality
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-jit-locality.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        DEPENDS eco-run ecoc
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the object-level locality gate (JIT cache misses after an edit)"
+    )
+endif()
+
 # Weak-memory companions W1-W5 of the GC's TLA+ models: the genmc-check target
 # (test/genmc/CMakeLists.txt; option ECO_GENMC).
 if(ECO_NATIVE_BACKEND)

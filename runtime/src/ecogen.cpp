@@ -30,6 +30,7 @@
 
 #include "codegen/dialect/EcoDialect.h"
 #include "codegen/dialect/EcoOps.h"
+#include "codegen/EcoProgramModule.h"
 
 using namespace mlir;
 
@@ -66,7 +67,7 @@ static llvm::cl::opt<bool> printDebugInfo(
 // The module does not outlive `context`.
 static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
                                        llvm::SourceMgr &sourceMgr) {
-  auto module = parseSourceFile<ModuleOp>(sourceMgr, &context);
+  auto module = eco::loadProgramModule(sourceMgr, &context);
   if (!module) {
     llvm::errs() << "Error: Failed to parse MLIR file\n";
     return nullptr;

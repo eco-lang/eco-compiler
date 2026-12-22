@@ -21,10 +21,11 @@ _Result promotion_ (sret) gives a function that returns a 2- or 3-tuple a
 that only takes the tuple apart never allocates it. _Parameter promotion_
 (psplit) gives a function a `$psplit` worker that takes a tuple or
 single-constructor parameter as its separate fields. Parameter promotion, and
-result promotion when `sretFresh` is on, are chosen by repeated passes over the
-whole program that stop at a fixpoint or after a fixed number of passes,
-because whether one function qualifies can depend on whether the functions it
-calls or is called by qualify. The table the passes settle on must be
+result promotion when `sretFresh` is on, are fixpoints over the whole program,
+computed to the end with no pass limit (plans/incremental-front-end-03-order-free-output.md
+B5), because whether one function qualifies can depend on whether the functions
+it calls or is called by qualify. Each is unique, so neither depends on the
+order the specs are visited in. The table the passes settle on must be
 self-consistent: code generation reads the same table, and a call emitted as
 a multi-result call to a function that has no worker is a miscompile. A
 function is never given both.
@@ -35,19 +36,23 @@ an `eco.constant.null_cons` carrying its tag) and `Maybe`'s `Nothing`, whose
 value is a fixed constant word. `Compiler.IR.Runtime.CtorTag` owns which
 constructors are which.
 
-The streaming writers emit the module in a fixed order: every node of the graph
-in SpecId order, then the lifted lambdas, then the main entry, then the kernel
-declarations collected along the way, then the type table. The type table is
-built from the context as it stands after the lambdas, before the main entry
-and kernel declarations are generated. Between nodes the function-local fields
-of the context are cleared.
+The streaming writers emit the module in the canonical unit order of
+`Compiler.GenerateMlir.Units` (plans/incremental-front-end-04-mlir-fragment-cache.md
+C1): unit by unit, each unit's specs' functions together with the lambdas they
+queued, sorted by symbol; then the shared unit, the kernel declarations
+collected along the way and the type information; and last the link unit, the
+main entry. The type information is built from the context as it stands after
+the lambdas, before the main entry and kernel declarations are generated.
+Between nodes, and between units, the function-local fields of the context are
+cleared. So the order of the output depends only on the program, not on the
+order its specs were discovered in.
 
-The two entry points generate the same ops. `streamMlirToWriter` writes the
-module's text a node at a time, and `streamMlirBytecode` encodes it a batch of
-nodes at a time, so that the nodes already emitted can be garbage-collected
-while the rest are generated. Both are built from `buildContext`,
-`generateNodeOps` and `generateTrailer`, which the tests also use to build a
-module in memory.
+The two entry points generate the same ops (`streamUnits`).
+`streamMlirToWriter` writes the module's text a unit at a time, and
+`streamMlirBytecode` encodes it a unit at a time, so that the nodes already
+emitted can be garbage-collected while the rest are generated. Each step is
+timed for `--stats` (C0). The tests build a module in memory from
+`buildContext`, `generateNodeOps` and `generateTrailer`, in SpecId order.
 
 @docs streamMlirToWriter, streamMlirBytecode
 @docs buildContext, generateNodeOps, Trailer, generateTrailer
@@ -59,6 +64,8 @@ import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
+import Bytes
+import Compiler.GenerateMlir.Bundle as Bundle
 import Compiler.GenerateMlir.ConstThunks as ConstThunks
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
@@ -66,8 +73,11 @@ import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.Functions as Functions
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Lambdas as Lambdas
+import Compiler.GenerateMlir.NamesDump as NamesDump
+import Compiler.GenerateMlir.Slices as Slices
 import Compiler.GenerateMlir.TypeTable as TypeTable
 import Compiler.GenerateMlir.Types as Types
+import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
@@ -83,8 +93,10 @@ import Mlir.Loc as Loc
 import Mlir.Mlir exposing (MlirOp, MlirType)
 import Mlir.Pretty as Pretty
 import Set
+import System.Crash exposing (crash)
 import System.IO as IO
 import Task exposing (Task)
+import Time
 import Utils.Main as Utils
 
 
@@ -101,84 +113,294 @@ constant constructors, constant thunks, result and parameter promotion, and
 buildContext : Config.EcoConfig -> Mono.MonoGraph -> Ctx.Context
 buildContext ecoConfig monoGraph0 =
     let
-        (Mono.MonoGraph { nodes, main, registry, ctorShapes, repr }) =
+        (Mono.MonoGraph { nodes, main, registry, ctorShapes }) =
             monoGraph0
 
         signatures =
             Ctx.buildSignatures nodes
 
-        -- Each whole-program table is built once; several readers share it.
-        ctorBySpec =
-            buildCtorBySpec nodes
-
-        nullConsBySpec =
-            buildNullConsBySpec nodes
-
-        constCtorBySpec =
-            buildConstCtorBySpec nodes
+        ctors =
+            buildCtorTables monoGraph0
 
         sretPromoted =
-            buildSretPromoted ecoConfig ctorShapes ctorBySpec nodes
+            buildSretPromoted ecoConfig ctorShapes ctors.ctorBySpec nodes
 
         psplitPromoted =
-            buildPsplitPromoted ecoConfig ctorShapes ctorBySpec sretPromoted nodes
+            buildPsplitPromoted ecoConfig ctorShapes ctors.ctorBySpec sretPromoted nodes
+    in
+    assembleContext ecoConfig
+        monoGraph0
+        { registry = checkedRegistry ecoConfig monoGraph0
+        , signatures = signatures
+        , ctors = ctors
+        , sretPromoted = sretPromoted
+        , psplitPromoted = psplitPromoted
+        , thunks = ConstThunks.build ecoConfig.constThunks registry signatures nodes main ctors.nullConsBySpec ctors.constCtorBySpec
+        , hashedPromoted = (hashedPromotion ecoConfig nodes ctors.ctorBySpec sretPromoted psplitPromoted).promoted
+        , inlineBodies = MonoInlineSimplify.buildBodyLookup monoGraph0
+        , lambdaNaming = lambdaNamingOf ecoConfig monoGraph0
+        , listTemplates = ListTemplate.derive ecoConfig monoGraph0
+        , ctorCensus = ctorCensusTable ecoConfig monoGraph0
+        }
 
-        -- A spec in several of the arity-0 tables gets the first
-        -- `Ctx.Arity0Ref` alternative that applies: each table below
-        -- overwrites the ones before it. Each fold writes every key once, so
-        -- its order does not reach the result.
+
+{-| The whole-program tables of code generation, each built once
+(`buildContext`, `buildContextTimed`).
+-}
+type alias Tables =
+    { registry : Mono.SpecializationRegistry
+    , signatures : Array (Maybe Ctx.FuncSignature)
+    , ctors : CtorTables
+    , sretPromoted : Kv Int Ctx.SretInfo
+    , psplitPromoted : Dict.Dict Int Ctx.PsplitInfo
+    , thunks : Kv Int Mono.MonoExpr
+    , hashedPromoted : Kv Int HashedSpine.Template
+    , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
+    , lambdaNaming : StableNames.LambdaNaming
+    , listTemplates : ListTemplate.Templates
+    , ctorCensus : CtorCensus.Table
+    }
+
+
+{-| The constructor tables by SpecId: constructor shapes, null-cons tags,
+constant constructors and null words.
+-}
+type alias CtorTables =
+    { ctorBySpec : Kv Int Mono.CtorShape
+    , nullConsBySpec : Kv Int Int
+    , constCtorBySpec : Kv Int String
+    , nullWordBySpec : Kv Int Mono.NullWord
+    }
+
+
+buildCtorTables : Mono.MonoGraph -> CtorTables
+buildCtorTables (Mono.MonoGraph { nodes, repr }) =
+    { ctorBySpec = buildCtorBySpec nodes
+    , nullConsBySpec = buildNullConsBySpec nodes
+    , constCtorBySpec = buildConstCtorBySpec nodes
+    , nullWordBySpec = buildNullWordBySpec repr.nullable nodes
+    }
+
+
+{-| The registry, checked: with `names.stable` on every emitted spec symbol is
+unique (NAME\_001), none falls back to its legacy SpecId name
+(plans/incremental-front-end-03-order-free-output.md B6; a graph built by hand
+has no symbols at all), and no closure is found under two different owners
+(plans/incremental-front-end-04-mlir-fragment-cache.md C1: its name would come
+from another spec's body, which no unit's inputs cover).
+-}
+checkedRegistry : Config.EcoConfig -> Mono.MonoGraph -> Mono.SpecializationRegistry
+checkedRegistry ecoConfig (Mono.MonoGraph { nodes, registry }) =
+    if ecoConfig.names.stable then
+        if not (Array.isEmpty registry.symbols) && StableNames.legacySymbolCount nodes registry > 0 then
+            crash ("stable names: " ++ String.fromInt (StableNames.legacySymbolCount nodes registry) ++ " specs with a node have no stable symbol (legacySymbols, NAME_001)")
+
+        else
+            StableNames.checkUnique nodes registry
+
+    else
+        registry
+
+
+{-| Every closure of the final graph, named once (NAME\_001), with `names.stable`
+on; with it off, none. Crashes on a closure found under two different owners
+(`crossOwners`, plans/incremental-front-end-04-mlir-fragment-cache.md C1).
+-}
+lambdaNamingOf : Config.EcoConfig -> Mono.MonoGraph -> StableNames.LambdaNaming
+lambdaNamingOf ecoConfig (Mono.MonoGraph { nodes, registry }) =
+    if ecoConfig.names.stable then
+        let
+            naming =
+                StableNames.lambdaSymbols registry nodes
+        in
+        if naming.crossOwners > 0 then
+            crash ("stable names: " ++ String.fromInt naming.crossOwners ++ " closures are found under two different owners (lambdaCrossOwners, NAME_001; plans/incremental-front-end-04-mlir-fragment-cache.md C1)")
+
+        else
+            naming
+
+    else
+        { symbols = Dict.empty, dupOwners = 0, crossOwners = 0, owners = Dict.empty }
+
+
+{-| The context from the tables. A spec in several of the arity-0 tables gets
+the first `Ctx.Arity0Ref` alternative that applies: each table below
+overwrites the ones before it. Each fold writes every key once, so its order
+does not reach the result.
+-}
+assembleContext : Config.EcoConfig -> Mono.MonoGraph -> Tables -> Ctx.Context
+assembleContext ecoConfig (Mono.MonoGraph { main, ctorShapes, repr }) t =
+    let
         arity0BySpec =
             let
                 thunks =
-                    Kv.map (\_ body -> Ctx.ConstThunkRef body)
-                        (ConstThunks.build ecoConfig.constThunks
-                            registry
-                            signatures
-                            nodes
-                            main
-                            nullConsBySpec
-                            constCtorBySpec
-                        )
+                    Kv.map (\_ body -> Ctx.ConstThunkRef body) t.thunks
 
                 withConstCtors =
-                    Kv.foldUnordered (\specId _ acc -> Kv.insert specId Ctx.ConstCtorRef acc) thunks constCtorBySpec
+                    Kv.foldUnordered (\specId _ acc -> Kv.insert specId Ctx.ConstCtorRef acc) thunks t.ctors.constCtorBySpec
 
                 withNullCons =
-                    Kv.foldUnordered (\specId tag acc -> Kv.insert specId (Ctx.NullConsRef tag) acc) withConstCtors nullConsBySpec
+                    Kv.foldUnordered (\specId tag acc -> Kv.insert specId (Ctx.NullConsRef tag) acc) withConstCtors t.ctors.nullConsBySpec
             in
             Kv.foldUnordered (\specId nullWord acc -> Kv.insert specId (Ctx.NullWordRef nullWord) acc)
                 withNullCons
-                (buildNullWordBySpec repr.nullable nodes)
+                t.ctors.nullWordBySpec
     in
-    Ctx.initContext
-        (if ecoConfig.names.stable then
-            -- Every emitted spec symbol is unique (NAME_001).
-            StableNames.checkUnique nodes registry
-
-         else
-            registry
-        )
-        signatures
-        ctorShapes
-        |> Ctx.withInlineBodies (MonoInlineSimplify.buildBodyLookup monoGraph0)
-        |> Ctx.withLambdaSymbols
-            (if ecoConfig.names.stable then
-                -- Every closure of the final graph, named once (NAME_001).
-                (StableNames.lambdaSymbols registry nodes).symbols
-
-             else
-                Dict.empty
-            )
+    Ctx.initContext t.registry t.signatures ctorShapes
+        |> Ctx.withInlineBodies t.inlineBodies
+        |> Ctx.withLambdaSymbols t.lambdaNaming.symbols
         |> Ctx.withEcoConfig ecoConfig
-        |> Ctx.withCtorBySpec ctorBySpec
+        |> Ctx.withCtorBySpec t.ctors.ctorBySpec
         |> Ctx.withArity0BySpec arity0BySpec
-        |> Ctx.withSretPromoted sretPromoted
-        |> Ctx.withPsplitPromoted psplitPromoted
-        |> Ctx.withHashedPromoted (hashedPromotion ecoConfig nodes ctorBySpec sretPromoted psplitPromoted).promoted
-        |> Ctx.withListTemplates (ListTemplate.derive ecoConfig monoGraph0)
+        |> Ctx.withSretPromoted t.sretPromoted
+        |> Ctx.withPsplitPromoted t.psplitPromoted
+        |> Ctx.withHashedPromoted t.hashedPromoted
+        |> Ctx.withListTemplates t.listTemplates
         |> Ctx.withEntryMain main
-        |> Ctx.withCtorCensus (ctorCensusTable ecoConfig monoGraph0)
+        |> Ctx.withCtorCensus t.ctorCensus
         |> Ctx.withReprInfo repr
+
+
+{-| What `buildContextTimed` gives the unit loop: the context, the unit plan,
+each closure's owner (`StableNames.LambdaNaming.owners`), and the time of each
+table, newest first.
+-}
+type alias Prepared =
+    { ctx : Ctx.Context
+    , plan : Units.Plan
+    , owners : Dict.Dict String String
+    , timings : List ( String, Int )
+    }
+
+
+{-| Builds the same context as `buildContext`, and the unit plan, one table per
+Task step, timing each (`--stats`, plans/incremental-front-end-04-mlir-fragment-cache.md C0).
+-}
+buildContextTimed : Config.EcoConfig -> Mono.MonoGraph -> Task Never Prepared
+buildContextTimed ecoConfig monoGraph0 =
+    let
+        (Mono.MonoGraph { nodes, main, registry, ctorShapes }) =
+            monoGraph0
+    in
+    timeStep [] "tables: symbol checks" (\() -> checkedRegistry ecoConfig monoGraph0)
+        |> Task.andThen
+            (\( checked, t1 ) ->
+                timeStep t1 "tables: signatures" (\() -> Ctx.buildSignatures nodes)
+                    |> Task.andThen
+                        (\( signatures, t2 ) ->
+                            timeStep t2 "tables: constructors" (\() -> buildCtorTables monoGraph0)
+                                |> Task.andThen
+                                    (\( ctors, t3 ) ->
+                                        timeStep t3 "tables: struct-return" (\() -> buildSretPromoted ecoConfig ctorShapes ctors.ctorBySpec nodes)
+                                            |> Task.andThen
+                                                (\( sret, t4 ) ->
+                                                    timeStep t4 "tables: parameter-split" (\() -> buildPsplitPromoted ecoConfig ctorShapes ctors.ctorBySpec sret nodes)
+                                                        |> Task.andThen
+                                                            (\( psplit, t5 ) ->
+                                                                buildContextTimedRest ecoConfig monoGraph0 checked signatures ctors sret psplit t5
+                                                            )
+                                                )
+                                    )
+                        )
+            )
+
+
+{-| The second half of `buildContextTimed`. -}
+buildContextTimedRest :
+    Config.EcoConfig
+    -> Mono.MonoGraph
+    -> Mono.SpecializationRegistry
+    -> Array (Maybe Ctx.FuncSignature)
+    -> CtorTables
+    -> Kv Int Ctx.SretInfo
+    -> Dict.Dict Int Ctx.PsplitInfo
+    -> List ( String, Int )
+    -> Task Never Prepared
+buildContextTimedRest ecoConfig monoGraph0 checked signatures ctors sret psplit t5 =
+    let
+        (Mono.MonoGraph { nodes, main, registry }) =
+            monoGraph0
+    in
+    timeStep t5 "tables: constant thunks" (\() -> ConstThunks.build ecoConfig.constThunks registry signatures nodes main ctors.nullConsBySpec ctors.constCtorBySpec)
+        |> Task.andThen
+            (\( thunks, t6 ) ->
+                timeStep t6 "tables: hashed workers" (\() -> (hashedPromotion ecoConfig nodes ctors.ctorBySpec sret psplit).promoted)
+                    |> Task.andThen
+                        (\( hashed, t7 ) ->
+                            timeStep t7 "tables: inline bodies" (\() -> MonoInlineSimplify.buildBodyLookup monoGraph0)
+                                |> Task.andThen
+                                    (\( bodies, t8 ) ->
+                                        timeStep t8 "tables: lambda naming" (\() -> lambdaNamingOf ecoConfig monoGraph0)
+                                            |> Task.andThen
+                                                (\( naming, t9 ) ->
+                                                    timeStep t9 "tables: list templates, census" (\() -> ( ListTemplate.derive ecoConfig monoGraph0, ctorCensusTable ecoConfig monoGraph0 ))
+                                                        |> Task.andThen
+                                                            (\( ( templates, census ), t10 ) ->
+                                                                timeStep t10
+                                                                    "unit plan, context"
+                                                                    (\() ->
+                                                                        ( assembleContext ecoConfig
+                                                                            monoGraph0
+                                                                            { registry = checked
+                                                                            , signatures = signatures
+                                                                            , ctors = ctors
+                                                                            , sretPromoted = sret
+                                                                            , psplitPromoted = psplit
+                                                                            , thunks = thunks
+                                                                            , hashedPromoted = hashed
+                                                                            , inlineBodies = bodies
+                                                                            , lambdaNaming = naming
+                                                                            , listTemplates = templates
+                                                                            , ctorCensus = census
+                                                                            }
+                                                                        , Units.plan checked nodes
+                                                                        )
+                                                                    )
+                                                                    |> Task.map
+                                                                        (\( ( ctx, unitPlan ), t11 ) ->
+                                                                            { ctx = ctx, plan = unitPlan, owners = naming.owners, timings = t11 }
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+            )
+
+
+{-| Runs `f ()` in a Task step of its own and returns its result with
+`timings` extended by `label` and the milliseconds it took. The result is
+computed as the argument of `Task.succeed`, inside the step, so it is timed.
+-}
+timeStep : List ( String, Int ) -> String -> (() -> a) -> Task Never ( a, List ( String, Int ) )
+timeStep timings label f =
+    Time.now
+        |> Task.andThen
+            (\t0 ->
+                Task.succeed (f ())
+                    |> Task.andThen
+                        (\a ->
+                            Time.now
+                                |> Task.map (\t1 -> ( a, ( label, Time.posixToMillis t1 - Time.posixToMillis t0 ) :: timings ))
+                        )
+            )
+
+
+{-| Runs the task `f` builds, timing it from before `f` is called, and returns
+its result with the milliseconds it took.
+-}
+timeTask : (() -> Task Never a) -> Task Never ( a, Int )
+timeTask f =
+    Time.now
+        |> Task.andThen
+            (\t0 ->
+                Task.succeed ()
+                    |> Task.andThen f
+                    |> Task.andThen
+                        (\a ->
+                            Time.now
+                                |> Task.map (\t1 -> ( a, Time.posixToMillis t1 - Time.posixToMillis t0 ))
+                        )
+            )
 
 
 {-| The constructor census table of the program
@@ -208,10 +430,11 @@ generateNodeOps ctx specId node =
     )
 
 
-{-| The ops that follow the nodes, in the order they are emitted: the lifted
-lambdas, the main entry, the kernel declarations collected along the way, and
-the type information, `typeOps`: the one `eco.type_table`, or with
-`names.typeDescs` on one `eco.type_desc` per type in key order (CGEN\_109).
+{-| The ops that follow the nodes when a whole program is generated in one
+piece (`generateTrailer`, the tests' module builder): the lifted lambdas, the
+main entry, the kernel declarations collected along the way, and the type
+information, `typeOps`: the one `eco.type_table`, or with `names.typeDescs` on
+one `eco.type_desc` per type in key order (CGEN\_109).
 -}
 type alias Trailer =
     { lambdaOps : List MlirOp
@@ -222,20 +445,62 @@ type alias Trailer =
     }
 
 
-{-| What the type table holds, for the `NAMES` line of `--stats`: the number of
-registered types, and how many of them took a stable type key other than their
-own because another type held it (`Ctx.TypeRegistry`, expected 0). With
-`names.typeDescs` on nothing is probed, and the second count is the number of
-types whose descriptor key's first lane another type's also has (expected 0;
-the second lane tells them apart).
+{-| What code generation reports back. `typeKeys` and `typeKeyCollisions`, for
+the `NAMES` line of `--stats`, are the number of registered types and how many
+of them took a stable type key other than their own because another type held
+it (`Ctx.TypeRegistry`, expected 0). With `names.typeDescs` on nothing is
+probed, and the second count is the number of types whose descriptor key's
+first lane another type's also has (expected 0; the second lane tells them
+apart). With `names.dump` set, `dumpRows` holds the rows of the names dump only
+code generation knows (`NamesDump.trailerRows`); it is empty otherwise.
+
+The streaming writers also return `timings`, the time of each step of code
+generation in milliseconds, in order (the detail lines of the MLIR phase under
+`--stats`, plans/incremental-front-end-04-mlir-fragment-cache.md C0);
+`unitsLine`, the unit census (`Units.renderSizes`); and with `names.unitsDump`
+set, `unitsDump`, its rows (`<unit> <symbol> <source> <owner>`, in emission
+order, after one `module <home> <buckets>` row per home module); and with
+`names.slicesDump` set, `slicesDump`, the slice dump's rows
+(`Compiler.GenerateMlir.Slices`, plans/incremental-front-end-04-mlir-fragment-cache.md
+C3): per unit `unit <unit> <key> <ops>`, `op <unit> <symbol> <hash>` per
+top-level op, the `spec` rows of its specs, and `frag <unit> <hash>` with the
+hash of its fragment's bytes.
+
 -}
 type alias TypeCensus =
     { typeKeys : Int
     , typeKeyCollisions : Int
+    , dumpRows : List String
+    , timings : List ( String, Int )
+    , unitsLine : String
+    , unitsDump : List String
+    , slicesDump : List String
     }
 
 
-{-| Generates what follows the nodes, from the context after the last node.
+{-| Generates what follows the nodes, from the context after the last node:
+the lambdas (`Lambdas.processLambdas`), then as `generateTail` does.
+-}
+generateTrailer : Mono.MainInfo -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Ctx.Context -> Trailer
+generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
+    let
+        ( lambdaOps, finalCtx ) =
+            Lambdas.processLambdas ctxAfterNodes
+
+        tail =
+            generateTail main ports flagsDecoder flagsType (List.map Units.opSymbol lambdaOps) finalCtx
+    in
+    { lambdaOps = lambdaOps
+    , mainOps = tail.mainOps
+    , kernelDeclOps = tail.kernelDeclOps
+    , typeOps = tail.typeOps
+    , typeCensus = tail.typeCensus
+    }
+
+
+{-| Generates what follows the nodes and their lambdas, from the context after
+them; `lambdaSymbols` are the symbols of the lambdas' functions, for the names
+dump.
 
 Every port's payload type and the host flags' type are registered in the type
 table first (`Ctx.getOrCreateTypeIdForMonoType`), since the registration
@@ -245,33 +510,26 @@ declarations are generated, so every id the preamble uses names an entry of
 the table (CGEN\_099).
 
 -}
-generateTrailer : Mono.MainInfo -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Ctx.Context -> Trailer
-generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
+generateTail :
+    Mono.MainInfo
+    -> List Mono.PortRegistration
+    -> Maybe Mono.SpecId
+    -> Maybe Mono.MonoType
+    -> List String
+    -> Ctx.Context
+    -> { mainOps : List MlirOp, kernelDeclOps : List MlirOp, typeOps : List MlirOp, typeCensus : TypeCensus, typedCtx : Ctx.Context }
+generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
     let
-        ( lambdaOps, finalCtx ) =
-            Lambdas.processLambdas ctxAfterNodes
-
         ( typeIds, ctxTyped ) =
             Functions.registerRuntimeTypes ports flagsType finalCtx
 
         ( mainOps, ctxAfterMain ) =
             Functions.generateMainEntry ctxTyped typeIds ports flagsDecoder ctxTyped.ecoSystemManagers main
 
-        ( kernelDeclOps, _ ) =
-            Dict.foldl
-                (\_ info ( accOps, accCtx ) ->
-                    let
-                        ( newCtx, declOp ) =
-                            Functions.generateKernelDecl accCtx info
-                    in
-                    ( declOp :: accOps, newCtx )
-                )
-                ( [], ctxAfterMain )
-                ctxAfterMain.kernelDecls
     in
-    { lambdaOps = lambdaOps
-    , mainOps = mainOps
-    , kernelDeclOps = List.reverse kernelDeclOps
+    { mainOps = mainOps
+    , typedCtx = ctxTyped
+    , kernelDeclOps = kernelDeclOpsOf ctxAfterMain
     , typeOps =
         if Ctx.typeDescsOn ctxTyped then
             TypeTable.generateTypeDescs ctxTyped
@@ -281,17 +539,44 @@ generateTrailer main ports flagsDecoder flagsType ctxAfterNodes =
     , typeCensus =
         { typeKeys = ctxTyped.typeRegistry.nextTypeId
         , typeKeyCollisions = ctxTyped.typeRegistry.typeKeyCollisions
+        , dumpRows =
+            if String.isEmpty ctxTyped.ecoConfig.names.dump then
+                []
+
+            else
+                NamesDump.trailerRows ctxTyped lambdaSymbols
+        , timings = []
+        , unitsLine = ""
+        , unitsDump = []
+        , slicesDump = []
         }
     }
 
 
 
+{-| The kernel declarations recorded in `ctx`, by symbol. Each is generated
+from the same context with its op counter at 0, so a declaration is the same op
+whichever other declarations are generated with it
+(plans/incremental-front-end-04-mlir-fragment-cache.md C2: two units declaring
+one kernel must write equal copies).
+-}
+kernelDeclOpsOf : Ctx.Context -> List MlirOp
+kernelDeclOpsOf ctx =
+    let
+        base =
+            { ctx | nextOpId = 0 }
+    in
+    Dict.foldr (\_ info acc -> Tuple.second (Functions.generateKernelDecl base info) :: acc) [] ctx.kernelDecls
+
 -- ====== STREAMING ======
 
 
-{-| Writes the module's MLIR text through `writeChunk`: the header, then one
-chunk per node that produces ops, then the lambdas, main entry, kernel
-declarations and type table, then the footer, and returns the type census.
+{-| Writes the module's MLIR text through `writeChunk`: the header, then each
+unit's ops as one chunk, in the canonical order (`streamUnits`), then the
+footer, and returns the census. With output units that are fragments of their
+own (`Config.bundleOn`), a kernel declaration, type descriptor or re-queued
+lambda that several units carry is written once, where it first occurs, so the
+text is the module the back end's loader merges from the bundle.
 -}
 streamMlirToWriter :
     Config.EcoConfig
@@ -299,56 +584,9 @@ streamMlirToWriter :
     -> (String -> Task Never ())
     -> Task Never TypeCensus
 streamMlirToWriter ecoConfig monoGraph0 writeChunk =
-    let
-        (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
-            monoGraph0
-
-        ctx =
-            buildContext ecoConfig monoGraph0
-
-        nodesList =
-            Array.toIndexedList nodes
-    in
     writeChunk Pretty.ppModuleHeader
-        |> Task.andThen (\_ -> streamNodesList ctx nodesList writeChunk)
-        |> Task.andThen
-            (\ctxAfterNodes ->
-                let
-                    trailer =
-                        generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
-                in
-                writeOps trailer.lambdaOps writeChunk
-                    |> Task.andThen (\_ -> writeOps trailer.mainOps writeChunk)
-                    |> Task.andThen (\_ -> writeOps trailer.kernelDeclOps writeChunk)
-                    |> Task.andThen (\_ -> writeOps trailer.typeOps writeChunk)
-                    |> Task.andThen (\_ -> writeChunk Pretty.ppModuleFooter)
-                    |> Task.map (\_ -> trailer.typeCensus)
-            )
-
-
-{-| Writes the text of each node in `remaining`, in order, and returns the
-context after the last one. Empty slots are skipped.
--}
-streamNodesList :
-    Ctx.Context
-    -> List ( Int, Maybe Mono.MonoNode )
-    -> (String -> Task Never ())
-    -> Task Never Ctx.Context
-streamNodesList ctx0 remaining writeChunk =
-    case remaining of
-        [] ->
-            Task.succeed ctx0
-
-        ( _, Nothing ) :: rest ->
-            streamNodesList ctx0 rest writeChunk
-
-        ( specId, Just node ) :: rest ->
-            let
-                ( nodeOps, cleanCtx ) =
-                    generateNodeOps ctx0 specId node
-            in
-            writeOps nodeOps writeChunk
-                |> Task.andThen (\_ -> streamNodesList cleanCtx rest writeChunk)
+        |> Task.andThen (\_ -> streamUnits ecoConfig monoGraph0 (\u () -> writeOps u.fresh writeChunk) ())
+        |> Task.andThen (\( (), census ) -> writeChunk Pretty.ppModuleFooter |> Task.map (\_ -> census))
 
 
 {-| Writes the printed text of `ops` as one chunk, or writes nothing when there
@@ -367,19 +605,15 @@ writeOps ops writeChunk =
             writeChunk (ops |> List.map Pretty.ppTopLevelOp |> String.concat)
 
 
+{-| Generates the program as MLIR bytecode and writes it to the file `target`,
+creating its directory if it is missing, and returns the census. Each unit is
+encoded as soon as it is generated (`streamUnits`), so the nodes already
+emitted can be garbage-collected while the rest are generated.
 
--- ====== BYTECODE OUTPUT ======
-
-
-{-| Generates the module as MLIR bytecode and writes it to the file `target`,
-creating its directory if it is missing, and returns the type census.
-
-The nodes are generated in a chain of Task steps, `codegenBatchSize` nodes per
-step. Calling this function only builds the context and the list of nodes. The
-pending steps hold `main`, `ports`, `flagsDecoder` and `flagsType` rather than the
-`MonoGraph`, and each step holds only the context, the nodes not yet generated
-and the encoder's tables, so the nodes already emitted can be garbage-collected
-while the rest are generated. The batch size does not change the output.
+With `Config.bundleOn` (plans/incremental-front-end-04-mlir-fragment-cache.md
+C2) each unit is encoded as a module of its own, a _fragment_, with fresh
+encoder tables, and the file is a bundle of the fragments
+(`Compiler.GenerateMlir.Bundle`). Otherwise it is one module.
 
 -}
 streamMlirBytecode :
@@ -388,121 +622,757 @@ streamMlirBytecode :
     -> String
     -> Task Never TypeCensus
 streamMlirBytecode ecoConfig monoGraph0 target =
-    let
-        (Mono.MonoGraph { nodes, main, ports, flagsDecoder, flagsType }) =
+    if Config.bundleOn ecoConfig.names then
+        streamUnits ecoConfig
             monoGraph0
-
-        ctx =
-            buildContext ecoConfig monoGraph0
-
-        nodesList =
-            Array.toIndexedList nodes
-
-        initTables =
-            StreamEncode.emptyStreamTables
-    in
-    Task.succeed ( ctx, nodesList, initTables )
-        |> Task.andThen streamNodesStep
-        |> Task.andThen (finishBytecode main ports flagsDecoder flagsType target)
-
-
-{-| The number of node slots, empty ones included, generated in one Task step
-of `streamMlirBytecode`. Any positive value gives the same output; it bounds
-how long the nodes a step generates stay reachable.
--}
-codegenBatchSize : Int
-codegenBatchSize =
-    256
-
-
-{-| Generates and encodes the remaining nodes, one batch per Task step, and
-returns the context and encoder tables after the last. Each batch starts a new
-step, which holds only what is left.
--}
-streamNodesStep :
-    ( Ctx.Context, List ( Int, Maybe Mono.MonoNode ), StreamEncode.StreamTables )
-    -> Task Never ( Ctx.Context, StreamEncode.StreamTables )
-streamNodesStep ( ctx0, remaining, tables ) =
-    case remaining of
-        [] ->
-            Task.succeed ( ctx0, tables )
-
-        _ :: _ ->
-            Task.succeed (encodeNodeBatch codegenBatchSize ctx0 remaining tables)
-                |> Task.andThen streamNodesStep
-
-
-{-| Generates and encodes the first `budget` entries of `remaining`, and returns
-the context, the entries not yet reached and the encoder tables. An empty slot
-counts against `budget`.
--}
-encodeNodeBatch :
-    Int
-    -> Ctx.Context
-    -> List ( Int, Maybe Mono.MonoNode )
-    -> StreamEncode.StreamTables
-    -> ( Ctx.Context, List ( Int, Maybe Mono.MonoNode ), StreamEncode.StreamTables )
-encodeNodeBatch budget ctx0 remaining tables =
-    if budget <= 0 then
-        ( ctx0, remaining, tables )
+            (\u frags -> Task.succeed (Bundle.encodeFragment u.unit u.ops :: frags))
+            []
+            |> Task.andThen (finishBundle target)
 
     else
-        case remaining of
-            [] ->
-                ( ctx0, [], tables )
-
-            ( _, Nothing ) :: rest ->
-                encodeNodeBatch (budget - 1) ctx0 rest tables
-
-            ( specId, Just node ) :: rest ->
-                let
-                    ( nodeOps, cleanCtx ) =
-                        generateNodeOps ctx0 specId node
-
-                    newTables =
-                        StreamEncode.collectAndEncodeOps nodeOps tables
-                in
-                encodeNodeBatch (budget - 1) cleanCtx rest newTables
+        streamUnits ecoConfig
+            monoGraph0
+            (\u tables -> Task.succeed (StreamEncode.collectAndEncodeOps u.ops tables))
+            StreamEncode.emptyStreamTables
+            |> Task.andThen (finishBytecode target)
 
 
-{-| Encodes what follows the nodes (the lambdas, the main entry, the kernel
-declarations and the type table), assembles the bytecode module and writes it to
-`target`, creating its directory if it is missing, and returns the type
-census. It crashes on a write error.
+{-| Assembles the bytecode module from the encoder's tables and writes it to
+`target`, creating its directory if it is missing, timing both. It crashes on
+a write error.
+-}
+finishBytecode : String -> ( StreamEncode.StreamTables, TypeCensus ) -> Task Never TypeCensus
+finishBytecode target ( tables, census ) =
+    timeStep [] "module assembly" (\() -> StreamEncode.assembleModule "eco" tables Loc.unknown)
+        |> Task.andThen (writeOutput target census)
 
-It is a top-level function so that the step waiting on the node loop holds
-only these arguments, not the `MonoGraph`.
+
+{-| Assembles the bundle from the fragments, newest first, and writes it to
+`target` as `finishBytecode` does.
+-}
+finishBundle : String -> ( List Bundle.Fragment, TypeCensus ) -> Task Never TypeCensus
+finishBundle target ( revFrags, census ) =
+    let
+        withFragRows =
+            if List.isEmpty census.slicesDump then
+                census
+
+            else
+                { census
+                    | slicesDump =
+                        census.slicesDump
+                            ++ List.map (\f -> String.join "\t" [ "frag", Units.unitLabel f.unit, f.hash ]) (List.reverse revFrags)
+                }
+    in
+    timeStep [] "bundle assembly" (\() -> Bundle.encode (List.reverse revFrags))
+        |> Task.andThen (writeOutput target withFragRows)
+
+
+{-| Writes `bytes` to `target`, creating its directory if it is missing, and
+returns the census with the times of the steps before (`assembled`, newest
+first) and of the write.
+-}
+writeOutput : String -> TypeCensus -> ( Bytes.Bytes, List ( String, Int ) ) -> Task Never TypeCensus
+writeOutput target census ( bytes, assembled ) =
+    timeTask
+        (\() ->
+            Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory target)
+                |> Task.andThen (\_ -> IO.writeBytes target bytes |> IO.crashOnError)
+        )
+        |> Task.map
+            (\( _, writeMs ) ->
+                { census | timings = census.timings ++ List.reverse (( "write", writeMs ) :: assembled) }
+            )
+
+
+{-| One unit's output as the unit loop hands it to a writer: its top-level ops
+sorted by symbol (`ops`), and those of them no earlier unit emitted (`fresh`).
+They differ only with `Config.bundleOn`, where a kernel declaration, type
+descriptor or re-queued lambda can be in several units.
+-}
+type alias UnitOut =
+    { unit : Units.UnitId
+    , ops : List MlirOp
+    , fresh : List MlirOp
+    }
+
+
+{-| What the unit loop knows about the ops emitted so far, for the front end's
+duplicate check (plans/incremental-front-end-04-mlir-fragment-cache.md C2):
+every symbol emitted, the first copy of each kernel declaration and type
+descriptor (a later copy must be equal to it), and how many copies of each kind
+were emitted in all, for the duplication factor `--stats` reports.
+-}
+type alias Shared =
+    { emitted : Set.Set String
+    , firstDecls : Dict.Dict String MlirOp
+    , firstDescs : Dict.Dict String MlirOp
+    , declCopies : Int
+    , descCopies : Int
+    , lambdaCopies : Int
+    }
+
+
+emptyShared : Shared
+emptyShared =
+    { emitted = Set.empty, firstDecls = Dict.empty, firstDescs = Dict.empty, declCopies = 0, descCopies = 0, lambdaCopies = 0 }
+
+
+{-| The state of the unit loop of `streamUnits`. `generated` holds every lambda
+generated so far (`Lambdas.processLambdasAfter`, `Lambdas.processLambdasUnit`);
+`out` is the writer's state; the four `Ms` fields add up the time of each step
+over the units, and `unitEmitMs` lists each unit's encoding time.
+-}
+type alias Loop s =
+    { ctx : Ctx.Context
+    , remaining : List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
+    , plan : Units.Plan
+    , owners : Dict.Dict String String
+    , generated : Dict.Dict String Ctx.PendingLambda
+    , out : s
+    , census : Units.Census
+    , nodesMs : Int
+    , lambdasMs : Int
+    , sortMs : Int
+    , emitMs : Int
+    , unitEmitMs : List Int
+    , lambdaSymbols : List String
+    , dumpRows : List String
+    , shared : Shared
+    , slices : Maybe SliceState
+    }
+
+
+{-| The slice computation's state across units, when `names.slicesDump` is
+set (with `Config.bundleOn`): the stamp, the memo of type layouts, the dump
+rows so far (newest first) and the time spent on slices and on op hashes.
+-}
+type alias SliceState =
+    { stamp : Slices.Stamp
+    , memo : Slices.Memo
+    , rows : List String
+    , slicesMs : Int
+    , opHashMs : Int
+    }
+
+
+{-| Whether slices are computed: `names.slicesDump` set, and output units that
+are fragments of their own.
+-}
+slicesOn : Config.EcoConfig -> Bool
+slicesOn ecoConfig =
+    Config.bundleOn ecoConfig.names && not (String.isEmpty ecoConfig.names.slicesDump)
+
+
+{-| The dump rows of one unit's ops (`op <unit> <symbol> <hash>`) and its
+`unit` row with `key`, newest first, prepended to `rows`.
+-}
+unitOpRows : Units.UnitId -> String -> List ( String, String ) -> List String -> List String
+unitOpRows unit key opHashes rows =
+    let
+        label =
+            Units.unitLabel unit
+    in
+    String.join "\t" [ "unit", label, key, String.fromInt (List.length opHashes) ]
+        :: List.foldl (\( sym, h ) acc -> String.join "\t" [ "op", label, sym, h ] :: acc) rows opHashes
+
+
+{-| The hash of every op, under its symbol. -}
+opHashesOf : List MlirOp -> List ( String, String )
+opHashesOf ops =
+    List.map (\op -> ( Units.opSymbol op, Slices.opHash op )) ops
+
+
+{-| Generates the whole program unit by unit in the canonical order of
+`Compiler.GenerateMlir.Units` (plans/incremental-front-end-04-mlir-fragment-cache.md
+C1), and hands each unit's ops, sorted by symbol, to `emit`: for each unit its
+specs' nodes in symbol order, then the lambdas they queued; and last the link
+unit (the main entry). Returns the writer's final state and the census, with
+the time of every step.
+
+With `Config.bundleOn` (C2) each unit also carries the kernel declarations and
+type descriptors its own code uses, and the accumulators that record them are
+emptied between units (`Ctx.resetUnitAccumulators`), so a unit's ops depend on
+its own specs only. Otherwise the kernel declarations and type information of
+the whole program are emitted once, as the shared unit, before the link unit.
 
 -}
-finishBytecode :
-    Mono.MainInfo
+streamUnits : Config.EcoConfig -> Mono.MonoGraph -> (UnitOut -> s -> Task Never s) -> s -> Task Never ( s, TypeCensus )
+streamUnits ecoConfig monoGraph0 emit s0 =
+    let
+        (Mono.MonoGraph { main, ports, flagsDecoder, flagsType }) =
+            monoGraph0
+    in
+    buildContextTimed ecoConfig monoGraph0
+        |> Task.andThen
+            (\prepared ->
+                let
+                    -- Bound here so that the loop does not keep `prepared`, whose plan holds every node.
+                    tableTimes =
+                        List.reverse prepared.timings
+                in
+                unitLoop ecoConfig
+                    emit
+                    { ctx = prepared.ctx
+                    , remaining = prepared.plan.units
+                    , plan = { units = [], unitOf = prepared.plan.unitOf, buckets = prepared.plan.buckets }
+                    , owners = prepared.owners
+                    , generated = Dict.empty
+                    , out = s0
+                    , census = Units.emptyCensus
+                    , nodesMs = 0
+                    , lambdasMs = 0
+                    , sortMs = 0
+                    , emitMs = 0
+                    , unitEmitMs = []
+                    , lambdaSymbols = []
+                    , dumpRows = []
+                    , shared = emptyShared
+                    , slices =
+                        if slicesOn ecoConfig then
+                            Just { stamp = Slices.stamp ecoConfig, memo = Slices.emptyMemo, rows = [], slicesMs = 0, opHashMs = 0 }
+
+                        else
+                            Nothing
+                    }
+                    |> Task.map (\loop -> ( loop, tableTimes ))
+            )
+        |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType emit)
+
+
+{-| Generates and emits the units left in `st.remaining`, one per Task step. -}
+unitLoop : Config.EcoConfig -> (UnitOut -> s -> Task Never s) -> Loop s -> Task Never (Loop s)
+unitLoop ecoConfig emit st =
+    case st.remaining of
+        [] ->
+            Task.succeed st
+
+        ( unit, specs ) :: rest ->
+            timeTask (\() -> Task.succeed (generateUnitNodes st.ctx specs))
+                |> Task.andThen
+                    (\( ( chunks, ctxNodes ), nodesMs ) ->
+                        timeTask (\() -> Task.succeed (unitLambdas ecoConfig st.generated ctxNodes))
+                            |> Task.andThen
+                                (\( lam, lambdasMs ) ->
+                                    timeTask (\() -> Task.succeed (unitOutput ecoConfig st unit (List.concatMap Tuple.second chunks ++ lam.ops) lam.ctx))
+                                        |> Task.andThen
+                                            (\( uo, sortMs ) ->
+                                                timeTask (\() -> emit uo.out st.out)
+                                                    |> Task.andThen
+                                                        (\( out, emitMs ) ->
+                                                            unitSliceStep st.slices st.ctx unit specs uo.out.ops
+                                                                |> Task.andThen
+                                                                    (\slices ->
+                                                                        unitLoop ecoConfig
+                                                                            emit
+                                                                            (afterUnit ecoConfig { st | slices = slices } unit rest chunks lam uo out nodesMs lambdasMs sortMs emitMs)
+                                                                    )
+                                                        )
+                                            )
+                                )
+                    )
+
+
+{-| With slices on, computes the slices of the unit's specs and the hashes of
+its ops (`ops`), timing each, and adds their dump rows.
+-}
+unitSliceStep : Maybe SliceState -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> List MlirOp -> Task Never (Maybe SliceState)
+unitSliceStep maybeState ctx unit specs ops =
+    case maybeState of
+        Nothing ->
+            Task.succeed Nothing
+
+        Just ss ->
+            timeTask (\() -> Task.succeed (Slices.unitSlices ss.stamp ctx unit specs ss.memo))
+                |> Task.andThen
+                    (\( ( us, memo ), slicesMs ) ->
+                        timeTask (\() -> Task.succeed (opHashesOf ops))
+                            |> Task.map
+                                (\( hashes, opHashMs ) ->
+                                    Just
+                                        { ss
+                                            | memo = memo
+                                            , rows = List.reverse us.rows ++ unitOpRows unit us.key hashes ss.rows
+                                            , slicesMs = ss.slicesMs + slicesMs
+                                            , opHashMs = ss.opHashMs + opHashMs
+                                        }
+                                )
+                    )
+
+
+{-| The lambdas one unit's nodes queued: with `Config.bundleOn` all of them
+(`Lambdas.processLambdasUnit`), otherwise those no earlier unit generated
+(`Lambdas.processLambdasAfter`).
+-}
+unitLambdas :
+    Config.EcoConfig
+    -> Dict.Dict String Ctx.PendingLambda
+    -> Ctx.Context
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+unitLambdas ecoConfig generated ctx =
+    if Config.bundleOn ecoConfig.names then
+        Lambdas.processLambdasUnit generated ctx
+
+    else
+        Lambdas.processLambdasAfter generated ctx
+
+
+{-| A unit's output from its code ops and the context after them: with
+`Config.bundleOn` the code ops together with the unit's own kernel declarations
+(`sharedOps`), checked against the copies earlier units emitted
+(`checkShared`); otherwise the code ops alone. Sorted by symbol.
+-}
+unitOutput :
+    Config.EcoConfig
+    -> Loop s
+    -> Units.UnitId
+    -> List MlirOp
+    -> Ctx.Context
+    -> { out : UnitOut, shared : Shared, sharedOps : List MlirOp }
+unitOutput ecoConfig st unit codeOps ctx =
+    if Config.bundleOn ecoConfig.names then
+        let
+            declOps =
+                kernelDeclOpsOf ctx
+
+            ops =
+                Units.sortOps (codeOps ++ declOps)
+
+            ( shared, fresh ) =
+                checkShared st.generated unit declOps [] ops st.shared
+        in
+        { out = { unit = unit, ops = ops, fresh = fresh }, shared = shared, sharedOps = declOps }
+
+    else
+        let
+            ops =
+                Units.sortOps codeOps
+        in
+        { out = { unit = unit, ops = ops, fresh = ops }, shared = st.shared, sharedOps = [] }
+
+
+{-| The front end's duplicate check over one unit's ops `ops`, of which
+`declOps` are its kernel declarations and `descOps` its type descriptors
+(plans/incremental-front-end-04-mlir-fragment-cache.md C2): a symbol an
+earlier unit emitted must be a kernel declaration or a type descriptor equal to
+the earlier copy, or a lambda an earlier unit generated (`generated`, already
+checked to be the same lambda by `Lambdas.processLambdasUnit`); anything else
+crashes the compile. Returns the state with the unit's ops added and the ops no
+earlier unit emitted.
+-}
+checkShared : Dict.Dict String Ctx.PendingLambda -> Units.UnitId -> List MlirOp -> List MlirOp -> List MlirOp -> Shared -> ( Shared, List MlirOp )
+checkShared generated unit declOps descOps ops shared0 =
+    let
+        firstCopy kind sym op firsts =
+            case Dict.get sym firsts of
+                Just first ->
+                    if first == op then
+                        firsts
+
+                    else
+                        crash
+                            ("output units: two units emit different "
+                                ++ kind
+                                ++ " under the symbol "
+                                ++ sym
+                                ++ " (the second in "
+                                ++ Units.unitLabel unit
+                                ++ "; plans/incremental-front-end-04-mlir-fragment-cache.md C2)"
+                            )
+
+                Nothing ->
+                    Dict.insert sym op firsts
+
+        firstDecls =
+            List.foldl (\op acc -> firstCopy "kernel declarations" (Units.opSymbol op) op acc) shared0.firstDecls declOps
+
+        firstDescs =
+            List.foldl (\op acc -> firstCopy "type descriptors" (Units.opSymbol op) op acc) shared0.firstDescs descOps
+
+        isRepeat op =
+            let
+                sym =
+                    Units.opSymbol op
+            in
+            sym /= "" && Set.member sym shared0.emitted
+
+        ( revFresh, lambdaRepeats ) =
+            List.foldl
+                (\op ( acc, n ) ->
+                    if isRepeat op then
+                        let
+                            sym =
+                                Units.opSymbol op
+                        in
+                        if Dict.member sym firstDecls || Dict.member sym firstDescs then
+                            ( acc, n )
+
+                        else if Dict.member (dropCapSuffix sym) generated then
+                            ( acc, n + 1 )
+
+                        else
+                            crash
+                                ("output units: the symbol "
+                                    ++ sym
+                                    ++ " is emitted by two units (the second "
+                                    ++ Units.unitLabel unit
+                                    ++ "), and it is no kernel declaration, type descriptor or lambda (NAME_001)"
+                                )
+
+                    else
+                        ( op :: acc, n )
+                )
+                ( [], 0 )
+                ops
+    in
+    ( { emitted = List.foldl (\op acc -> Set.insert (Units.opSymbol op) acc) shared0.emitted ops
+      , firstDecls = firstDecls
+      , firstDescs = firstDescs
+      , declCopies = shared0.declCopies + List.length declOps
+      , descCopies = shared0.descCopies + List.length descOps
+      , lambdaCopies = shared0.lambdaCopies + lambdaRepeats
+      }
+    , List.reverse revFresh
+    )
+
+
+{-| Generates the nodes `specs` of one unit, in order, and returns each one's
+ops under its symbol, with the context after the last.
+-}
+generateUnitNodes : Ctx.Context -> List ( Int, Mono.MonoNode ) -> ( List ( String, List MlirOp ), Ctx.Context )
+generateUnitNodes ctx0 specs =
+    let
+        ( revChunks, ctxOut ) =
+            List.foldl
+                (\( specId, node ) ( acc, ctx ) ->
+                    let
+                        ( ops, ctx1 ) =
+                            generateNodeOps ctx specId node
+                    in
+                    ( ( StableNames.symbolOf ctx.registry specId, ops ) :: acc, ctx1 )
+                )
+                ( [], ctx0 )
+                specs
+    in
+    ( List.reverse revChunks, ctxOut )
+
+
+{-| The context for the next unit: `ctx` with every function-local field
+emptied, so that nothing one unit's last function recorded reaches the next
+unit's first, and with `Config.bundleOn` the unit's kernel declarations
+emptied too, so that the next unit records only those its own code uses. The
+registered types are kept: their descriptors go to the descriptor pool
+(`Units.typeDescUnit`), and a type's descriptor symbol does not depend on when
+it was registered.
+-}
+nextUnitContext : Config.EcoConfig -> Ctx.Context -> Ctx.Context
+nextUnitContext ecoConfig lctx =
+    let
+        cleared =
+            { lctx
+                | nextVar = 0
+                , varMappings = Dict.empty
+                , currentLetSiblings = Dict.empty
+                , decoderExprs = Dict.empty
+                , currentFuncName = ""
+                , localFnOrdinal = 0
+                , localEvaluatorParams = Dict.empty
+                , fwdRefdLetNames = Set.empty
+                , tailRecLetBody = Nothing
+                , splitAggParams = Dict.empty
+                , sretTailLayout = Nothing
+                , sretTailCtor = Nothing
+            }
+    in
+    if Config.bundleOn ecoConfig.names then
+        { cleared | kernelDecls = Dict.empty }
+
+    else
+        cleared
+
+
+{-| The loop state after one unit: the next unit's context (`nextUnitContext`);
+the census and the dumps with the unit's rows added; the times added up.
+-}
+afterUnit :
+    Config.EcoConfig
+    -> Loop s
+    -> Units.UnitId
+    -> List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
+    -> List ( String, List MlirOp )
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+    -> { out : UnitOut, shared : Shared, sharedOps : List MlirOp }
+    -> s
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Loop s
+afterUnit ecoConfig st unit rest chunks lam uo out nodesMs lambdasMs sortMs emitMs =
+    let
+        lctx =
+            lam.ctx
+
+        lambdaSyms =
+            List.map Units.opSymbol lam.ops
+
+        ownerOf sym =
+            Dict.get (dropCapSuffix sym) st.owners
+
+        foreign =
+            List.foldl
+                (\sym n ->
+                    case ownerOf sym of
+                        Just owner ->
+                            if Units.unitOfSymbol st.plan owner /= unit then
+                                n + 1
+
+                            else
+                                n
+
+                        Nothing ->
+                            n
+                )
+                0
+                lambdaSyms
+
+        label =
+            Units.unitLabel unit
+
+        dumpRows =
+            if String.isEmpty ecoConfig.names.unitsDump then
+                []
+
+            else
+                List.concatMap
+                    (\( specSym, nodeOps ) ->
+                        List.map (\op -> String.join "\t" [ label, Units.opSymbol op, "spec", specSym ]) nodeOps
+                    )
+                    chunks
+                    ++ List.map (\sym -> String.join "\t" [ label, sym, "lambda", Maybe.withDefault "-" (ownerOf sym) ]) lambdaSyms
+                    ++ List.map (\op -> String.join "\t" [ label, Units.opSymbol op, "shared", "-" ]) uo.sharedOps
+    in
+    { st
+        | ctx = nextUnitContext ecoConfig lctx
+        , remaining = rest
+        , generated = lam.generated
+        , out = out
+        , census =
+            Units.addUnitCensus
+                { specs = List.length chunks, ops = List.length uo.out.ops, foreign = foreign, requeued = lam.requeued }
+                st.census
+        , nodesMs = st.nodesMs + nodesMs
+        , lambdasMs = st.lambdasMs + lambdasMs
+        , sortMs = st.sortMs + sortMs
+        , emitMs = st.emitMs + emitMs
+        , unitEmitMs = emitMs :: st.unitEmitMs
+        , lambdaSymbols =
+            if String.isEmpty ecoConfig.names.dump then
+                st.lambdaSymbols
+
+            else
+                lambdaSyms ++ st.lambdaSymbols
+        , dumpRows = List.reverse dumpRows ++ st.dumpRows
+        , shared = uo.shared
+    }
+
+
+{-| A lambda's function symbol without the `$cap` suffix of a fast clone. -}
+dropCapSuffix : String -> String
+dropCapSuffix sym =
+    if String.endsWith "$cap" sym then
+        String.dropRight 4 sym
+
+    else
+        sym
+
+
+{-| Generates and emits what follows the units, and returns the writer's state
+and the census with every time. Without `Config.bundleOn` that is the shared
+unit (the kernel declarations, then the type information) and the link unit
+(the main entry). With it, the units of the type descriptor pool, each holding
+the descriptors whose symbol hashes to it (`Units.typeDescUnit`), and then the
+link unit, carrying its own kernel declarations as every unit does.
+-}
+finishUnits :
+    Config.EcoConfig
+    -> Mono.MainInfo
     -> List Mono.PortRegistration
     -> Maybe Mono.SpecId
     -> Maybe Mono.MonoType
-    -> String
-    -> ( Ctx.Context, StreamEncode.StreamTables )
-    -> Task Never TypeCensus
-finishBytecode main ports flagsDecoder flagsType target ( ctxAfterNodes, tablesAfterNodes ) =
+    -> (UnitOut -> s -> Task Never s)
+    -> ( Loop s, List ( String, Int ) )
+    -> Task Never ( s, TypeCensus )
+finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) =
     let
-        trailer =
-            generateTrailer main ports flagsDecoder flagsType ctxAfterNodes
-
-        typeCensus =
-            trailer.typeCensus
-
-        finalTables =
-            tablesAfterNodes
-                |> StreamEncode.collectAndEncodeOps trailer.lambdaOps
-                |> StreamEncode.collectAndEncodeOps trailer.mainOps
-                |> StreamEncode.collectAndEncodeOps trailer.kernelDeclOps
-                |> StreamEncode.collectAndEncodeOps trailer.typeOps
-
-        bytecodeBytes =
-            StreamEncode.assembleModule "eco" finalTables Loc.unknown
+        bundle =
+            Config.bundleOn ecoConfig.names
     in
-    Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory target)
-        |> Task.andThen (\_ -> IO.writeBytes target bytecodeBytes |> IO.crashOnError)
-        |> Task.map (\_ -> typeCensus)
+    timeTask (\() -> Task.succeed (generateTail main ports flagsDecoder flagsType st.lambdaSymbols st.ctx))
+        |> Task.andThen
+            (\( tail, tailMs ) ->
+                let
+                    ( linkOut, sharedAfter ) =
+                        if bundle then
+                            let
+                                ops =
+                                    Units.sortOps (tail.mainOps ++ tail.kernelDeclOps)
+
+                                ( shared, fresh ) =
+                                    checkShared st.generated Units.linkUnit tail.kernelDeclOps [] ops st.shared
+                            in
+                            ( { unit = Units.linkUnit, ops = ops, fresh = fresh }, shared )
+
+                        else
+                            ( { unit = Units.linkUnit, ops = tail.mainOps, fresh = tail.mainOps }, st.shared )
+
+                    before =
+                        if bundle then
+                            descPoolUnits tail.typeOps
+
+                        else
+                            let
+                                ops =
+                                    tail.kernelDeclOps ++ tail.typeOps
+                            in
+                            [ { unit = Units.sharedUnit, ops = ops, fresh = ops } ]
+                in
+                timeTask
+                    (\() ->
+                        List.foldl (\u acc -> acc |> Task.andThen (emit u)) (Task.succeed st.out) before
+                            |> Task.andThen (emit linkOut)
+                    )
+                    |> Task.map
+                        (\( out, emitTailMs ) ->
+                            let
+                                linkLabel =
+                                    Units.unitLabel Units.linkUnit
+
+                                unitsDump =
+                                    if String.isEmpty ecoConfig.names.unitsDump then
+                                        []
+
+                                    else
+                                        (Dict.toList st.plan.buckets
+                                            |> List.map (\( home, k ) -> String.join "\t" [ "module", home, String.fromInt k ])
+                                        )
+                                            ++ List.reverse st.dumpRows
+                                            ++ List.concatMap
+                                                (\u -> List.map (\op -> String.join "\t" [ Units.unitLabel u.unit, Units.opSymbol op, "shared", "-" ]) u.ops)
+                                                before
+                                            ++ (if bundle then
+                                                    List.map (\op -> String.join "\t" [ linkLabel, Units.opSymbol op, "shared", "-" ]) tail.kernelDeclOps
+
+                                                else
+                                                    []
+                                               )
+                                            ++ List.map (\op -> String.join "\t" [ linkLabel, Units.opSymbol op, "link", "-" ]) tail.mainOps
+
+                                tc =
+                                    tail.typeCensus
+
+                                ( slicesRows, sliceTimes ) =
+                                    case st.slices of
+                                        Just ss ->
+                                            let
+                                                contentRows u acc =
+                                                    let
+                                                        hashes =
+                                                            opHashesOf u.ops
+                                                    in
+                                                    unitOpRows u.unit (Slices.contentUnitKey ss.stamp u.unit (List.map Tuple.second hashes)) hashes acc
+                                            in
+                                            ( List.reverse (List.foldl contentRows ss.rows (before ++ [ linkOut ]))
+                                            , [ ( "slices", ss.slicesMs ), ( "op hashes", ss.opHashMs ) ]
+                                            )
+
+                                        Nothing ->
+                                            ( [], [] )
+
+                                fragmentsInfo =
+                                    if bundle then
+                                        " fragments="
+                                            ++ String.fromInt (List.length st.unitEmitMs + List.length before + 1)
+                                            ++ " kernelDecls="
+                                            ++ String.fromInt (Dict.size sharedAfter.firstDecls)
+                                            ++ "/"
+                                            ++ String.fromInt sharedAfter.declCopies
+                                            ++ " typeDescs="
+                                            ++ String.fromInt (List.length tail.typeOps)
+                                            ++ " requeuedLambdaCopies="
+                                            ++ String.fromInt sharedAfter.lambdaCopies
+                                            ++ " encodeMsPerUnit(median/p90/max)="
+                                            ++ String.fromInt (percentile 50 st.unitEmitMs)
+                                            ++ "/"
+                                            ++ String.fromInt (percentile 90 st.unitEmitMs)
+                                            ++ "/"
+                                            ++ String.fromInt (List.maximum st.unitEmitMs |> Maybe.withDefault 0)
+
+                                    else
+                                        ""
+                            in
+                            ( out
+                            , { tc
+                                | timings =
+                                    tableTimes
+                                        ++ [ ( "node generation", st.nodesMs )
+                                           , ( "lambda processing", st.lambdasMs )
+                                           , ( "unit sorting", st.sortMs )
+                                           , ( "trailer generation", tailMs )
+                                           , ( "encoding", st.emitMs + emitTailMs )
+                                           ]
+                                        ++ sliceTimes
+                                , slicesDump = slicesRows
+                                , unitsLine = Units.renderSizes st.census ++ fragmentsInfo
+                                , unitsDump = unitsDump
+                              }
+                            )
+                        )
+            )
+
+
+{-| The units of the type descriptor pool (`Units.typeDescUnit`) that hold
+any of the descriptors `descOps`, in unit order, each with its descriptors by
+symbol.
+-}
+descPoolUnits : List MlirOp -> List UnitOut
+descPoolUnits descOps =
+    List.foldl
+        (\op acc ->
+            let
+                ( _, _, bucket ) =
+                    Units.typeDescUnit (Units.opSymbol op)
+            in
+            Dict.update bucket (\ops -> Just (op :: Maybe.withDefault [] ops)) acc
+        )
+        Dict.empty
+        descOps
+        |> Dict.toList
+        |> List.map
+            (\( bucket, revOps ) ->
+                let
+                    ops =
+                        Units.sortOps revOps
+                in
+                { unit = ( 3, "typedesc", bucket ), ops = ops, fresh = ops }
+            )
+
+
+{-| The `p`-th percentile of `xs` (0 for none), nearest rank. -}
+percentile : Int -> List Int -> Int
+percentile p xs =
+    let
+        sorted =
+            List.sort xs
+
+        n =
+            List.length sorted
+    in
+    if n == 0 then
+        0
+
+    else
+        List.drop (min (n - 1) ((p * n) // 100)) sorted |> List.head |> Maybe.withDefault 0
 
 
 {-| What the result-promotion rules need to know about constructors: the
@@ -636,8 +1506,7 @@ counting as a leaf.
 When `sretFresh` is on, a leaf may also be a direct call to a member (itself
 included) with the same slot types. That table is the greatest fixpoint, computed by
 `sretFreshGreatest` from the base members and every define of the right shape
-that has a let-bound call site; if it does not settle in time, the least
-fixpoint grown from the base members is used instead.
+that has a let-bound call site.
 
 -}
 buildSretPromoted : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Array (Maybe Mono.MonoNode) -> Kv Int Ctx.SretInfo
@@ -747,27 +1616,24 @@ buildSretPromoted config ctorShapes ctorBySpec nodes =
                     )
         in
         if config.sretFresh then
-            case sretFreshGreatest env nodes 0 optimistic of
-                Just settled ->
-                    settled
-
-                Nothing ->
-                    -- A least fixpoint only ever adds members whose call leaves
-                    -- are already members, so it is consistent at every round.
-                    sretFreshFixpoint env calledInLetPosition nodes 0 base
+            sretFreshGreatest env nodes optimistic
 
         else
             base
 
 
 {-| Returns the greatest fixpoint of the `sretFresh` admission rule, starting
-from `table`, or `Nothing` if it has not settled after 31 passes.
+from `table`, by a worklist with no pass limit
+(plans/incremental-front-end-03-order-free-output.md B5).
 
-Each pass drops every define whose result spine fails `sretFreshTailOk` against
-the current table, and the passes stop when one drops nothing. The table only
-shrinks, and at the fixpoint every surviving member's call leaves are surviving
-members, which is the consistency code generation needs. Tail-recursive
-functions in `table` are never re-checked or dropped.
+Every define in `table` is checked once; a define whose result spine fails
+`sretFreshTailOk` against the current table is dropped, and the members whose
+result spine calls it at a leaf (`sretLeafCallees`) are checked again. Whether a
+member passes is monotone in the table (a smaller table admits no more), so the
+greatest fixpoint is unique, the order of the checks does not matter, and each
+drop removes a member, so it ends. At the fixpoint every surviving member's
+call leaves are surviving members, which is the consistency code generation
+needs. Tail-recursive functions in `table` are never re-checked or dropped.
 
 A least fixpoint cannot admit a group of functions whose result leaves are
 calls to each other, as in a recursive descent where each case calls the next:
@@ -776,85 +1642,108 @@ removing failures admits them. It would also admit a cycle with no tuple
 literal anywhere in it, but such functions agree with each other, so the table
 is still consistent.
 
-A table left part-way through the drops may not be consistent, hence `Nothing`
-rather than the last table.
-
 -}
-sretFreshGreatest : SretEnv -> Array (Maybe Mono.MonoNode) -> Int -> Kv Int Ctx.SretInfo -> Maybe (Kv Int Ctx.SretInfo)
-sretFreshGreatest env nodes iter table =
+sretFreshGreatest : SretEnv -> Array (Maybe Mono.MonoNode) -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
+sretFreshGreatest env nodes table =
     let
-        ( _, dropped, next ) =
-            Array.foldl
-                (\maybeNode ( sid, shrank, acc ) ->
-                    case ( maybeNode, Kv.get sid acc ) of
-                        ( Just (Mono.MonoDefine (Mono.MonoClosure _ cbody _) _), Just info ) ->
-                            if sretFreshTailOk acc (keyOf env info) cbody then
-                                ( sid + 1, shrank, acc )
+        bodyOf sid =
+            case Array.get sid nodes of
+                Just (Just (Mono.MonoDefine (Mono.MonoClosure _ cbody _) _)) ->
+                    Just cbody
+
+                _ ->
+                    Nothing
+
+        checked : List Int
+        checked =
+            Kv.foldUnordered
+                (\sid _ acc ->
+                    case bodyOf sid of
+                        Just _ ->
+                            sid :: acc
+
+                        Nothing ->
+                            acc
+                )
+                []
+                table
+
+        -- For each member, the checked members whose result spine calls it at a leaf.
+        callersOf : Dict.Dict Int (List Int)
+        callersOf =
+            List.foldl
+                (\sid acc ->
+                    case bodyOf sid of
+                        Just body ->
+                            List.foldl (\callee a -> Dict.update callee (\v -> Just (sid :: Maybe.withDefault [] v)) a) acc (sretLeafCallees body [])
+
+                        Nothing ->
+                            acc
+                )
+                Dict.empty
+                checked
+
+        go work tbl =
+            case work of
+                [] ->
+                    tbl
+
+                sid :: rest ->
+                    case ( Kv.get sid tbl, bodyOf sid ) of
+                        ( Just info, Just body ) ->
+                            if sretFreshTailOk tbl (keyOf env info) body then
+                                go rest tbl
 
                             else
-                                ( sid + 1, True, Kv.remove sid acc )
+                                go (Maybe.withDefault [] (Dict.get sid callersOf) ++ rest) (Kv.remove sid tbl)
 
                         _ ->
-                            ( sid + 1, shrank, acc )
-                )
-                ( 0, False, table )
-                nodes
+                            go rest tbl
     in
-    if not dropped then
-        Just next
-
-    else if iter >= 30 then
-        Nothing
-
-    else
-        sretFreshGreatest env nodes (iter + 1) next
+    go checked table
 
 
-{-| Returns `table` grown by the `sretFresh` admission rule: each pass adds every
-define with at least one parameter, a let-bound call site in
-`letPos` and a 2- or 3-tuple result whose result spine passes `sretFreshTailOk`
-against the table so far. It stops after a pass that adds nothing, or after
-seven passes.
-
-Members are only added, and only when their call leaves are already members,
-so the table is consistent after any number of passes.
-
+{-| The SpecIds that the result spine of `e` calls directly at a leaf, as
+`sretFreshTailOk` walks it, put in front of `acc`.
 -}
-sretFreshFixpoint : SretEnv -> Set.Set Int -> Array (Maybe Mono.MonoNode) -> Int -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
-sretFreshFixpoint env letPos nodes iter table =
-    let
-        -- The guard excludes members already in `acc`, so every insert adds one.
-        ( _, added, next ) =
-            Array.foldl
-                (\maybeNode ( sid, grew, acc ) ->
-                    case maybeNode of
-                        Just (Mono.MonoDefine (Mono.MonoClosure cinfo cbody _) monoType) ->
-                            if not (List.isEmpty cinfo.params) && not (Kv.member sid acc) && Set.member sid letPos then
-                                case sretInfoOf env (Ctx.closureResultType monoType) of
-                                    Just info ->
-                                        if sretFreshTailOk acc (keyOf env info) cbody then
-                                            ( sid + 1, True, Kv.insert sid info acc )
+sretLeafCallees : Mono.MonoExpr -> List Int -> List Int
+sretLeafCallees e acc =
+    case e of
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) _ _ _ ->
+            sid :: acc
 
-                                        else
-                                            ( sid + 1, grew, acc )
+        Mono.MonoLet _ b _ ->
+            sretLeafCallees b acc
 
-                                    Nothing ->
-                                        ( sid + 1, grew, acc )
+        Mono.MonoDestruct _ b _ ->
+            sretLeafCallees b acc
 
-                            else
-                                ( sid + 1, grew, acc )
+        Mono.MonoIf brs fin _ ->
+            List.foldl sretLeafCallees acc (fin :: List.map Tuple.second brs)
 
-                        _ ->
-                            ( sid + 1, grew, acc )
-                )
-                ( 0, False, table )
-                nodes
-    in
-    if not added || iter >= 6 then
-        next
+        Mono.MonoCase _ _ decider jumps _ ->
+            List.foldl (\( _, je ) a -> sretLeafCallees je a) (sretDeciderCallees decider acc) jumps
 
-    else
-        sretFreshFixpoint env letPos nodes (iter + 1) next
+        _ ->
+            acc
+
+
+{-| `sretLeafCallees` over the inline leaves of a `case` decision tree.
+-}
+sretDeciderCallees : Mono.Decider Mono.MonoChoice -> List Int -> List Int
+sretDeciderCallees d acc =
+    case d of
+        Mono.Leaf (Mono.Inline e) ->
+            sretLeafCallees e acc
+
+        Mono.Leaf (Mono.Jump _) ->
+            acc
+
+        Mono.Chain _ ok fail ->
+            sretDeciderCallees fail (sretDeciderCallees ok acc)
+
+        Mono.FanOut _ edges fb ->
+            List.foldl (\( _, sub ) a -> sretDeciderCallees sub a) (sretDeciderCallees fb acc) (NE.toList edges)
 
 
 {-| Tells whether every leaf of the result spine of `e` is either a tuple literal
@@ -1084,31 +1973,56 @@ buildPsplitPromoted config ctorShapes ctorBySpec sretPromoted nodes =
         Dict.empty
 
     else
-        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes 0 Dict.empty
+        let
+            -- Every pass that changes the table adds a split parameter, so no
+            -- more passes than parameters can change it.
+            maxPasses =
+                Array.foldl
+                    (\maybeNode n ->
+                        case maybeNode of
+                            Just (Mono.MonoDefine (Mono.MonoClosure cinfo _ _) _) ->
+                                n + List.length cinfo.params
+
+                            _ ->
+                                n
+                    )
+                    1
+                    nodes
+        in
+        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses 0 Dict.empty
 
 
 {-| Returns the parameter-promotion table, by repeating `psplitOnePass` from
-`prev` until a pass returns its input unchanged, or after five passes.
+`prev` until a pass returns its input unchanged, with no pass limit
+(plans/incremental-front-end-03-order-free-output.md B5). Each pass judges the
+whole program against the table before it (Jacobi), so the result does not
+depend on the order specs are visited in.
 
 Each pass judges against the previous pass's table, which lets a parameter be
 passed whole to a member's split position without disqualifying it, and lets a
 call made inside a member's body, with one of the member's own split
 parameters, justify its callee. A larger previous table only admits more, so
-the table grows from pass to pass. Code generation consults the same table, so
-it needs every member to qualify against the final one.
+the table grows from pass to pass: every pass that changes it adds a member or
+a split parameter, so it ends. Code generation consults the same table, so it
+needs every member to qualify against the final one. More than `maxPasses`
+passes (one per parameter of a define, plus one) could only come from a table
+that does not grow monotonically, a compiler bug, and crash.
 
 -}
-psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
-psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes iter prev =
+psplitFixpoint : Mono.LayoutMap (List Mono.CtorShape) -> Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Mono.MonoNode) -> Int -> Int -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int Ctx.PsplitInfo
+psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses iter prev =
     let
         next =
             psplitOnePass ctorShapes ctorBySpec sretPromoted nodes prev
     in
-    if next == prev || iter >= 4 then
+    if next == prev then
         next
 
+    else if iter > maxPasses then
+        crash "psplit: the parameter-promotion table did not settle (non-monotone pass; plans/incremental-front-end-03-order-free-output.md B5)"
+
     else
-        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes (iter + 1) next
+        psplitFixpoint ctorShapes ctorBySpec sretPromoted nodes maxPasses (iter + 1) next
 
 
 {-| Returns the members chosen by one pass of the parameter-promotion rule, judged

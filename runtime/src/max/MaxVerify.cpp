@@ -10,6 +10,8 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
+#include "../codegen/EcoProgramModule.h"
+
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 
@@ -89,7 +91,9 @@ std::string verifyModule(const std::filesystem::path &file) {
     auto buffer = llvm::MemoryBuffer::getFile(file.string(), /*IsText=*/false);
     if (!buffer)
         return "cannot read " + file.string() + ": " + buffer.getError().message();
-    const bool bytecode = mlir::isBytecode((*buffer)->getMemBufferRef());
+    // A bundle of fragments (CGEN_112) is bytecode too.
+    const bool bytecode = mlir::isBytecode((*buffer)->getMemBufferRef()) ||
+                          eco::isProgramBundle((*buffer)->getBuffer());
 
     mlir::MLIRContext context(mlir::MLIRContext::Threading::DISABLED);
     context.allowUnregisteredDialects();
@@ -103,7 +107,7 @@ std::string verifyModule(const std::filesystem::path &file) {
     llvm::SourceMgr sources;
     sources.AddNewSourceBuffer(std::move(*buffer), llvm::SMLoc());
     mlir::OwningOpRef<mlir::ModuleOp> module =
-        mlir::parseSourceFile<mlir::ModuleOp>(sources, mlir::ParserConfig(&context));
+        eco::loadProgramModule(sources, mlir::ParserConfig(&context));
     if (!module)
         return file.string() + " is not MLIR eco can read" +
                (diagnostics.empty() ? std::string() : ": " + diagnostics);

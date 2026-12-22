@@ -1,0 +1,44 @@
+diff -ruN a/Compiler/Config.elm b/Compiler/Config.elm
+--- a/Compiler/Config.elm	2026-12-21 23:34:34.526896153 +0000
++++ b/Compiler/Config.elm	2026-12-21 23:34:34.542897192 +0000
+@@ -714,6 +714,7 @@
+ type ParallelOpt
+     = ParallelNone
+     | ParallelDev
++    | ParallelFast
+     | ParallelCgu
+ 
+ 
+@@ -740,6 +741,9 @@
+         "dev" ->
+             Just ParallelDev
+ 
++        "fast" ->
++            Just ParallelFast
++
+         "cgu" ->
+             Just ParallelCgu
+ 
+@@ -758,6 +762,9 @@
+         ParallelDev ->
+             "dev"
+ 
++        ParallelFast ->
++            "fast"
++
+         ParallelCgu ->
+             "cgu"
+ 
+diff -ruN a/Terminal/Make.elm b/Terminal/Make.elm
+--- a/Terminal/Make.elm	2026-12-21 23:34:34.534896673 +0000
++++ b/Terminal/Make.elm	2026-12-21 23:34:34.542897192 +0000
+@@ -672,6 +672,9 @@
+             Config.ParallelDev ->
+                 1
+ 
++            Config.ParallelFast ->
++                1
++
+             Config.ParallelCgu ->
+                 2
+     }

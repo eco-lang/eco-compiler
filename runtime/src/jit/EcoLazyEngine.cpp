@@ -1342,12 +1342,14 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
 
 llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<bool> *cancel,
                                                              CacheUse use) {
-    // The data unit in slices of at most `dataSliceGlobals` global definitions,
-    // in module order (buildDataUnitModuleFor), each lowered as an object of its
+    // The data unit in hash slices of `dataSliceGlobals` global definitions on
+    // average, each definition in the slice its name hashes to
+    // (buildDataUnitModuleFor, B8a), each slice lowered as an object of its
     // own: slice 0 is the held unit's object, the others its `moreObjects`.
-    // The number of slices comes from the definitions the slicer indexes (of
-    // its clone, 11 review L9), known once slice 0 is built. With a cache each
-    // slice is an entry of its own (kind data, object name `eco-data.<k>`).
+    // The number of slices (dataSliceCount, a power of two) comes from the
+    // definitions the slicer indexes (of its clone, 11 review L9), known once
+    // slice 0 is built. With a cache each slice is an entry of its own (kind
+    // data, object name `eco-data.<k>`).
     const unsigned n = lowering_.dataSliceGlobals;
     unsigned slices = 1;
     bool allHit = true;
@@ -1363,7 +1365,7 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<b
         if (!m)
             return m.takeError();
         if (part == 0)
-            slices = (unsigned)std::max<uint64_t>(1, (defined + n - 1) / n);
+            slices = dataSliceCount(defined, n);
         UnitRequest r = request(dataUnitId());
         r.moduleName += "." + std::to_string(part);
         LoweredUnit slice;

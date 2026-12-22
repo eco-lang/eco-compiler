@@ -79,11 +79,13 @@ import Compiler.Elm.Package as Pkg
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
+import System.Crash exposing (crash)
 
 
 
@@ -248,7 +250,8 @@ type alias MemberInfo =
 {-| The instances of one member that share a parameter and return layout, with what
 is known about whether a stamp naming `rep` is right for all of them.
 
-`rep` is the first instance in node order and is the one a stamp names.
+`rep` is the instance with the least `owner` and is the one a stamp names
+(plans/incremental-front-end-03-order-free-output.md B3).
 `unanimous` is whether every instance's capture types equal `rep`'s apart from
 arrow annotations, and `charFree` whether `rep` has no `Char` capture.
 `fpUnanimous` is whether every instance with a lambda id other than `rep`'s has
@@ -276,6 +279,11 @@ return types, its header and body for the fingerprint, and `topLevelSpec`.
 when the closure is the capture-free top-level expression of a definition or
 port node, and `Nothing` otherwise (see `fastEvaluatorSpec` on `Mono.CallInfo`).
 
+`owner` is the spec symbol of the node that holds the closure
+(`StableNames.symbolOf`) and the closure's ordinal among that node's closures in
+the order `collectNode` walks them. The least `owner` of a layout group is its
+representative; neither part depends on SpecId or lambda numbering.
+
 -}
 type alias Instance =
     { lambdaId : Mono.LambdaId
@@ -285,6 +293,7 @@ type alias Instance =
     , info : Mono.ClosureInfo
     , body : Mono.MonoExpr
     , topLevelSpec : Maybe Mono.SpecId
+    , owner : ( String, Int )
     }
 
 
@@ -308,7 +317,9 @@ siteFingerprint params ret =
 
 
 {-| Builds the instance index of a graph, by member id. Nodes are walked in SpecId
-order, which decides each layout group's representative. Members the graph
+order; each layout group's representative is its instance with the least
+`Instance.owner`, so the walk's order does not decide it
+(plans/incremental-front-end-03-order-free-output.md B3). Members the graph
 lists as blocked are not added here.
 -}
 collectInstances : Mono.MonoGraph -> Dict Int MemberInfo
@@ -318,7 +329,9 @@ collectInstances (Mono.MonoGraph record) =
             (\maybeNode ( specId, acc ) ->
                 case maybeNode of
                     Just node ->
-                        ( specId + 1, collectNode specId node acc )
+                        ( specId + 1
+                        , (collectNode specId node { members = acc, owner = ownerSymbol record.registry specId, ordinal = 0 }).members
+                        )
 
                     Nothing ->
                         ( specId + 1, acc )
@@ -328,12 +341,52 @@ collectInstances (Mono.MonoGraph record) =
         )
 
 
+{-| The spec symbol of `specId` (`StableNames.symbolOf`), the first part of an
+instance's `owner`. A SpecId the registry knows nothing of, as in graphs built by
+hand in tests, gets its number padded to ten digits, which sorts in SpecId order.
+-}
+ownerSymbol : Mono.SpecializationRegistry -> Mono.SpecId -> String
+ownerSymbol registry specId =
+    let
+        named =
+            case Array.get specId registry.symbols of
+                Just sym ->
+                    not (String.isEmpty sym)
+
+                Nothing ->
+                    False
+
+        mapped =
+            case Array.get specId registry.reverseMapping of
+                Just (Just _) ->
+                    True
+
+                _ ->
+                    False
+    in
+    if named || mapped then
+        StableNames.symbolOf registry specId
+
+    else
+        String.padLeft 10 '0' (String.fromInt specId)
+
+
+{-| The state of `collectInstances` in one node: the index so far, the node's
+spec symbol, and the number of closures of the node already walked.
+-}
+type alias Collect =
+    { members : Dict Int MemberInfo
+    , owner : String
+    , ordinal : Int
+    }
+
+
 {-| Adds the closures of one node to the index. When a `MonoDefine` or port node's
 whole expression is a closure, that closure is offered `specId` as its
 `topLevelSpec` (see `collectRoot`). A `MonoTailFunc`'s expression is its body,
 so a closure there is a nested one.
 -}
-collectNode : Mono.SpecId -> Mono.MonoNode -> Dict Int MemberInfo -> Dict Int MemberInfo
+collectNode : Mono.SpecId -> Mono.MonoNode -> Collect -> Collect
 collectNode specId node acc =
     case node of
         Mono.MonoDefine expr _ ->
@@ -365,7 +418,7 @@ collectNode specId node acc =
 index. When the expression is itself a closure, it is offered `specId` as its
 `topLevelSpec`, which `collectClosure` keeps only for a capture-free closure.
 -}
-collectRoot : Mono.SpecId -> Mono.MonoExpr -> Dict Int MemberInfo -> Dict Int MemberInfo
+collectRoot : Mono.SpecId -> Mono.MonoExpr -> Collect -> Collect
 collectRoot specId expr acc =
     case expr of
         Mono.MonoClosure closureInfo body tipe ->
@@ -408,7 +461,7 @@ nodeExprs node =
 
 {-| Adds every closure in `expr`, at any depth, to the index as a nested closure.
 -}
-collectGo : Mono.MonoExpr -> Dict Int MemberInfo -> Dict Int MemberInfo
+collectGo : Mono.MonoExpr -> Collect -> Collect
 collectGo expr acc =
     case expr of
         Mono.MonoClosure closureInfo body tipe ->
@@ -475,9 +528,15 @@ blocked one and no groups, and a closure of a member that is already blocked is
 ignored.
 
 -}
-collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Dict Int MemberInfo -> Dict Int MemberInfo
-collectClosure topLevelSpec closureInfo body tipe acc =
+collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
+collectClosure topLevelSpec closureInfo body tipe acc0 =
     let
+        owner =
+            ( acc0.owner, acc0.ordinal )
+
+        acc =
+            acc0.members
+
         emittedSpec =
             if List.isEmpty closureInfo.captures then
                 topLevelSpec
@@ -500,10 +559,10 @@ collectClosure topLevelSpec closureInfo body tipe acc =
                                             present
 
                                         else
-                                            Just { mi | buckets = insertInstance emittedSpec closureInfo body mi.buckets }
+                                            Just { mi | buckets = insertInstance owner emittedSpec closureInfo body mi.buckets }
 
                                     Nothing ->
-                                        Just { blocked = False, blockedBy = Nothing, buckets = insertInstance emittedSpec closureInfo body Dict.empty }
+                                        Just { blocked = False, blockedBy = Nothing, buckets = insertInstance owner emittedSpec closureInfo body Dict.empty }
                             )
                             acc
 
@@ -511,14 +570,14 @@ collectClosure topLevelSpec closureInfo body tipe acc =
                     acc
 
         acc2 =
-            List.foldl (\( _, e, _ ) a -> collectGo e a) acc1 closureInfo.captures
+            List.foldl (\( _, e, _ ) a -> collectGo e a) { acc0 | members = acc1, ordinal = acc0.ordinal + 1 } closureInfo.captures
     in
     collectGo body acc2
 
 
 {-| Adds the closures inside a let definition's expression to the index.
 -}
-collectGoDef : Mono.MonoDef -> Dict Int MemberInfo -> Dict Int MemberInfo
+collectGoDef : Mono.MonoDef -> Collect -> Collect
 collectGoDef def acc =
     case def of
         Mono.MonoDef _ e ->
@@ -531,7 +590,7 @@ collectGoDef def acc =
 {-| Adds the closures in a decision tree's inline leaves to the index. Jump targets
 are reached through the case's jump list instead.
 -}
-collectGoDecider : Mono.Decider Mono.MonoChoice -> Dict Int MemberInfo -> Dict Int MemberInfo
+collectGoDecider : Mono.Decider Mono.MonoChoice -> Collect -> Collect
 collectGoDecider decider acc =
     case decider of
         Mono.Leaf (Mono.Inline e) ->
@@ -550,8 +609,8 @@ collectGoDecider decider acc =
 {-| Files a closure as an instance in `buckets`, under the key of its parameter
 types and its body's type, joining or starting a layout group.
 -}
-insertInstance : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Dict String (List LayoutGroup) -> Dict String (List LayoutGroup)
-insertInstance emittedSpec closureInfo body buckets =
+insertInstance : ( String, Int ) -> Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Dict String (List LayoutGroup) -> Dict String (List LayoutGroup)
+insertInstance owner emittedSpec closureInfo body buckets =
     let
         paramTypes =
             List.map Tuple.second closureInfo.params
@@ -567,6 +626,7 @@ insertInstance emittedSpec closureInfo body buckets =
             , info = closureInfo
             , body = body
             , topLevelSpec = emittedSpec
+            , owner = owner
             }
     in
     Dict.update (siteFingerprint paramTypes returnType)
@@ -581,7 +641,11 @@ Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
 hold, compares the instance's fingerprint with the representative's, computing
 the representative's and keeping it in `repFp` the first time it is needed.
 Lambda ids are unique in the graph, so a joining instance is never the
-representative itself.
+representative itself. A joining instance with a lesser `owner` becomes the
+representative. The flags stay right: layout and capture-layout equality and
+equal fingerprints are equivalences, so "every instance agrees with `rep`"
+holds for the new `rep` when it held for the old; `charFree` is the new
+`rep`'s; and while `fpUnanimous` holds the new `rep`'s fingerprint is `repFp`.
 
 -}
 joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
@@ -620,14 +684,31 @@ joinGroup inst groups =
                                             fpOf g.rep
                             in
                             ( fpOf inst == rf, Just rf )
+
+                    joined =
+                        { g
+                            | unanimous = uni1
+                            , multi = True
+                            , fpUnanimous = fpU1
+                            , repFp = repFp1
+                            , count = g.count + 1
+                        }
                 in
-                { g
-                    | unanimous = uni1
-                    , multi = True
-                    , fpUnanimous = fpU1
-                    , repFp = repFp1
-                    , count = g.count + 1
-                }
+                (if compare inst.owner g.rep.owner == LT then
+                    { joined
+                        | rep = inst
+                        , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
+                        , repFp =
+                            if uni1 && fpU1 then
+                                repFp1
+
+                            else
+                                Nothing
+                    }
+
+                 else
+                    joined
+                )
                     :: rest
 
             else
@@ -701,16 +782,23 @@ instanceMember closureInfo tipe =
 {-| The state threaded through the walk: the closure kind numbers given out so
 far, the statistics, and the tables the post-settle path and the census read.
 
-`kindIds` gives each stamped member a `ClosureKindId` number. It starts as the
-graph's `lssMemberHashes`, so with `names.stable` on a member's number is the
-stable hash of its key (NAME\_001, CGEN\_CLOSURE\_006); a member without one
-(every member, with `names.stable` off) gets `nextKind`, the next number in the
-order members are first stamped.
+`kindIds` gives each stamped member a `ClosureKindId` number. It is the graph's
+`lssMemberHashes`, so with `names.stable` on a member's number is the stable
+hash of its key, or for an un-interned source lambda of its holder token
+(`MemberNames.nameSpecs`; NAME\_001, CGEN\_CLOSURE\_006), whatever order
+the nodes and members are in. `kindOwners` maps each number handed out to its
+member, so that two members with one number crash instead of sharing a kind
+(`kindIdFor`). Only when `lssMemberHashes` is empty (`names.stable` off, and
+hand-built test graphs; the substitution engine never puts a member in a set,
+so nothing of its is stamped) does a member get `nextKind`, the next number in
+the order members are first stamped.
 `hostGlobal` and `hostSpecId` name the node being walked, for the census.
 
 -}
 type alias StampCtx =
     { kindIds : Dict Int Int
+    , kindOwners : Dict Int Int
+    , stableKinds : Bool
     , nextKind : Int
     , stats : AbiCloningStats
     , origins : Dict Int Mono.MemberOrigin -- the graph's lssMemberOrigins
@@ -834,6 +922,8 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                     , { -- With names.stable on, a member's kind is the stable hash
                         -- of its key (NAME_001); lssMemberHashes is empty off.
                         kindIds = record.lssMemberHashes
+                      , kindOwners = Dict.empty
+                      , stableKinds = not (Dict.isEmpty record.lssMemberHashes)
                       , nextKind = 0
                       , stats = stats0
                       , origins = record.lssMemberOrigins
@@ -845,7 +935,7 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                       , specNodes = record.nodes
                       , specGlobals = record.registry.reverseMapping
                       , memberKinds = record.lssMemberKinds
-                      , forwarders = kernelForwarders record.nodes
+                      , forwarders = kernelForwarders record.registry record.nodes
                       , charOk = False
                       , srcIndex =
                             if census then
@@ -986,31 +1076,37 @@ listCallbackStamps index ctx ((Mono.MonoGraph record) as graph) =
         (ListCombinators.recognize graph)
 
 
-{-| The specializations whose node is a closure that only calls a kernel function on its own parameters,
-in order (what global optimization makes of a definition that is a kernel function), with their
-parameter and return types, keyed by the kernel's prefix, home and name.
+{-| The specializations whose node is a closure that only calls a kernel function on its own parameters
+(what global optimization makes of a definition that is a kernel function), with their parameter and
+return types, keyed by the kernel's prefix, home and name. Each list is in ascending order of spec
+symbol (`ownerSymbol`), so the first match is the least symbol, whatever the SpecIds
+(plans/incremental-front-end-03-order-free-output.md B4).
 -}
-kernelForwarders : Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
-kernelForwarders nodes =
-    Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
-                ( specId + 1
-                , case maybeNode of
-                    Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
-                        if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
-                            Dict.update ( prefix, home, name ) (\v -> Just (( specId, List.map Tuple.second info.params, ret ) :: Maybe.withDefault [] v)) acc
-
-                        else
-                            acc
-
-                    _ ->
-                        acc
+kernelForwarders : Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+kernelForwarders registry nodes =
+    let
+        found =
+            Tuple.second
+                (Array.foldl
+                    (\maybeNode ( specId, acc ) ->
+                        ( specId + 1
+                        , case maybeNode of
+                            Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
+                                if args == List.map (\( n, pt ) -> Mono.MonoVarLocal n pt) info.params && List.isEmpty info.captures then
+                                    Dict.update ( prefix, home, name ) (\v -> Just (( specId, List.map Tuple.second info.params, ret ) :: Maybe.withDefault [] v)) acc
+        
+                                else
+                                    acc
+        
+                            _ ->
+                                acc
+                        )
+                    )
+                    ( 0, Dict.empty )
+                    nodes
                 )
-            )
-            ( 0, Dict.empty )
-            nodes
-        )
+    in
+    Dict.map (\_ fs -> List.sortBy (\( specId, _, _ ) -> ownerSymbol registry specId) fs) found
 
 
 {-| Returns the comparable key of the global that SpecId `specId` specializes, or
@@ -1806,7 +1902,7 @@ directCallbackStamp ctx callback appArity =
 
 
 {-| The forwarder (`kernelForwarders`) of kernel `key` at the kernel type `t`
-flattened to `arity` parameters, the smallest SpecId when several match.
+flattened to `arity` parameters, the least spec symbol when several match.
 -}
 forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
 forwarderAt ctx key arity t =
@@ -1815,8 +1911,8 @@ forwarderAt ctx key arity t =
             Dict.get key ctx.forwarders
                 |> Maybe.withDefault []
                 |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
-                |> List.map (\( specId, _, _ ) -> specId)
-                |> List.minimum
+                |> List.head
+                |> Maybe.map (\( specId, _, _ ) -> specId)
 
         Nothing ->
             Nothing
@@ -3096,9 +3192,13 @@ papScan fargs fret argCount groups noMatch =
                 papScan fargs fret argCount rest noMatch
 
 
-{-| Returns the `ClosureKindId` number of member `m`: its stable hash when
-`kindIds` was seeded with one, otherwise the next unused number on first use.
-Records a `stamp` row for the site on census.
+{-| Returns the `ClosureKindId` number of member `m`: its stable hash from
+`kindIds` (the graph's `lssMemberHashes`). Crashes when another member already
+got that number (a hash clash: no probing, which would make the number depend
+on the order members are stamped in), and when the table is not empty but has
+no entry for `m` (every member of a set is interned or a source lambda with a
+holder, so this is a bug). With an empty table (`StampCtx`) the number is the
+next unused one on first use. Records a `stamp` row for the site on census.
 -}
 kindIdFor : Int -> StampCtx -> ( Int, StampCtx )
 kindIdFor m ctx0 =
@@ -3108,12 +3208,37 @@ kindIdFor m ctx0 =
     in
     case Dict.get m ctx.kindIds of
         Just kid ->
-            ( kid, ctx )
+            case Dict.get kid ctx.kindOwners of
+                Just owner ->
+                    if owner == m then
+                        ( kid, ctx )
+
+                    else
+                        crash
+                            ("AbiCloning.kindIdFor: members "
+                                ++ String.fromInt owner
+                                ++ " and "
+                                ++ String.fromInt m
+                                ++ " have the same closure kind "
+                                ++ String.fromInt kid
+                                ++ " (a stable member hash clash, NAME_001)"
+                            )
+
+                Nothing ->
+                    ( kid, { ctx | kindOwners = Dict.insert kid m ctx.kindOwners } )
 
         Nothing ->
-            ( ctx.nextKind
-            , { ctx | kindIds = Dict.insert m ctx.nextKind ctx.kindIds, nextKind = ctx.nextKind + 1 }
-            )
+            if ctx.stableKinds then
+                crash
+                    ("AbiCloning.kindIdFor: member "
+                        ++ String.fromInt m
+                        ++ " has no stable hash in lssMemberHashes (NAME_001)"
+                    )
+
+            else
+                ( ctx.nextKind
+                , { ctx | kindIds = Dict.insert m ctx.nextKind ctx.kindIds, nextKind = ctx.nextKind + 1 }
+                )
 
 
 {-| Counts one site declined because its member is blocked.
@@ -3216,7 +3341,7 @@ through a local variable with `argCount` arguments (plans/eco-span-06 D1.1): the
 specialization whose closure only forwards its parameters to that kernel
 (`kernelForwarders`), at the callee type flattened to `argCount` parameters.
 Every such specialization at that layout computes the same function, so the
-smallest SpecId is taken. A kernel with no forwarder at the layout is turned away
+least spec symbol is taken (`kernelForwarders`' order). A kernel with no forwarder at the layout is turned away
 as `g1kernelNoFwd`, a type that does not flatten to `argCount` parameters (an
 under-applied call) as `g1kernelUnpeelable`.
 -}
@@ -3230,8 +3355,8 @@ postSettleKernel key func argCount ctx =
                         Dict.get key ctx.forwarders
                             |> Maybe.withDefault []
                             |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
-                            |> List.map (\( specId, _, _ ) -> specId)
-                            |> List.minimum
+                            |> List.head
+                            |> Maybe.map (\( specId, _, _ ) -> specId)
                     of
                         Just specId ->
                             PsStamp specId False

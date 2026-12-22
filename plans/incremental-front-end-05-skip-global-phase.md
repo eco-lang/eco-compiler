@@ -23,8 +23,8 @@ fragment of part 04. Beside it the cache holds small **records** per spec. An un
 an unchanged unit is not translated, optimized or generated; its records are replayed and its
 unit's fragment reused.
 
-**State of this route.** Two adversarial reviews have been through it. Steps M0 and M1
-(measurement and a replay prototype) are ready to build. Everything after them depends on a
+**State of this route.** Two adversarial reviews have been through it. Step M-1 (the order-free solver) comes first and is prototyped. Steps M0 and M1
+(measurement and a replay prototype) follow it and are ready to build. Everything after them depends on a
 design that does not exist yet (step M3), because the reviews found that the simple version of
 this route is unsound in one place and incomplete in two. The fallback route (store the nodes)
 avoids those problems at a higher cost per build, but it is not free either: it needs a node
@@ -49,21 +49,21 @@ work for units that did not change.
 - **By code reading, unmeasured:** most of the 24.4 s is the work loop that translates one spec
   at a time, each item starting from a fresh solver store.
 - **A spec's node is final when its work item ends, except for:**
-  1. pruning, which turns leftover number variables into `Int` using the taint table as it
-     stands at the end of the loop, and recomputes constructor shapes from the closed nodes;
+  1. pruning, which turns leftover number variables into `Int` (after step M-1: from the checker's static classes only; before it, from the
+     taint table as it stands at the end of the loop), and recomputes constructor shapes from the closed nodes;
   2. a spec marked dirty by a later join, which is translated again at its joined type and its
      node overwritten;
   3. the Dynamic check, which rewrites print types in nodes.
   The merge of converged specs reads registry types only and remaps references between specs
   that share one symbol, so it does not change emitted text. One settle pass reads lambda homes
   from nodes.
-- **The taint table** maps a type variable to its class. It starts with the type checker's
-  classes; at the end of each item the compiler adds an entry for each variable that proved to
-  be a number in that spec, so every other spec of the definition treats it as one. It is read
-  during translation (it changes which callee instances a body demands), by the kernel-licence
-  checks and by the final prune. Figures in older documents for taint crossing definitions
-  (experiment X7) predate the fix of 2026-12-17.
-- **Run-wide state crosses between items in many places.** Besides the number-taint table and
+- **Number taint.** Before step M-1 a run-wide table maps a type variable to its class: it starts
+  with the type checker's classes, and at the end of each item the compiler added an entry for
+  each variable that proved to be a number in that spec, which other specs of the definition
+  then read. That sharing made the result depend on work order. Step M-1 removes it: a spec
+  reads the checker's static classes and its own solver store, nothing else, in translation, in
+  the kernel-licence checks and in the final prune. The harvest is deleted.
+- **Run-wide state crosses between items in many places.** Besides
   joins of demands that share a key (rare: 0 to 1 flush rounds on the self-compile): the
   demand-qualified members used by the recursive lambda-set tie-break; the call memo, which
   skips the enqueue when a spec was already demanded; the record of lambda ids first minted per
@@ -77,7 +77,7 @@ work for units that did not change.
 
 | Record | Found by | Valid when | Holds |
 |---|---|---|---|
-| Signature, per definition or cycle | the definition's name | its body hash (after the pre-mono passes), the signatures it references and the taint entries its kernel-licence checks read are unchanged | the lambda-set signature in stable form |
+| Signature, per definition or cycle | the definition's name | its body hash (after the pre-mono passes), and the signatures it references are unchanged | the lambda-set signature in stable form |
 | Translation record, per spec | the spec's filing key and stored type | every entry of its **read set** still has the recorded hash | the read set as (input, hash) pairs; the **effect log**; the record hash of its node (part 01 N6), for verification |
 | Slice record, per spec | the spec | its **combined slice** is unchanged | its **contributions** to the whole-program decisions, and its part 04 slice hash |
 | Read snapshot, per spec | the spec | with its translation record | the values the item read from shared state, in order, for rebuilding it alone |
@@ -96,19 +96,11 @@ record. Three rules make that validation sound:
   lambda sets and the demand-qualified members; the first-minted lambda ids when the item is a
   re-translation; callee annotations, declared arities, kernel-alias status and alias chains;
   signatures; type declarations (unions, constructor tags); kernel facts and licences;
-  free-local tables; taint entries read; the spec budget; the widened key a spec was created
+  free-local tables; the spec budget; the widened key a spec was created
   under; config. M0 completes this list.
-- **Taint keys.** The taint table is keyed by type-variable ids, which one pass numbers over
-  the whole merged program (annotations first, then nodes, in global key order), so any edit
-  earlier in that order shifts every later id. Research (`mono-type-variable-ids-and-taint.md`)
-  found a stable form. Since a fix of 2026-12-17, an item adds taint entries only for the
-  non-annotation variables of the definition it is translating, so taint crosses between specs
-  of one definition, not between definitions. A key is therefore named by (owning definition,
-  the variable's order of first appearance in that definition's body), which the body-hash walk
-  of part 01 N6 already computes. The name is valid exactly when the definition's body hash
-  matches, and the read set holds that hash. Records store (name, value read); the effect log
-  stores names written. Type-variable ids left inside nodes get the same form. A counted check,
-  expected to read zero, guards the claim that no other variable ever gains an entry.
+- **Type-variable ids** are numbered by one pass over the whole merged program, so an edit
+  shifts later ids. After step M-1 no record names one across specs. Ids left inside a node are
+  normalised by order of first appearance, as the body hash of part 01 N6 does.
 - **Effect log:** every write the item made to run-wide state, in order. In particular every
   spec the node *references*, not only the demands it enqueued: the first caller of a spec
   enqueues it and later callers do not, so a log of enqueues would lose a callee when its first
@@ -187,10 +179,9 @@ inlining edges.
 ### Rebuilding a node
 
 A node cannot be rebuilt after the loop by simply translating again: translation would then see
-the registry's final joined types, the end-of-loop taint table and recomputed demand-qualified
-members. An earlier draft ran the replay walk twice. Research found a cheaper way:
+the registry's final joined types and recomputed demand-qualified members. An earlier draft ran the replay walk twice. Research found a cheaper way:
 
-- **Store the values an item read from shared state, in read order**: taint bits, memo hits,
+- **Store the values an item read from shared state, in read order**: memo hits,
   demand-qualified and first-mint entries. Probably dozens to a few hundred entries per item,
   most of them one bit.
 - **A frozen translation mode**: reads are served from that snapshot and from the end-of-walk
@@ -207,6 +198,121 @@ Pop an item; find its translation record by filing key and stored type; validate
 on a hit apply the effect log; on a miss translate as today and record. Replay equals a full
 translation only if the read set and the effect log are complete. That is a claim to be tested,
 not a property of the construction.
+
+## Order dependence of the global phase
+
+Replay is sound only if the same work in a different order gives the same result. Part 03's
+solver probe (`test.shuffleSolver`) showed it did not: 5 of 1,935 end-to-end programs differed
+in meaning-bearing output, and the self-compile in 6 operations (names only). The five programs
+pass their checks in the default order under the baseline and the fix; the shuffled outputs
+were compared as MLIR text and not run, so "no order produces wrong code" is inferred. This section records the research (2026-12-22) and the solution, which step M-1
+lands. The prototype is out of tree: `/tmp/stable-ids/order/order-free-2.patch` (9 files) and
+`order-free-2-tests.patch`, flag `mono.lss.orderFree`, recommended value 222.
+
+The probe is valid: it picks among pending specs and permutes the dirty lists, both free choices
+of a correct solver. It was strengthened to draw from the whole work list (seeds above 50).
+
+### Causes and fixes
+
+| Cause | Reaches | Fix (flag bit) |
+|---|---|---|
+| **Number taint shared between specs of one definition**: a spec's translation read taint that another spec of the same definition had harvested, or not yet. Root cause of 4 of the 5 programs. | which specs are demanded; representations | **A spec reads only its own solver store and the checker's static classes (8).** No harvested entry is read, its own from an earlier translation included, and the harvest is deleted. Soundness was reviewed: every reader goes through one view; signatures, translation and prune now agree; licences only get more conservative; a leftover number variable stays boxed, which MONO_021 allows. Two hand-written test programs give byte-identical MLIR with and without it. A fixpoint variant (bit 1) is equally deterministic but generates more code and more work, so it is not used. |
+| **Stored type of a spec**: a key treats an open number and `Int` as equal, and the first demand's type was kept. | one call decision in 1 program | **The stored type is the join over all demands, with open number joined with `Int` giving `Int` (64).** The join is monotone and of finite height; a late `Int` demand marks the spec dirty and it is translated again by the existing path for grown stored types. `Float` is always a separate key, and member keys already map an open number to `Int`, so no member goes stale. |
+| **Constructor-row settle**: a fold in SpecId order that is not commutative. | names of 3 specs on the self-compile | Sort the rows canonically (2). |
+| **Merge of converged specs** kept the smallest SpecId. | names | Keep the least canonical type (4). |
+| **Stale specs** left by superseded translations entered the settles and the merge. | nothing measured | Drop unreachable nodes before the settles (16). |
+| **Member tie-break** picked the smallest member id. | nothing: it never fires on any program tried | Least stable member token (128). |
+| **Constructor-shape representative** | nothing measured | widened unconditionally; output with flags off is byte-identical |
+
+### Evidence (prototype, value 222)
+
+- End-to-end programs: seeds 1 to 20 and 51 to 55 on 1,932 programs: the same set of
+  operations in every seed. The comparison ignored the order of top-level operations; 93 stress
+  programs differ in that order only, because emission follows SpecIds. Part 04 step C1's
+  canonical emission order removes that; until it lands the gate cannot require equal order.
+  Three programs failed to compile under one seed each (`HttpMultipartTest` seed 14,
+  `ModifyMVarCounterStress` seed 6, `MixedAlloc` seed 16); the cause is unverified.
+- Self-compile: seeds 1 to 5, 51 and 52 each equal the unshuffled build (72,339 operations).
+- Flags off: byte-identical to the baseline.
+- Clean-build output against the baseline: 14 operations renamed on the self-compile (10
+  constructor-row symbols, 4 `Maybe.Nothing` specs); 11 end-to-end programs change, and all pass
+  when run. Code size on the end-to-end suite falls by 1,824 operations.
+- Cost: 22 extra translations on the self-compile (23 against 1; 24 under one seed); no measurable time (timings were taken on a
+  loaded machine and are not evidence).
+- Not run: the new unit test, and the edited gate script (syntax-checked only).
+
+### What stays order-dependent
+
+| Item | When | Handling |
+|---|---|---|
+| **Stale demands.** A translation that is superseded has already joined its demands into its callees' stored types. Which translations get superseded varies with order (23 or 24 re-translations on the self-compile, by seed), so the stale part of a stored type is order-dependent in principle, though no output difference has been seen. | every build | **Required in M-1 (step f):** at each re-translation, check that every demand of the superseded translation is covered (by the join, same key) by a demand of the new one; count violations and gate on zero. With zero, the stored type is defined as the join of the final translations' demands. If violations exist, demands must be retracted: a multiset per demanding translation, and a spec translated again when its stored type shrinks, which needs its own termination argument. |
+| Widened keys past the spec budget | only when a budget is set; the default is unlimited | caching is off when a budget is set |
+| Representative picks: the hashed-spine first template, and the type-table and closure-kind representatives | the probe reaches all three and shows no difference | M-1 gives each a least-stable-key pick or a proof that the pick cannot reach output |
+
+### What an edit forces (measured on the six edit fixtures, 55,085 specs)
+
+| Fixture | Edited definition's specs changed | New specs | Removed | Other unchanged items whose result changed |
+|---|---|---|---|---|
+| e1, new function with a lambda | 2 | 4 | 0 | 0 |
+| e2, lambda inside a function | 2 | 3 | 0 | 0 |
+| e3, body edit | 1 | 0 | 0 | 0 |
+| e4, new generic instance | 1 | 5 | 0 | 0 |
+| e5, new constructor | 3 | 1 | 0 | 0 |
+| e6, lambda before a sibling | 1 | 3 | 2 | 2, re-keyed (the part 01 N9 gap) |
+
+On these six fixtures no unchanged item kept its key and changed its translation. The fixtures
+are edits in two modules, measured with the two earlier flag values (199 and 206), not 222.
+Other edits do force an unchanged spec to be translated again under the same key: a new `Int`
+demand on a spec demanded only at an open number, and a new lambda joined into the lambda set
+of an existing higher-order spec. Its body is at hand, because the graph load runs on every
+build.
+
+### Facts to cache, and the rule
+
+Per spec, keyed by filing key: the whole **read set** of "Records" above, which includes its
+definition's body hash, the callee facts it read (signature, annotations, alias verdicts),
+type declarations and constructor tags, kernel facts, arities, free-local tables and config;
+its stored type; and its members, which are keyed by content. After the loop: the constructor
+rows per constructor, and the merge class per final key.
+
+**Rule.** A spec is translated again when any entry of its read set, or its stored type, differs
+from the record. Then the rows and merge classes of the affected constructors and keys are
+recomputed.
+
+### Clean equals incremental
+
+Joins only grow. A fixpoint started from a previous build's stored types would therefore settle
+at or above the clean build's result, not at it: a demand whose demander was edited away would
+survive. So:
+
+- **The rule is evaluated only inside the replay walk**, which starts from the roots with an
+  empty registry. Stored types are rebuilt from the demands of the items replayed or translated
+  in this build. A cached stored type is a key to validate a record against, never a seed.
+- A record whose stored type differs from the one rebuilt so far is a miss, and the spec is
+  translated; if the type grows later, it is translated again, as in a clean build.
+- This is why the stale-demand check of step M-1 matters: with stale demands, a clean build's
+  stored type would contain an order-dependent part that replay cannot reproduce.
+- Step M7 (no replay walk) would need the seeded form, and with it delete-and-rederive: reset to
+  bottom every fact derived from a changed fact before iterating.
+
+### What this changes in this part
+
+- Taint is a fact of one spec's own store. No record names a taint entry.
+- The settles and the merge are functions of sets, so replay order does not matter for them.
+- Translation records with read sets, the effect log, the combined slice and the replay walk are
+  still needed. The stored type is a validation key, as above.
+- Part 04 is unaffected: it reruns the whole global phase in a fixed order.
+
+### Step M-1: land the order-free solver (before M0)
+
+| # | Work | Check |
+|---|---|---|
+| a | Rebase the prototype on the tree (two files have drifted) and make its behaviour the default: bits 2, 4, 8, 16, 64, 128. Delete what it makes dead: the harvest functions and the harvested table, the taint-sharer and dirty-reader tables of bit 1, bit 32, the prototype's logging and dump bits, and the annotation-id exclusion if nothing else uses it. The member tie-break uses one order whether or not `names.monoKeys` is on, so turning that on later renames nothing. Clean output changes, so bump the cache stamp token. | Self-compile and end-to-end output equal the prototype's. |
+| b | Invariants: amend LSS_010 (the stored type is the join over demands, open number joined with `Int` is `Int`), LSS_018 (the canonical member is the least stable token), MONO_028 (in the solver engine taint is per spec and nothing reads harvested taint; the substitution engine is unchanged), MONO_021 (a leftover number variable may stay boxed); add one for "the global phase's output does not depend on work order". Update the theory documents that describe taint harvest (`monomorphization.md`), part 03's header and the master plan, which still hand this to M7. | Review against the code. |
+| c | The three representative picks above: least stable key, or a written argument that the pick cannot reach output. | The probe, with each pick permuted. |
+| d | Gate: `order-shuffle` shuffles the solver by default, seeds 1, 2 and 51, nothing tolerated, self-compile included (about 8 GB per seed, run one at a time). Equal operation order is required only once part 04 step C1 has landed. Run the new unit test. | The gate passes; the three programs that failed to compile under one seed are rerun and explained. |
+| e | Gates: Elm tests, full end-to-end, JVM, descriptor equality, names locality, bootstrap. One cold and one warm self-compile on a quiet machine. | All pass; time within noise of before. |
+| f | The stale-demand check (see "What stays order-dependent"): a counter at each re-translation, reported in the stats, zero on the self-compile and every end-to-end program under the shuffle seeds. If it is not zero, stop and design retraction before M0. | The counter. |
 
 ## Identifiers
 
@@ -245,17 +351,17 @@ Step M4 is the decision and must not be skipped.
 
 | Step | Adds | Checked by |
 |---|---|---|
-| **M0** | Measurement only. (a) Sub-timers: the work loop, each settle pass, merge, naming, prune, each check, signature inference, and separately graph load, id assignment and the pre-mono passes. (b) Time per item. (c) The table of run-wide state: who writes each piece, who reads it, whether order matters; with counts of type-variable ids, taint entries, and reads of an entry another spec wrote (about 30 to 40 lines of instrumentation), and the zero-expected check on taint ownership. (d) Read-set hashing without reuse, and predicted translation-record hits per edit over the edit corpus. (e) Per edit: the dirty units, the specs in them, and the closure of specs whose bodies they copy. This needs the monomorphization-keys dump to write reference lists instead of counts, and logging of inlining, constant-thunk and bytes-fusion copies. (f) Contribution size against node size, per decision. (g) The typed-IR decoder timed on data the size of the mono output. | **Go/no-go:** on a one-function edit and on a new instance of a library generic, the work loop, minus an assumed 25 % of it for replay, minus the measured cost of the keys and read-set hashing, minus the measured translation time of the specs counted in (e), saves at least 8 s. |
-| **M1** | Replay prototype in one process: translate and record with ids in stable form (including the taint-key form above), then (i) replay the same program from the records and compare, which tests the effect log; (ii) apply an edit in memory and replay the edited program from the first program's records, which tests the read set. Includes a record form for a re-translated spec, and an assertion that signature inference never mints a qualified member. | Replay cost against the loop (stop if over 25 %). **State equality:** after the loop, the run-wide state from replay equals the state from translation, field by field. Output identical. The order-shuffle switch of part 03. For (ii), perturbation edits, one per read-set component (a taint flip, a new lambda in a recursive set, a new constructor, a kernel-alias change); a program that forces a join; a config change that must miss. |
+| **M0** | Measurement only. (a) Sub-timers: the work loop, each settle pass, merge, naming, prune, each check, signature inference, and separately graph load, id assignment and the pre-mono passes. (b) Time per item. (c) The table of run-wide state: who writes each piece, who reads it, whether order matters; as it stands after step M-1. (d) Read-set hashing without reuse, and predicted translation-record hits per edit over the edit corpus. (e) Per edit: the dirty units, the specs in them, and the closure of specs whose bodies they copy. This needs the monomorphization-keys dump to write reference lists instead of counts, and logging of inlining, constant-thunk and bytes-fusion copies. (f) Contribution size against node size, per decision. (g) The typed-IR decoder timed on data the size of the mono output. | **Go/no-go:** on a one-function edit and on a new instance of a library generic, the work loop, minus an assumed 25 % of it for replay, minus the measured cost of the keys and read-set hashing, minus the measured translation time of the specs counted in (e), saves at least 8 s. |
+| **M1** | Replay prototype in one process: translate and record with ids in stable form , then (i) replay the same program from the records and compare, which tests the effect log; (ii) apply an edit in memory and replay the edited program from the first program's records, which tests the read set. Includes a record form for a re-translated spec, and an assertion that signature inference never mints a qualified member. | Replay cost against the loop (stop if over 25 %). **State equality:** after the loop, the run-wide state from replay equals the state from translation, field by field. Output identical. The order-shuffle switch of part 03. For (ii), perturbation edits, one per read-set component (a new `Int` demand on a spec demanded at an open number, a new lambda in a recursive set, a new constructor, a kernel-alias change); a program that forces a join; a config change that must miss. |
 | **M2** | The signature cache. Optional, and last: after M6 every consulted signature is still inferred on every build, and M6's timers say whether that matters. | Verify mode: re-infer every hit and compare the stable forms. |
 | **M3** | **Design, written and reviewed, before any further code.** Start from the research reports under `design_docs/incremental-builds/stable-ids/` (`post-mono-stages-groundwork.md` and its four supporting files, `mono-type-variable-ids-and-taint.md`, `unit-sizes-and-dirty-units.md`) and doc 10 §3 and §4 where still valid. Contents: the combined slice, exactly; the contribution and consulted keys for each of the 13 decisions; the frozen translation mode and its two preconditions; the remaining order-dependent choices; the 16 open items the groundwork report lists; the cost model, time per edit with dirty units included, against the fallback. | An adversarial review against the code. **Route decision:** take the preferred route only if the design is sound for every default-on step, contributions are well under node size, and its modelled time per edit beats the fallback's; otherwise take the fallback. |
 | **M4** | **Required: revisit the two identities** (see above), with M3's design in hand. If unifying: change the emitted names once, here. Part 04's cache already exists by then; it is invalidated once through the stamp, and its locality baseline (gate G4) is recorded again. | A written decision in this plan. If names change: part 01's locality counts re-measured, the bootstrap fixed point re-baselined, the order-shuffle switch green. |
 | **M5** | Contributions and the combined slice with no reuse: each of the 13 decisions also computed from stored contributions, beside the existing whole-graph step; the frozen translation mode, checked by rebuilding every spec alone. | Every decision from contributions equals the existing step's; every node rebuilt alone equals the node from the walk; on the self-compile, the end-to-end suite and the edit corpus. Contribution size and build cost. |
 | **M6** | Reuse: the record store (part 04's store, packed entries), the replay walk, slice records, rebuilding of needed nodes in frozen mode, a verify mode that translates and optimizes everything and compares each record hash, effect log, contribution list, combined slice and fragment. | Part 04's G1 over the edit corpus; verify 0 mismatches; state equality; the order-shuffle switch; poisoning of the record store (truncate, garble, swap). |
-| **M7** | **Research stage, design first.** Skip replay for unchanged items by keeping the previous build's state and re-translating only what changed. Open problems: every run-wide table only grows, and all of them would need retraction (doc 04 §3: a warm build without retraction is sound but more widened than a cold one, so not byte-equal); scoping taint changes clean-build output (X7, X7b, doc 10 §3.5); the solver's tie-break on the smallest member id needs stable member keys during the solve (part 03 step B4 leaves this as a design); and one place still lets SpecId order reach output (the constructor-row settle folds in SpecId order with a non-commutative join). | A written design with an argument that the loop's result is a function of the demand set alone, reviewed, before any code. |
+| **M7** | **Research stage, design first.** Skip replay for unchanged items by keeping the previous build's state and re-translating only what changed. Open problems: every run-wide table only grows, and all of them would need retraction (doc 04 §3: a warm build without retraction is sound but more widened than a cold one, so not byte-equal); and a seeded fixpoint must reset every fact derived from a changed fact before iterating, or it lands above the least fixpoint (see "Clean equals incremental"). Taint sharing, the member tie-break and the constructor-row fold are settled by step M-1. | A written design with an argument that the loop's result is a function of the demand set alone, reviewed, before any code. |
 | **M8** | **Deferred.** Caching id assignment and the pre-mono passes. Those passes read facts about callees (alias status, declared arity), so a per-module cache is not sound as it stands; it needs the same read-set treatment. | — |
 
-The order is M0, M1, M3 and M4 together (the design fixes the id forms, and the identity
+Step M-1 (under "Order dependence of the global phase") comes first. After it, the order is M0, M1, M3 and M4 together (the design fixes the id forms, and the identity
 decision is part of it), M5, M6, then M2 if M6's measurements show signature inference matters.
 
 ## Fallback route: store the nodes

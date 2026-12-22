@@ -24,16 +24,18 @@ the given ports and flags, and generated with
     `Elm_Kernel_Platform_registerOutgoingPort`, and nothing else.
   - Each of those calls ends with an `i64` operand defined by an
     `arith.constant`, whose value is the id of an entry of the type table of
-    the right kind (record, list, tuple): with `names.stable` on (the default)
-    the entry's stable key from the table's `type_keys` (CGEN\_099), and the
-    port calls start with the port's name.
+    the right kind (record, list, tuple): with `names.stable` on the entry's
+    stable key from the table's `type_keys` (CGEN\_099), and the port calls
+    start with the port's name. These fixtures are generated with
+    `names.typeDescs` off, so that they have a type table.
   - `@main`'s `eco.flags_type` is the flags call's id.
   - A program with no flags gives `@main` an `eco.flags_type` of `0xFFFFFFFF`
     and no `registerFlagsType` call.
   - The old registration kernels (`registerFlagsDecoder` and the bytes-port
     kernels) are never called.
 
-With `names.typeDescs` on (CGEN\_109) the same program is checked again:
+With `names.typeDescs` on (CGEN\_109, the default) the same program is checked
+again:
 
   - each registration call's last operand is an `eco.type_id` naming an
     `eco.type_desc` of the module of the payload's kind, in the same order;
@@ -42,8 +44,12 @@ With `names.typeDescs` on (CGEN\_109) the same program is checked again:
   - the module has no `eco.type_table` and no `eco.type_key` constant;
   - two port payloads whose types collide in the first lane of their key (two
     records whose field names `StableHash` hashes alike) get two descriptors,
-    distinct symbols with one first lane, and each port names its own; under
-    `names.stable` alone the second is probed to the next key.
+    distinct symbols with one first lane, and each port names its own.
+
+Under `names.stable` alone the same two ports stop the compiler (a stable type
+key clash is a hard failure since
+plans/incremental-front-end-03-order-free-output.md B6, which a test cannot
+catch), so that case is not tested.
 
 Among what is not tested: a payload of a custom type (whose entry needs the
 graph's constructor shapes), the flags init of an eco/system program (see
@@ -188,20 +194,6 @@ suite =
                     , \_ -> Expect.equal (List.sort (List.map Tuple.first recordDescs)) (List.sort portDescs)
                     ]
                     ()
-        , Test.test "names.stable alone probes the second of two clashing type keys" <|
-            \_ ->
-                let
-                    keys =
-                        generate [ clashPortU, clashPortV ] Nothing
-                            |> registerCalls
-                            |> List.filterMap .typeId
-                in
-                case keys of
-                    [ ku, kv ] ->
-                        Expect.equal 1 (abs (ku - kv))
-
-                    _ ->
-                        Expect.fail "expected two registered type keys"
         , Test.test "the decoder and bytes-port registration kernels are gone" <|
             \_ ->
                 allCallees (generate [ incomingPort, outgoingPort ] (Just flagsType))
@@ -272,23 +264,32 @@ flagsType =
     Mono.mTuple (Mono.tupleOf Mono.MInt Mono.MFloat Nothing)
 
 
-{-| `Config.default` with `names.typeDescs` on.
+{-| `Config.default` with `names.typeDescs` on, as it is by default; spelled
+out so that the checks do not depend on the default.
 -}
 typeDescsConfig : Config.EcoConfig
 typeDescsConfig =
+    withTypeDescs True
+
+
+{-| `Config.default` with `names.typeDescs` set to `on`.
+-}
+withTypeDescs : Bool -> Config.EcoConfig
+withTypeDescs on =
     let
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 } }
+    { d | names = { stable = True, typeDescs = on, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
 
 
 {-| Returns the MLIR module for a graph holding only an extern `Main.main`, with
-`ports` and the host flags' type `maybeFlags`.
+`ports` and the host flags' type `maybeFlags`, with `names.typeDescs` off (a
+type table).
 -}
 generate : List Mono.PortRegistration -> Maybe Mono.MonoType -> MlirModule
 generate =
-    generateWith Config.default
+    generateWith (withTypeDescs False)
 
 
 {-| `generate` under `ecoConfig`.

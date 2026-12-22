@@ -149,7 +149,10 @@ payload can be: `Maybe` takes Empty unless the payload can be Empty, a user type
 its nullary constructor's null-cons word unless the payload can be a null-cons
 word, and otherwise a spare word one level above the payload's highest.
 Dropping a candidate changes the words of the others, so it repeats until none
-is dropped.
+is dropped. Which member of a cycle is dropped depends on where the walk enters
+it, so the candidates are walked in the order of their layout keys
+(`Mono.toComparableLayoutType`), not in the order they were found
+(plans/incremental-front-end-03-order-free-output.md B4).
 -}
 assignNullWords :
     (Mono.MonoType -> Maybe (List Mono.CtorShape))
@@ -207,7 +210,7 @@ assignNullWords shapesOf cands =
                 Err bad ->
                     attempt (List.filter (\( k, _ ) -> not (Mono.eqKeyLayout k bad)) live) (bad :: dropped)
     in
-    attempt cands []
+    attempt (List.sortBy (\( k, _ ) -> Mono.toComparableLayoutType k) cands) []
 
 
 chooseNull : { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Words -> Mono.NullWord

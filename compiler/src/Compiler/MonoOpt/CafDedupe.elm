@@ -15,8 +15,11 @@ annotations in types take part in that comparison, so bodies holding
 different closures, or types differing only in their lambda sets, do not
 merge. Equal definitions have equal layouts, so one can stand for the other.
 
-Each class of equal specs keeps its smallest SpecId as the _canonical_ spec;
-the others are _victims_. A victim's node becomes `Nothing` rather than being
+Each class of equal specs keeps the spec with the least symbol
+(`StableNames.symbolOf`, then SpecId) as the _canonical_ spec, so the choice
+does not depend on the order SpecIds were handed out
+(plans/incremental-front-end-03-order-free-output.md B4); the others are
+_victims_. A victim's node becomes `Nothing` rather than being
 removed, so no SpecId moves and the node array, registry and `nextId` keep
 their sizes. Every `MonoVarGlobal` naming a victim, in any node body including
 closure captures and decision-tree leaves, is pointed at the canonical spec,
@@ -39,6 +42,7 @@ expressions inside bodies would need one.
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -155,7 +159,7 @@ oneRound ((Mono.MonoGraph g) as graph) =
         ( remap, groupCount ) =
             Dict.foldl
                 (\_ inner acc ->
-                    Mono.specMapFoldl (\_ members a -> classify members a) acc inner
+                    Mono.specMapFoldl (\_ members a -> classify (\sid -> ( StableNames.symbolOf g.registry sid, sid )) members a) acc inner
                 )
                 ( Dict.empty, 0 )
                 buckets
@@ -170,12 +174,14 @@ oneRound ((Mono.MonoGraph g) as graph) =
 {-| Adds one bucket's victims to the accumulated map from victim SpecId to
 canonical SpecId, and adds one to the group count for each class of equal
 members that has more than one member. A member equal to no other is left out.
+The canonical member is the one with the least `rank`.
 -}
 classify :
-    List ( Mono.MonoExpr, Mono.MonoType, Int )
+    (Int -> ( String, Int ))
+    -> List ( Mono.MonoExpr, Mono.MonoType, Int )
     -> ( Dict Int Int, Int )
     -> ( Dict Int Int, Int )
-classify members acc =
+classify rank members acc =
     case members of
         [] ->
             acc
@@ -190,7 +196,7 @@ classify members acc =
             in
             case same of
                 [] ->
-                    classify rest acc
+                    classify rank rest acc
 
                 _ ->
                     let
@@ -198,7 +204,16 @@ classify members acc =
                             sid :: List.map (\( _, _, s ) -> s) same
 
                         canonical =
-                            List.foldl min sid classIds
+                            List.foldl
+                                (\c best ->
+                                    if rank c < rank best then
+                                        c
+
+                                    else
+                                        best
+                                )
+                                sid
+                                classIds
 
                         remap1 =
                             List.foldl
@@ -212,7 +227,7 @@ classify members acc =
                                 remap0
                                 classIds
                     in
-                    classify different ( remap1, groups0 + 1 )
+                    classify rank different ( remap1, groups0 + 1 )
 
 
 {-| Returns the graph with every victim in `remap` set to `Nothing` and every

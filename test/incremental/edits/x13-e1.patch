@@ -1,0 +1,11 @@
+--- a/Compiler/Core/Name.elm
++++ b/Compiler/Core/Name.elm
+@@ -109,7 +109,7 @@
+ -- ====== TO ======
+ 
+ 
+-{-| Returns the characters of a name, first to last.
++{-| Returns the characters of a name, in order.
+ -}
+ toChars : Name -> List Char
+ toChars =

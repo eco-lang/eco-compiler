@@ -26,6 +26,12 @@ What the tests establish:
     ids.
   - "record hash survives an unrelated edit": `fs`'s specs keep their record
     hashes when another definition is added after `fs`.
+  - "keys ignore source positions" (step N7): a program parsed from text, and
+    the same text with comment and blank lines inserted below its header and
+    every body indented four more columns, give every definition the same body
+    hash and every spec the same filing key and record hash, though the
+    position hashes of the dump's diagnostic column differ (so the positions
+    did move).
 
 -}
 
@@ -46,8 +52,10 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Config as Config
 import Compiler.Core.StableHash as SH
+import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
+import Compiler.Parse.Module as Parse
 import Dict
 import Expect
 import Set
@@ -146,7 +154,132 @@ suite =
 
                     _ ->
                         Expect.fail "no dump"
+        , test "keys ignore source positions" <|
+            \_ ->
+                case ( parseSource positionsSource |> Result.andThen dumpOf, parseSource (shiftPositions positionsSource) |> Result.andThen dumpOf ) of
+                    ( Ok a, Ok b ) ->
+                        let
+                            hashes d =
+                                Dict.map (\_ ( h, _ ) -> h) d.defs
+
+                            positions d =
+                                Dict.map (\_ ( _, p ) -> p) d.defs
+
+                            records d =
+                                Dict.map (\_ r -> r.hash) d.specs
+                        in
+                        Expect.all
+                            [ \_ -> hashes b |> Expect.equal (hashes a)
+                            , \_ -> records b |> Expect.equal (records a)
+                            , \_ -> Dict.keys b.specs |> Expect.equal (Dict.keys a.specs)
+                            , \_ -> Dict.size a.specs |> Expect.greaterThan 3
+                            , \_ -> (positions a == positions b) |> Expect.equal False
+                            ]
+                            ()
+
+                    ( Err e, _ ) ->
+                        Expect.fail e
+
+                    ( _, Err e ) ->
+                        Expect.fail e
         ]
+
+
+{-| Parses a test program from text, as a module of elm/core so that the test
+interfaces resolve its imports.
+-}
+parseSource : String -> Result String Src.Module
+parseSource text =
+    Parse.fromByteString (Parse.Package Pkg.core) text
+        |> Result.mapError (\_ -> "fixture does not parse")
+
+
+{-| `text` with comment and blank lines inserted after its first line and every
+indented line indented four more columns: every source position after the
+header moves, rows and columns, and nothing else changes.
+-}
+shiftPositions : String -> String
+shiftPositions text =
+    case String.lines text of
+        header :: rest ->
+            String.join "\n"
+                (header
+                    :: "-- An edit above every definition."
+                    :: ""
+                    :: "{- It moves them all. -}"
+                    :: ""
+                    :: List.map
+                        (\line ->
+                            if String.startsWith " " line then
+                                "    " ++ line
+
+                            else
+                                line
+                        )
+                        rest
+                )
+
+        [] ->
+            text
+
+
+{-| A program with records, lambdas (one capturing), a case, a tuple, a
+let-bound function and calls of `List` kernels, each of which carries regions
+through monomorphization.
+-}
+positionsSource : String
+positionsSource =
+    """module Test exposing (..)
+
+import Basics exposing (..)
+import List
+import Maybe exposing (Maybe(..))
+
+
+type alias Point =
+    { x : Int, y : Int }
+
+
+move : Int -> Point -> Point
+move d p =
+    { p | x = p.x + d }
+
+
+scale : Int -> List Int -> List Int
+scale k xs =
+    List.map (\\x -> x * k) xs
+
+
+pick : Maybe Int -> Int
+pick m =
+    case m of
+        Just n ->
+            n
+
+        Nothing ->
+            0
+
+
+pair : Int -> ( Int, Int )
+pair n =
+    let
+        f a =
+            a + n
+    in
+    ( f 1, f 2 )
+
+
+testValue : Int
+testValue =
+    let
+        p =
+            move 3 { x = 1, y = 2 }
+
+        ( a, b ) =
+            pair p.x
+    in
+    List.length (scale a [ 1, 2, b ]) + pick (Just p.y) + List.foldl (+) 0 (List.map .x [ p ])
+"""
 
 
 wideHash : Test
@@ -191,7 +324,7 @@ type alias Dump =
 
 keysOn : Config.NamesConfig
 keysOn =
-    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7 }
+    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" }
 
 
 dumpOf : Src.Module -> Result String Dump
@@ -206,8 +339,8 @@ parseDump text =
     List.foldl
         (\line d ->
             case String.split "\t" line of
-                [ "def", name, withRegions, plain ] ->
-                    { d | defs = Dict.insert name ( withRegions, plain ) d.defs }
+                [ "def", name, hash, positions ] ->
+                    { d | defs = Dict.insert name ( hash, positions ) d.defs }
 
                 [ "spec", global, key, hash, _ ] ->
                     { d | specs = Dict.insert (global ++ " " ++ key) { global = global, key = key, hash = hash } d.specs }

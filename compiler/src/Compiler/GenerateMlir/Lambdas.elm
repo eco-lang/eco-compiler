@@ -1,4 +1,4 @@
-module Compiler.GenerateMlir.Lambdas exposing (processLambdas)
+module Compiler.GenerateMlir.Lambdas exposing (processLambdas, processLambdasAfter, processLambdasUnit)
 
 {-| MLIR has no nested functions, so every anonymous or let-bound local
 function in a program must become a top-level `func.func` of its own. This
@@ -21,7 +21,7 @@ A lambda's body may also refer to _sibling mappings_: names bound by the
 enclosing let chain, as they were mapped to SSA values when the lambda was
 queued. Captures and parameters shadow a sibling of the same name.
 
-@docs processLambdas
+@docs processLambdas, processLambdasAfter, processLambdasUnit
 
 -}
 
@@ -32,6 +32,7 @@ import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
+import Compiler.Monomorphize.Shuffle as Shuffle
 import Dict
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..))
 import Set
@@ -54,7 +55,69 @@ rounds, while two with the same name and different contents are a crash.
 -}
 processLambdas : Ctx.Context -> ( List MlirOp, Ctx.Context )
 processLambdas ctx =
-    processLambdaRounds Dict.empty ctx
+    let
+        r =
+            processLambdaRounds Dict.empty Dict.empty 0 ctx
+    in
+    ( r.ops, r.ctx )
+
+
+{-| Generates the lambdas pending in `ctx` as `processLambdas` does, for one
+output unit (`Compiler.GenerateMlir.Units`), after the units before it:
+`prior` holds every lambda an earlier unit generated, by name, and a lambda
+queued again here is checked against that copy and not generated again. Returns
+the ops, the context, every lambda generated so far (`prior` included), and
+`requeued`, how many queued lambdas an earlier unit had generated.
+-}
+processLambdasAfter :
+    Dict.Dict String Ctx.PendingLambda
+    -> Ctx.Context
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+processLambdasAfter prior ctx =
+    processLambdaRounds prior prior 0 ctx
+
+
+{-| Generates the lambdas pending in `ctx` as `processLambdas` does, for one
+output unit that is its own fragment (plans/incremental-front-end-04-mlir-fragment-cache.md
+C2): every lambda the unit queues is generated in it, whether or not an earlier
+unit generated it too, so that the unit's fragment depends on its own specs
+only. `programWide` holds every lambda generated so far, by name; a lambda an
+earlier unit generated must be the same lambda (`sameLambda`), or the compile
+crashes (MONO\_019). Returns the ops, the context, `programWide` with this
+unit's lambdas added, and `requeued`, how many of this unit's lambdas an
+earlier unit had generated.
+-}
+processLambdasUnit :
+    Dict.Dict String Ctx.PendingLambda
+    -> Ctx.Context
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+processLambdasUnit programWide ctx =
+    let
+        r =
+            processLambdaRounds Dict.empty Dict.empty 0 ctx
+
+        ( merged, requeued ) =
+            Dict.foldl
+                (\name lambda ( acc, n ) ->
+                    case Dict.get name acc of
+                        Just other ->
+                            if sameLambda other lambda then
+                                ( acc, n + 1 )
+
+                            else
+                                crash
+                                    ("MONO_019 violation: two different lambdas are both named '"
+                                        ++ name
+                                        ++ "' in two output units; a lambdaId must identify one logical lambda"
+                                    )
+
+                        Nothing ->
+                            ( Dict.insert name lambda acc, n )
+                )
+                ( programWide, 0 )
+                r.generated
+    in
+    { ops = r.ops, ctx = r.ctx, generated = merged, requeued = requeued }
 
 
 {-| Generates the pending lambdas of `ctx` round by round, as `processLambdas`
@@ -63,15 +126,24 @@ name. A lambda queued again in a later round, such as one that bytes fusion
 compiled in a function and that the body of another lambda queues again
 (finding F11), is not generated a second time.
 -}
-processLambdaRounds : Dict.Dict String Ctx.PendingLambda -> Ctx.Context -> ( List MlirOp, Ctx.Context )
-processLambdaRounds generated ctx =
+processLambdaRounds :
+    Dict.Dict String Ctx.PendingLambda
+    -> Dict.Dict String Ctx.PendingLambda
+    -> Int
+    -> Ctx.Context
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+processLambdaRounds prior generated requeued ctx =
     case ctx.pendingLambdas of
         [] ->
             -- Also drain any pre-generated func ops (e.g. from local tail-rec functions)
-            ( ctx.pendingFuncOps, { ctx | pendingFuncOps = [] } )
+            { ops = ctx.pendingFuncOps, ctx = { ctx | pendingFuncOps = [] }, generated = generated, requeued = requeued }
 
-        lambdas ->
+        queued ->
             let
+                -- test.shuffle (plans/incremental-front-end-03-order-free-output.md B1): the round in a drawn order.
+                lambdas =
+                    Shuffle.permuteList ctx.ecoConfig.test.shuffle queued
+
                 ctxCleared =
                     { ctx | pendingLambdas = [], pendingFuncOps = [] }
 
@@ -88,6 +160,10 @@ processLambdaRounds generated ctx =
                 -- Two entries that share a name but differ are two different lambdas
                 -- under one lambdaId, which MONO_019 forbids; dropping one would
                 -- silently miscompile every call to it, so that crashes instead.
+                -- Of two copies queued in one round, the one with the least sibling
+                -- mappings is kept, not the first: which copy is queued first follows node
+                -- order, and the kept copy's siblings set the lambda's first SSA number
+                -- (plans/incremental-front-end-03-order-free-output.md B2).
                 ( generatedAfter, dedupedLambdas ) =
                     let
                         ( seenAfter, revResult ) =
@@ -96,7 +172,11 @@ processLambdaRounds generated ctx =
                                     case Dict.get lambda.name seen of
                                         Just kept ->
                                             if sameLambda kept lambda then
-                                                ( seen, acc )
+                                                if not (Dict.member lambda.name generated) && siblingKey lambda < siblingKey kept then
+                                                    ( Dict.insert lambda.name lambda seen, acc )
+
+                                                else
+                                                    ( seen, acc )
 
                                             else
                                                 crash
@@ -108,12 +188,12 @@ processLambdaRounds generated ctx =
                                                     )
 
                                         Nothing ->
-                                            ( Dict.insert lambda.name lambda seen, lambda :: acc )
+                                            ( Dict.insert lambda.name lambda seen, lambda.name :: acc )
                                 )
                                 ( generated, [] )
                                 lambdas
                     in
-                    ( seenAfter, List.reverse revResult )
+                    ( seenAfter, List.filterMap (\name -> Dict.get name seenAfter) (List.reverse revResult) )
 
                 ( revLambdaOps, ctxAfter ) =
                     List.foldl
@@ -132,10 +212,31 @@ processLambdaRounds generated ctx =
                         ( [], ctxCleared )
                         dedupedLambdas
 
-                ( moreOps, finalCtx ) =
-                    processLambdaRounds generatedAfter ctxAfter
+                requeuedHere =
+                    List.foldl
+                        (\lambda n ->
+                            if Dict.member lambda.name prior then
+                                n + 1
+
+                            else
+                                n
+                        )
+                        0
+                        lambdas
+
+                more =
+                    processLambdaRounds prior generatedAfter (requeued + requeuedHere) ctxAfter
             in
-            ( priorFuncOps ++ List.reverse revLambdaOps ++ moreOps, finalCtx )
+            { more | ops = priorFuncOps ++ List.reverse revLambdaOps ++ more.ops }
+
+
+{-| The sibling mappings of a pending lambda as a comparable list, by name with
+the SSA name each is bound to: the order in which two copies of one lambda are
+told apart.
+-}
+siblingKey : Ctx.PendingLambda -> List ( String, String )
+siblingKey lambda =
+    Dict.toList lambda.siblingMappings |> List.map (\( n, info ) -> ( n, info.ssaVar ))
 
 
 {-| Returns whether two pending lambdas queued under one name are the same lambda queued
@@ -173,9 +274,9 @@ has captures.
 
 The body is generated in a fresh scope: captures, parameters and sibling
 mappings are in it, and nothing else of the enclosing function's state.
-`nextVar` starts no lower than the enclosing context's, the argument count, and
-one past every numeric SSA name among the siblings, so a fresh name cannot
-collide with one of them.
+`nextVar` starts at the argument count or one past every numeric SSA name
+among the siblings, whichever is larger, so a fresh name cannot collide with
+one of them; it does not depend on the function generated before the lambda.
 
 A tail-recursive lambda's body becomes a loop through
 `TailRec.compileTailFuncToWhile`, over its parameters only. When it refers to
@@ -241,11 +342,12 @@ generateLambdaFuncNamed ctx lambda =
                 |> List.maximum
                 |> Maybe.withDefault -1
 
-        -- Never below the enclosing context's counter, nor at a sibling's %N.
+        -- Past the arguments and every sibling's %N. Not the context's counter, which the
+        -- function generated before this one left behind: a lambda's SSA names depend only
+        -- on the lambda (plans/incremental-front-end-03-order-free-output.md B2).
         nextVarBase : Int
         nextVarBase =
-            List.maximum [ ctx.nextVar, List.length allArgPairs, maxSiblingIndex + 1 ]
-                |> Maybe.withDefault 0
+            max (List.length allArgPairs) (maxSiblingIndex + 1)
 
         -- The self name is bound to a local closure instead (see below).
         filteredSiblingMappings : Dict.Dict String Ctx.VarInfo
@@ -264,7 +366,19 @@ generateLambdaFuncNamed ctx lambda =
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             -- A new function: the enclosing function's split parameters and sret layout do not apply.
-            { ctx | varMappings = varMappingsWithSiblings, nextVar = nextVarBase, splitAggParams = Dict.empty, sretTailLayout = Nothing }
+            -- Lambdas are generated after every node, so what `localEvaluatorParams` and
+            -- `decoderExprs` hold here was recorded by the lambda generated before this one,
+            -- by local name: a stale entry boxed an `i64` argument of a local tail function
+            -- whenever another lambda had bound the same name (seen under `test.shuffle`,
+            -- plans/incremental-front-end-03-order-free-output.md B2).
+            { ctx
+                | varMappings = varMappingsWithSiblings
+                , nextVar = nextVarBase
+                , splitAggParams = Dict.empty
+                , sretTailLayout = Nothing
+                , localEvaluatorParams = Dict.empty
+                , decoderExprs = Dict.empty
+            }
 
         actualResultType : MlirType
         actualResultType =

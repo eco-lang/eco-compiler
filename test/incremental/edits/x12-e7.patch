@@ -1,0 +1,11 @@
+--- a/Prelude.elm
++++ b/Prelude.elm
+@@ -27,7 +27,7 @@
+             item
+ 
+         Nothing ->
+-            crash "*** Exception: Prelude.head: empty list"
++            crash "*** Exception: Prelude.head: empty list!"
+ 
+ 
+ {-| Returns every element of `items` except the last, in order, aborting if

@@ -10,10 +10,11 @@
 // and `value_enc::encodeNullCons` in EcoToLLVMInternal.h, which own the encoding.
 //
 // A non-empty string literal does need an object, built at run time by a runtime call from a constant global
-// `__eco_str_N`. The empty literal is the Empty constant and has no global. The rest of the file follows from
-// one constraint: the body conversion runs in parallel and may not create module-level symbols, so every
-// global is created beforehand, serially, by `preMaterializeStringLiterals`, which records each literal's N in
-// `EcoRuntime::stringLiteralIndexForOp` for the pattern to read. A literal whose bytes are all below 0x80 is
+// `__eco_str_<h>`, named by its text's content (`stringGlobalName`, CGEN_111), so equal texts share a global
+// and no name depends on where a literal occurs. The empty literal is the Empty constant and has no global.
+// The rest of the file follows from one constraint: the body conversion runs in parallel and may not create
+// module-level symbols, so every global is created beforehand, serially, by `preMaterializeStringLiterals`;
+// the pattern recomputes the name from the text. A literal whose bytes are all below 0x80 is
 // stored as `[L x i8]` and built by `eco_alloc_string_literal_utf8`; any other is converted to UTF-16, stored
 // as `[L x i16]`, and built by `eco_alloc_string_literal`. Both halves choose with `isAsciiLiteral`, which
 // looks only at the bytes, so they agree without sharing any state.
@@ -143,7 +144,7 @@ struct ConstantSpareOpLowering : public OpConversionPattern<ConstantSpareOp> {
 // UTF-16 code units.
 //
 // `isAsciiCasePattern` in EcoToLLVMControlFlow.cpp is a separate copy of the same test for string-case
-// patterns. Nothing ties the two together.
+// patterns, whose globals `materializeStringGlobal` creates with this one. Nothing ties the two together.
 static bool isAsciiLiteral(llvm::StringRef s) {
     for (char c : s)
         if (static_cast<unsigned char>(c) & 0x80) return false;
@@ -152,15 +153,15 @@ static bool isAsciiLiteral(llvm::StringRef s) {
 
 /**
  * The pattern that lowers a non-empty `eco.string_literal` to a call that builds the String from its global
- * `__eco_str_N`, and the empty literal to the Empty constant.
+ * `__eco_str_<h>`, and the empty literal to the Empty constant.
  *
  * The global must already exist: `preMaterializeStringLiterals` must have run on this `EcoRuntime` for the
  * literal's function. Otherwise an assertion fails in builds with assertions on, and with them off the
  * lookup dereferences the map's end iterator.
  */
 struct StringLiteralOpLowering : public OpConversionPattern<StringLiteralOp> {
-    // The runtime whose index map and runtime-function declarations the pattern uses. It must outlive the
-    // pattern.
+    // The runtime whose string globals and runtime-function declarations the pattern uses. It must outlive
+    // the pattern.
     const EcoRuntime &runtime;
 
     // Creates the pattern; `runtime` must outlive it.
@@ -189,11 +190,9 @@ struct StringLiteralOpLowering : public OpConversionPattern<StringLiteralOp> {
             return success();
         }
 
-        // Only read here: the module's symbol table must not change while bodies are converted in parallel.
-        auto idxIt = runtime.stringLiteralIndexForOp.find(op.getOperation());
-        assert(idxIt != runtime.stringLiteralIndexForOp.end() &&
-               "string-literal global not pre-materialized");
-        std::string globalName = "__eco_str_" + std::to_string(idxIt->second);
+        // The global already exists (preMaterializeStringLiterals): the name is a function of the text alone.
+        std::string globalName = stringGlobalName(value);
+        assert(runtime.stringGlobals.count(globalName) && "string-literal global not pre-materialized");
         auto addrOf = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, globalName);
 
         if (isAsciiLiteral(value)) {
@@ -237,70 +236,70 @@ void eco::detail::populateEcoTypePatterns(
     patterns.add<StringLiteralOpLowering>(typeConverter, ctx, runtime);
 }
 
-// The only place `stringLiteralCounter` is advanced, so N follows the order of `demand` alone.
+void eco::detail::materializeStringGlobal(OpBuilder &builder, const EcoRuntime &runtime,
+                                          StringRef value) {
+    assert(!value.empty() && "the empty string has no global");
+    std::string globalName = stringGlobalName(value);
+    auto [it, inserted] = runtime.stringGlobals.try_emplace(globalName, value);
+    if (!inserted) {
+        if (it->second != value)
+            llvm::report_fatal_error(llvm::Twine("string global hash clash: two texts are named ") +
+                                     globalName + " (CGEN_111)",
+                                     /*gen_crash_diag=*/false);
+        return;
+    }
+    auto *ctx = builder.getContext();
+    // The module's location: a shared global carries nothing of the op that first needed it.
+    Location loc = runtime.module.getLoc();
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(runtime.module.getBody());
+    if (isAsciiLiteral(value)) {
+        auto i8Ty = IntegerType::get(ctx, 8);
+        size_t byteLen = value.size();
+        auto arrayTy = LLVM::LLVMArrayType::get(i8Ty, byteLen);
+        auto globalOp = LLVM::GlobalOp::create(builder, loc, arrayTy, /*isConstant=*/true,
+                                               LLVM::Linkage::Internal, globalName, Attribute{});
+        // Capturing `value` by copy is safe in a deferred job: it points into attribute storage, which lives
+        // as long as the context.
+        deferOrBuild(runtime, ctx, [=](OpBuilder &builder) mutable {
+            Block *initBlock = builder.createBlock(&globalOp.getInitializerRegion());
+            builder.setInsertionPointToStart(initBlock);
+            SmallVector<int8_t> byteValues;
+            for (char c : value) byteValues.push_back(static_cast<int8_t>(c));
+            auto denseAttr = DenseElementsAttr::get(
+                RankedTensorType::get({static_cast<int64_t>(byteLen)}, i8Ty),
+                ArrayRef<int8_t>(byteValues));
+            Value arrayVal = LLVM::ConstantOp::create(builder, loc, arrayTy, denseAttr);
+            LLVM::ReturnOp::create(builder, loc, arrayVal);
+        }, builder);
+        return;
+    }
+    auto utf16UnitTy = getU16StorageType(ctx);  // String unit, not Char
+    std::vector<uint16_t> utf16 = utf8ToUtf16(value);
+    size_t length = utf16.size();
+    auto arrayTy = LLVM::LLVMArrayType::get(utf16UnitTy, length);
+    auto globalOp = LLVM::GlobalOp::create(builder, loc, arrayTy, /*isConstant=*/true,
+                                           LLVM::Linkage::Internal, globalName, Attribute{});
+    deferOrBuild(runtime, ctx, [=](OpBuilder &builder) mutable {
+        Block *initBlock = builder.createBlock(&globalOp.getInitializerRegion());
+        builder.setInsertionPointToStart(initBlock);
+        SmallVector<int16_t> charValues;
+        for (uint16_t c : utf16) charValues.push_back(static_cast<int16_t>(c));
+        auto denseAttr = DenseElementsAttr::get(
+            RankedTensorType::get({static_cast<int64_t>(length)}, utf16UnitTy),
+            ArrayRef<int16_t>(charValues));
+        Value arrayVal = LLVM::ConstantOp::create(builder, loc, arrayTy, denseAttr);
+        LLVM::ReturnOp::create(builder, loc, arrayVal);
+    }, builder);
+}
+
 void eco::detail::preMaterializeStringLiterals(
     OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand) {
-    auto *ctx = builder.getContext();
-    auto utf16UnitTy = getU16StorageType(ctx);  // String unit, not Char
-    auto i8Ty = IntegerType::get(ctx, 8);
-    auto visit = [&](StringLiteralOp op) {
-        StringRef value = op.getValue();
-        if (value.empty())
-            return;  // empty string is an embedded constant; no global
-        uint64_t index = runtime.stringLiteralCounter++;
-        runtime.stringLiteralIndexForOp[op.getOperation()] = index;
-        std::string globalName = "__eco_str_" + std::to_string(index);
-        OpBuilder::InsertionGuard guard(builder);
-        builder.setInsertionPointToStart(runtime.module.getBody());
-
-        if (isAsciiLiteral(value)) {
-            size_t byteLen = value.size();
-            auto arrayTy = LLVM::LLVMArrayType::get(i8Ty, byteLen);
-            auto globalOp = LLVM::GlobalOp::create(builder,
-                op.getLoc(), arrayTy, /*isConstant=*/true,
-                LLVM::Linkage::Internal, globalName, Attribute{});
-            // Capturing `value` by copy is safe in a deferred job: it points into attribute storage, which
-            // lives as long as the context.
-            Location loc = op.getLoc();
-            deferOrBuild(runtime, ctx, [=](OpBuilder &builder) mutable {
-                Block *initBlock =
-                    builder.createBlock(&globalOp.getInitializerRegion());
-                builder.setInsertionPointToStart(initBlock);
-                SmallVector<int8_t> byteValues;
-                for (char c : value) byteValues.push_back(static_cast<int8_t>(c));
-                auto denseAttr = DenseElementsAttr::get(
-                    RankedTensorType::get({static_cast<int64_t>(byteLen)}, i8Ty),
-                    ArrayRef<int8_t>(byteValues));
-                Value arrayVal =
-                    LLVM::ConstantOp::create(builder, loc, arrayTy, denseAttr);
-                LLVM::ReturnOp::create(builder, loc, arrayVal);
-            }, builder);
-            return;
-        }
-
-        std::vector<uint16_t> utf16 = utf8ToUtf16(value);
-        size_t length = utf16.size();
-        auto arrayTy = LLVM::LLVMArrayType::get(utf16UnitTy, length);
-        auto globalOp = LLVM::GlobalOp::create(builder,
-            op.getLoc(), arrayTy, /*isConstant=*/true,
-            LLVM::Linkage::Internal, globalName, Attribute{});
-        Location loc = op.getLoc();
-        deferOrBuild(runtime, ctx, [=](OpBuilder &builder) mutable {
-            Block *initBlock =
-                builder.createBlock(&globalOp.getInitializerRegion());
-            builder.setInsertionPointToStart(initBlock);
-            SmallVector<int16_t> charValues;
-            for (uint16_t c : utf16) charValues.push_back(static_cast<int16_t>(c));
-            auto denseAttr = DenseElementsAttr::get(
-                RankedTensorType::get({static_cast<int64_t>(length)}, utf16UnitTy),
-                ArrayRef<int16_t>(charValues));
-            Value arrayVal =
-                LLVM::ConstantOp::create(builder, loc, arrayTy, denseAttr);
-            LLVM::ReturnOp::create(builder, loc, arrayVal);
-        }, builder);
-    };
     for (const PreMatDemand &d : demand)
-        for (Operation *o : d.literals)
-            visit(cast<StringLiteralOp>(o));
+        for (Operation *o : d.literals) {
+            StringRef value = cast<StringLiteralOp>(o).getValue();
+            if (!value.empty())   // the empty string is an embedded constant; no global
+                materializeStringGlobal(builder, runtime, value);
+        }
 }

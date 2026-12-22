@@ -489,8 +489,11 @@ generateNode ctx specId node =
         funcName =
             specIdToFuncName ctx.registry specId
 
+        -- SSA numbering starts at 0 in every node, whatever node came before
+        -- (plans/incremental-front-end-03-order-free-output.md B2): an enum node
+        -- names its one value without resetting the counter itself.
         ( nodeOps, nodeCtx ) =
-            generateNodeInner { ctx | currentFuncName = funcName, localFnOrdinal = 0 }
+            generateNodeInner { ctx | currentFuncName = funcName, localFnOrdinal = 0, nextVar = 0 }
                 funcName
                 specId
                 node

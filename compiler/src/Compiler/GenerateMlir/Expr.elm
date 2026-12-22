@@ -1301,9 +1301,13 @@ generateClosure ctx closureInfo body monoType =
 
 {-| Returns the MLIR function name of an anonymous lambda: with `names.stable`
 on, its stable symbol `<owner>_lambda_<k>` from `Ctx.lambdaSymbols`, which is
-built once at the start of code generation (NAME\_001); otherwise, and for a
-lambda the table does not name, the legacy `<home>_lambda_<uid>`
-(`StableNames.legacyLambdaSymbol`).
+built once at the start of code generation (NAME\_001); otherwise the legacy
+`<home>_lambda_<uid>` (`StableNames.legacyLambdaSymbol`). With `names.stable`
+on, a lambda the table does not name crashes, since its legacy name holds a
+run-wide counter (plans/incremental-front-end-03-order-free-output.md B6); a
+negative uid, which no table entry has (code generation's own closures), and a
+table left empty (a graph with no closures, or built by hand) keep the legacy
+name.
 -}
 lambdaSymbolOf : Ctx.Context -> Mono.LambdaId -> String
 lambdaSymbolOf ctx ((Mono.AnonymousLambda _ uid) as lambdaId) =
@@ -1312,7 +1316,11 @@ lambdaSymbolOf ctx ((Mono.AnonymousLambda _ uid) as lambdaId) =
             sym
 
         Nothing ->
-            StableNames.legacyLambdaSymbol lambdaId
+            if ctx.ecoConfig.names.stable && uid >= 0 && not (Dict.isEmpty ctx.lambdaSymbols) then
+                crash ("stable names: closure " ++ StableNames.legacyLambdaSymbol lambdaId ++ " has no stable symbol (legacyLambdaSymbols, NAME_001)")
+
+            else
+                StableNames.legacyLambdaSymbol lambdaId
 
 
 

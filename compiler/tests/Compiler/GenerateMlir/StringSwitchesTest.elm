@@ -109,8 +109,9 @@ expectMlir cfg program expectations =
 
 
 {-| Compiles `program` under `cfg` and expects at least one `eco.value.eq`
-line, every one of them with a `type_id` attribute when `typed` and none
-otherwise.
+line, every one of them naming its type when `typed` and none otherwise: a
+`type_id` attribute, or with `names.typeDescs` (the default) a `type`
+attribute naming a type descriptor (CGEN\_109).
 -}
 expectValueEqLines : Config.EcoConfig -> Src.Module -> Bool -> Expect.Expectation
 expectValueEqLines cfg program typed =
@@ -123,7 +124,10 @@ expectValueEqLines cfg program typed =
                 eqLines =
                     String.lines mlirOutput |> List.filter (String.contains "eco.value.eq")
             in
-            ( List.isEmpty eqLines, List.map (String.contains "type_id") eqLines |> List.all ((==) typed) )
+            ( List.isEmpty eqLines
+            , List.map (\l -> String.contains "type_id" l || String.contains "type = @__eco_type_" l) eqLines
+                |> List.all ((==) typed)
+            )
                 |> Expect.equal ( False, True )
 
 

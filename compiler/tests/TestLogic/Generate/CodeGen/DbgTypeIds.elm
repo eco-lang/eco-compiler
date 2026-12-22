@@ -15,7 +15,9 @@ entry at the key's position in `type_keys` (`Invariants.typeTableIndexOf`, as
 the backend's `EcoDensifyTypeIds` reads it).
 
 `expectDbgTypeIds` compiles a source module to MLIR with
-`TestLogic.TestPipeline.runToMlir`. It fails when the pipeline returns an
+`TestLogic.TestPipeline.runToMlirTable`, with `names.typeDescs` off so
+that the program has a type table (the descriptor form is checked by
+`TestLogic.Generate.CodeGen.TypeDescs`). It fails when the pipeline returns an
 error, and when an `eco.dbg` op in the module, at any depth, carries an array
 `arg_type_ids` and:
 
@@ -52,16 +54,16 @@ import TestLogic.Generate.CodeGen.Invariants
         , typeTableIndexOf
         , violationsToExpectation
         )
-import TestLogic.TestPipeline exposing (runToMlir)
+import TestLogic.TestPipeline exposing (runToMlirTable)
 
 
 {-| Compiles `srcModule` to MLIR and passes when no `eco.dbg` op in it breaks
-the rules the module docstring lists. When `runToMlir` returns an error, fails
+the rules the module docstring lists. When `runToMlirTable` returns an error, fails
 with `Compilation failed:` and that error.
 -}
 expectDbgTypeIds : Src.Module -> Expectation
 expectDbgTypeIds srcModule =
-    case runToMlir srcModule of
+    case runToMlirTable srcModule of
         Err err ->
             Expect.fail ("Compilation failed: " ++ err)
 

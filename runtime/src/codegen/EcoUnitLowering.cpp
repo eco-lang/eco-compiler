@@ -22,7 +22,9 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SmallVectorMemoryBuffer.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 
 #include <algorithm>
@@ -306,6 +308,20 @@ std::vector<std::string> armImportNames(const SplitFacts &facts, const UnitFeedb
     return out;
 }
 
+unsigned dataSliceCount(uint64_t definitions, unsigned perSlice) {
+    uint64_t slices = 1;
+    while (slices * perSlice < definitions)
+        slices *= 2;
+    return (unsigned)slices;
+}
+
+unsigned dataSliceOf(llvm::StringRef name, unsigned slices) {
+    if (slices <= 1)
+        return 0;
+    const unsigned bits = llvm::Log2_32(slices);
+    return (unsigned)(llvm::xxh3_64bits(name) >> (64 - bits));
+}
+
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
 buildDataUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
                        unsigned maxGlobalsPerObject, unsigned part,
@@ -322,20 +338,25 @@ buildDataUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
     }
     if (!m || maxGlobalsPerObject == 0)
         return m;
-    // Keep the definitions of this slice; the rest become hidden declarations.
-    uint64_t index = 0;
-    const uint64_t lo = (uint64_t)part * maxGlobalsPerObject, hi = lo + maxGlobalsPerObject;
+    // Keep the definitions of this slice (by name, B8a); the rest become hidden
+    // declarations, an array one with length 0 (B8c). The clone is already in
+    // name order (cloneUnitModule).
+    uint64_t total = 0;
+    for (auto g : (*m)->getOps<mlir::LLVM::GlobalOp>())
+        total += g.getValue() || !g.getInitializerRegion().empty();
+    const unsigned slices = dataSliceCount(total, maxGlobalsPerObject);
     for (auto g : llvm::make_early_inc_range((*m)->getOps<mlir::LLVM::GlobalOp>())) {
         if (!g.getValue() && g.getInitializerRegion().empty())
             continue;   // already a declaration
-        const uint64_t i = index++;
-        if (i >= lo && i < hi)
+        if (dataSliceOf(g.getSymName(), slices) == part)
             continue;
         g.removeValueAttr();
         g.getInitializerRegion().getBlocks().clear();
         g.setLinkage(mlir::LLVM::Linkage::External);
         g.setVisibility_(mlir::LLVM::Visibility::Hidden);
         g.removeComdatAttr();
+        if (auto at = llvm::dyn_cast<mlir::LLVM::LLVMArrayType>(g.getGlobalType()))
+            g.setGlobalType(mlir::LLVM::LLVMArrayType::get(at.getElementType(), 0));
     }
     // Drop the declarations nothing in the slice uses any more.
     llvm::DenseSet<mlir::StringAttr> used;

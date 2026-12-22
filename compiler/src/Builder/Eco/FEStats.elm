@@ -2,16 +2,17 @@ module Builder.Eco.FEStats exposing
     ( Handle
     , PhaseName(..), ModuleStage(..)
     , init, finalize, disabled, isEnabled
-    , withPhase, withPhaseLazy, withModuleStage
+    , withPhase, withPhaseLazy, withModuleStage, recordDetails
     , prettyPrint
     )
 
 {-| `eco make --stats` reports where the front end spent its time, and this
 module collects and prints those figures.
 
-Two kinds of measurement are kept. A _phase_ is one of six whole steps of the
+Two kinds of measurement are kept. A _phase_ is one of the whole steps of the
 pipeline, from the dependency check to MLIR generation, and gets one wall-clock
-duration each. A _module stage_ is one of three per-module steps (crawl, check,
+duration each, and optionally detail lines for its own steps (`recordDetails`);
+the report also shows the time of the run that no phase covers. A _module stage_ is one of three per-module steps (crawl, check,
 build), and gets a histogram over the modules it ran for: how many
 samples fell in each duration bucket, their count, sum, minimum and maximum, and
 the five slowest modules. Each phase and module-stage measurement is wall-clock
@@ -27,7 +28,7 @@ report to stderr.
 @docs Handle
 @docs PhaseName, ModuleStage
 @docs init, finalize, disabled, isEnabled
-@docs withPhase, withPhaseLazy, withModuleStage
+@docs withPhase, withPhaseLazy, withModuleStage, recordDetails
 @docs prettyPrint
 
 -}
@@ -80,14 +81,20 @@ isEnabled handle =
             True
 
 
-{-| One of the six front-end phases that are each timed as a whole. A phase
+{-| One of the front-end phases that are each timed as a whole. A phase
 appears in the report under the label it is given here: dependency check,
-parse / check / build, monomorphization, inline + simplify, global optimization
-and MLIR codegen.
+parse / check / build, typed graph load, id assignment, pre-mono passes,
+monomorphization, representation, inline + simplify, global optimization,
+post-opt census and MLIR codegen. A phase can also carry detail lines, the
+times of its own steps (`recordDetails`).
 -}
 type PhaseName
     = PhaseDeps
     | PhaseLocal
+    | PhaseLoad
+    | PhaseIds
+    | PhasePreMono
+    | PhaseCensus
     | PhaseMono
     | PhaseRepresentation
     | PhaseInlineSimplify
@@ -124,6 +131,7 @@ type alias State =
     , endMs : Int
     , phases : Dict Int PhaseStats
     , modules : Dict Int Histogram
+    , details : Dict Int (List ( String, Int ))
     }
 
 
@@ -236,6 +244,7 @@ init enabled =
                             , endMs = startMs
                             , phases = Dict.empty
                             , modules = Dict.empty
+                            , details = Dict.empty
                             }
                     in
                     Utils.newMVar stateEncoder state
@@ -344,6 +353,20 @@ withPhaseLazy handle phase thunk =
                                             )
                                 )
                     )
+
+
+{-| Records the detail lines of `phase`: the times, in milliseconds, of the
+steps it is made of, in report order, replacing any earlier ones. Does
+nothing with a disabled handle.
+-}
+recordDetails : Handle -> PhaseName -> List ( String, Int ) -> Task Never ()
+recordDetails handle phase lines =
+    case handle of
+        Disabled ->
+            Task.succeed ()
+
+        Enabled mvar ->
+            modifyState mvar (\state -> { state | details = Dict.insert (phaseOrd phase) lines state.details })
 
 
 {-| Records a phase as running from `startMs` to `endMs`, replacing any earlier
@@ -502,7 +525,10 @@ formatState state =
             max 0 (state.endMs - state.startMs)
 
         phaseLines =
-            List.map (formatPhaseRow state) allPhases
+            List.concatMap (\phase -> formatPhaseRow state phase :: formatDetailRows state phase) allPhases
+
+        phasesMs =
+            Dict.foldl (\_ ps acc -> acc + max 0 (ps.endMs - ps.startMs)) 0 state.phases
 
         moduleLines =
             List.concatMap (formatStageBlock state) allStages
@@ -517,7 +543,8 @@ formatState state =
          ]
             ++ phaseLines
             ++ moduleLines
-            ++ [ "  ---------------------------"
+            ++ [ "  " ++ padRight 22 "not in a phase" ++ formatMs (max 0 (totalMs - phasesMs))
+               , "  ---------------------------"
                , "  " ++ padRight 22 "Total (wall clock)" ++ formatMs totalMs
                ]
             ++ expandedLines
@@ -542,6 +569,19 @@ formatPhaseRow state phase =
                     formatMs (max 0 (ps.endMs - ps.startMs))
     in
     label ++ body
+
+
+{-| Returns the detail lines of `phase` (`recordDetails`), indented under its
+row, or nothing.
+-}
+formatDetailRows : State -> PhaseName -> List String
+formatDetailRows state phase =
+    case Dict.get (phaseOrd phase) state.details of
+        Nothing ->
+            []
+
+        Just lines ->
+            List.map (\( label, ms ) -> "      " ++ padRight 32 label ++ formatMs ms) lines
 
 
 {-| Returns the one-line summary of `stage`'s histogram, with the buckets as a
@@ -777,6 +817,18 @@ phaseLabel phase =
         PhaseLocal ->
             "parse / check / build"
 
+        PhaseLoad ->
+            "typed graph load"
+
+        PhaseIds ->
+            "id assignment"
+
+        PhasePreMono ->
+            "pre-mono passes"
+
+        PhaseCensus ->
+            "post-opt census"
+
         PhaseMono ->
             "monomorphization"
 
@@ -808,7 +860,8 @@ stageLabel stage =
             "build"
 
 
-{-| Returns the key `phase` is stored under, which is also its place in the report.
+{-| Returns the key `phase` is stored under. Its place in the report is its
+place in `allPhases`.
 -}
 phaseOrd : PhaseName -> Int
 phaseOrd phase =
@@ -834,6 +887,18 @@ phaseOrd phase =
         PhaseMlir ->
             6
 
+        PhaseLoad ->
+            7
+
+        PhaseIds ->
+            8
+
+        PhasePreMono ->
+            9
+
+        PhaseCensus ->
+            10
+
 
 {-| Returns the key `stage` is stored under.
 -}
@@ -854,7 +919,7 @@ stageOrd stage =
 -}
 allPhases : List PhaseName
 allPhases =
-    [ PhaseDeps, PhaseLocal, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseMlir ]
+    [ PhaseDeps, PhaseLocal, PhaseLoad, PhaseIds, PhasePreMono, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseCensus, PhaseMlir ]
 
 
 {-| Every module stage, in report order.
@@ -890,6 +955,7 @@ stateEncoder s =
         , BE.int s.endMs
         , BE.stdDict BE.int phaseStatsEncoder s.phases
         , BE.stdDict BE.int histogramEncoder s.modules
+        , BE.stdDict BE.int (BE.list (BE.jsonPair BE.string BE.int)) s.details
         ]
 
 
@@ -901,6 +967,7 @@ stateDecoder =
         |> bdApply BD.int
         |> bdApply (BD.stdDict BD.int phaseStatsDecoder)
         |> bdApply (BD.stdDict BD.int histogramDecoder)
+        |> bdApply (BD.stdDict BD.int (BD.list (BD.jsonPair BD.string BD.int)))
 
 
 {-| Produces a decoder that applies the function `df` decodes to the value `da`

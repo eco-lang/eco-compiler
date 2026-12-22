@@ -27,6 +27,7 @@ module TestLogic.TestPipeline exposing
     , runToGlobalOptNoPreMono
     , runToGlobalOptStage5
     , runToMlir
+    , runToMlirTable
     , runToMlirWith
     , runToMonoWith
     , withoutReprPasses
@@ -44,6 +45,7 @@ module TestLogic.TestPipeline exposing
     , stage5Config
     , stageName
     , stampLikeCompile
+    , typeTableConfig
     )
 
 {-| Drives one test program through the compiler to a chosen stage, so that
@@ -556,6 +558,23 @@ productionConfig =
     Config.default
 
 
+{-| `productionConfig` with `names.typeDescs` off: the program's types as one
+`eco.type_table` (CGEN\_099) instead of one `eco.type_desc` per type (CGEN\_109,
+the default since plans/incremental-front-end-02-type-descriptors.md T11). For
+the checks of the table form, while the front end still emits it.
+-}
+typeTableConfig : Config.EcoConfig
+typeTableConfig =
+    let
+        d =
+            productionConfig
+
+        n =
+            d.names
+    in
+    { d | names = { n | typeDescs = False } }
+
+
 {-| The configuration of bootstrap Stage 5, the other pipeline the project
 runs (`compiler/CMakeLists.txt`, `ECO_MONO_ENGINE=subst`): the default with
 the substitution engine. The `*Stage5` runners compile under it.
@@ -751,6 +770,14 @@ runToMlir =
     mlirWith productionConfig WithPreMono
 
 
+{-| `runToMlir` under `typeTableConfig`: the program's types as one
+`eco.type_table`.
+-}
+runToMlirTable : Src.Module -> Result String MlirArtifacts
+runToMlirTable =
+    mlirWith typeTableConfig WithPreMono
+
+
 {-| `runToMono` under the given configuration instead of `productionConfig`.
 -}
 runToMonoWith : Config.EcoConfig -> Src.Module -> Result String MonoArtifacts
@@ -918,7 +945,7 @@ runSolverMonoKeys names srcModule =
                         (Steps.preMono ecoConfig (Steps.prepareRoot ecoConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))).assigned
                 in
                 Steps.monomorphizeWithDump ecoConfig (buildGlobalTypeEnv canonical) assigned
-                    |> Result.map (\( g, _, dump ) -> ( g, dump ))
+                    |> Result.map (\( g, _, dumps ) -> ( g, dumps.keys ))
             )
 
 

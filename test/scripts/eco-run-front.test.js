@@ -135,7 +135,7 @@ function handOffFiles(dir) {
 
 // Asserts that `r` stopped at the hand-over: CANNOT RUN with the Stage 1 stub's text and the kept
 // file, nothing on stdout, and exactly one hand-off file of `root`, matching `where` (a RegExp over
-// the relative path), in bytecode; returns its absolute path.
+// the relative path), in bytecode or a bundle of bytecode fragments; returns its absolute path.
 function assertHandOver(dir, r, root, where) {
   assert.strictEqual(r.status, 1, r.out + r.err);
   assert.strictEqual(r.out, "", "stdout must stay the program's: " + JSON.stringify(r.out));
@@ -147,8 +147,13 @@ function assertHandOver(dir, r, root, where) {
   assert.match(rel, new RegExp(`^eco-stuff/[^/]+/${where}eco-run-${root}-[0-9]+\\.mlir$`));
   const abs = path.join(dir, rel);
   assert.ok(r.err.includes(abs), "the report names " + abs + ":\n" + r.err);
-  const head = fs.readFileSync(abs).subarray(0, 4);
-  assert.deepStrictEqual([...head], [0x4d, 0x4c, 0xef, 0x52], "MLIR bytecode starts with ML\\xEFR");
+  // MLIR bytecode starts with ML\xEFR; a bundle of bytecode fragments (CGEN_112, the optimized
+  // default) with ECOB.
+  const head = [...fs.readFileSync(abs).subarray(0, 4)];
+  const bytecode = [0x4d, 0x4c, 0xef, 0x52], bundle = [0x45, 0x43, 0x4f, 0x42];
+  assert.ok(
+    JSON.stringify(head) === JSON.stringify(bytecode) || JSON.stringify(head) === JSON.stringify(bundle),
+    "the hand-off is MLIR bytecode (ML\\xEFR) or a bundle (ECOB): " + JSON.stringify(head));
   return abs;
 }
 

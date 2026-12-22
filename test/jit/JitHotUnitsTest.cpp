@@ -196,12 +196,19 @@ void stripSoloStamp(mlir::Operation *op) {
         op->setAttr("passthrough", mlir::ArrayAttr::get(op->getContext(), kept));
 }
 
-// The owned definitions of `unit`, printed, by name.
+// The owned definitions of `unit`, printed, by name. Each is printed in a scope of its own, so
+// its SSA names do not depend on what else the module holds: the generic printer numbers values
+// across the whole module, so a tier-1 module's import copies, once B8b's canonical order moved
+// them, renamed the values of an otherwise equal definition.
 std::map<std::string, std::string> ownedPrinted(mlir::ModuleOp unit) {
     std::map<std::string, std::string> out;
     for (auto f : unit.getOps<mlir::LLVM::LLVMFuncOp>())
-        if (!f.isExternal() && f.getLinkage() != mlir::LLVM::Linkage::AvailableExternally)
-            out[f.getSymName().str()] = printed(f.getOperation());
+        if (!f.isExternal() && f.getLinkage() != mlir::LLVM::Linkage::AvailableExternally) {
+            std::string text;
+            llvm::raw_string_ostream os(text);
+            f->print(os, mlir::OpPrintingFlags().useLocalScope());
+            out[f.getSymName().str()] = text;
+        }
     return out;
 }
 
@@ -300,8 +307,15 @@ void testTierFactsImportCopies() {
                 // Equal definitions once the solo stamp is gone from both.
                 for (mlir::ModuleOp m : {*baseModule, *tierModule})
                     for (auto f : m.getOps<mlir::LLVM::LLVMFuncOp>()) stripSoloStamp(f.getOperation());
-                if (ownedPrinted(*baseModule) != ownedPrinted(*tierModule))
-                    p.fail(un + ": an owned definition differs between the tiers beyond the solo stamp");
+                const auto baseOwned = ownedPrinted(*baseModule), tierOwned = ownedPrinted(*tierModule);
+                for (const auto &[name, text] : baseOwned) {
+                    auto it = tierOwned.find(name);
+                    if (it != tierOwned.end() && it->second != text)
+                        p.fail(un + ": an owned definition differs between the tiers beyond the solo stamp: " +
+                               name + "\n--- tier 0:\n" + text + "\n--- tier 1:\n" + it->second);
+                }
+                if (baseOwned.size() != tierOwned.size())
+                    p.fail(un + ": the tiers own different definitions");
             }
             if (baseCopies != 0) p.fail("a -O0 unit module has import copies");
             // With one function per unit every caller of `step$cap` gets a copy; under the

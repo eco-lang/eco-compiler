@@ -231,17 +231,31 @@ std::shared_ptr<const UnitFeedback> resolveFeedbackArms(const SplitFacts &facts,
 // calls directly (its typed target), in a fixed order without repeats.
 std::vector<std::string> armImportNames(const SplitFacts &facts, const UnitFeedback &feedback);
 
+// The number of data slices for `definitions` global definitions at most
+// `perSlice` to a slice on average: the least power of two B with
+// B * perSlice >= definitions (1 for none). A pure function of the count, a
+// size class with no memory of an earlier build, so a clean build and an
+// incremental one slice alike (B8a). `perSlice` must be at least 1.
+unsigned dataSliceCount(uint64_t definitions, unsigned perSlice);
+
+// The slice of the global named `name` among `slices` (a power of two): the
+// top log2(slices) bits of xxh3_64 of the name.
+unsigned dataSliceOf(llvm::StringRef name, unsigned slices);
+
 // Stage 1 for the data unit: every global definition of `module`, with the
 // declarations its initialisers need (hidden for program symbols).
 //
-// With `maxGlobalsPerObject` > 0, only slice `part`: the `part`-th run of at
-// most that many global definitions in module order. The others become
-// hidden declarations where the slice references them (so references between
-// slices reach through the code slab as between units); unused declarations
-// are dropped. A `part` past the last slice gives a module that defines no
-// global. `definitions`, when not null, gets the number of global
-// definitions the slicing indexed (of the cloned data unit, so the number of
-// slices is that over `maxGlobalsPerObject`). Used by the lazy engine under
+// With `maxGlobalsPerObject` > 0, only slice `part` of
+// `dataSliceCount(definitions, maxGlobalsPerObject)`: the definitions whose
+// name `dataSliceOf` puts there, in name order (plans/incremental-front-end-
+// 03-order-free-output.md B8a, CGEN_106), so adding or removing one global
+// changes its own slice only, unless the count crosses a size class. The
+// others become hidden declarations where the slice references them (so
+// references between slices reach through the code slab as between units;
+// an array is declared with length 0, B8c); unused declarations are dropped.
+// A `part` past the last slice gives a module that defines no global.
+// `definitions`, when not null, gets the number of global definitions the
+// slicing indexed (of the cloned data unit). Used by the lazy engine under
 // JITLink and by eco-jit-link-bench's configurations B-D
 // (plans/eco-run-jit-11-jitlink.md, step 0).
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>

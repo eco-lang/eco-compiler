@@ -139,6 +139,14 @@ int64_t Eco_Kernel_Hash_stringWithSeed(int64_t seed, HPtr str);
 /// `Eco::Kernel::Hash::string64` describes. `seed` comes first here and last there.
 int64_t Eco_Kernel_Hash_string64(int64_t seed, HPtr str);
 
+/// Returns a new String of 32 lowercase hex digits, the 128-bit hash of the bytes of the Bytes value `bytes`
+/// (`Eco::Kernel::Hash::bytes128Hex`). Allocates the String.
+HPtr Eco_Kernel_Hash_bytes128(HPtr bytes);
+
+/// Returns a new String, the 128-bit hash of the running executable's file as 32 hex digits, or the empty String
+/// when it cannot be read (`Eco::Kernel::Hash::executableHashHex`, computed once per process). Allocates the String.
+HPtr Eco_Kernel_Hash_executableHash();
+
 //===----------------------------------------------------------------------===//
 // GC Module - explicit collections
 //===----------------------------------------------------------------------===//

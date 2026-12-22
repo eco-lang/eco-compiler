@@ -72,10 +72,12 @@ such as the literal initial state of `Bytes.Decode.loop`, and would not fuse a
 loop whose state had become a reference.
 
 Once `maxHoists` specs have been minted, a candidate that would need a new
-spec is left where it is. Minted specs are appended after the existing nodes,
-named `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the package
-`eco/hoisted`, in the order they were minted. Bodies are visited in SpecId
-order, so the result is deterministic.
+spec is left where it is and counted in `skippedBudget`; which candidates those
+are depends on SpecId order, so the pipeline treats any such count as an error
+(`Compiler.Pipeline.Steps.hoist`). Minted specs are appended after the existing
+nodes, registered as `hoist_0`, `hoist_1`, ... in the module `CafHoist` of the
+package `eco/hoisted`, in the order they were minted; their emitted symbols do
+not depend on that order (`hoistSymbols`).
 
 @docs run, Stats, emptyStats, renderStats
 @docs zeroRegions, kindTagOf, typeTouchesBytes
@@ -84,6 +86,7 @@ order, so the result is deterministic.
 
 import Array
 import Compiler.Core.Annotation as A
+import Compiler.Core.StableHash as StableHash
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
@@ -329,7 +332,7 @@ run cfg (Mono.MonoGraph g) =
                         registry0.symbols
 
                     else
-                        hoistSymbols g.registry.nextId ctxFinal.nextId newNodes registry0
+                        hoistSymbols g.registry.nextId ctxFinal.nextId newNodes mintedInOrder registry0
             }
     in
     ( Mono.MonoGraph
@@ -343,20 +346,163 @@ run cfg (Mono.MonoGraph g) =
 
 {-| Returns the registry's symbols with a stable symbol (NAME\_001) for each
 hoisted spec, `firstHoist` up to `endHoist`, given `nodes`, the graph's nodes
-after hoisting and before the hoisted nodes are appended.
+after hoisting and before the hoisted nodes are appended, and `minted`, the
+hoisted bodies with their types in SpecId order.
 
-A hoisted spec's _owner_ is the spec, among those referring to it, with the
-least symbol (`StableNames.symbolOf`), which does not depend on SpecId order.
-Its symbol is `<owner's symbol>_hoist_<k>`, where `k` counts the hoisted specs
-the owner owns in the order the owner's body first refers to them
-(`MonoTraverse.foldExpr`), from 0; when the owner has no stable symbol, it has
-none either (`StableNames.derivedSymbol`). A hoisted body never refers to
-another hoisted spec (a candidate swallows the candidates inside it), so every
-hoisted spec is referred to by an original one; one that is not crashes.
+A hoisted body that is constant data (`dataContentKey`, every hoist in
+data-only mode) is named by its content: `CafHoist_hoist_$_<H>`, `H` the
+`StableHash` of the body and its type rendered with spec symbols instead of
+SpecIds (plans/incremental-front-end-03-order-free-output.md B5). A new sharer,
+or another hoist in the same body, then renames nothing. Two hoists with equal
+renders, which only lambda sets in the type of an empty list can tell apart, get
+`_<k>` appended in the order of their owner names below; two different renders
+under one hash are a hash clash, and crash.
+
+Any other body (full hoisting, off by default) is named by its _owner_: the
+spec, among those referring to it, with the least symbol
+(`StableNames.symbolOf`), which does not depend on SpecId order. Its symbol is
+`<owner's symbol>_hoist_<k>`, where `k` counts the hoisted specs the owner owns
+in the order the owner's body first refers to them (`MonoTraverse.foldExpr`),
+from 0; when the owner has no stable symbol, it has none either
+(`StableNames.derivedSymbol`). A hoisted body never refers to another hoisted
+spec (a candidate swallows the candidates inside it), so every hoisted spec is
+referred to by an original one; one that is not crashes.
 
 -}
-hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> Mono.SpecializationRegistry -> Array.Array String
-hoistSymbols firstHoist endHoist nodes registry =
+hoistSymbols : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> List ( Mono.MonoExpr, Mono.MonoType ) -> Mono.SpecializationRegistry -> Array.Array String
+hoistSymbols firstHoist endHoist nodes minted registry =
+    let
+        byOwner =
+            hoistSymbolsByOwnerAll firstHoist endHoist nodes registry
+
+        ownerName h =
+            Maybe.withDefault "" (Array.get h byOwner)
+
+        -- ( hoist, content key ) of each constant-data hoist
+        contentKeys : List ( Int, String )
+        contentKeys =
+            List.indexedMap Tuple.pair minted
+                |> List.filterMap (\( k, ( body, ty ) ) -> Maybe.map (\key -> ( firstHoist + k, key )) (dataContentKey registry body ty))
+
+        -- content name -> [ ( content key, hoist ) ]
+        groups : Dict String (List ( String, Int ))
+        groups =
+            List.foldl
+                (\( h, key ) acc ->
+                    let
+                        name =
+                            StableNames.specSymbol hoistGlobal (StableHash.finish (StableHash.string key StableHash.init))
+                    in
+                    Dict.update name (\v -> Just (( key, h ) :: Maybe.withDefault [] v)) acc
+                )
+                Dict.empty
+                contentKeys
+    in
+    Dict.foldl
+        (\name members symbols ->
+            case members of
+                [ ( _, h ) ] ->
+                    StableNames.setSymbol h name symbols
+
+                ( key, _ ) :: _ ->
+                    if List.all (\( k2, _ ) -> k2 == key) members then
+                        List.sortBy (\( _, h ) -> ownerName h) members
+                            |> List.indexedMap (\i ( _, h ) -> ( i, h ))
+                            |> List.foldl (\( i, h ) acc -> StableNames.setSymbol h (name ++ "_" ++ String.fromInt i) acc) symbols
+
+                    else
+                        crash ("CafHoist: hash clash on hoist symbol " ++ name ++ " (NAME_001)")
+
+                [] ->
+                    symbols
+        )
+        byOwner
+        groups
+
+
+{-| The global the content-named hoists are named after (`StableNames.specSymbol`).
+-}
+hoistGlobal : Mono.Global
+hoistGlobal =
+    Mono.Global (ModuleName.Canonical ( "eco", "hoisted" ) "CafHoist") "hoist"
+
+
+{-| The content key of a hoisted body that is constant data (literals, unit,
+constructors, and lists, tuples and records of those; `isConstData`): its type's
+layout key (`Mono.toComparableLayoutType`) and the body, with each constructor
+written by its spec symbol, which carries the constructor's type with its lambda
+sets. `Nothing` for any other body.
+-}
+dataContentKey : Mono.SpecializationRegistry -> Mono.MonoExpr -> Mono.MonoType -> Maybe String
+dataContentKey registry body ty =
+    renderData registry body []
+        |> Maybe.map (\frags -> String.concat (Mono.toComparableLayoutType ty :: "=" :: List.reverse frags))
+
+
+renderData : Mono.SpecializationRegistry -> Mono.MonoExpr -> List String -> Maybe (List String)
+renderData registry expr acc =
+    let
+        all open close items =
+            List.foldl (\e a -> Maybe.andThen (renderData registry e) a) (Just (open :: acc)) items
+                |> Maybe.map ((::) close)
+
+        sized tag str =
+            tag ++ String.fromInt (String.length str) ++ ":" ++ str
+    in
+    case expr of
+        Mono.MonoLiteral lit _ ->
+            Just
+                ((case lit of
+                    Mono.LBool b ->
+                        if b then
+                            "T;"
+
+                        else
+                            "F;"
+
+                    Mono.LInt i ->
+                        "i" ++ String.fromInt i ++ ";"
+
+                    Mono.LFloat f ->
+                        "f" ++ String.fromFloat f ++ ";"
+
+                    Mono.LChar c ->
+                        sized "c" c
+
+                    Mono.LStr str ->
+                        sized "s" str
+                 )
+                    :: acc
+                )
+
+        Mono.MonoUnit ->
+            Just ("u;" :: acc)
+
+        Mono.MonoVarGlobal _ id _ ->
+            Just (sized "g" (StableNames.symbolOf registry id) :: acc)
+
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ id _) args _ _ ->
+            all (sized "C" (StableNames.symbolOf registry id) ++ "(") ")" args
+
+        Mono.MonoList _ items _ ->
+            all "[" "]" items
+
+        Mono.MonoTupleCreate _ items _ ->
+            all "(" ")" (Mono.tupleToList items)
+
+        Mono.MonoRecordCreate fields _ ->
+            List.foldl (\( f, e ) a -> Maybe.andThen (renderData registry e) (Maybe.map ((::) (sized "." f)) a)) (Just ("{" :: acc)) fields
+                |> Maybe.map ((::) "}")
+
+        _ ->
+            Nothing
+
+
+{-| The owner-based symbols of `hoistSymbols` for every hoist, in the registry's
+symbols.
+-}
+hoistSymbolsByOwnerAll : Int -> Int -> Array.Array (Maybe Mono.MonoNode) -> Mono.SpecializationRegistry -> Array.Array String
+hoistSymbolsByOwnerAll firstHoist endHoist nodes registry =
     let
         -- Each spec with the hoisted specs it refers to, in first-reference order.
         refsInOrder : List ( Int, List Int )

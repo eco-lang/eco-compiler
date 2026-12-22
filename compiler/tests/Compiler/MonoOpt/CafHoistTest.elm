@@ -51,6 +51,11 @@ The tests establish:
     `( "a", "b" )`. The closed call `closedCall`, the constructor application
     `Word "a"` alone (it holds no list, tuple or record), and a list holding a
     call are left where they are.
+  - Content names (plans/incremental-front-end-03-order-free-output.md B5): with
+    stable symbols in the registry, the hoisted list's symbol is
+    `CafHoist_hoist_$_<H>`, the same when a fourth spec whose symbol sorts first
+    shares the list (which would have become the owner under the old
+    `<owner>_hoist_<k>` naming), and different for different data.
 
 Among what is not tested: candidates that contain a closure, which are minted
 once per site rather than shared; the exclusions for function-typed and
@@ -498,7 +503,71 @@ dataOnlyTests =
         , Test.test "a constructor of literals alone is not hoisted" <| leftAlone wordA
         , Test.test "a list holding a call is not hoisted" <|
             leftAlone (Mono.MonoList A.zero [ closedCall ] (Mono.mList strTy))
+        , contentNameTests
         ]
+
+
+{-| The content-name tests of the module docstring.
+-}
+contentNameTests : Test
+contentNameTests =
+    let
+        hoistSymbol graph =
+            case CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
+                ( Mono.MonoGraph g1, _ ) ->
+                    Array.get (Array.length g1.nodes - 1) g1.registry.symbols
+
+        named closed =
+            withSymbols [ "T_Word_$_1", "T_Gap_$_2", "T_f_$_3" ] (dataGraph closed)
+
+        withSharer closed =
+            let
+                (Mono.MonoGraph g) =
+                    dataGraph closed
+
+                reg =
+                    g.registry
+            in
+            withSymbols [ "T_Word_$_1", "T_Gap_$_2", "T_f_$_3", "A_a_$_0" ]
+                (Mono.MonoGraph
+                    { g
+                        | nodes = Array.push (Just (funcNode 3 "y" closed)) g.nodes
+                        , registry =
+                            { reg
+                                | nextId = 4
+                                , reverseMapping = Array.push (Just ( Mono.Global home "a", fnTy )) reg.reverseMapping
+                            }
+                    }
+                )
+
+        otherList =
+            Mono.MonoList A.zero [ Mono.MonoVarGlobal A.zero 1 tokenTy, wordA ] (Mono.mList tokenTy)
+    in
+    Test.describe "content names"
+        [ Test.test "the hoist is named by its content" <|
+            \_ ->
+                case hoistSymbol (named wordGapList) of
+                    Just sym ->
+                        Expect.equal True (String.startsWith "CafHoist_hoist_$_" sym)
+
+                    Nothing ->
+                        Expect.fail "no symbol for the hoisted spec"
+        , Test.test "a sharer with a smaller symbol renames nothing" <|
+            \_ -> Expect.equal (hoistSymbol (named wordGapList)) (hoistSymbol (withSharer wordGapList))
+        , Test.test "different data, different name" <|
+            \_ -> Expect.notEqual (hoistSymbol (named wordGapList)) (hoistSymbol (named otherList))
+        ]
+
+
+{-| The graph with `syms` as its registry's symbols.
+-}
+withSymbols : List String -> Mono.MonoGraph -> Mono.MonoGraph
+withSymbols syms (Mono.MonoGraph g) =
+    let
+        reg =
+            g.registry
+    in
+    Mono.MonoGraph { g | registry = { reg | symbols = Array.fromList syms } }
 
 
 {-| The custom type `Token` of the data fixture.

@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-21
+status: partial
+updated: 2026-12-22
+remaining: "C4 to C7 (the store, reuse, manifests and GC, bootstrap integration). C0 to C3 are done (2026-12-22, uncommitted, snapshots p04-c1, p04-c2, p04-c3); open from C3: G8 slice perturbation not run, and the slice cost (about 1.9 s, 120 % of node generation) is over D5's 15 % threshold, which the user accepted on 2026-12-22 (see 'C2 and C3 as built')."
 ---
 
 # Part 04: the MLIR fragment cache
@@ -189,15 +190,284 @@ Each step builds and is testable on its own.
 
 | Step | Content | Checked by |
 |---|---|---|
-| **C0** | Sub-timers in the MLIR phase: table building (struct-return, parameter-split, constant thunks, lambda naming separately), node generation, lambda processing, trailer, encoding, module assembly, write. One `--stats` line each. | One cold and one warm self-compile on an unloaded machine (the master plan's timing rule). Tells how much of the 9.3 s is per-node work that a cache can skip. **Go/no-go for the rest.** |
-| **C1** | The unit function (buckets by `StableHash` of the symbol; the 128-bit hash only arrives in C3), and canonical order, still one module: P1, P2, P4, P6, and the program-wide kernel table. A lambda found under two owners (the `lambdaDupOwners` census count) becomes a hard error: its name would come from a second spec's body, which no slice covers. Requires part 02 step T11 and part 03 steps B8a to B8c. | Shuffle test (G3); bootstrap fixed point, re-baselined once; `full`, `full-jvm` |
-| **C2** | Fragments and the bundle: per-unit accumulators (P3), fresh encoder tables per unit, one module per unit, the link unit, the front end's duplicate check, the bundle writer, the loader in every reader listed above (and `eco-jit-link-bench`). Register the loader's file read in the JIT cache's list of read sites (`test/scripts/check-run-cache-env.py`, invariant JITC_002), or that lint fails. The merged module must not contain `eco.type_table`. | Loader equivalence (G7); bootstrap; `full`, `full-jvm`. Measure: bundle bytes against single-file bytes; the duplication factor of descriptors and declarations; whether re-queued lambda copies are equal; back-end parse and merge time. |
-| **C3** | Fingerprints and slices, **no reuse yet**: the stamp completion and build id, the hash kernel with its JS twin, the node encoder, the static slice, unit keys, a `slices.dump`. Copy the X1, X12 and X13 edits into `test/incremental/edits/` as patches against the current tree, refreshed when they stop applying: this is the **edit corpus** that G1, G2 and G4 use. | Cost against node generation (go/no-go: at most 15 %). Slice perturbation (G8). The dump over the edit corpus gives regenerated units per edit and the reason for each. |
+| **C0** (**done 2026-12-22**, see "C0 and C1 as built") | Sub-timers in the MLIR phase: table building (struct-return, parameter-split, constant thunks, lambda naming separately), node generation, lambda processing, trailer, encoding, module assembly, write. One `--stats` line each. | One cold and one warm self-compile on an unloaded machine (the master plan's timing rule). Tells how much of the 9.3 s is per-node work that a cache can skip. **Go/no-go for the rest.** |
+| **C1** (**done 2026-12-22** except the kernel table, deferred to C2; see "C0 and C1 as built") | The unit function (buckets by `StableHash` of the symbol; the 128-bit hash only arrives in C3), and canonical order, still one module: P1, P2, P4, P6, and the program-wide kernel table. A lambda found under two owners (the `lambdaDupOwners` census count) becomes a hard error: its name would come from a second spec's body, which no slice covers. Requires part 02 step T11 and part 03 steps B8a to B8c. | Shuffle test (G3); bootstrap fixed point, re-baselined once; `full`, `full-jvm` |
+| **C2** (**done 2026-12-22**, see "C2 and C3 as built"; descriptors in a pool, not per unit) | Fragments and the bundle: per-unit accumulators (P3), fresh encoder tables per unit, one module per unit, the link unit, the front end's duplicate check, the bundle writer, the loader in every reader listed above (and `eco-jit-link-bench`). Register the loader's file read in the JIT cache's list of read sites (`test/scripts/check-run-cache-env.py`, invariant JITC_002), or that lint fails. The merged module must not contain `eco.type_table`. | Loader equivalence (G7); bootstrap; `full`, `full-jvm`. Measure: bundle bytes against single-file bytes; the duplication factor of descriptors and declarations; whether re-queued lambda copies are equal; back-end parse and merge time. |
+| **C3** (**done 2026-12-22** except G8, see "C2 and C3 as built"; slice cost over the 15 % threshold) | Fingerprints and slices, **no reuse yet**: the stamp completion and build id, the hash kernel with its JS twin, the node encoder, the static slice, unit keys, a `slices.dump`. Copy the X1, X12 and X13 edits into `test/incremental/edits/` as patches against the current tree, refreshed when they stop applying: this is the **edit corpus** that G1, G2 and G4 use. | Cost against node generation (go/no-go: at most 15 %). Slice perturbation (G8). The dump over the edit corpus gives regenerated units per edit and the reason for each. |
 | **C4** | The store: one content store and one action cache under `mlir-cache/`, with a written format: an entry header with kind, key, sizes and checksums; self-identifying entries; one-file entries for fragments and packed entries for small records; its own atomic writer (write beside the target, then rename). Entry kinds are open-ended: unit key records and fragments now, spec records in part 05. No reuse yet: this step writes and reads back. | Round-trip tests; G5 poisoning on the store alone; cold-build write cost (the existing atomic writer syncs every file, and a cold build writes about 1,000: batch or skip the sync for cache files if it shows) |
 | **C5** | Reuse: lookup, skip generation on a hit, the verify mode, the cache setting (opt-in) | G1, G2, G5, G9. Warm one-edit MLIR-phase time against C0. |
 | **C6** | Manifests, garbage collection (mark and sweep from the last three manifests, with an age grace period), a size cap, stamp cleanup, cache counters in `--stats`. A hit refreshes its fragment's modification time, so the sweep cannot delete a fragment a build has just decided to use. Builds into one directory are already serialised by the build-directory lock. | A sweep test over several builds |
 | **C7** | The existing fixed-point stages run with the fragment cache off (with it on, a later stage could reuse an earlier stage's fragments and the fixed point would compare a bundle with itself). The bootstrap gains a separate incremental step: build, apply a fixed source edit, rebuild warm, and compare with a cold build of the edited tree. A fuzzed edit replay as a local gate. | G6 |
 | **C8** | Hand-off to the back end: moved to part 06. Keying JIT units from front-end hashes was planned here, but a review showed it cannot stand alone: unit modules are cut after the back end's whole lowering, which stamps facts and creates functions the front end has no hash for; the JIT cache's invariants define a unit's key as a digest of the module actually lowered; and the digest work it would save is small where it has been measured (0.19 s summed over threads of a 2.62 s warm run of the JIT plan's benchmark program). | — |
+
+### C0 and C1 as built (2026-12-22)
+
+**C0, timers.** `FEStats` gained phases for the formerly untimed 3.8 s (`typed graph load`,
+`id assignment`, `pre-mono passes`, `post-opt census`), detail lines under a phase
+(`recordDetails`), and a `not in a phase` line. The MLIR phase reports one line per table
+(symbol checks, signatures, constructors, struct-return, parameter-split, constant thunks, hashed
+workers, inline bodies, lambda naming, list templates and census), the unit plan, node generation,
+lambda processing, unit sorting, trailer generation, encoding, module assembly and write
+(`Backend.buildContextTimed`, `streamUnits`, `finishBytecode`). Self-compile of proj-base, single
+runs, machine load 2.3 (cold) and 1.6 (warm):
+
+| Step | cold | warm |
+|---|---|---|
+| typed graph load / id assignment / pre-mono passes / post-opt census | 0.10 / 3.3 / 0.34 / 0.08 s | 0.53 / 3.3 / 0.31 / 0.08 s |
+| not in a phase | 40 ms | 32 ms |
+| MLIR codegen, of which | 9.1 s | 8.9 s |
+| . all tables plus unit plan and context | 0.59 s (parameter-split 0.23) | 0.58 s |
+| . node generation | 1.3 s | 1.3 s |
+| . lambda processing | 0.36 s | 0.35 s |
+| . unit sorting / trailer generation | 0.02 / 0.16 s | 0.01 / 0.16 s |
+| . **encoding** (bytecode, per unit) | **6.0 s** | **5.9 s** |
+| . module assembly / write | 0.60 / 0.02 s | 0.57 / 0.01 s |
+
+So the 3.8 s is almost all id assignment (`Steps.prepareRoot`, 3.3 s). Of the MLIR phase, the
+work a fragment cache can skip per unit (node and lambda generation and their encoding) is about
+7.6 s of 9.1 s; tables are 0.6 s and module assembly 0.6 s. **Go.** The estimate in "Expected
+result" assumed most of the phase was node generation; it is in fact the bytecode encoding
+(two thirds of the phase), which a stored fragment skips as well. Whether per-unit encoder tables
+(C2) make encoding cheaper or dearer is C2's measurement.
+
+**C1, units and canonical order.** `Compiler.GenerateMlir.Units` is the unit function and the
+plan: a spec goes to bucket `StableHash(symbol) mod k` of its home module (`<author>/<project>:
+<Module>`), `k = bucketCount n` (least power of two with `k * 256 >= n`, `n` the module's specs
+with a node, GO CAFs not counted); record accessors and kernel-package homes to the synthetic pool
+(`syntheticPoolUnits = 2`), `eco/hoisted` to the hoist pool (`hoistPoolUnits = 4`); a GO CAF
+`X_caf_$_H` to its owner `X_$_H`'s unit. `Backend.streamUnits` generates and emits unit by unit in
+`UnitId` order: each unit's specs in symbol order, then the lambdas they queued
+(`Lambdas.processLambdasAfter`, which carries the program-wide set of generated lambdas so a lambda
+another unit queues again is checked equal and not emitted twice), the unit's ops sorted by
+`sym_name`; then a `shared` unit (kernel declarations by symbol, then the type descriptors in key
+order), and the `link` unit (`@main` and the port registration) last. The function-local context
+fields are reset between units. Text and bytecode share the one generator. `names.unitsDump`
+(file-only, no hash token) writes `module <home> <k>` rows and one `unit symbol source owner` row
+per top-level op. `--stats` prints a `UNITS` line. A closure under two different owners now
+crashes code generation (`Backend.lambdaNamingOf`, `StableNames.LambdaNaming.crossOwners`, census
+`lambdaCrossOwners`; NAME_001 amended); a closure found twice in one owner is still only counted.
+`UnitsTest` covers the rule. The order-shuffle comparison gained a `C1:order` class: the ops two
+seeds share must now be in the same order (G3).
+
+Measured on the self-compile of proj-base: **533 units** (plan: 594), **42,137 specs** with a node,
+specs per unit median 37, p90 197, p99 246, **max 262** (plan: 289); top-level ops per unit median
+75, p90 256, max 611; `foreignLambdas=0` (no lambda generated outside its owner's unit),
+`requeuedLambdas=0`. The plan's 594 and 289 came from the monomorphization dump (54,206 specs,
+before pruning, merging and inlining); the final graph has fewer specs, hence fewer units. 22 home
+modules have more than one bucket (List 64, Dict and Bytes.Decode 16, Lexer.Primitives, Kv, Maybe
+and Result 8). On the current compiler source (snapshot `p04-base`) it is 539 units.
+
+Output change: the text output of the self-compile has the same 71,134 top-level ops with the same
+text as before C1 (eco-b6, `order-shuffle-compare.py`: 0 differences but `C1:order`), so only the
+order changed. The bytecode shrank from 17,855,947 to 17,780,386 bytes (the encoder's tables are
+filled in another order). New reference: `/tmp/stable-ids/impl/c0-c1/ref/sid-c1.mlir` (text
+`sid-c1-text.mlir`, unit dump `sid-c1-units.txt`).
+
+Predicted dirty units (units holding an added, removed or changed op) under the names-locality
+fixtures, `p04-base` source, 539 units; no module crossed a bucket boundary:
+
+| Fixture | changed ops | dirty units | specs / ops in them |
+|---|---|---|---|
+| e1 new function with lambda | 2 changed, 4 added | 2 (Prune#0, Array#1) | 258 / 362 |
+| e2 sibling lambda | 6 changed, 4 added | 2 (Prune#0, Array#2) | 226 / 313 |
+| e3 body edit | 1 changed | 1 (Prune#0) | 10 / 34 |
+| e4 new generic instance | 1 changed, 5 added | 5 (Prune#0, List#1, #3, #41, #50) | 624 / 741 |
+| e5 new constructor | 5 changed, 1 added | 3 (Config#0, Terminal.Make#0, shared) | 139 / 11,074 |
+| e6 lambda before sibling | 3 changed, 9 added, 6 removed | 3 (Prune#0, Array#1, Array#2) | 472 / 636 |
+
+This is a lower bound for C3's slices (it sees changed output, not changed inputs). e5's `shared`
+unit is the new type descriptor, which C2 moves into the units that use it. Script:
+`/tmp/stable-ids/impl/c0-c1/scripts/dirty_units.py`, log `/tmp/stable-ids/logs/c0-c1-dirty-units.txt`.
+
+Timing (proj-base, `--stats`, single runs): before (eco-b6) 1:09.58 cold at load 4.6, 0:43.54 warm
+at load 4.1; after (eco-c1) 1:00.44 cold at load 2.3, 0:40.30 warm at load 1.6. The before runs were
+under more load, so the difference is not a saving. Peak RSS 6.97 / 5.77 GB before, 7.55 / 5.69 GB
+after (cold / warm).
+
+**Deviations and plan corrections.**
+- **The program-wide kernel table is not built before code generation (deferred to C2).** In C1
+  there is still one module and one accumulator, which already is program-wide, so nothing
+  changes. Building the table from the nodes would mean predicting every kernel registration code
+  generation makes (11 sites in `Ops`, `Functions` and `Expr`, many of them synthesised calls that
+  are not in the nodes). Suggested for C2 instead: make a stub's `gc_leaf` a function of its symbol
+  (`KernelFacts`) so per-unit copies agree, and let C2's duplicate check (equal hashes for every
+  symbol emitted by more than one unit) be the program-wide ABI check.
+- The hard error is on closures under two **different** owners (`crossOwners`), not on every
+  `lambdaDupOwners` count: a closure twice in one owner is named from that owner's own body, which
+  its slice covers.
+- Kernel declarations and type descriptors sit in one `shared` unit before the link unit until C2
+  gives each using unit its copy.
+- Pool sizes: 61 accessors in the synthetic pool (29 + 32 ops), 256 hoists in the hoist pool (512
+  ops with their CAF globals, 112 to 142 per unit).
+- The plan's "594 units, at most 289" are mono-level counts; the final graph gives 533 and 262.
+- Not run: `full-jvm` and the bootstrap re-baseline the C1 row lists (the brief excluded them).
+
+**Gates (snapshot `p04-c1`; `p04-c0` is the same tree, C0 and C1 were not split), 2026-12-22:**
+- `elm-tests`: 23,320 + 918 passed, 0 failed (`UnitsTest` new).
+- `full`: 3,974 run, 3,972 passed, 2 failed: `JitHot/TierFactsImportCopies`
+  (`test/codegen/fast_dispatch_pap_prefix.mlir: unit 0: an owned definition differs between the
+  tiers beyond the solo stamp`) and `JitLink/lazyDataSlices` (`1 slices`, expects at least 3). Both
+  are C++ JIT tests on a checked-in or hand-built module that no front-end change reaches; they test
+  what part 03 B8 changed (name-ordered unit modules, hash-bucket data slices), whose own `full` run
+  was stopped before reaching them. Left for part 03's owner; not investigated here.
+- `order-shuffle` (native `eco-c1`, seeds 1, 2 and 3, self-compile included, nothing tolerated,
+  with the new `C1:order` check): PASS, 0 differences over 1,935 programs (148 skipped); the
+  self-compile's 72,930 ops are byte-identical across the four seeds (G3 holds for one module).
+
+### C2 and C3 as built (2026-12-22)
+
+C2 and C3 were built in one pass (snapshot `p04-c2` has C2 and the first cut of C3; `p04-c3` is
+the finished state; base `p04-c2-base` = `p04-b8fix`). Numbers are from the self-compile of the
+current compiler source, optimized mode, single runs.
+
+**C2, fragments and the bundle. The bundle is the default output now** (not deferred to C5):
+`names.bundle`, on in `Config.default`, token `bndl=1`, in effect only with descriptors
+(`Config.bundleOn`); `{ "names": { "bundle": false } }` writes the single module as at C1. The
+reasons: every reader takes bundles, the merged module equals the single one (G7), and loading
+costs the same. So the bootstrap stages now compare bundles.
+- **Writer** `Compiler.GenerateMlir.Bundle`: `"ECOB"`, u32 version 1, u32 unit count, per unit
+  (kind, bucket, name, u64 offset, u64 length, 16-byte `bytes128` of the fragment), fragments
+  8-aligned, all little-endian, in unit order, link unit last, no paths or times (P9). Each
+  fragment is its own `StreamEncode` module with fresh tables (`encodeFragment`). `--text-mlir`
+  stays one text file in the same order, each shared op once.
+- **Per-unit accumulators (P3).** `Backend.nextUnitContext` also clears the kernel declarations;
+  each unit emits the declarations its own code registered. C1's deferred **program-wide kernel
+  table is not built**: a stub's `gc_leaf` is now a function of its symbol
+  (`Context.kernelGcLeafOfSymbol`, from `KernelFacts`), so every unit's copy of a declaration is
+  the same op, and the front end's duplicate check is the program-wide ABI check. Lambdas are
+  processed per unit (`Lambdas.processLambdasUnit`), MONO_019 checked program-wide by comparing a
+  re-queued lambda with its first copy.
+- **Front-end duplicate check** (`Backend.checkShared`): every symbol emitted by a second unit must
+  be a kernel declaration, a descriptor or a generated lambda, `==` to the first copy, or code
+  generation crashes; the copy is dropped from text output and kept in its fragment. Self-compile:
+  kernel declarations 121 distinct, 663 copies (5.5 per symbol); re-queued lambda copies **0**.
+- **Deviation: descriptors are not copied into each using unit (D6 taken).** Measured with copies:
+  10,788 distinct descriptors as 114,281 copies, bundle 39.7 MB, MLIR codegen 17.0 s, encoding
+  11.8 s, back-end load 1.08 s. So descriptors go to a **descriptor pool** of 32 units
+  (`Units.typeDescUnit`, `typedesc#<b>`, bucket = symbol hash mod 32, emitted before the link
+  unit) filled from the program-wide type registry, each descriptor once. **Consequence for C5:**
+  the pool is regenerated every build from the registry, so a reused unit's key record must list
+  the type keys its code registered (or carry them in a type codec) to repopulate the registry.
+- **Loader** `eco::loadProgramModule` (`runtime/src/codegen/EcoProgramModule.h`, header-only):
+  a non-bundle goes through the old path; a bundle's fragments are parsed with verification off,
+  spliced into the first fragment's module in bundle order, a repeated symbol must be
+  `OperationEquivalence`-equal to the first (dropped) or loading fails, then the config's verify
+  runs once. Converted: `EcoNativeDriver` (so `eco make` AOT and its in-memory path), the JIT's
+  `prepareLoweringModule` (`eco run`, and `eco-jit-link-bench`, which goes through it), `eco-boot`,
+  `ecoc` (new `-load-stats`), `ecogen`, `eco-native-lower-check`, `MaxVerify`, `EcoJvmDriver`.
+  Not converted: `jvm-dialect-tool` (JVM-dialect test inputs), the JIT unit tests (checked-in
+  text), `mlir-equivalence` (compares bytes). The loader reads no file itself (it takes the
+  driver's buffer), so no JITC_002 read site was added. The merged module has no `eco.type_table`.
+- **Measured.** 539 units + 32 pool + link = **574 fragments**; bundle **21,671,368** bytes against
+  the single module's 18,370,986 (**1.18x**). MLIR codegen 8.3 s, of which encoding 5.6 s (per
+  unit median 5 ms, p90 25, max 96) and bundle assembly 8 ms; module assembly (0.6 s at C0) is
+  gone. Back-end load (`ecoc -load-stats`): bundle parse 0.60 to 0.62 s + merge 0.011 s (536
+  duplicates) + verify 0.195 s = 0.80 to 0.83 s, single module 0.81 to 0.84 s: the same. R3 is not a
+  risk. D7: bucket size unchanged (the merge is 11 ms; per-unit back-end cost is not affected,
+  JIT units are cut after lowering).
+- **G7, loader equivalence** (`ecoc -emit=mlir` of the bundle and of the `bundle: false` build of
+  the same source by the same compiler): 73,222 top-level ops each, **identical after sorting**
+  (the order differs only in the descriptor pool). The `bundle: false` print is also identical to
+  that of the C1 compiler's output for the same source, so the `gc_leaf` rule changed nothing.
+  The E2E half of G7 is the `full` gate below, which now runs every program from a bundle.
+
+**C3, fingerprints and slices (no reuse).**
+- **Hash kernel** `Eco.Hash.bytes128 : Bytes -> String`, MurmurHash3_x86_128, seed 0, 32 hex
+  digits, in C++ (`Hash.cpp bytes128Hex`), JS and Java, checked against a reference
+  (`BundleTest`). **Build id** `Eco.Hash.executableHash`: the running executable's bytes hashed
+  once per process (`/proc/self/exe`, `_NSGetExecutablePath`, `GetModuleFileNameA`); `""` on JS
+  and the JVM, where the cache will be off.
+- **Stamp** (`Slices.stamp`): hash of the cache format version (1), the build id and
+  `Config.hash`. **Stamp completion:** `mono.stagingReport` gained the token `stgRep=1`;
+  `test/scripts/check-config-hash-coverage.py` (in `check` and `full`) fails when a config field
+  read under `Compiler/GenerateMlir` is neither covered by `Config.hash` nor listed as report-only
+  (`names.dump`, `unitsDump`, `slicesDump`); 36 paths today.
+- **Slices** `Compiler.GenerateMlir.Slices`, computed only when `names.slicesDump` is set (report
+  file, no token, bundle on): per spec the components 1, 2, 3, 4, 5, 5b and the slice hash; per
+  unit the key = hash(stamp, label, sorted (symbol, slice)); the descriptor pool and link units
+  keyed by content. A component is a `Bytes.Encode` stream (tags, length-prefixed strings) hashed
+  with `bytes128`. Dump rows: `spec`, `unit <label> <key> <ops>`, `op <label> <symbol> <hash>`
+  (hash of the printed op, for the key record's duplicate check), `frag <label> <hash>`.
+- **Where the plan's component list was refined** (each found by the corpus check below or by
+  reading what code generation reads):
+  - Component 6 is folded into the types: a type is written as a digest (memoized per distinct
+    type) that includes, for a custom type, its layout (constructor shapes, shapes before erasure,
+    erasure, nullable, tagged); constructor fields enter the layout by a layout-free digest, since
+    a recursive type's fields hold itself. Descriptor content needs no slice: the pool is
+    content-keyed.
+  - Component 4 is a "shallow" entry per referenced spec (symbol, signature, rows), memoized;
+    component 5 follows the references inside rows (a constant thunk's body is in its arity-0
+    row), and with a `Bytes.encode` call (the exact test `tryBytesEncodeFusion` uses) the
+    inlinable bodies too, transitively.
+  - 5b's kernel-table rows: none needed now that `gc_leaf` is a function of the symbol.
+  - Not read by code generation, so left out: a call's `closureKind` (only a closure's is
+    emitted), the lambda id of a fast reference that names a spec (`fastRefBaseName` uses the
+    spec), lambda sets, type variable ids. Local names made by program-wide counters (`$ka<n>`,
+    `mono_cse_<n>`) are written as ordinals within the spec. Before the fast-reference fix one
+    edit (`nl-e1`) invalidated 112 units for 2 changed fragments.
+- **Cost (D5): over the 15 % threshold as written; accepted by the user on 2026-12-22.** Self-compile: slices **1.8 to 1.9 s**
+  against node generation 1.5 s; of it 0.85 s is the node walk and hashing, the rest first-time
+  type digests and shallow entries. Against all the work a hit skips (node generation, lambdas,
+  encoding: 7.5 s) it is 25 %. The plan's threshold assumed node generation was most of the phase;
+  C0 showed encoding is. A first version took 32 s (no memo, per-occurrence type walks); getting
+  under 1 s would need hashing that avoids building an encoder per field. The op hashes
+  (printed-op text) cost another 2.7 s and are dump-only: C5 should hash only shared symbols'
+  ops. **Decision needed before C5:** accept about 1.9 s per build, or set a target.
+- **Edit corpus** `test/incremental/edits/`: 27 patches against `compiler/src` (`patch -p1`),
+  `MANIFEST.tsv`, generator `test/incremental/make-edit-corpus.py` (rerun to refresh; it fails on
+  an edit whose text has gone). nl-e1 to e6 are the names-locality fixtures; x12-e1 to e10 the
+  X12 (X1 census) edits, **ported**: the code they touched has moved, so each is the same kind of
+  edit at today's equivalent place; x13-e1 to e11 the X13 edits, with e4 using `identity` instead
+  of `Debug.log` (optimized builds refuse `Debug`).
+- **C3 check over the corpus** (base and each edit built warm by the same compiler with the slice
+  dump; script `/tmp/stable-ids/impl/c2-c3/scripts/corpus-check.py`, log
+  `/tmp/stable-ids/logs/c2-c3-corpus-check.txt`): soundness = every unit whose fragment hash
+  differs has a different key; over-invalidation = units whose key differs but fragment does not.
+
+| Edit | fragments changed | keys changed | unsound | over-invalidated (key changed, fragment not) |
+|---|---|---|---|---|
+| nl-e1 / e2 / e3 / e4 / e6 | 2 / 2 / 1 / 5 / 3 | 2 / 2 / 1 / 5 / 3 | 0 | 0 |
+| nl-e5 new constructor of a `Config` type | 3 | 107 | 0 | **104** (the type's layout is in the digest of every type that contains it, so 1,265 specs' nodes change) |
+| x12-e1, e2, e3, e7, e8, e10 | 1 each | 1 each | 0 | 0 |
+| x12-e4 field added to `FuncSignature` (record type of 1,276 specs) | 166 | 166 | 0 | 0 |
+| x12-e5 parameter rename | 0 | 1 | 0 | 1 (local names are in the node) |
+| x12-e6 unused function, x12-e9 comment, x13-e1 comment, x13-e7 annotation | 0 | 0 | 0 | 0 |
+| x13-e2 / e6 / e9 / e10 / e11 | 1 / 2 / 2 / 3 / 2 | the same | 0 | 0 |
+| x13-e3 new function, inlined | 0 | 1 | 0 | 1 (local names) |
+| x13-e4 body of the widely inlined `Types.ecoValue` | 14 | 14 | 0 | 0 |
+| x13-e5 `Doc.fromChars` gains helpers | 34 | 34 | 0 | 0 |
+| x13-e8 parameter rename in `Mono.typeOf` | 0 | 1 | 0 | 1 |
+
+**Soundness holds on all 27 edits** (0 units with a changed fragment and an unchanged key). Over
+all edits, 107 keys change needlessly, 104 of them in nl-e5. That case is the one place the
+static slice is coarse: folding layouts into every type mention invalidates code that only
+passes a value of the changed type along. Narrowing it means attaching layouts only where code
+generation reads them (construction, case, destructuring, equality and printing sites); left for
+C5, where G2 can check it.
+
+- **Not done:** G8 (slice perturbation) was not run; the dump gives the component per changed spec
+  but not a per-unit "reason" line (G4's format is for C5, which has hits and misses).
+
+**Gates and timing (snapshot `p04-c3`):**
+- `elm-tests`: 23,323 + 918 passed, 0 failed (`BundleTest` new: hash vectors, bundle header and
+  index).
+- `full`: the first run stopped at a compile error (`MaxVerify.cpp` include path); the second
+  failed 5 of 11 in `eco-run-front.test.js`, which asserted that the `eco run` hand-off file is
+  bytecode (`ML\xEFR`); it now accepts a bundle (`ECOB`), and `MaxVerify` treats a bundle as
+  bytecode. Its JIT E2E 3,974 of 3,974 passed (C1's two JIT failures are gone), eco-run quick
+  leg 158 of 158, JS E2E 399 of 399. The steps after the failure were then run individually
+  (`run-eco-run-front-tests` 11 of 11, node-addon, driver-cli, eco-run, max-smoke): all passed.
+  The TLA+ canary warns exactly as it did before this step (not touched).
+- `full-jvm`: JVM E2E 2,002 + 115 stress passed, eco-test compat 18 passed, classfile, dialect
+  and lowering tests passed.
+- `order-shuffle` (native `eco-c3`, seeds 1 to 3, self-compile included, nothing tolerated): PASS,
+  0 differences over 1,935 programs; the self-compile's 73,557 ops equal across the seeds.
+- `type-descs-oracle`: 0 failing lines (jit 97, aot 97, host 19, jvm 62 equal).
+- `bootstrap`: passed (JS and native fixed points, now over bundles).
+- Timing (proj-base, `--stats`, single runs): before (eco-c1) 1:01.19 cold at load 1.7, 0:41.04
+  warm at load 1.5; after (eco-c3) 0:59.39 cold at load 1.6, 0:39.97 warm at load 1.4; MLIR phase
+  9.1 s before, 7.9 to 8.0 s after (module assembly gone); output 17,780,386 bytes (module) and
+  20,987,840 bytes (bundle). Peak RSS 7.71 / 5.66 GB before, 7.45 / 5.45 GB after.
 
 **Garbage collection and deletes.** The sweep deletes cache files by exact path from a computed
 list, one at a time. It never deletes directories recursively.
@@ -238,7 +508,7 @@ not remove it. That is why the cache stays opt-in for a release (D8).
 | D2 | Unit placement | Home module plus hash buckets. Requester ownership would need specs duplicated per requester (+19.5 % code in X2); grouping does not change code, so it can be revisited without renaming anything. |
 | D3 | Slice exactness | Static over-approximation plus verify mode; record reads only if verify keeps finding gaps |
 | D4 | Hash | New 128-bit kernel hash with a JS twin |
-| D5 | Fingerprinting eats the saving | Measure at C0 and C3; stop if over 15 % of node generation |
+| D5 | Fingerprinting eats the saving | Measured at C3: slices cost 1.8 to 1.9 s per build, over the original threshold of 15 % of node generation. That threshold used the wrong baseline (encoding, not node generation, is what a hit saves). **Accepted by the user on 2026-12-22**; proceed to C5. |
 | D6 | Descriptor duplication across units | Measure at C2; if large, move descriptors to hashed pool units, which needs a type codec |
 | D7 | Bucket size | 256 specs per bucket (see the unit table). 128 halves dirty-unit size again at 845 units, but back-end cost per unit is unmeasured beyond about 330 units; revisit at C2. |
 | D8 | Default | Opt-in until G1 to G9 have been green for a release; off for `--no-cache`, `--text-mlir` and the JS host |

@@ -132,7 +132,8 @@ run =
 
 
 {-| `run`, with the `_kv<n>` counter restarted at 0 for every node when
-`perDefinition` is set (`names.monoKeys`, NAME\_002), so that a definition's
+`perDefinition` is set (`names.stable`, NAME\_001; plans/incremental-front-end-03-order-free-output.md
+B2), so that a definition's
 fresh binders do not depend on the definitions before it.
 -}
 runWith :

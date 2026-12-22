@@ -189,7 +189,7 @@ type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , metrics : Metrics
     , fresh : Int
-    , perDefinition : Bool -- `_eta<n>` counted per definition (names.monoKeys) rather than per run
+    , perDefinition : Bool -- `_eta<n>` counted per definition (names.stable) rather than per run
 
     -- A global with no entry here is neither judged cheap nor merged into.
     , gate : Gate
@@ -223,7 +223,8 @@ run =
 
 
 {-| `run`, with the `_eta<n>` counter restarted at 0 for every node when
-`perDefinition` is set (`names.monoKeys`, NAME\_002), so that a definition's
+`perDefinition` is set (`names.stable`, NAME\_001; plans/incremental-front-end-03-order-free-output.md
+B2), so that a definition's
 fresh binders do not depend on the definitions before it. A node is rewritten
 once, so its binders are still distinct within it; they need not be distinct
 across definitions, whose bodies nothing here merges.

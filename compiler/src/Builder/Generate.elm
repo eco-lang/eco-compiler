@@ -77,6 +77,7 @@ import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Mode as Mode
 import Compiler.GenerateMlir.Backend as MLIR
 import Compiler.GenerateMlir.Names as MLIRNames
+import Compiler.GenerateMlir.NamesDump as NamesDump
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Kernel.Chunk as Chunk
 import Compiler.IR.Mono as Mono
@@ -779,10 +780,13 @@ streamLoadAndMergeCached remaining root maybeBuildDir graph env =
 -- ====== MONOMORPHIZED GENERATION ======
 
 
-{-| The monomorphized and optimized program, ready for MLIR generation.
+{-| The monomorphized and optimized program, ready for MLIR generation, and
+the monomorphization part of the names dump (`names.dump`,
+`MemberNames.dumpRows`; empty when it is off).
 -}
 type alias MonoBuildResult =
     { monoGraph : Mono.MonoGraph
+    , namesRows : List String
     }
 
 
@@ -814,9 +818,13 @@ buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages deta
     in
     -- Nothing on this path reads the cached-interface MVars, and an MVar keeps
     -- its contents alive until it is dropped.
-    Task.io (Utils.listTraverse_ dropCachedInterfaceMVar artifacts.modules)
-        |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
-        |> Task.andThen finalizeAndMergeTypedObjects
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseLoad
+        (\() ->
+            Task.io (Utils.listTraverse_ dropCachedInterfaceMVar artifacts.modules)
+                |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
+                |> Task.andThen finalizeAndMergeTypedObjects
+        )
         |> Task.andThen (buildMonoGraphFromMerged debugPolicy ecoConfig stats artifacts.pkg roots)
 
 
@@ -878,7 +886,18 @@ checkTypedDebugUses debugPolicy pkg graph =
 the rest of the middle end on the result.
 -}
 buildMonoGraphFromMerged : DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
-buildMonoGraphFromMerged debugPolicy ecoConfig stats pkg roots (MergedTypedData mergedGraph mergedEnv) =
+buildMonoGraphFromMerged debugPolicy ecoConfig stats pkg roots merged =
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseIds
+        (\() -> assignIds debugPolicy ecoConfig pkg roots merged)
+        |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats env a)
+
+
+{-| The id-assignment part of `buildMonoGraphFromMerged`: the checked and
+assigned program and its type environment.
+-}
+assignIds : DebugPolicy -> Config.EcoConfig -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate ( EntryPrep.Assigned, TypeEnv.GlobalTypeEnv )
+assignIds debugPolicy ecoConfig pkg roots (MergedTypedData mergedGraph mergedEnv) =
     let
         typedGraph : TOpt.GlobalGraph Name
         typedGraph =
@@ -898,7 +917,6 @@ buildMonoGraphFromMerged debugPolicy ecoConfig stats pkg roots (MergedTypedData 
     -- assignment, this function's argument, can be collected.
     checkTypedDebugUses debugPolicy pkg typedGraph
         |> Task.map (\_ -> ( assigned, globalTypeEnv ))
-        |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats env a)
 
 
 {-| Runs the pre-monomorphization passes (`Compiler.Pipeline.Steps.preMono`),
@@ -915,6 +933,17 @@ it, is taken of the graph after all three.
 -}
 runMonoOptPipeline : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
 runMonoOptPipeline ecoConfig stats globalTypeEnv assignedRaw =
+    FEStats.withPhaseLazy stats
+        FEStats.PhasePreMono
+        (\() -> runPreMono ecoConfig assignedRaw)
+        |> Task.andThen (monoPipelineFrom ecoConfig stats globalTypeEnv)
+
+
+{-| The pre-monomorphization part of `runMonoOptPipeline`: the passes, their
+reports and the `mono.validate` check, returning the program to monomorphize.
+-}
+runPreMono : Config.EcoConfig -> EntryPrep.Assigned -> Task Exit.Generate EntryPrep.Assigned
+runPreMono ecoConfig assignedRaw =
     let
         pre =
             Steps.preMono ecoConfig assignedRaw
@@ -959,10 +988,7 @@ runMonoOptPipeline ecoConfig stats globalTypeEnv assignedRaw =
         |> Task.andThen (\_ -> writeReport (renderPreInlineReport pre.inline))
         |> Task.andThen (\_ -> preLiftReport ())
         |> Task.andThen (\_ -> validateMinted ecoConfig assigned1)
-        |> Task.andThen
-            (\_ ->
-                monoPipelineFrom ecoConfig stats globalTypeEnv assigned1
-            )
+        |> Task.map (\_ -> assigned1)
 
 
 {-| Fails with `GenerateMonomorphizationError` when, under `mono.validate`,
@@ -1011,7 +1037,11 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                 Err err ->
                     Task.throw (Exit.GenerateMonomorphizationError err)
 
-                Ok ( monoGraph0, maybeLssReport, maybeKeysDump ) ->
+                Ok ( monoGraph0, maybeLssReport, dumps ) ->
+                    let
+                        maybeKeysDump =
+                            dumps.keys
+                    in
                     (case maybeLssReport of
                         Just report ->
                             Task.io (System.IO.writeLn System.IO.stderr report)
@@ -1052,10 +1082,15 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                                     Err message ->
                                         Task.throw (Exit.GenerateMonomorphizationError message)
                             )
+                        |> Task.map (\g -> ( g, dumps.names ))
         )
-        |> Task.andThen (runRepresentationPhase ecoConfig stats globalTypeEnv)
-        -- A separate function, so that the monomorphizer's inputs can be collected.
-        |> Task.andThen (runInlineSimplifyPhase ecoConfig stats)
+        |> Task.andThen
+            (\( g, namesRows ) ->
+                runRepresentationPhase ecoConfig stats globalTypeEnv g
+                    -- A separate function, so that the monomorphizer's inputs can be collected.
+                    |> Task.andThen (runInlineSimplifyPhase ecoConfig stats)
+                    |> Task.map (\result -> { result | namesRows = namesRows })
+            )
         |> Task.andThen
             (\result ->
                 validateStageArityLimit result.monoGraph
@@ -1757,6 +1792,7 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
 
         result =
             { monoGraph = hoistedGraph
+            , namesRows = []
             }
 
         writeLnErr line =
@@ -2198,14 +2234,10 @@ writeMonoMlirStreaming :
 writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
     buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
         |> Task.andThen
-            (\{ monoGraph } ->
-                constThunkCensus ecoConfig monoGraph
+            (\{ monoGraph, namesRows } ->
+                postOptCensus ecoConfig stats monoGraph
                     |> Task.andThen
-                        (\_ ->
-                            let
-                                namesLine =
-                                    namesCensusLine ecoConfig stats monoGraph
-                            in
+                        (\( namesLine, dumpGraphRows ) ->
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
@@ -2215,6 +2247,8 @@ writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPacka
                                         )
                                         |> Task.mapError never
                                 )
+                                |> Task.andThen (writeCodegenReports ecoConfig stats)
+                                |> Task.andThen (writeNamesDump ecoConfig namesRows dumpGraphRows)
                                 |> Task.andThen (writeNamesCensus namesLine)
                         )
             )
@@ -2237,23 +2271,106 @@ writeMonoMlirStreamingBytecode :
 writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
     buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
         |> Task.andThen
-            (\{ monoGraph } ->
-                constThunkCensus ecoConfig monoGraph
+            (\{ monoGraph, namesRows } ->
+                postOptCensus ecoConfig stats monoGraph
                     |> Task.andThen
-                        (\_ ->
-                            let
-                                namesLine =
-                                    namesCensusLine ecoConfig stats monoGraph
-                            in
+                        (\( namesLine, dumpGraphRows ) ->
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
                                     MLIR.streamMlirBytecode ecoConfig monoGraph target
                                         |> Task.mapError never
                                 )
+                                |> Task.andThen (writeCodegenReports ecoConfig stats)
+                                |> Task.andThen (writeNamesDump ecoConfig namesRows dumpGraphRows)
                                 |> Task.andThen (writeNamesCensus namesLine)
                         )
             )
+
+
+{-| The reports taken of the final graph before code generation, timed as the
+`post-opt census` phase: the constant-thunk, constructor and `Hash.hashed`
+censuses when they are on, and the `NAMES` line and the graph rows of the names
+dump, which are returned for writing after code generation.
+-}
+postOptCensus : Config.EcoConfig -> FEStats.Handle -> Mono.MonoGraph -> Task x ( Maybe String, List String )
+postOptCensus ecoConfig stats monoGraph =
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseCensus
+        (\() ->
+            constThunkCensus ecoConfig monoGraph
+                |> Task.andThen
+                    (\_ ->
+                        Task.succeed ( namesCensusLine ecoConfig stats monoGraph, namesDumpGraphRows ecoConfig monoGraph )
+                    )
+        )
+
+
+{-| After code generation: records its step times as the MLIR phase's detail
+lines and writes the `UNITS` line under `--stats`
+(plans/incremental-front-end-04-mlir-fragment-cache.md C0, C1), and writes the
+unit dump when `names.unitsDump` is set, and the slice dump when
+`names.slicesDump` is set (and the bundle is on); passes the census on.
+-}
+writeCodegenReports : Config.EcoConfig -> FEStats.Handle -> MLIR.TypeCensus -> Task x MLIR.TypeCensus
+writeCodegenReports ecoConfig stats census =
+    FEStats.recordDetails stats FEStats.PhaseMlir census.timings
+        |> Task.andThen
+            (\_ ->
+                if FEStats.isEnabled stats then
+                    Task.io (System.IO.writeLn System.IO.stderr ("UNITS " ++ census.unitsLine))
+
+                else
+                    Task.succeed ()
+            )
+        |> Task.andThen
+            (\_ ->
+                if String.isEmpty ecoConfig.names.unitsDump then
+                    Task.succeed ()
+
+                else
+                    File.writeBinary Bytes.Encode.string ecoConfig.names.unitsDump (String.join "\n" census.unitsDump ++ "\n")
+                        |> Task.mapError never
+            )
+        |> Task.andThen
+            (\_ ->
+                if String.isEmpty ecoConfig.names.slicesDump || List.isEmpty census.slicesDump then
+                    Task.succeed ()
+
+                else
+                    File.writeBinary Bytes.Encode.string ecoConfig.names.slicesDump (String.join "\n" census.slicesDump ++ "\n")
+                        |> Task.mapError never
+            )
+        |> Task.mapError never
+        |> Task.map (\_ -> census)
+
+
+{-| The rows of the names dump (`names.dump`) that come from the final graph
+(`NamesDump.graphRows`), computed before code generation so that the graph
+need not be held through it; empty when `names.dump` is not set.
+-}
+namesDumpGraphRows : Config.EcoConfig -> Mono.MonoGraph -> List String
+namesDumpGraphRows ecoConfig monoGraph =
+    if String.isEmpty ecoConfig.names.dump then
+        []
+
+    else
+        NamesDump.graphRows monoGraph
+
+
+{-| Writes the names dump (`names.dump`), when it is set, from the
+monomorphization rows, the graph rows and the rows code generation returned
+in the type census, and passes the census on.
+-}
+writeNamesDump : Config.EcoConfig -> List String -> List String -> MLIR.TypeCensus -> Task x MLIR.TypeCensus
+writeNamesDump ecoConfig monoRows graphRows typeCensus =
+    if String.isEmpty ecoConfig.names.dump then
+        Task.succeed typeCensus
+
+    else
+        File.writeBinary Bytes.Encode.string ecoConfig.names.dump (NamesDump.render monoRows (graphRows ++ typeCensus.dumpRows))
+            |> Task.mapError never
+            |> Task.map (\_ -> typeCensus)
 
 
 {-| Writes the constant-thunk census (`Compiler.GenerateMlir.Backend.constThunkReport`)
@@ -2294,7 +2411,7 @@ namesCensusLine ecoConfig stats (Mono.MonoGraph g) =
                         "0"
                    )
                 ++ " typeDescs="
-                ++ (if ecoConfig.names.typeDescs then
+                ++ (if Config.typeDescsOn ecoConfig.names then
                         "1"
 
                     else
@@ -2348,12 +2465,14 @@ lambdaNamesCensus ecoConfig registry nodes =
                 StableNames.lambdaSymbols registry nodes
 
             else
-                { symbols = Dict.empty, dupOwners = 0 }
+                { symbols = Dict.empty, dupOwners = 0, crossOwners = 0, owners = Dict.empty }
     in
     " lambdaSymbols="
         ++ String.fromInt (Dict.size naming.symbols)
         ++ " lambdaDupOwners="
         ++ String.fromInt naming.dupOwners
+        ++ " lambdaCrossOwners="
+        ++ String.fromInt naming.crossOwners
         ++ " legacyLambdaSymbols="
         ++ String.fromInt (StableNames.lambdaCensus naming.symbols nodes)
 

@@ -1,0 +1,11 @@
+--- a/Compiler/GenerateMlir/Types.elm
++++ b/Compiler/GenerateMlir/Types.elm
+@@ -77,7 +77,7 @@
+ -}
+ ecoValue : MlirType
+ ecoValue =
+-    MonoAbi.ecoValue
++    identity MonoAbi.ecoValue
+ 
+ 
+ {-| The type of an unboxed Int, a 64-bit integer.

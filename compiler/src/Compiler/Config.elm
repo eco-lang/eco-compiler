@@ -5,7 +5,7 @@ module Compiler.Config exposing
     , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
-    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
     )
 
 {-| The compiler's tunable settings live here: their defaults, the decoder for
@@ -56,7 +56,7 @@ order swap their values and still compile.
 @docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
-@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
 
 -}
 
@@ -191,6 +191,35 @@ type alias EcoConfig =
     , repr : ReprConfig
     , native : NativeConfig
     , names : NamesConfig
+    , test : TestConfig
+    }
+
+
+{-| Test-only settings, never set by a real build.
+
+`shuffle`, when not 0, is the seed of the order-shuffle switch
+(plans/incremental-front-end-03-order-free-output.md, step B1,
+`Compiler.Monomorphize.Shuffle`): right after monomorphization every SpecId
+and every closure number is renumbered by a permutation drawn from the seed,
+consistently through the graph and its registry, and code generation takes
+each round of pending lambdas in an order drawn from the seed. A program's
+output must not depend on the seed, except for the order of its top-level
+operations; the shuffle gate (`test/scripts/check-order-shuffle.sh`) compares
+the output of two seeds and of 0. It has the token `shuf=<seed>` when not 0,
+so that an artifact built under one seed is never reused under another.
+
+`shuffleSolver`, with a `shuffle` seed, also makes the solver take its work
+items in an order drawn from the seed (step B4,
+`Solver.Monomorphize.monomorphizeShuffled`), so its member ids, discovery
+SpecIds and other internal orders change too. The solver's result still
+depends on that order (part 05 step M7), so this is a probe, not part of the
+gate. Token `shufs`. Both are set only by the file, as
+`{ "test": { "shuffle": <seed>, "shuffleSolver": true } }`.
+
+-}
+type alias TestConfig =
+    { shuffle : Int
+    , shuffleSolver : Bool
     }
 
 
@@ -245,9 +274,13 @@ type alias ReprConfig =
 `stable` makes the names that the front end mints for functions it emits depend
 only on each function's own key and its owner, never on a counter over the
 whole run, so that an edit to one function does not rename unrelated ones
-(NAME\_001, `Compiler.IR.Mono.StableNames`). So far it covers local
-tail-recursive functions (`_tail_`) and `VirtualDom.lazy` thunks (`_lazy`).
-Off, every name is the one the compiler emitted before the switch existed, byte
+(NAME\_001, `Compiler.IR.Mono.StableNames`). It covers local tail-recursive
+functions (`_tail_`) and `VirtualDom.lazy` thunks (`_lazy`), spec symbols
+(`<Mod>_<name>_$_<H>`) and the CAF and hoisted specs named after them, closure
+symbols (`<ownerSym>_lambda_<k>`), closure kind numbers (`_closure_kind`), and
+the type keys written in function bodies. With it on, the pre-mono passes also
+number their fresh locals (`_eta<n>`, `_kv<n>`, `_pi<n>`) per definition instead
+of per run (plans/incremental-front-end-03-order-free-output.md B2). Off, every name is the one the compiler emitted before the switch existed, byte
 for byte; the switch is kept to measure the cost of stable names on one binary.
 On in `default`; it has the token `nst=0` only when off, so the default's `hash`
 is unchanged. In `eco-config.json` it is `{ "names": { "stable": false } }`.
@@ -258,24 +291,63 @@ per type, named `__eco_type_<A>_<B>` after the type's two-lane stable key
 everywhere code uses one by that symbol (`eco.type_id`, `eco.dbg`'s
 `arg_types`, `eco.value.eq`'s `type`, `@main`'s `eco.flags_type`), so that
 adding a type to a program adds one op and changes no other text (CGEN\_109,
-NAME\_001). It requires `stable` (code generation crashes with `typeDescs` on
-and `stable` off). The runtime rebuilds the same type graph from the
-descriptors (HEAP\_107). Off in `default`, with the token `ntd=1` when on; set
-only by the file, as `{ "names": { "typeDescs": true } }`.
+NAME\_001). It needs `stable`: with `stable` off it has no effect, and the
+program gets the type table (`typeDescsOn`). The runtime rebuilds the same type
+graph from the descriptors (HEAP\_107). On in `default` and `devDefaults` since
+2026-12-22 (plans/incremental-front-end-02-type-descriptors.md, T11), with the
+token `ntd=1` when in effect, so caches written before the switch are not
+reused; set only by the file, `{ "names": { "typeDescs": false } }` turning it
+off.
 
 `monoKeys` is an experiment (NAME\_002, `Compiler.Monomorphize.Solver.MonoKeys`):
 it computes, without changing what is emitted, the stable identifiers that
 incremental monomorphization would need: a normalised hash of every definition
 the monomorphizer reads, a filing key per spec, member keys, and per work item
-a record hash of its node with every run-wide id written by its key. It also
-numbers the pre-mono passes' fresh locals (`_eta<n>`, `_kv<n>`, `_pi<n>`) per
-definition instead of per run. It requires `stable` (monomorphization fails
+a record hash of its node with every run-wide id written by its key. No source
+position is in any of them, so moving a definition within its file changes
+none. It requires `stable` (monomorphization fails
 with it on and `stable` off). Off in `default`, with the token `nmk=1` when on;
 set only by the file. `monoKeysDump`, when not empty, is a file the keys are
-written to, one line per definition and one per spec. `monoKeysParts` chooses,
+written to, one line per definition (with a position hash as a diagnostic
+column), one per spec and one per member. `monoKeysParts` chooses,
 for measuring, which parts run: 1 the definition hashes, 2 the member keys of
 every interned member at each item end, 4 the per-item record forms; the
 default 7 runs all three.
+
+`dump`, when not empty, is a file the names dump is written to: one sorted,
+tab-separated line `kind key owner name [extra]` per name the front end mints
+for an emitted entity (specs, GO CAFs, hoisted CAFs, closures, local
+tail-recursive functions, lazy thunks, type keys) and per source lambda's stable
+identity (`Compiler.GenerateMlir.NamesDump`). It is what the locality gate
+(R4: a name may change only if its owner's input changed) compares between two
+builds. It changes nothing that is emitted, so it has no token in `hash`; set
+only by the file, as `{ "names": { "dump": "<file>" } }`.
+
+`unitsDump`, when not empty, is a file the output-unit dump is written to
+(`Compiler.GenerateMlir.Units`, plans/incremental-front-end-04-mlir-fragment-cache.md
+C1): one `module <home> <buckets>` line per home module, then one
+tab-separated line `unit symbol source owner` per top-level op, in emission
+order. Like `dump` it has no token in `hash` and is set only by the file.
+
+`bundle` makes the bytecode output a **bundle** (`ECOB`) of one MLIR bytecode
+fragment per output unit, each with its own kernel declarations, the type
+descriptors in a pool of units of their own (`Units.typeDescUnit`), instead of
+one module
+(plans/incremental-front-end-04-mlir-fragment-cache.md C2); the back end's
+loader (`eco::loadProgramModule`) merges the fragments into one module. It
+takes effect only with type descriptors in effect (`typeDescsOn`): the type
+table is one positional table, which no unit can carry alone. With it in
+effect, `--text-mlir` writes the same ops in the same order as one module,
+each shared declaration once. On in `default`, with the token `bndl=1` when in
+effect, so outputs written before the switch are not taken for bundles; set
+only by the file, `{ "names": { "bundle": false } }` turning it off.
+
+`slicesDump`, when not empty, is a file the slice dump is written to
+(plans/incremental-front-end-04-mlir-fragment-cache.md C3): per output unit its
+unit key, fragment hash and the hash of every top-level op, and per spec its
+slice hash and each slice component's hash. Slices are computed only when it is
+set. It changes nothing that is emitted, so it has no token in `hash`; set only
+by the file.
 
 -}
 type alias NamesConfig =
@@ -284,7 +356,29 @@ type alias NamesConfig =
     , monoKeys : Bool
     , monoKeysDump : String
     , monoKeysParts : Int
+    , dump : String
+    , unitsDump : String
+    , bundle : Bool
+    , slicesDump : String
     }
+
+
+{-| Whether code generation emits type descriptors (CGEN\_109): `typeDescs`
+with `stable` on. With `stable` off the program gets the type table whatever
+`typeDescs` says, so that `{ "names": { "stable": false } }` alone gives the
+output the compiler emitted before stable names existed.
+-}
+typeDescsOn : NamesConfig -> Bool
+typeDescsOn names =
+    names.typeDescs && names.stable
+
+
+{-| Whether the bytecode output is a bundle of per-unit fragments (`bundle`
+with type descriptors in effect, plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+-}
+bundleOn : NamesConfig -> Bool
+bundleOn names =
+    names.bundle && typeDescsOn names
 
 
 {-| The settings of the full garbage collection the compiler asks for just
@@ -405,7 +499,10 @@ type MonoEngine
 {-| The settings of monomorphization: which engine runs, the LSS settings the
 solver engine reads, and the watchdog limits.
 
-None of `diffDump`, `validate` and `stagingReport` has a token in `hash`.
+Neither `diffDump` nor `validate` has a token in `hash`; `stagingReport` has
+`stgRep=1`, since it adds attributes to the output (and so the fragment cache's
+stamp must tell it apart, plans/incremental-front-end-04-mlir-fragment-cache.md
+C3).
 `diffDump` adds the first differing node to the
 error `EngineDiff` gives on a mismatch. `validate` runs validators on the
 program before and after monomorphization and fails the compile on a
@@ -853,7 +950,8 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" }
+    , test = { shuffle = 0, shuffleSolver = False }
     }
 
 
@@ -1108,6 +1206,16 @@ decoderWith base =
         |> D.apply (D.optionalField "repr" (reprDecoder base.repr) base.repr)
         |> D.apply (D.optionalField "native" (nativeDecoder base.native) base.native)
         |> D.apply (D.optionalField "names" (namesDecoder base.names) base.names)
+        |> D.apply (D.optionalField "test" (testDecoder base.test) base.test)
+
+
+{-| A decoder for the `test` object, each key falling back to `base`.
+-}
+testDecoder : TestConfig -> D.Decoder x TestConfig
+testDecoder base =
+    D.pure TestConfig
+        |> D.apply (D.optionalField "shuffle" D.int base.shuffle)
+        |> D.apply (D.optionalField "shuffleSolver" D.bool base.shuffleSolver)
 
 
 {-| A decoder for the `names` object, each key falling back to `base`.
@@ -1120,6 +1228,10 @@ namesDecoder base =
         |> D.apply (D.optionalField "monoKeys" D.bool base.monoKeys)
         |> D.apply (D.optionalField "monoKeysDump" D.string base.monoKeysDump)
         |> D.apply (D.optionalField "monoKeysParts" D.int base.monoKeysParts)
+        |> D.apply (D.optionalField "dump" D.string base.dump)
+        |> D.apply (D.optionalField "unitsDump" D.string base.unitsDump)
+        |> D.apply (D.optionalField "bundle" D.bool base.bundle)
+        |> D.apply (D.optionalField "slicesDump" D.string base.slicesDump)
 
 
 {-| A decoder for the `native` object, each key falling back to `base`. A
@@ -1985,14 +2097,38 @@ hash cfg =
                 else
                     [ "nst=0" ]
                )
-            ++ (if cfg.names.typeDescs then
+            ++ (if typeDescsOn cfg.names then
                     [ "ntd=1" ]
+
+                else
+                    []
+               )
+            ++ (if bundleOn cfg.names then
+                    [ "bndl=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.mono.stagingReport then
+                    [ "stgRep=1" ]
 
                 else
                     []
                )
             ++ (if cfg.names.monoKeys then
                     [ "nmk=1" ]
+
+                else
+                    []
+               )
+            ++ (if cfg.test.shuffle /= 0 then
+                    [ "shuf=" ++ String.fromInt cfg.test.shuffle ]
+
+                else
+                    []
+               )
+            ++ (if cfg.test.shuffleSolver then
+                    [ "shufs" ]
 
                 else
                     []

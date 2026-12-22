@@ -171,6 +171,12 @@ rendering `M(m)`:
     `Engine.Env`.
   - This is 03 §5's `(holder, ordinal)` without the Origin split (§9 R6), computed on the side, so
     the PreMono supplies and member ints are unchanged.
+  - **Superseded by step N9 (2026-12-21):** the ordinal among all the holder's lambdas shifted
+    every later sibling, and every spec that takes one, when a lambda was added. `S(raw)` is now
+    `<pkg>/<Module>.<global>#<path>:<k>`: `<path>` is the names of the `let` definitions enclosing
+    the lambda (compiler-generated names skipped), `<k>` its position among the holder's lambdas
+    with that path. See plans/incremental-front-end-01-stable-names.md, step N9, for the options
+    weighed (a body-shape hash was built, measured and rejected).
 
 **Members are stable.** Every part of `M(m)` is a global name, a type structure, a holder ordinal,
 a per-spec instance ordinal or a captured local's name. None depends on discovery order or on

@@ -616,6 +616,11 @@ void eco::detail::createGlobalRootInitFunction(
             ecoGlobals.push_back(globalOp);
         }
     });
+    // Registered in name order, not module order, so this function does not
+    // change when the front end emits its globals in another order (B8, D5).
+    llvm::sort(ecoGlobals, [](LLVM::GlobalOp a, LLVM::GlobalOp b) {
+        return a.getSymName() < b.getSymName();
+    });
 
     LLVM::GlobalOp typeGraphGlobal = nullptr;
     if (auto sym = module.lookupSymbol<LLVM::GlobalOp>("__eco_type_graph")) {
@@ -1397,19 +1402,19 @@ void eco::detail::rewriteCafCallSitesFast(
 //
 // Each evaluation of a string literal is a call such as
 //
-//   %s = llvm.call @eco_alloc_string_literal_utf8(@__eco_str_N, len)
+//   %s = llvm.call @eco_alloc_string_literal_utf8(@__eco_str_<h>, len)
 //
 // which is not gc-leaf, because it may allocate, so RS4GC makes it a
 // statepoint. The cache gives each literal global an i64 slot and tests it, as
 // the CAF fast path does:
 //
-//   %bits  = llvm.load @__eco_strlit$__eco_str_N
+//   %bits  = llvm.load @__eco_strlit$__eco_str_<h>
 //   %isset = llvm.icmp ne %bits, 0
 //   scf.if %isset -> ptr<1> {
 //     scf.yield __eco_slot_to_hptr(%bits)            // no call, no statepoint
 //   } else {
 //     scf.yield llvm.call @eco_string_literal_utf8_fill(
-//                   @__eco_str_N, len, @__eco_strlit$__eco_str_N)
+//                   @__eco_str_<h>, len, @__eco_strlit$__eco_str_<h>)
 //   }
 //
 // The `*_fill` functions store into the slot only a value in PermanentSpace

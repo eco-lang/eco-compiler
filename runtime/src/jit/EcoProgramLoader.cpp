@@ -9,6 +9,7 @@
 
 #include "EcoBackend.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
 #include "EcoSpeculation.h"
 #include "EcoSplit.h"
 #include "EcoUnitPlan.h"
@@ -429,8 +430,10 @@ parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContex
         llvm::SourceMgr sm;
         sm.AddNewSourceBuffer(std::move(mlir), llvm::SMLoc());
         {
+            // A bundle of fragments is merged into one module (eco::loadProgramModule);
+            // the module is verified once, below.
             auto p = scope("  start: parse");
-            module = mlir::parseSourceFile<mlir::ModuleOp>(sm, context);
+            module = eco::loadProgramModule(sm, mlir::ParserConfig(context, /*verifyAfterParse=*/false));
         }
         bool verified = false;
         if (module) {

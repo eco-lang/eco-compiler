@@ -21,6 +21,7 @@
 #include "../dialect/EcoDialect.h"
 #include "../dialect/EcoOps.h"
 #include "../dialect/EcoTypeKeys.h"
+#include "../EcoProgramModule.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -185,7 +186,7 @@ bool lowerFileToJar(const JarJob &job, JarJobReport &report) {
         });
     }
     mlir::ParserConfig config(&context, /*verifyAfterParse=*/true);
-    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::parseSourceFile<mlir::ModuleOp>(source_mgr, config);
+    mlir::OwningOpRef<mlir::ModuleOp> module = eco::loadProgramModule(source_mgr, config);
     if (!module) {
         report.errors.insert(report.errors.end(), diagnostics.begin(), diagnostics.end());
         return fail("failed to parse " + job.input);

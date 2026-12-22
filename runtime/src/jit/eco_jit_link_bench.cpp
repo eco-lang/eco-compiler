@@ -241,7 +241,7 @@ int emit(int argc, char **argv) {
         for (auto g : (*whole)->getOps<mlir::LLVM::GlobalOp>())
             defined += g.getValue() || !g.getInitializerRegion().empty();
         whole->release()->erase();
-        for (unsigned p = 0; p * splitData < defined; ++p)
+        for (unsigned p = 0, n = eco::dataSliceCount(defined, splitData); p < n; ++p)
             order.push_back({e.dataUnitId(), "data", (int)p});
     }
     for (auto [root, kind] : {std::pair<const char *, const char *>{"__eco_init_globals", "init"},

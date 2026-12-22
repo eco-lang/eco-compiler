@@ -210,6 +210,8 @@ re-translate. `kernelMissHist` is filled only under `lss.report`.
 -}
 type alias LssStats =
     { setsZonked : Int
+    , mergedSpecs : Int -- specs `mergeConvergedSpecs` merged into another
+    , mergeBodiesDiffer : Int -- of those, the ones whose body differs from the kept one's once SpecIds are merged and closures renumbered (B6)
     , flexCtorSpecs : CoreDict.Dict Int ()
     , joinRounds : Int
     , retranslations : Int
@@ -266,7 +268,10 @@ they are local-multi functions or have no `varEnv` entry; `capMissing` the
 mints of a lambda with no `Env.lambdaFreeLocals` entry; `memoHit` the mints
 answered from `LssMemberTable.firstMint`; and `sigDrift`, under `lss.report`
 only, the memo hits whose freshly rendered key differs from the one the id was
-minted under.
+minted under. `tieChoice` counts the work items whose demand carries two or
+more member ids for one lambda key, where the μ-tie's choice among them is the
+smallest id, an order-dependent pick (plans/incremental-front-end-03-order-free-output.md
+B4).
 
 -}
 type alias LayoutQualStats =
@@ -282,6 +287,7 @@ type alias LayoutQualStats =
     , capMissing : Int
     , memoHit : Int
     , sigDrift : Int
+    , tieChoice : Int
     }
 
 
@@ -696,7 +702,7 @@ insertMemberProvisional mid g t =
 -}
 emptyLssStats : LssStats
 emptyLssStats =
-    { setsZonked = 0, flexCtorSpecs = CoreDict.empty, joinRounds = 0, retranslations = 0, widenedBySize = 0, widenedByKernel = 0, widenedByBudget = 0, devirtDirect = 0, devirtKernel = 0, sizeHist = CoreDict.empty, unqualifiedLambdaMints = 0, declinedKernelShape = 0, declinedKernelCNumber = 0, declinedKernelEmission = 0, declinedKernelArity = 0, kernelUnsolvedHist = CoreDict.empty, kernelMissHist = CoreDict.empty, setWriteSkip = 0, setWriteFlex = 0, setWriteTopJoin = 0, setWriteUnion = 0, joinIdenticalHit = 0, joinNoop = 0, joinChanged = 0, completionJoins = 0, completionJoinNoop = 0, widenedSizeHist = CoreDict.empty, slotsMinted = 0, grounding = { grounded = 0, deferred = 0 }, sigStats = { widenedBySigSize = 0, widenedByCf = 0, kernelFactHits = 0, kernelLicensed = 0, edgesInstalled = 0, flowDegraded = 0, multiSetsByArrow = CoreDict.empty, appliedArrows = CoreDict.empty, topMixedFlexSig = 0, topMixedFlexDemand = 0, argFlowCensus = CoreDict.empty, settled = emptySettledStats, qShadow = emptyQShadowStats, qInfer = emptyQShadowStats }, layoutQual = { mints = 0, shared = 0, fallback = 0, tieBypass = 0, instApplied = 0, instCapped = 0, instRootSkip = 0, capQualified = 0, capOpaque = 0, capMissing = 0, memoHit = 0, sigDrift = 0 } }
+    { setsZonked = 0, mergedSpecs = 0, mergeBodiesDiffer = 0, flexCtorSpecs = CoreDict.empty, joinRounds = 0, retranslations = 0, widenedBySize = 0, widenedByKernel = 0, widenedByBudget = 0, devirtDirect = 0, devirtKernel = 0, sizeHist = CoreDict.empty, unqualifiedLambdaMints = 0, declinedKernelShape = 0, declinedKernelCNumber = 0, declinedKernelEmission = 0, declinedKernelArity = 0, kernelUnsolvedHist = CoreDict.empty, kernelMissHist = CoreDict.empty, setWriteSkip = 0, setWriteFlex = 0, setWriteTopJoin = 0, setWriteUnion = 0, joinIdenticalHit = 0, joinNoop = 0, joinChanged = 0, completionJoins = 0, completionJoinNoop = 0, widenedSizeHist = CoreDict.empty, slotsMinted = 0, grounding = { grounded = 0, deferred = 0 }, sigStats = { widenedBySigSize = 0, widenedByCf = 0, kernelFactHits = 0, kernelLicensed = 0, edgesInstalled = 0, flowDegraded = 0, multiSetsByArrow = CoreDict.empty, appliedArrows = CoreDict.empty, topMixedFlexSig = 0, topMixedFlexDemand = 0, argFlowCensus = CoreDict.empty, settled = emptySettledStats, qShadow = emptyQShadowStats, qInfer = emptyQShadowStats }, layoutQual = { mints = 0, shared = 0, fallback = 0, tieBypass = 0, instApplied = 0, instCapped = 0, instRootSkip = 0, capQualified = 0, capOpaque = 0, capMissing = 0, memoHit = 0, sigDrift = 0, tieChoice = 0 } }
 
 
 {-| The signature that says nothing: no arrow facts, and trivial, so no
@@ -2179,12 +2185,14 @@ type alias Env =
     , limits : Config.SpecLimits
     , lambdaFreeLocals : Array (Maybe (List String))
     , kernelAliasArities : Dict ( String, String, String ) (List ( String, Int )) -- kernel -> (alias, its declared arity) per kernel alias (MONO_037)
+    , shuffleSeed : Int -- test.shuffle with test.shuffleSolver: not 0 takes work items in a drawn order (Monomorphize.drain)
     }
 
 
 {-| The whole state of a monomorphization run, threaded through every `Step`.
 
-The fields above `store` are run-global and survive `resetItem`; `store` and
+The fields above `store` are run-global and survive `resetItem`, except
+`kernelArgCounter`, which `resetItem` zeroes; `store` and
 the fields after it belong to the current work item and are replaced by
 `resetItem` (see the module docstring). `superTable` starts as the type
 checker's constraints on type variables and gains the `number` constraints that
@@ -2214,7 +2222,7 @@ type alias S =
     , registry : Mono.SpecializationRegistry
     , ports : List Mono.PortRegistration
     , lambdaCounter : Int
-    , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to (MONO_037)
+    , kernelArgCounter : Int -- names the locals an over-applied kernel call's arguments are bound to (MONO_037); per item: `resetItem` zeroes it
     , superTable : Dict Int Vars.SuperType
     , nextMVarId : TypeIds.MVarId
     , lssSignatures : Array (Maybe LssSignature) -- by global id
@@ -3289,11 +3297,13 @@ freshStore =
 translated: an empty store, empty memos, an empty variable environment and
 multi-instance stacks, and an empty `ItemAux`, which also clears any pending
 failure. Anything still needed from the previous item's store must have been
-read out before this.
+read out before this. The counter of the `$ka<n>` locals (`kernelArgCounter`)
+starts again at 0, so an item's local names do not depend on the items
+translated before it (plans/incremental-front-end-03-order-free-output.md B2).
 -}
 resetItem : S -> S
 resetItem s =
-    { s | store = freshStore, memo = CoreDict.empty, revMemo = Array.empty, varEnv = CoreDict.empty, numberMulti = [], localMulti = [], derivedDestructors = CoreDict.empty, localCanTypes = CoreDict.empty, itemAux = emptyItemAux }
+    { s | kernelArgCounter = 0, store = freshStore, memo = CoreDict.empty, revMemo = Array.empty, varEnv = CoreDict.empty, numberMulti = [], localMulti = [], derivedDestructors = CoreDict.empty, localCanTypes = CoreDict.empty, itemAux = emptyItemAux }
 
 
 {-| Binds a local variable's name to its mono type in `varEnv`.
@@ -3719,7 +3729,8 @@ the member, family and filing keys (two-lane hashes); `keyTypes` and
 type with no type variable, exactly. `visiting` holds the members whose key is
 being computed. `memberOwner` and `specOwner` map a key back to the first id
 that had it, to count collisions. `records` holds each spec's record. `bodies`
-holds the definitions' body hashes.
+holds the definitions' body hashes (no source position in them), and
+`bodyPositions` their position hashes, kept only for the dump.
 -}
 type alias MonoKeys =
     { enabled : Bool
@@ -3738,6 +3749,7 @@ type alias MonoKeys =
     , specOwner : Dict ( Int, Int ) Int
     , records : Dict Int MonoKeysRecord
     , bodies : Dict String ( Int, Int )
+    , bodyPositions : Dict String ( Int, Int )
     , census : MonoKeysCensus
     }
 
@@ -3789,6 +3801,7 @@ disabledMonoKeys =
     , specOwner = CoreDict.empty
     , records = CoreDict.empty
     , bodies = CoreDict.empty
+    , bodyPositions = CoreDict.empty
     , census = { defs = 0, defFallbacks = 0, members = 0, specs = 0, records = 0, retranslated = 0, collisions = 0, fallbacks = 0, memberCycles = 0 }
     }
 

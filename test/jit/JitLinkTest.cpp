@@ -14,6 +14,7 @@
 #include "../../runtime/src/jit/EcoJIT.h"
 #include "../../runtime/src/jit/EcoJITLink.h"
 #include "../../runtime/src/jit/EcoProgramLoader.h"
+#include "../../runtime/src/codegen/EcoUnitLowering.h"
 #include "../../runtime/src/jit/EcoStubBlock.h"
 
 #include "llvm/BinaryFormat/ELF.h"
@@ -1271,28 +1272,46 @@ void testDataSliceRefusals() {
 
 // The chain program with three more data globals, each pointing at the next (@idp3 -> @idp2 ->
 // @idp -> @id): with one global per data slice, the last function reaches @id across slices.
+// Data slices are hash buckets of the global's name (dataSliceOf, B8a), not one global per slice:
+// the two globals added here are named so that, with @idp, the three land in three different
+// slices of the dataSliceCount(3, 1) = 4 there are.
+std::vector<std::string> slicedChainGlobals() {
+    const unsigned slices = eco::dataSliceCount(3, 1);
+    std::vector<std::string> names{"idp"};
+    std::set<unsigned> used{eco::dataSliceOf("idp", slices)};
+    for (int k = 2; names.size() < 3; ++k) {
+        const std::string n = "idp" + std::to_string(k);
+        if (used.insert(eco::dataSliceOf(n, slices)).second)
+            names.push_back(n);
+    }
+    return names;
+}
+
+// chainModule(n) with f(n-1) reaching @id through three data globals, each in a slice of its own:
+// @g2 holds &@g1, @g1 holds &@idp, @idp holds &@id.
 std::string slicedChainModule(int n) {
     std::string m = chainModule(n);
+    const std::vector<std::string> g = slicedChainGlobals();
     const std::string decl = "  llvm.mlir.global internal constant @idp() : !llvm.ptr {\n"
                              "    %f = llvm.mlir.addressof @id : !llvm.ptr\n"
                              "    llvm.return %f : !llvm.ptr\n  }\n";
     std::string more = decl;
-    for (int k = 2; k <= 3; ++k)
-        more += "  llvm.mlir.global internal constant @idp" + std::to_string(k) + "() : !llvm.ptr {\n"
-                "    %f = llvm.mlir.addressof @idp" + (k == 2 ? std::string("") : std::to_string(k - 1)) +
-                " : !llvm.ptr\n    llvm.return %f : !llvm.ptr\n  }\n";
+    for (int k = 1; k <= 2; ++k)
+        more += "  llvm.mlir.global internal constant @" + g[k] + "() : !llvm.ptr {\n"
+                "    %f = llvm.mlir.addressof @" + g[k - 1] + " : !llvm.ptr\n    llvm.return %f : !llvm.ptr\n  }\n";
     m.replace(m.find(decl), decl.size(), more);
     const std::string load = "    %pp = llvm.mlir.addressof @idp : !llvm.ptr\n";
     m.replace(m.find(load), load.size(),
-              "    %p3 = llvm.mlir.addressof @idp3 : !llvm.ptr\n"
+              "    %p3 = llvm.mlir.addressof @" + g[2] + " : !llvm.ptr\n"
               "    %p2 = llvm.load %p3 : !llvm.ptr -> !llvm.ptr\n"
               "    %pp = llvm.load %p2 : !llvm.ptr -> !llvm.ptr\n");
     return m;
 }
 
 // lazyDataSlices (L3, L7): LoadOptions::dataSliceGlobals = 1 slices the data unit of a lazy run
-// into one object per global; the program reaches its function across the slices; one event and
-// one objects.csv row (with its own hash) per slice. Under RuntimeDyld the option fails the load.
+// into dataSliceCount(definitions, 1) hash slices, an object for each that defines something
+// (three here, one per global, by the fixture's names); the program reaches its function across
+// the slices; one event and one objects.csv row (with its own hash) per object. Under RuntimeDyld the option fails the load.
 void testLazyDataSlices() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -1317,7 +1336,7 @@ void testLazyDataSlices() {
         for (const auto &x : ev.objects)
             slices += x.name.rfind("eco-data.", 0) == 0;
         std::fprintf(stderr, "lazyDataSlices: %d slices\n", slices);
-        CHILD_CHECK(slices >= 3);   // @idp, @idp2, @idp3 at least
+        CHILD_CHECK(slices >= 3);   // @idp and the two others, each in a slice of its own
         p->finishForExit();
         std::FILE *f = std::fopen((prefix + ".objects.csv").c_str(), "r");
         CHILD_CHECK(f != nullptr);

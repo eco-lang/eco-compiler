@@ -574,13 +574,15 @@ struct BuiltModule {
 };
 
 // Builds one module from `members`, the node indices of `F.g` with their
-// roles (1 owned, 2 import copy, 3 declaration), ascending by index, as
+// roles (1 owned, 2 import copy, 3 declaration), in the order the module is to
+// have (ascending by index for a partition, by role and name for a unit), as
 // `EcoSplit.h`'s file comment describes (role 4: a demoted global definition,
 // `cloneDataSliceModule`). Owned functions are recorded for a
 // later move or cloned (`owned`). `withNonSymbolOps` also clones the source's
 // non-symbol operations other than the module flags (partition 0, or the
 // data unit). `hiddenProgramDecls` gives declarations of symbols the source
-// defines hidden visibility (lazy units, CGEN_106) instead of default. Reads
+// defines hidden visibility (lazy units, CGEN_106) instead of default, and
+// declares array globals with length 0. Reads
 // `F` and its source only, so several threads may call it at once.
 void buildModuleFromRoles(const SplitFacts &F,
                           llvm::ArrayRef<std::pair<uint32_t, uint8_t>> members,
@@ -655,6 +657,14 @@ void buildModuleFromRoles(const SplitFacts &F,
                 gv.removeValueAttr();
                 gv.setLinkage(LLVM::Linkage::External);
                 gv.setVisibility_(vis);
+                // A lazy unit declares an array global with no length (B8c,
+                // CGEN_106): a declaration is used by address only, and a
+                // length would tie the unit's digest to the definition's
+                // size (`__eco_type_roots` grows with every type added).
+                // AOT partitions keep the type (their output is unchanged).
+                if (hiddenProgramDecls)
+                    if (auto at = dyn_cast<LLVM::LLVMArrayType>(gv.getGlobalType()))
+                        gv.setGlobalType(LLVM::LLVMArrayType::get(at.getElementType(), 0));
             }
             m.getBody()->push_back(d);
             last = d;
@@ -1335,7 +1345,7 @@ std::vector<std::vector<uint32_t>> referencedUnits(
 
 namespace {
 
-// The roles of `cloneUnitModule`'s module for `spec`, ascending by node.
+// The roles of `cloneUnitModule`'s module for `spec`, in canonical order (by role, then by symbol name; B8b).
 llvm::Expected<std::vector<std::pair<uint32_t, uint8_t>>>
 unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
     const symgraph::Graph &g = F.g;
@@ -1394,8 +1404,16 @@ unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
         for (uint32_t t : g.extraRoots)
             role.try_emplace(t, 3);
 
+    // Canonical order (B8b, CGEN_106): owned, then import copies, then
+    // declarations, each in byte-wise symbol order, so the unit module (its
+    // digest and its object) does not depend on the source's module order.
     std::vector<std::pair<uint32_t, uint8_t>> members(role.begin(), role.end());
-    std::sort(members.begin(), members.end());
+    std::sort(members.begin(), members.end(),
+              [&](const std::pair<uint32_t, uint8_t> &a, const std::pair<uint32_t, uint8_t> &b) {
+                  if (a.second != b.second)
+                      return a.second < b.second;
+                  return g.nodes[a.first].name.getValue() < g.nodes[b.first].name.getValue();
+              });
     return members;
 }
 

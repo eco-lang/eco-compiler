@@ -62,6 +62,10 @@ plans/eco-span-06 D1.1-D1.2 add kernel and accessor members:
   - An `OriginKernel` member, a two-argument call, and a forwarder at SpecId 1
     (a closure whose body only calls the kernel with its parameters): the
     callee becomes SpecId 1 and `devirtPost.fn` is 1.
+  - Two forwarders of the kernel, at SpecIds 1 and 2, where spec 2's symbol
+    sorts first: the callee becomes SpecId 2. The forwarder is the least spec
+    symbol, not the smallest SpecId
+    (plans/incremental-front-end-03-order-free-output.md B4).
   - The same kernel with only a forwarder of another kernel: no rewrite, one
     `g1kernelNoFwd` in `siteDeclines`.
   - An under-applied kernel call (one argument, a two-parameter callee type): no
@@ -235,6 +239,20 @@ suite =
                     , \( g, _ ) -> Expect.equal (Just 1) (firstCalleeSpec g)
                     ]
                     ( graph, stats )
+        , Test.test "k|-origin with two forwarders: the least symbol, not the smallest SpecId" <|
+            \() ->
+                let
+                    reg =
+                        registryOf [ Nothing, Just ( Mono.Global home "add", intFn2 ), Just ( Mono.Global home "add", intFn2 ) ]
+
+                    ( graph, _ ) =
+                        runNodes
+                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
+                            { reg | symbols = Array.fromList [ "M_main_$_1", "M_add_$_9", "M_add_$_5" ] }
+                            [ forwarder "add", forwarder "add" ]
+                            [ callSiteTyped 2 intFn2use intRet ]
+                in
+                Expect.equal (Just 2) (firstCalleeSpec graph)
         , Test.test "k|-origin with no forwarder of that kernel: declined g1kernelNoFwd" <|
             \() ->
                 let

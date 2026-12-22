@@ -178,7 +178,7 @@ type alias Ctx =
     { candidates : CoreDict.Dict String Candidate
     , metrics : Metrics
     , fresh : Int -- the N of the next copy's `_piN` suffix
-    , perDefFresh : Maybe (CoreDict.Dict String Int) -- with names.monoKeys: each definition's own next N, kept across rounds
+    , perDefFresh : Maybe (CoreDict.Dict String Int) -- with names.stable: each definition's own next N, kept across rounds
     , fuel : Int -- rounds left
     , state : AssignMVarIds.GlobalMVarState
     , censusOn : Bool
@@ -227,7 +227,8 @@ optimize =
 
 
 {-| `optimize`, with the `_piN` counter kept per definition when
-`perDefinition` is set (`names.monoKeys`, NAME\_002): each node starts from
+`perDefinition` is set (`names.stable`, NAME\_001;
+plans/incremental-front-end-03-order-free-output.md B2): each node starts from
 the count its own earlier rounds reached, never from another definition's, so
 two copies spliced into one definition still get two suffixes, and a copy's
 names do not depend on how many copies the definitions before it took.

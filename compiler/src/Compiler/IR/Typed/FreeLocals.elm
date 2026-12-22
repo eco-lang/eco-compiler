@@ -18,8 +18,9 @@ sets of those names (`Compiler.Monomorphize.Solver.Engine.captureSigFor`,
 plans/lss-capture-qualified-members.md), and it needs them at mint sites that
 hold only the lambda's id, so they are computed once per run, here.
 
-`lambdaHolders` names each source lambda by where it is in the source, for the
-stable emitted names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`).
+`lambdaHolders` names each source lambda by its holder, the named `let`
+definitions around it and its position among their lambdas, for the stable
+emitted names of NAME\_001 (`Compiler.Monomorphize.Solver.MemberNames`).
 
 @docs freeLocals, children
 @docs lambdaTable, lambdaHolders
@@ -97,18 +98,36 @@ tableExpr expr acc =
 
 {-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
 in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to a name that
-says where the lambda is in the source: `<author>/<project>/<Module>.<holder>#<ordinal>`.
+says where the lambda is in the source:
+`<author>/<project>/<Module>.<holder>#<path>:<k>`.
 
 The holder is the global whose node contains the lambda; in a `Cycle`, it is the
 cycle's own definition (value or function) that contains it, named by the
-definition's name in the module of the cycle's key. The ordinal is the lambda's
-position among the lambdas of that holder in the pre-order walk `lambdaTable`
-makes (a lambda before the lambdas inside it, children in `children` order),
-from 0.
+definition's name in the module of the cycle's key.
 
-So the name depends only on the holder's own body, never on the run-wide
+The path is the names of the `let` definitions (values, functions and tail
+functions) whose bound expression or loop body encloses the lambda, outermost
+first, joined by `/`; empty for a lambda outside every named `let` definition,
+the holder's own top-level lambda included. A name the compiler generated
+(it starts with `_`, which no Elm name can, and ends with a counter: `_v3`,
+`_eta12`) is not part of a path, so a destructuring `let` adds no step. `k` is
+the lambda's position, from 0, among the lambdas with the same path in the
+holder's pre-order walk (`lambdaTable`'s: a lambda before the lambdas inside it,
+children in `children` order), so `let go x = ...` is `#go:0` and the first
+anonymous lambda inside `go`'s body `#go:1`.
+
+So a lambda's name does not change when the holder's code outside its innermost
+named definition changes, when a lambda is added to or removed from another
+named definition, when a lambda is added after it in its own, or when its own
+body is edited (step N9 of plans/incremental-front-end-01-stable-names.md). It
+changes when a lambda is added before it within its innermost named definition,
+or when that definition or an enclosing one is renamed.
+
+The name depends only on the holder's own body, never on the run-wide
 source-lambda id supply, and two lambdas never share a name: a global, and a
-definition in a module, has one node. Should an id occur twice, its first
+definition in a module, has one node, and within a holder a path's positions
+are distinct (two definitions of one name in different branches share the
+path, and their lambdas share its count). Should an id occur twice, its first
 occurrence in global order wins.
 
 -}
@@ -144,7 +163,7 @@ lambdaHolders nodes =
 
 
 {-| Returns `<author>/<project>/<Module>.<name>#`, the part of a lambda's holder
-name before its ordinal.
+name before its path.
 -}
 holderPrefix : ModuleName.Canonical -> Name -> String
 holderPrefix (ModuleName.Canonical ( author, project ) moduleName) name =
@@ -152,30 +171,34 @@ holderPrefix (ModuleName.Canonical ( author, project ) moduleName) name =
 
 
 {-| Returns `acc` with the lambdas of `exprs`, walked in order, named after
-`prefix` with their ordinals from 0.
+`prefix` with their paths and positions.
 -}
 holdersOf : String -> List (TOpt.Expr TypeIds.MVarId) -> CoreDict.Dict Int String -> CoreDict.Dict Int String
 holdersOf prefix exprs acc =
-    Tuple.second (List.foldl (holderExpr prefix) ( 0, acc ) exprs)
+    Tuple.second (List.foldl (holderExpr prefix "") ( CoreDict.empty, acc ) exprs)
 
 
-{-| Returns the next ordinal and `acc` with every lambda in `expr`, `expr`
-included, named in pre-order.
+{-| Returns the count of lambdas met so far per path, and `acc` with every
+lambda in `expr`, `expr` included, named in pre-order, `path` being the path of
+`expr`'s position.
 -}
-holderExpr : String -> TOpt.Expr TypeIds.MVarId -> ( Int, CoreDict.Dict Int String ) -> ( Int, CoreDict.Dict Int String )
-holderExpr prefix expr ( ord, acc ) =
+holderExpr : String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
+holderExpr prefix path expr ( counts, acc ) =
     let
         named lam =
             let
                 raw =
                     Id.toComparable lam
+
+                k =
+                    Maybe.withDefault 0 (CoreDict.get path counts)
             in
-            ( ord + 1
+            ( CoreDict.insert path (k + 1) counts
             , if CoreDict.member raw acc then
                 acc
 
               else
-                CoreDict.insert raw (prefix ++ String.fromInt ord) acc
+                CoreDict.insert raw (prefix ++ path ++ ":" ++ String.fromInt k) acc
             )
 
         next =
@@ -187,9 +210,34 @@ holderExpr prefix expr ( ord, acc ) =
                     named lam
 
                 _ ->
-                    ( ord, acc )
+                    ( counts, acc )
     in
-    List.foldl (holderExpr prefix) next (children expr)
+    case expr of
+        TOpt.Let def body _ ->
+            let
+                inner n =
+                    if String.startsWith "_" n then
+                        path
+
+                    else if String.isEmpty path then
+                        n
+
+                    else
+                        path ++ "/" ++ n
+
+                afterDef =
+                    case def of
+                        TOpt.Def _ n bound _ ->
+                            holderExpr prefix (inner n) bound next
+
+                        TOpt.TailDef _ n _ loopBody _ _ ->
+                            holderExpr prefix (inner n) loopBody next
+            in
+            holderExpr prefix path body afterDef
+
+        _ ->
+            List.foldl (holderExpr prefix path) next (children expr)
+
 
 
 -- ============================================================================

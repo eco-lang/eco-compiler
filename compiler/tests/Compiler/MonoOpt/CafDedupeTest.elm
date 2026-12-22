@@ -9,8 +9,8 @@ equal.
 
 A spec is one node of a `MonoGraph`, numbered by its position in the node
 array. When the pass finds a group of equal `MonoDefine` specs, it keeps the one
-with the smallest number, the canonical spec, and removes the others, the
-victims, by setting their node to `Nothing`. References to a victim written as
+with the least symbol (`StableNames.symbolOf`; the fixtures' legacy symbols sort
+as their numbers), the canonical spec, and removes the others, the victims, by setting their node to `Nothing`. References to a victim written as
 `MonoVarGlobal` in expressions, and the graph's flags init (`flagsDecoder`) and
 `main`, are redirected to the canonical spec.
 
@@ -38,6 +38,9 @@ The tests establish:
     nothing.
   - On `cascadeGraph`, the stats report two groups, two removed specs and at
     least two rounds, and specs 1 and 3 are `Nothing`.
+  - On `testGraph` with stable symbols under which spec 2's sorts before spec
+    0's, spec 2 is kept and spec 0 removed: the choice follows the symbols,
+    not the SpecIds (plans/incremental-front-end-03-order-free-output.md B4).
 
 Among what is not tested: the redirection of `main`;
 references inside closure captures, `let`s, `case`s and other expression forms
@@ -60,12 +63,33 @@ import Kv
 import Test exposing (Test)
 
 
-{-| The five tests of the dedupe pass described in the module docstring.
+{-| The tests of the dedupe pass described in the module docstring.
 -}
 suite : Test
 suite =
     Test.describe "CafDedupe"
-        [ Test.test "identical thunks merge onto the lowest specId; refs and the flags init remap" <|
+        [ Test.test "the canonical spec is the least symbol, not the smallest SpecId" <|
+            \_ ->
+                let
+                    (Mono.MonoGraph g0) =
+                        testGraph
+
+                    reg =
+                        g0.registry
+
+                    ( Mono.MonoGraph g1, _ ) =
+                        CafDedupe.run (Mono.MonoGraph { g0 | registry = { reg | symbols = Array.fromList [ "M_z_$_9", "M_c_$_1", "M_a_$_5", "M_k_$_2" ] } })
+                in
+                Expect.equal ( True, True )
+                    ( Array.get 0 g1.nodes == Just Nothing
+                    , case Array.get 2 g1.nodes of
+                        Just (Just (Mono.MonoDefine _ _)) ->
+                            True
+
+                        _ ->
+                            False
+                    )
+        , Test.test "identical thunks merge onto the lowest specId; refs and the flags init remap" <|
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =

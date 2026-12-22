@@ -78,7 +78,7 @@ What the tests establish:
     `TestMod` spec symbol (`TestMod_<name>_$_<digits>`), and each is a lambda
     symbol of the second variant too.
   - "adding an unrelated type leaves the other type keys unchanged": with
-    `names.stable` on, the first type variant has an `arith.constant` marked
+    `names.stable` on and `names.typeDescs` off, the first type variant has an `arith.constant` marked
     `eco.type_key`, every marked value is at least 2^32, and every one of the
     first variant is one of the second, which has at least one more.
   - "names.typeDescs: adding an unrelated type changes no function and no other
@@ -89,7 +89,8 @@ What the tests establish:
     one `eco.type_id`, the second has more descriptors, every op it adds is a
     descriptor, a function (`dq`'s spec) or a declaration, and neither has an
     `eco.type_table`, `type_keys` or `eco.type_key`. Under `names.stable`
-    alone the same edit changes the `eco.type_table` op (the ranks shift).
+    alone (`names.typeDescs` off) the same edit changes the `eco.type_table`
+    op (the ranks shift).
   - "names.stable off writes no type keys": with the switch off, the output
     has neither `eco.type_key` nor `type_keys`.
   - "names.stable off keeps the legacy tail symbol": with the switch off, each
@@ -209,7 +210,7 @@ suite =
                         Expect.fail ("Compilation of the second variant failed: " ++ msg)
         , test "adding an unrelated type leaves the other type keys unchanged" <|
             \_ ->
-                case ( Pipeline.runToMlirWith Config.default typesA, Pipeline.runToMlirWith Config.default typesB ) of
+                case ( Pipeline.runToMlirWith stableOnly typesA, Pipeline.runToMlirWith stableOnly typesB ) of
                     ( Ok a, Ok b ) ->
                         let
                             keysA =
@@ -289,7 +290,7 @@ suite =
                         Expect.fail ("Compilation of the second variant failed: " ++ msg)
         , test "names.stable alone: adding an unrelated type changes the type table" <|
             \_ ->
-                case ( Pipeline.runToMlirWith Config.default typesA, Pipeline.runToMlirWith Config.default typesB ) of
+                case ( Pipeline.runToMlirWith stableOnly typesA, Pipeline.runToMlirWith stableOnly typesB ) of
                     ( Ok a, Ok b ) ->
                         let
                             tableOf m =
@@ -372,16 +373,30 @@ namesOff =
         d =
             Config.default
     in
-    { d | names = { stable = False, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 } }
+    { d | names = { stable = False, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
 
 
+{-| `names.stable` on and `names.typeDescs` off: type keys and one type table.
+-}
+stableOnly : Config.EcoConfig
+stableOnly =
+    let
+        d =
+            Config.default
+    in
+    { d | names = { stable = True, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+
+
+{-| `names.typeDescs` on, as it is by default; spelled out so that the test
+does not depend on the default.
+-}
 typeDescsOn : Config.EcoConfig
 typeDescsOn =
     let
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7 } }
+    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
 
 
 {-| The text of each top-level op of the module text `mlir`: each starts on a

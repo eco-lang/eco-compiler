@@ -3381,7 +3381,7 @@ type MonoGraph
         , callEdges : Array (Maybe (List Int))
         , specHasEffects : BitSet -- SpecIds whose node refers to a Debug kernel function
         , specValueUsed : BitSet -- SpecIds some node refers to, and main's
-        , ports : List PortRegistration
+        , ports : List PortRegistration -- by key with the solver engine
         , flagsDecoder : Maybe SpecId
         , flagsType : Maybe MonoType -- the host flags' type (PORT_007), Nothing without host flags
         , lssMemberOrigins : Dict Int MemberOrigin -- for members that are not lambdas

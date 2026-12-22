@@ -120,6 +120,7 @@
 #include "EcoLoopSwap.h"
 #include "EcoObjectLowering.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
 #include "EcoSplit.h"
 #include "EcoUnitLowering.h"
 #include "EcoUnitPlan.h"
@@ -637,7 +638,7 @@ int main(int argc, char **argv) {
     }
     llvm::SourceMgr sm;
     sm.AddNewSourceBuffer(std::move(*file), llvm::SMLoc());
-    auto module = mlir::parseSourceFile<mlir::ModuleOp>(sm, &context);
+    auto module = eco::loadProgramModule(sm, mlir::ParserConfig(&context, /*verifyAfterParse=*/false));
     if (!module || mlir::failed(mlir::verify(*module))) {
         llvm::errs() << "eco-native-lower-check: invalid MLIR\n";
         return 1;

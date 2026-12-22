@@ -1,0 +1,11 @@
+--- a/src/ProbeMany.elm
++++ b/src/ProbeMany.elm
+@@ -28,7 +28,7 @@
+ 
+ g5 : Int -> String
+ g5 n =
+-    if n == 5 then "lit-5-a" else "lit-5-b"
++    if n == 5 then "lit-5-a" else "lit-5-b" ++ "EARLY-NEW"
+ 
+ 
+ g6 : Int -> String

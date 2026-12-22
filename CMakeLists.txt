@@ -1962,6 +1962,9 @@ add_custom_target(check
     # (plans/compiler-source-tree-reorganization.md, rule 4).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src --merge
+    # Every config field code generation reads has a Config.hash token, or the fragment cache's
+    # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
     ${_eco_run_cache_checks}
     # The static_assert translation units (test/static-asserts), compiled with the build tree's flags, and
@@ -2316,6 +2319,9 @@ add_custom_target(full
     # (plans/compiler-source-tree-reorganization.md, rule 4).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src --merge
+    # Every config field code generation reads has a Config.hash token, or the fragment cache's
+    # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
     ${_full_casemap_check}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}

@@ -78,7 +78,9 @@ once whenever a program is switched between `ECO_RUN_TIER=off` and the default.
 Before the program's `main` runs, `eco-run` parses and optimises the whole module and compiles
 only what `main` needs first: the global initialisers, and `main` with the functions certain to run
 with it. Every other function is compiled the first time it is called, together with the functions
-certain to run with it. Such a group is a **unit**. The program waits while its unit is compiled.
+certain to run with it that nothing else calls or names. Such a group is a **unit**. Which unit a
+function is in depends only on it and its one caller, never on the order of the program, so an
+edit elsewhere does not move it and its cached object stays usable. The program waits while its unit is compiled.
 This wait is a **pause**, and the lowering report counts pauses. Later calls of the function cost
 one extra jump. A short run therefore compiles only the part of the program it uses.
 

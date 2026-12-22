@@ -51,7 +51,10 @@ is the hash of its filing key and of its node, where every `SpecId` is written
 by its filing key (and collected as a reference), every `LambdaId` by its K3
 ordinal, every member by its K4 key, every type variable id by the ordinal of
 its first occurrence in the node, and every `$ka<n>` local (a run-wide counter
-of the translation, MONO\_037) by the ordinal of its first occurrence. Types
+of the translation, MONO\_037) by the ordinal of its first occurrence. Source
+regions are left out, as in the body hash (`Compiler.IR.Typed.BodyHash` says
+why no position reaches the emitted code), so an edit above a definition in
+its module changes none of its records. Types
 are hashed one hash-consed node at a time and memoized when they hold no type
 variable. A re-translated spec's record replaces its first one
 (`retranslated`); the re-translation reuses its first translation's lambda
@@ -69,7 +72,6 @@ not defined in its item. Both are expected to be 0.
 
 import Array
 import Compiler.Config as Config
-import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
 import Compiler.Core.Index as Index
 import Compiler.Core.StableHash as SH
@@ -118,10 +120,10 @@ init cfg nodes =
 
         bodies =
             if hasPart 1 cfg.monoKeysParts then
-                BodyHash.hashNodes True nodes
+                BodyHash.hashNodes (cfg.monoKeysDump /= "") nodes
 
             else
-                { hashes = Dict.empty, fallbacks = 0 }
+                { hashes = Dict.empty, positions = Dict.empty, fallbacks = 0 }
 
         census =
             base.census
@@ -131,6 +133,7 @@ init cfg nodes =
         , parts = cfg.monoKeysParts
         , holders = FreeLocals.lambdaHolders nodes
         , bodies = bodies.hashes
+        , bodyPositions = bodies.positions
         , census = { census | defs = Dict.size bodies.hashes, defFallbacks = bodies.fallbacks }
     }
 
@@ -187,14 +190,14 @@ endItem specId node s =
 
 
 {-| The census entries for the `NAMES` line, and, when `dump` says so, the
-dump: one line per definition (name, body hash, body hash without regions),
-one per spec record (global, filing key, record hash, number of references)
-and one per keyed member (key, and the key as a tree three levels deep,
-`memberTree`), each group sorted. `nodes` is the graph the run consumed, read
-again only for the dump's region-free hashes.
+dump: one line per definition (name, body hash, and the position hash that
+`init` computed in the same walk, `-` for a link), one per spec record
+(global, filing key, record hash, number of references) and one per keyed
+member (key, and the key as a tree three levels deep, `memberTree`), each group
+sorted.
 -}
-finish : Bool -> Mono.SpecializationRegistry -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> MonoKeys -> ( Dict String Int, Maybe String )
-finish dump reg nodes mk =
+finish : Bool -> Mono.SpecializationRegistry -> MonoKeys -> ( Dict String Int, Maybe String )
+finish dump reg mk =
     let
         c =
             mk.census
@@ -214,17 +217,10 @@ finish dump reg nodes mk =
 
         text () =
             let
-                plain =
-                    if hasPart 1 mk.parts then
-                        (BodyHash.hashNodes False nodes).hashes
-
-                    else
-                        Dict.empty
-
                 defLines =
                     Dict.foldr
                         (\name h acc ->
-                            ("def\t" ++ name ++ "\t" ++ showKey h ++ "\t" ++ Maybe.withDefault "-" (Maybe.map showKey (Dict.get name plain))) :: acc
+                            ("def\t" ++ name ++ "\t" ++ showKey h ++ "\t" ++ Maybe.withDefault "-" (Maybe.map showKey (Dict.get name mk.bodyPositions))) :: acc
                         )
                         []
                         mk.bodies
@@ -1010,11 +1006,6 @@ recordItem reg specId node mk0 =
     }
 
 
-rregion : A.Region -> RAcc -> RAcc
-rregion (A.Region (A.Position r1 c1) (A.Position r2 c2)) acc =
-    acc |> rint r1 |> rint c1 |> rint r2 |> rint c2
-
-
 rcanonical : ModuleName.Canonical -> RAcc -> RAcc
 rcanonical (ModuleName.Canonical ( author, project ) moduleName) acc =
     acc |> rstr author |> rstr project |> rstr moduleName
@@ -1269,19 +1260,19 @@ exprR reg e acc =
             acc |> rword 2 |> rname n |> rtype reg t
 
         Mono.MonoVarGlobal r specId t ->
-            acc |> rword 3 |> rregion r |> rspec reg specId |> rtype reg t
+            acc |> rword 3 |> rspec reg specId |> rtype reg t
 
         Mono.MonoVarKernel r prefix home name t ->
-            acc |> rword 4 |> rregion r |> rstr prefix |> rstr home |> rstr name |> rtype reg t
+            acc |> rword 4 |> rstr prefix |> rstr home |> rstr name |> rtype reg t
 
         Mono.MonoList r es t ->
-            acc |> rword 5 |> rregion r |> rlist (exprR reg) es |> rtype reg t
+            acc |> rword 5 |> rlist (exprR reg) es |> rtype reg t
 
         Mono.MonoClosure info body t ->
             acc |> rword 6 |> closureInfoR reg info |> exprR reg body |> rtype reg t
 
         Mono.MonoCall r f args t info ->
-            acc |> rword 7 |> rregion r |> exprR reg f |> rlist (exprR reg) args |> rtype reg t |> callInfoR reg info
+            acc |> rword 7 |> exprR reg f |> rlist (exprR reg) args |> rtype reg t |> callInfoR reg info
 
         Mono.MonoTailCall n args t ->
             acc |> rword 8 |> rname n |> rlist (\( an, ae ) a -> a |> rname an |> exprR reg ae) args |> rtype reg t
@@ -1308,13 +1299,13 @@ exprR reg e acc =
             acc |> rword 15 |> exprR reg rec |> rlist (\( n, fe ) a -> a |> rstr n |> exprR reg fe) fields |> rtype reg t
 
         Mono.MonoTupleCreate r shape t ->
-            acc |> rword 16 |> rregion r |> rlist (exprR reg) (Mono.tupleToList shape) |> rtype reg t
+            acc |> rword 16 |> rlist (exprR reg) (Mono.tupleToList shape) |> rtype reg t
 
         Mono.MonoUnit ->
             rword 17 acc
 
         Mono.MonoAccessorValue r n t ->
-            acc |> rword 18 |> rregion r |> rstr n |> rtype reg t
+            acc |> rword 18 |> rstr n |> rtype reg t
 
 
 literalR : Mono.Literal -> RAcc -> RAcc

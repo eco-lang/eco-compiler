@@ -364,7 +364,7 @@ transparentKernels =
       -- eventHandler returns its argument; taggerFunction applies the tagger closure to its argument.
       ( "HtmlAsJson", [ "eventHandler", "taggerFunction" ] )
     , -- Hash: eco-kernel/src/eco-kernel/HashExports.cpp
-      ( "Hash", [ "string64", "stringWithSeed" ] )
+      ( "Hash", [ "bytes128", "executableHash", "string64", "stringWithSeed" ] )
     , -- Http: elm-kernel/src/http/HttpExports.cpp
       ( "Http", [ "bytesToBlob", "toDataView", "toFormData" ] )
     , -- HttpServer: system-kernel/src/eco-system/HttpServer/HttpServerExports.cpp

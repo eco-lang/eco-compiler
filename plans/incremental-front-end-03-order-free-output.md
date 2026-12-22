@@ -1,6 +1,6 @@
 ---
-status: not-started
-updated: 2026-12-21
+status: done
+updated: 2026-12-22
 ---
 
 # Part 03: order-free output (the remaining blockers)
@@ -29,6 +29,364 @@ needless cache misses in part 04.
 | B, back-end numbering | B7, B8 | Not for correctness. They decide whether front-end locality reaches object code and the JIT cache. B8a to B8c must land before part 04 step C1, which changes module order: until they land, that reorder changes every JIT unit digest. |
 
 The two groups touch different code and can be worked on in parallel.
+
+## Status
+
+| Step | State | Evidence |
+|---|---|---|
+| B1 | **Done 2026-12-22** | `test.shuffle` (Config `TestConfig`, hash token `shuf=<seed>`), `Compiler/Monomorphize/Shuffle.elm`, the `order-shuffle` target (`test/scripts/check-order-shuffle.sh`, `order-shuffle-compare.py`), `ShuffleTest`. Baseline below. |
+| B2 | **Done 2026-12-22** | Self-compile under seeds 1 and 2: 0 B2-class differences (seed 1: from 17,147). Two order bugs the switch found are fixed (below). `InlineSimplifyNamesTest`. |
+| B3 | **Done 2026-12-22** | Self-compile: 0 B3-class differences (seed 1: from 143). `AbiCloningRepTest`. What remains is B4's (below). |
+| B4 | **Done 2026-12-22** | Design below (under B4). Self-compile and E2E: 0 B4-class differences (seed 1: from 20 and 73). Ports are registered in key order. The solver probe (`test.shuffleSolver`) finds the solver's own order dependences, left to part 05 M7 (below). `PostSettleDevirtTest`, `CafDedupeTest`, `ShuffleTest`. |
+| B5 | **Done 2026-12-22** | Struct-return promotion is a worklist and parameter-split promotion has no cap; the self-compile output is unchanged by them. Hoists are named by content (257 renamed); a budget overrun is an error. `CafHoistTest`. |
+| B6 | **Done 2026-12-22** | Five census paths are hard failures; none fires on the self-compile or E2E. The merge census fires: 13 of 918 merged bodies differ in lambda-set annotations (part 05 M7). |
+| B7 | **Done 2026-12-22** | `__eco_str_<xxh3_128>` shared by literals and patterns, counters gone; CGEN_111; `test/codegen/string_literal_names.mlir`, `EcoSplitUnitModuleTest` (one added literal changes one unit). Object locality below. |
+| B8 | **Done 2026-12-22** (a to d) | Hash-bucket data slices, name-ordered unit modules, zero-length array declarations, sole-caller trees; CGEN_106 amended; `unit_plan_sole_caller.mlir`, `EcoSplitUnitModuleTest`; the object-level locality gate `jit-locality` (`test/scripts/check-jit-locality.{sh,py}`). Details under "B7 and B8 as built". |
+| B9 | Not started (optional; part 03 is done without it) | Left as written: decide after part 04's slices dump. |
+
+**What the switch covers.** `Shuffle.shuffleGraph` permutes SpecIds (nodes, registry, `main`,
+call edges, bitsets, `flagsDecoder`, `listCallbacks`, every `MonoVarGlobal` and the `CallInfo`
+stamps) and closure numbers after monomorphization; `Lambdas.processLambdaRounds` permutes each
+lambda round. Since B4, `test.shuffleSolver` (token `shufs`; `SHUFFLE_SOLVER=1` in the gate
+script) makes the same seed reach the solver: work items are taken in a drawn order
+(`Monomorphize.pickShuffled`) and each flush round's dirty specs are put back in a drawn order, so
+member ids, discovery SpecIds, the `$ka` counter, the mu-tie's candidates and the spec
+`mergeConvergedSpecs` keeps all change with the seed. The solver's result depends on that order
+(below), so this part is a probe for part 05 step M7, not part of the gate.
+
+**B1 baseline** (eco-b1, whose default output equals sid-t11 byte for byte; 71,134 top-level ops
+in the self-compile's text output, the same symbols under every seed). Self-compile, seed 0
+against seed 1 (seed 2 alike, 17,190): 17,211 ops differ, 12,911 in SSA numbering only (11,159
+lambdas, 1,641 enum nodes, 111 tail and lazy functions; B2's lambda base and enum `nextVar`),
+4,134 in `mono_inline_N` names (B2), 102 in both names and stamps, 24 in `_fast_evaluator` stamps,
+9 in callback-template lambdas and 8 in both (B3), 23 callback-template callees `@List_cons_$_N` or
+`@Basics_max_$_N` (the kernel forwarder: B4). E2E (1,935 programs, seeds 1 and 2; 148 do not
+compile, as expected): 2,429 of 3,870 pairs differ, in 76,626 ops of B2 SSA numbering, 5,054 of
+B2 names, 39 stamps and 6 callback lambdas (B3), 71 callback-template forwarders (B4) and 5 more
+B4 picks outside templates: `Basics_composeL` calling a `Task_fail_$_N` chosen by
+`postSettleKernel`'s least SpecId. Nothing fell outside B2 to B4.
+
+**B2 as built.** `mono_inline_N`: `InlineSimplify.optimizeNode` starts each node's counter at one
+more than the largest `mono_inline_` index already in it (`maxInlineIndexInNode`), so it is per
+node and survives rounds; `mono_cse_N` resets per node; `$ka<N>` resets per solver work item
+(`Engine.resetItem`); `_h62ar` takes the hash digits of the spec's stable symbol instead of the
+SpecId. `_eta`/`_kv`/`_pi` per definition now follow `names.stable` (they followed
+`names.monoKeys`). The lambda SSA base no longer continues from the previous function, and enum
+nodes reset `nextVar` as other nodes do. Two order bugs surfaced under the shuffle and are fixed:
+of two copies of one lambda queued in one round (`queueSkippedLambdas`), the one with the least
+sibling mappings is kept, not the first (5 functions' SSA numbering); and lambda generation now
+starts with empty `localEvaluatorParams` and `decoderExprs`. Lambdas are generated after all
+nodes, so these held what the previously generated lambda recorded, by local name: in one
+self-compile function, seed 2 boxed an `i64` argument of a local tail function that takes it
+unboxed (`Borrow.countPoisonedParams`'s lambda). Default output, text: 17,833 ops change from B1
+(12,765 SSA numbering only; 4,215 `mono_inline_`, 750 `_eta`, 78 `_kv` renames; 4 capture
+orders that follow the renames); bytecode the same size (17,873,195 B).
+
+**B3 as built.** `AbiCloning.Instance` carries `owner` = (spec symbol of the node holding the
+closure, the closure's ordinal among that node's closures in the collection walk), and
+`joinGroup` makes the instance with the least `owner` the representative. `unanimous`,
+`fpUnanimous` and `repFp` stay right because the relations they track are equivalences;
+`charFree` is recomputed for the new representative. The debug check at each stamp asked for
+above is the existing fence: a group is stamped only while `fpUnanimous` holds, which is every
+member's fingerprint equal to the representative's; no extra check was added. A SpecId with no
+registry entry (graphs built by hand in tests) sorts by its number. Default output: 148 ops
+change from B2 (171 `_fast_evaluator` stamps, 15 callback-template callees); bytecode 17,873,196 B.
+The E1 probe of `blockers-research.md` §3 was not rerun.
+
+**Remaining under the shuffle after B3** (eco-b3; all B4's):
+- self-compile: 20 ops (seed 1) and 18 (seed 2), all callback-template callees naming a
+  kernel forwarder spec (`B4:cb-fwd`: `@List_cons_$_N`, `@Basics_max_$_N` and the like,
+  `forwarderAt`'s least SpecId);
+- E2E: 68 `B4:cb-fwd` and 5 `B4:fwd` (`Basics_composeL` → `Task_fail_$_N`, `postSettleKernel`)
+  in 20 programs.
+- Not measurable by this switch: the solver-internal orders above.
+
+The `order-shuffle` target therefore fails until B4 lands (`SHUFFLE_ALLOW=B4:cb-fwd,B4:fwd`
+passes today).
+
+Timing (cold and warm self-compile of sid-m0-base, machine load 1.0 to 1.3): before (eco-t11b)
+1:00.18 cold, 0:41.04 warm; after (eco-b3) 1:00.56 cold, 0:40.45 warm.
+
+Gates on the B3 tree (snapshot `p03-b3`), 2026-12-22: `elm-tests` 23,141 + 918 passed, 0
+failed; `full` 3,969 + 158 + 399 E2E passed, 0 failed (the TLA+ canary warning is the one that
+was already there: no runtime code changed); `full-jvm` 2,002 E2E and 115 stress passed, 0
+failed; `type-descs-oracle` 0 failing lines (jit 97, aot 97, host 19, jvm 62 equal);
+names-locality fixtures e1 to e6 all pass, 0 moved names (e6: the 2 documented gaps). No
+bootstrap was run.
+
+**B4 as built (2026-12-22).** The picks of the design under B4: `kernelForwarders` sorts each
+kernel's forwarders by spec symbol (`forwarderAt` and `postSettleKernel` take the first that fits);
+`CafDedupe.classify` keeps the least (symbol, SpecId); `NullableMaybe.assignNullWords` walks its
+candidates in layout-key order; `demandQualifiedFor` takes the least K4 member key under
+`names.monoKeys` and the smallest id otherwise, and counts the items with a choice in
+`layoutQual.tieChoice` (LSS report). Default output: 16 ops change from B3, all
+callback-template callees that now name the least-symbol forwarder (`@List_cons_$_…`); bytecode
+17,873,209 B.
+
+Port registrations (`MonoGraph.ports`) came out in the order the solver met the ports; they are now
+sorted by key (the runtime registers them by name). Under the solver probe seed 3 had swapped two
+ports of `PortEchoIntTest`.
+
+What the solver probe (`test.shuffleSolver`) found on the self-compile (seed 0 against 1 and 2):
+- the `B4:cb-fwd` differences are gone (seed 1: 20, seed 2: 18 before);
+- the mu-tie never has a choice: `tied=1`, `tieChoice=0` under seeds 0 and 1;
+- the solver interns 76,359 members under seed 0 and 76,363 under seed 1, and no output differs
+  for it;
+- seed 1 renames 3 constructor specs (`Terminal.Chomp` `ChomperOk` twice, `ChomperErr`; 6 ops,
+  each a constructor function that is defined and not referenced; seed 2: none). Their shape key
+  differs: under seed 1 the settled row holds more holders. `settleCtorRows` folds the non-commutative
+  `enrichAnnotations` over the constructor rows in SpecId order, so which rows join first is
+  discovery order. A probe compiler with the settle switched off gives 0 differences between seeds
+  0 and 1. This is order-dependent in meaning (the row's content, not only its name), the open
+  problem part 05 step M7 already lists; it was not forced here. `order-shuffle-compare.py` names
+  the class `M7:ctor-row` (an op on one side only, whose body is one `eco.construct.custom`, with a
+  twin on the other side that differs only in the symbol's hash).
+
+On E2E (1,935 programs, seeds 1, 2 and 3) the probe finds more, in 40 programs: 154 ops of other
+classes, 5 the compare script calls `B4:fwd` and 2 `B2:ssa`. 35 of them are programs with ports
+whose differences, where looked at, were the port registration order fixed above (the run
+was before that fix). Five differ in substance, not in names:
+- another set of specializations (`TestHtmlEventMixedMsgTest` under seed 3: 1,328 against 1,261
+  ops; `ListConcatMapTest`: other `List_foldl` and `List_reverse` specs, whose renamed callees
+  the script counts as `B4:fwd`);
+- another representation (`TestFuzzSmokeTest`: `Rejected` built with `eco.construct.custom`
+  against `eco.tag_word`);
+- another devirtualization (`StreamReadUntilClosedTest`: `Basics_composeL` calls a `Task_fail`
+  spec or the kernel);
+- another fold (`DebugToStringTest`: `Array_fromListHelp` projects a tuple or has the constant 32).
+
+So the solver's result is not a function of its demand set alone. That is the open question of
+part 05 step M7, and it is left there rather than forced here. The gate (`order-shuffle`) runs
+without the probe and tolerates nothing.
+
+`ShuffleTest` gains a check that runs the catalogue under seed 0 and under seed 7 with
+`shuffleSolver`, and requires the same spec symbols. New tests: `PostSettleDevirtTest` (two forwarders whose symbols sort against
+their SpecIds), `CafDedupeTest` (the least symbol is canonical).
+
+**B5 as built (2026-12-22).**
+- Struct-return promotion: `sretFreshGreatest` is a worklist. Every define in the optimistic table is
+  checked once; a dropped member puts the members whose result spine calls it at a leaf
+  (`sretLeafCallees`) back on the list. No pass limit; `sretFreshFixpoint`, the least-fixpoint
+  fallback capped at 7, is deleted. Membership is monotone in the table, so the greatest fixpoint is
+  unique and the worklist gives what the old loop gave whenever that loop settled.
+- Parameter-split promotion: `psplitFixpoint` repeats its Jacobi pass until the table stops changing,
+  with no cap. Not a worklist, a deviation from the row: one pass rescans the whole program, but each
+  pass that changes the table adds a split parameter, so it ends; more passes than there are define
+  parameters (plus one) would mean a non-monotone pass, and crash. Order-free either way.
+- Hoisted constants: a constant-data hoist (every hoist in data-only mode, the default) is
+  `CafHoist_hoist_$_<H>`, `H` the `StableHash` of its type's layout key and its body written with
+  constructor spec symbols, literals with their lengths, and list, tuple and record structure
+  (`CafHoist.dataContentKey`). Equal renders (only lambda sets in an empty list's type can tell two
+  apart) get `_<j>` in the order of their old owner names; two renders under one hash crash. A hoist
+  that is not constant data (full hoisting, off by default) keeps `<owner>_hoist_<k>`.
+- Hoist budget: `Steps.hoist` crashes when `skippedBudget` is not 0 (the overrun count stays testable
+  in `CafHoist.run`).
+Default output: 1,334 ops change from B4, and with every hoist name erased the two outputs are
+equal line for line: 257 hoists renamed (two pairs of equal renders take `_0` and `_1`), nothing
+else, so the worklist and the uncapped passes give the old tables. Bytecode 17,855,947 B (shorter
+names).
+
+**B6 as built (2026-12-22).** Each path below was a census counter that is 0 on the self-compile;
+each is now a hard failure:
+- `MemberNames.nameSpecs` (the solver's members) crashes when `memberCycle`, `unknownMember` or
+  `collisionGroups` is not 0. The substitution engine's `nameSpecsWithoutMembers` still only counts
+  (it has no member table, so its `unknownMember` is expected).
+- With `names.monoKeys`, a non-zero `mkMemberCycles` fails monomorphization.
+- `Backend.buildContext` crashes when a spec with a node has no stable symbol (`legacySymbols`),
+  except for a registry with no symbols at all (a graph built by hand in tests).
+- `Expr.lambdaSymbolOf` crashes on a closure the table does not name (`legacyLambdaSymbols`), except
+  a negative uid (code generation's own, `BytesFusion.Reify`'s -1) or an empty table.
+- With `names.typeDescs` off, a stable type key another type holds crashes instead of being probed
+  upward (`probeTypeKey` is deleted). With descriptors on nothing changed: a pair clash already
+  crashed, and `typeKeyCollisions` (first-lane clashes, harmless) is still only counted.
+  `PortRegistrationTest` loses its test of the probe; the descriptors-on test of the same two
+  clashing ports stays.
+- `mergeConvergedSpecs`: the census `mergedSpecs` / `mergeBodiesDiffer` (`NAMES` line) compares each
+  merged body with the kept one once references to merged specs are redirected and closures are
+  numbered in order of appearance (`canonMergedNode`).
+  On the self-compile it counts `mergedSpecs=918 mergeBodiesDiffer=13`. With closures renumbered
+  but not variables or ⊤ codes, 889 of 906 differed (in a probe with the settle switched off);
+  probes printing each differing pair (`Debug.toString`) showed boxed-variable ids, then ⊤
+  provenance codes, as the next causes (20 left, then 13). The 13 left differ in lambda-set annotations: 12
+  constructor specs whose function fields name different single members (`LSet [50407]` against
+  `LSet [50284]`), and one define with a nested `LVar` where the merged spec has an `LSet`. So
+  the assertion would fire, and the choice of the smallest SpecId stays. Which body is right is
+  the solver's order again, left to part 05 step M7 with the constructor-row settle; the census is
+  not a failure.
+  Default output equals B5's byte for byte.
+
+**B7 and B8 as built (2026-12-22).** Back end only; the front end and its output are unchanged.
+- B7: `stringGlobalName` (`EcoToLLVMRuntime.cpp`) names every non-empty literal and string-case
+  pattern `__eco_str_<h>`, `h` the 128-bit `xxh3` of its UTF-8 bytes, high half first;
+  `materializeStringGlobal` (`EcoToLLVMTypes.cpp`) creates a global only if its name is absent
+  (`EcoRuntime::stringGlobals`, name to text), gives it the module's location, and aborts on another
+  text under that name (no probe; test hook `ECO_TEST_STRING_NAME_CLASH`). `stringLiteralCounter`,
+  `stringLiteralIndexForOp`, `caseIdForOp` and the case counter are deleted; pattern globals are now
+  built deferred like literals. Invariant CGEN_111. On the self-compile the runtime interns 441
+  literal Strings at startup instead of 484 (shared globals).
+- B8a: `dataSliceCount` (least power of two with room for 2,000 definitions each on average, no
+  hysteresis) and `dataSliceOf` (top bits of `xxh3_64` of the name), `EcoUnitLowering.cpp`; the engine
+  and `eco-jit-link-bench` use the count. The self-compile has 32 slices (34 before).
+- B8b: `cloneUnitModule` orders a unit module by role, then name. B8d makes the plan's member list
+  head first, then names, so the request key's `owned` order is canonical too.
+- B8c: lazy unit modules (and data slices) declare array globals with length 0; AOT partitions keep
+  the type.
+- B8d: `buildUnitPlan` (`EcoUnitPlan.cpp`) builds sole-caller trees: g joins its only direct caller
+  f when the call is certain, nothing names g (address taken, global initialiser) and g is not
+  `__eco_init_globals` or `main`; a tree is cut under the cap breadth first with children in name
+  order, a child past the cap heading a unit with its subtree. Unit ids keep the old DFS head order
+  (speculation's order). The self-compile has 76,820 units for 84,220 functions (75,573 before, cut
+  first come first served).
+- From the audit: `__eco_init_globals` registers rooted globals in name order. The `eco-list-chunks`
+  module flag was left as it is (a deviation): it is set only from `main`'s `eco.list_chunks`
+  attribute, which follows the `list.chunks` config, so it changes with the config (already in the
+  key), never with an edit; recording it per unit would be wrong (every unit must accept chunked
+  lists in a chunked program).
+- CGEN_106 amended (membership, module order, slices, zero-length declarations); `docs/eco-run.md`.
+- Tests: `test/codegen/string_literal_names.mlir` (names, sharing, ASCII and UTF-16, no counter
+  names, the clash error, cache off, a JIT run with the cache on and off);
+  `test/codegen/unit_plan_sole_caller.mlir`; `EcoSplitUnitModuleTest`: 5,000 globals plus one change
+  exactly one slice digest, a reversed module gives the same plan and unit digests, one added literal
+  changes only its function's unit.
+
+**Object-level locality gate.** `test/scripts/check-jit-locality.py` runs a base program under
+`eco-run --eager --optimize` on an empty cache, then each edited program on a copy of the warm cache,
+and classifies each code-unit miss from the two programs' LLVM-dialect modules: new, regrouped, own,
+callee (a direct callee, or one reached through `$cap` callees, changed), `str#` (only counter string
+names differ) or unexplained; the last two fail. `test/scripts/check-jit-locality.sh` (CMake target
+`jit-locality`, local only, about a minute) builds the probes kept in
+`design_docs/incremental-builds/experiments/object-locality` (part 02's probe with a new record type
+and a new literal, its 800-function variant with a new type, and the AbiCloning probe of
+`blockers-research.md` §3 with a new user and with two calls swapped) and runs it; it passes. Before
+B7/B8 (the same MLIR, the old `eco-run`):
+
+| Probe edit | code misses before | after | data slices before | after |
+|---|---|---|---|---|
+| new record type | 30 of 192 (28 `str#`, `__eco_init_globals` unexplained) | 1 of 167 (own) | 1/1 | 1/1 |
+| new literal | 52 of 193 (50 `str#`) | 1 of 167 | 1/1 | 1/1 |
+| 800 functions, new type | 52 of 194 (50 `str#`) | 2 of 169 (new, own) | 2/2 | 2/2 (descriptor and roots) |
+| AbiCloning: new user | 10 of 70 | 9 of 69 (6 new, 1 regrouped, 2 own: `Main_report` and the flipped HOF spec, B9's case) | 1/1 | 1/1 |
+| AbiCloning: calls swapped | 3 of 65 (2 unexplained: module order) | 1 of 63 | 1/1 | 0/1 |
+
+The compiler itself under the names-locality fixtures e1 to e6 (MLIR of the B6 front end; base
+cold, each edit on a copy of the warm cache):
+
+| Fixture | code misses before | after | data slices before | after |
+|---|---|---|---|---|
+| e1 new function with lambda | 9 of 75,580 | 11 of 76,829 (9 new, 2 own) | 31 of 34 | 2 of 32 |
+| e2 sibling lambda | 14 of 75,584 | 17 of 76,833 (13 new, 4 own) | 31 of 34 | 3 of 32 |
+| e3 body edit | 3 of 75,573 | 3 of 76,820 (1 own, 2 callee) | 0 of 34 | 0 of 32 |
+| e4 new generic instance | 1 of 75,573 | 1 of 76,820 (regrouped) | 0 of 34 | 0 of 32 |
+| e5 new constructor | 10 of 75,573 (4 unexplained under the direct-callee classifier) | 11 of 76,820 (3 own, 8 callee) | 26 of 34 | 6 of 32 |
+| e6 lambda before sibling | 23 of 75,578 | 25 of 76,826 (22 new, 1 regrouped, 2 own) | 31 of 34 | 10 of 32 |
+
+After: no `str#` or unexplained miss anywhere. These compiler edits add no literal, so code misses
+were already near the edit; the data slices are what B8a fixes (31 of 34 slices missed after a new
+function, 2 of 32 now). The before run classified with the first version of the script (direct
+callees only); its 4 e5 "unexplained" are closure wrappers whose `$cap` callee imports a changed
+function, which the final classifier counts as callee (not rerun before). The few more code misses
+after come from finer units (new lambdas head units of their own instead of joining a neighbour).
+
+Timing (single runs). Before (old `eco-run` and `eco-boot-native`, machine idle at the start):
+Bench (`examples/benchmarks`, 1.8 MB MLIR, `fib` once) cold `eco run` 2.27 s, warm 1.51 s, AOT
+`-O2` 5.21 s; the compiler (18 MB MLIR) `eco-run --eager` cold 106.0 s, warm 38.8 s, warm lazy
+25.0 s, AOT `-O2` 57.5 s (3.7 GB). After (`timing.sh after`, 2026-12-22, its binaries in
+`/tmp/stable-ids/impl/b7-b8/after`, byte-identical to the build's `eco-run`; quiet machine, load
+under 1 at the start, the higher loads during the compiler runs are their own threads, as before):
+bench cold 2.77 s, warm 1.65 s, AOT 5.30 s; the compiler cold 107.0 s, warm 39.6 s, warm lazy
+24.3 s, AOT 57.0 s (3.8 GB). So the compiler runs are unchanged within noise (+0.9 %, +2.0 %,
+-2.9 %, -1.0 %); the bench's cold run is 0.5 s slower (one run each, not investigated; its warm
+run and AOT are within 0.15 s).
+
+Gates on the B7/B8 tree (snapshot `p03-b8`; not split into a B7-only `p03-b7`), 2026-12-22: new lit
+tests `string_literal_names` and `unit_plan_sole_caller` pass, `EcoSplitUnitModule` 6/6, the
+`jit-locality` probe gate PASS. `full` was stopped part way, by the user's instruction, while in
+`test/test`; every suite that had reported was clean (14/14, 39/39, no FAIL), and the TLA+ canary
+warning it printed (M1 TypeGraph.cpp, M6 atexit) was already there before this step and names no
+file it changed. `bootstrap` (once): JS fixed point (Stage 4b) and native fixed point (Stage 8c)
+pass, Stage 9a and the timing table complete; then `eco-run-cli` 23 cases, 6 failed (warm,
+dev-hello, dev-debug, argv-contract, dev-argv, handover-state), rc=1. The first five fail building
+the installed eco/system package (`IO error: file not found:
+~/.eco/0.3.0/packages/eco/system/1.0.0/src/Stream/Internal.elm`); that package directory was
+rewritten at 10:25, during the check, by another agent's concurrent `eco-r2c` compiles of eco/system
+programs, which share `~/.eco`. handover-state (SigIgn differs from its baseline) is not explained.
+The same check passed on the earlier bootstraps (`t8-t11`, 23/23). It was not rerun, by the rule of
+one run per gate. **Not run, by the user's instruction:** `full-jvm`, `type-descs-oracle`,
+`order-shuffle`, the after timing. `elm-tests` is not needed (no Elm changed).
+
+**The fix-up (step `b8-fix`, snapshots `p04-b8fix-base` to `p04-b8fix`, 2026-12-22).** The next
+`full` (on the part 04 C0/C1 tree) failed 2 of 3,974, and the bootstrap's handover-state was
+unexplained. All three were tests encoding the old behaviour or racing; no runtime code changed.
+- `JitLink/lazyDataSlices` (got 1 slice, wants at least 3): `dataSliceGlobals = 1` used to mean one
+  object per global. Under B8a it means `dataSliceCount(3, 1)` = 4 hash slices, and `idp`, `idp2`
+  and `idp3` all hash to slice 0 (top two bits of `xxh3_64`), so the three empty slices define
+  nothing and only one object links. The fixture (`slicedChainGlobals`, `JitLinkTest.cpp`) now picks
+  the two extra globals' names with `dataSliceOf` so the three land in three slices; the checks
+  (at least 3 objects, one row and hash each, the program crossing them) are unchanged.
+- `JitHot/TierFactsImportCopies` (an owned definition differs between the tiers): it did not. The
+  test printed each owned function with the generic printer, which numbers SSA values across the
+  whole module; B8b's canonical order changed where the tier-1 module's import copy (`lam$cap`) is
+  numbered, so `consume` printed as `%arg3`/`%24..` against `%arg0`/`%18..`, the same body. The
+  test now prints each owned definition with `OpPrintingFlags().useLocalScope()` and names the
+  differing function with both texts on failure (`JitHotUnitsTest.cpp`, `ownedPrinted`).
+- `eco-run-cli/handover-state` (the failure line is SigBlk `fffffffe7ffbfeff`, not SigIgn: the
+  SigIgn difference is bits 32 and 33, which the check masks; that caller had them ignored): a race
+  in the test's spy, not eco and not B7/B8, and not the caller's dispositions (plain foreground,
+  `nohup` and background runs of a spy-like script: 0 of 300 each). `spy.sh` read
+  `/proc/$$/status` with a forked `grep`; dash 0.5.12 blocks every signal around its `vfork` and
+  clears the mask only after the child has exec'd, so a child that runs first sees dash's own
+  all-blocked mask (exactly `fffffffe7ffbfeff`, glibc's full set). Pinned to one CPU it shows in
+  4 of 300 runs, with a busy sibling in 28 of 300, which is why it failed only under load.
+  `check-eco-run-cli.sh`'s spy now reads its status with builtins (`while read`), before forking
+  anything: 0 of 300 under the same contention, and it still reports an inherited mask (SIGUSR1
+  blocked by the caller shows as `0000000000000200`). The other five cases of that run were the
+  concurrent `~/.eco` rewrite (above).
+
+Gates on the fixed tree, once each: `full` PASS (3,974/3,974 `test/test`, E2E 399/399, the same
+TLA+ canary warning, M1 `TypeGraph.cpp`, which this step does not touch); `full-jvm` PASS (JVM E2E
+2,002/2,002, stress 115/115, classfile 82, dialect 37, lowering 48, compat 18); `type-descs-oracle`
+PASS (jit 97/97, aot 97/97, host 19/19, jvm 62/62); `order-shuffle` PASS (1,934 programs, 0
+differences); `jit-locality` PASS (the table above, unchanged); `bootstrap` PASS: JS fixed point
+(Stage 4b), native fixed point (Stage 8c), Stage 9b, `eco-run-cli` 23/23 (handover-state passes).
+This bootstrap covers part 04 C0/C1 too. Logs `/tmp/stable-ids/logs/b8-fix-*.txt`.
+
+**Remaining order dependences after B6**, and their owners:
+- the solver's result as a whole (specializations, representations, devirtualization and folds
+  differ under the solver probe in 5 E2E programs): part 05 M7;
+- the constructor-row settle (`settleCtorRows`), the only difference on the self-compile under
+  the probe: part 05 M7;
+- the merged-spec body (`mergeConvergedSpecs`, 13 differing bodies): part 05 M7;
+- the mu-tie's smallest member id when `names.monoKeys` is off: part 05 M7 (no stable member key
+  during the solve); `tieChoice=0` on the self-compile;
+- member interning and the order of the solve (76,359 against 76,363 members): part 05 M7; no
+  output difference;
+- a hoist that is not constant data (full hoisting, off by default) keeps its owner-based name;
+- a new sharer can still flip the AbiCloning representative: B9;
+- back-end numbering (strings, JIT units, data slices): B7 and B8 (done, below).
+
+Timing (self-compile of proj-base, `--stats`, machine load 1.4 to 1.8): before (eco-b3) 1:01.35
+cold (1:00.92 on a recheck), 0:41.73 warm; after (eco-b6) 1:00.06 cold, 0:42.00 warm. Peak RSS
+7.74 GB before, 7.72 GB after.
+
+Gates on the B6 tree (snapshot `p03-b6`; `p03-b4` and `p03-b5` are the step states split from
+it), 2026-12-22:
+- `elm-tests`: 23,132 + 918 passed, 14 failed. 13 of them were `ShuffleTest`'s renumbering check under
+  the solver shuffle, which is now behind `shuffleSolver`; one was `PortRegistrationTest`'s probe
+  test, now removed. Those modules and the config tests, rerun after the fix: 353 + 393 + 22 passed,
+  0 failed.
+- `full`: 3,969 + 158 + 399 E2E passed, 0 failed. The TLA+ canary warning is the one that was
+  already there.
+- `full-jvm`: 2,002 E2E and 115 stress passed, 0 failed.
+- `type-descs-oracle`: 0 failing lines (jit 97, aot 97, host 19, jvm 62 equal).
+- `order-shuffle` with seeds 1, 2 and 3, self-compile included, nothing tolerated: 0 differences
+  (1,935 programs, 148 skipped; self-compile 72,339 ops). The first run had the solver shuffle on
+  and is the probe reported above.
+- Names-locality fixtures e1 to e6: all pass, 0 moved names, the same counts as after N9 (e6: the 2
+  documented gaps).
+
+`full` and `full-jvm` ran before ports were sorted and `shuffleSolver` was split off. A run of
+`full` filtered to the port programs (`TEST_FILTER=Port`) afterwards passed 53 of 53 E2E tests;
+its eco-run quick leg then stopped because no test matched the filter. No bootstrap was run.
 
 ## Steps
 
@@ -106,6 +464,29 @@ first show up in part 04.
 - The hashed-worker template (`$hashed`) is built from the first call site found: build it from
   the least symbol, or show that the choice does not reach output.
 - Closure kind ids for members without a stable hash take a counter: part 01 step N10.
+- **Design (2026-12-22, written before the code; checked against NAME_001, NAME_002, LSS_018).**
+  Every pick that follows SpecId or member-id order becomes a pick by a key that names the thing
+  itself, or is shown not to reach output:
+
+  | Pick | Today | Becomes |
+  |---|---|---|
+  | `forwarderAt`, `postSettleKernel` | least SpecId among the kernel's forwarder specs at the layout | least spec symbol: `kernelForwarders` sorts each kernel's list by `ownerSymbol` (`StableNames.symbolOf`) and the first match is taken. Every candidate only forwards its parameters to the same kernel, so any is correct |
+  | `CafDedupe` canonical | smallest SpecId | least (`symbolOf`, SpecId) |
+  | `NullableMaybe` dropped candidate | the cycle member the walk enters first, in `LayoutMap` insertion (SpecId) order | candidates walked in layout-key order (`Mono.toComparableLayoutType`) |
+  | μ-tie (LSS_018) | smallest member id among the qualified ids the demand carries for one lambda key | under `names.monoKeys`, the least K4 member key (`MonoKeys.memberKey`, a stable key computed during the solve: option 1 above). Default (`names.monoKeys` off): no stable member key exists during the solve (member keys hold family numbers and types that hold member ids), so it stays the smallest id, and the new census `tieChoice` counts the items where there is a choice at all |
+  | `$hashed` template | first call site reached, reverse node order | unchanged: shown not to reach output. The template contributes a region (no location reaches MLIR, NAME_002), a `Hash.hashed` kernel reference whose type differs between sites only in its lambda-set annotation (kernel calls are lowered by ABI type), and a `CallInfo` (a kernel call's staging is a function of the kernel's type). Under every shuffle seed no `$hashed` worker differs |
+  | `mergeConvergedSpecs` kept body | smallest SpecId | unchanged here. B6 measures whether the choice can matter (it can: 13 of 906 merged bodies differ, see B6), which leaves it to part 05 step M7 |
+
+  The member key alternative "(holder name, ordinal within the holder)" does not work for the μ-tie:
+  every candidate id of one lambda key comes from the same source lambda, so all share holder and
+  ordinal; they differ only in qualifier and capture signature, which is what K4 hashes.
+- **The shuffle can reach the solver now.** `test.shuffle` with `test.shuffleSolver` also takes
+  the solver's work items in a drawn order (`Monomorphize.pickShuffled`: one of the first eight pending items, drawn from the seed
+  and their SpecIds) and puts each flush round's dirty specs back in a drawn order. The worklist is a
+  set of pending specs, so any order is one the algorithm permits; SpecIds, member ids, the `$ka`
+  counter, the μ-tie's candidates and `mergeConvergedSpecs`' kept spec all change with the seed.
+  What it found is under Status: the solver's result itself depends on the order, so the solver
+  part is a probe, kept out of the gate.
 
 ### B5. Fixpoint caps and hoist names (front end)
 

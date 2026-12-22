@@ -711,9 +711,11 @@ struct EcoRuntime {
     // with `llvm.func`s. A function that is not in it was never a `func.func`.
     llvm::StringMap<mlir::FunctionType> origFuncTypes;
 
-    // The index the next string-literal global `__eco_str_N` gets. It starts
-    // at 0 in each `EcoRuntime`, so the names depend only on the module.
-    mutable uint64_t stringLiteralCounter = 0;
+    // The string globals created so far, by name (`stringGlobalName`), with
+    // the text each holds: one global per distinct text, shared by literals and
+    // string-case patterns (CGEN_111). Written only by `materializeStringGlobal`,
+    // serially, before `freeze()`. The texts point into attribute storage.
+    mutable llvm::StringMap<llvm::StringRef> stringGlobals;
 
     // Unused: nothing fills or reads it.
     mutable llvm::StringMap<std::vector<uint16_t>> utf16PatternCache;
@@ -763,18 +765,6 @@ struct EcoRuntime {
     bool isPending(llvm::StringRef name) const {
         return topLog && pendingSymbols.contains(name);
     }
-
-    // The index N of the global `__eco_str_N` that holds each non-empty
-    // `eco.string_literal`, by operation. Filled by
-    // `preMaterializeStringLiterals`. Keyed by operations the body conversion
-    // erases, so it is valid only until then.
-    mutable llvm::DenseMap<mlir::Operation *, uint64_t> stringLiteralIndexForOp;
-
-    // The id each string `eco.case` was given, by operation; its pattern
-    // globals are named `__eco_str_case_<id>_<i>`. Filled by
-    // `preMaterializeStringCases`. Keyed by operations the body conversion
-    // erases, so it is valid only until then.
-    mutable llvm::DenseMap<mlir::Operation *, uint64_t> caseIdForOp;
 
     // Fills the symbol cache from the module if it is empty, then makes the
     // object frozen.
@@ -1539,6 +1529,15 @@ struct EcoCFContext {
 // decoded from the bytes present. Nothing else is validated.
 std::vector<uint16_t> utf8ToUtf16(llvm::StringRef utf8);
 
+// Returns the name of the global holding the non-empty string text `utf8`
+// (CGEN_111): `__eco_str_<h>`, `<h>` the 128-bit xxh3 of the UTF-8 bytes in 32
+// lowercase hex digits, high half first. A pure function of the text, so a
+// literal and a string-case pattern with one text name one global, and no name
+// depends on where the text occurs. Test hook: with ECO_TEST_STRING_NAME_CLASH
+// set to anything but empty or 0 every text gets the one name
+// `__eco_str_<32 zeros>`, so two texts clash.
+std::string stringGlobalName(llvm::StringRef utf8);
+
 //===----------------------------------------------------------------------===//
 // Allocation Call
 //===----------------------------------------------------------------------===//
@@ -1744,16 +1743,22 @@ void collectPreMatDemand(mlir::MLIRContext *ctx,
                          llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> funcs,
                          std::vector<PreMatDemand> &out);
 
-// Creates, in demand order, the global `__eco_str_N` holding each non-empty
-// string literal in `demand`, and records N in
-// `runtime.stringLiteralIndexForOp`. An all-ASCII literal is stored as bytes,
-// any other as UTF-16. The globals' initializers go through `deferOrBuild`.
+// Creates the global `stringGlobalName(text)` holding the non-empty `text` if
+// `runtime.stringGlobals` does not have it yet: all-ASCII text as `[n x i8]`
+// bytes, any other as `[n x i16]` UTF-16 units, internal and constant, with
+// the module's location (nothing of the op that first needs it), at the start
+// of the module, its initializer built through `deferOrBuild`. A different text
+// already under that name is a hash clash and aborts the compiler with
+// `report_fatal_error`; there is no probing (CGEN_111).
+void materializeStringGlobal(mlir::OpBuilder &builder,
+                             const EcoRuntime &runtime, llvm::StringRef text);
+// Creates the global of each non-empty string literal in `demand`
+// (`materializeStringGlobal`).
 void preMaterializeStringLiterals(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand);
-// Gives each string `eco.case` in `demand` an id, in demand order, records it in
-// `runtime.caseIdForOp`, and creates a global `__eco_str_case_<id>_<i>` for each
-// non-empty pattern i, built at once.
+// Creates the global of each non-empty pattern of each string `eco.case` in
+// `demand` (`materializeStringGlobal`): the same globals as literals.
 void preMaterializeStringCases(
     mlir::OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand);

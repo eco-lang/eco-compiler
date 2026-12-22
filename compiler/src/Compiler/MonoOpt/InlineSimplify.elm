@@ -88,6 +88,7 @@ import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..), MonoGraph(..), MonoNode(..), SpecId)
 import Compiler.IR.Mono.Closure as Closure
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.HeapLimits as HeapLimits
 import Data.BitSet as BitSet exposing (BitSet)
@@ -741,13 +742,13 @@ plus captures than `HeapLimits.maxStageArity` allows. The order of `nodes`, and
 so every `SpecId`, is unchanged.
 
 -}
-raiseStagedSpecs : (Int -> Bool) -> Array (Maybe MonoNode) -> ( Array (Maybe MonoNode), ( Int, Int ) )
-raiseStagedSpecs allowSpec nodes =
+raiseStagedSpecs : (Int -> Bool) -> (Int -> String) -> Array (Maybe MonoNode) -> ( Array (Maybe MonoNode), ( Int, Int ) )
+raiseStagedSpecs allowSpec specTag nodes =
     Array.foldl
         (\maybeNode ( acc, specId, ( nRaised, nSkipped ) ) ->
             case maybeNode of
                 Just (MonoDefine (MonoClosure info body cty) defTy) ->
-                    case raiseOne specId info body cty defTy of
+                    case raiseOne (specTag specId) info body cty defTy of
                         Just raised ->
                             if allowSpec specId && not (raisedExceedsStageArity raised) then
                                 ( Array.push (Just raised) acc, specId + 1, ( nRaised + 1, nSkipped ) )
@@ -764,6 +765,24 @@ raiseStagedSpecs allowSpec nodes =
         ( Array.empty, 0, ( 0, 0 ) )
         nodes
         |> (\( acc, _, counters ) -> ( acc, counters ))
+
+
+{-| The tag of specialization `specId` in the names of the parameters arity
+raising adds (`raiseOne`): the digits after the last `_$_` of its symbol
+(`StableNames.symbolOf`), or the whole symbol when it has none.
+-}
+raiseTag : Mono.SpecializationRegistry -> Int -> String
+raiseTag registry specId =
+    let
+        sym =
+            StableNames.symbolOf registry specId
+    in
+    case List.reverse (String.split "_$_" sym) of
+        last :: _ :: _ ->
+            last
+
+        _ ->
+            StableNames.sanitizeName sym
 
 
 {-| Returns whether a raised node's closure has more parameters plus captures
@@ -790,16 +809,20 @@ lose a stage the same way (`flattenArrowOnce`). Two shapes of body qualify:
   - A closure literal. Its parameters are appended, and its body becomes the
     body.
   - A call whose callee is not a local variable and whose type is a function.
-    Fresh parameters `_h62ar<specId>_<i>` are appended for the first stage of
-    the call's result, and the body becomes the call applied to them.
+    Fresh parameters `_h62ar<tag>_<i>` are appended for the first stage of
+    the call's result, and the body becomes the call applied to them. `tag`
+    is the hash part of the specialization's stable symbol (`raiseTag`), not
+    its SpecId, so the names do not depend on discovery order
+    (plans/incremental-front-end-03-order-free-output.md B2) and still differ
+    between specializations, whose raised closures an inline may nest.
 
 Any other body, and a type without two stages, does not qualify. The raised
 closure is a new function: its `srcLambda`, `lssMember`, `closureKind` and
 `captureAbi` are cleared.
 
 -}
-raiseOne : Int -> Mono.ClosureInfo -> MonoExpr -> Mono.MonoType -> Mono.MonoType -> Maybe MonoNode
-raiseOne specId info body cty defTy =
+raiseOne : String -> Mono.ClosureInfo -> MonoExpr -> Mono.MonoType -> Mono.MonoType -> Maybe MonoNode
+raiseOne tag info body cty defTy =
     case ( flattenArrowOnce cty, flattenArrowOnce defTy ) of
         ( Just ctyFlat, Just defTyFlat ) ->
             case body of
@@ -838,7 +861,7 @@ raiseOne specId info body cty defTy =
                             let
                                 freshParams =
                                     List.indexedMap
-                                        (\i ty -> ( "_h62ar" ++ String.fromInt specId ++ "_" ++ String.fromInt i, Hash.value ty ))
+                                        (\i ty -> ( "_h62ar" ++ tag ++ "_" ++ String.fromInt i, Hash.value ty ))
                                         stageTys
 
                                 argRefs =
@@ -923,7 +946,7 @@ optimize inlineConfig graph =
                             raiseAllowedBySites inlineConfig.raiseAppliedShareMin
                                 (fnResultSiteCensus nodes)
                 in
-                raiseStagedSpecs allowSpec nodes
+                raiseStagedSpecs allowSpec (raiseTag registry) nodes
 
             else
                 ( nodes, ( 0, 0 ) )
@@ -1638,8 +1661,10 @@ callee's own partial application. `specArities` holds, at a specialization's
 merging and forwarding compare argument counts with. `loopifiables` holds what
 `buildLoopifiables` accepted.
 
-`varCounter` numbers the fresh `mono_inline_<n>` names and is never reset
-during a run, so no two names it makes are equal. `lambdaCounter` numbers fresh
+`varCounter` numbers the fresh `mono_inline_<n>` names. It is per node:
+`optimizeNode` starts it past every such name already in the node and keeps it
+across the node's rounds, so no two binders it makes in a node are equal and a
+node's names do not depend on the nodes rewritten before it. `lambdaCounter` numbers fresh
 lambda ids, starting from the graph's `nextLambdaIndex`.
 `inlineCountThisFunction` counts the inlines and loopifications made in the
 current node, against `maxInlinesPerFunction`.
@@ -2878,6 +2903,71 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
     }
 
 
+{-| Returns the largest `n` of a `mono_inline_<n>` name bound or used in
+`node`, or -1 when it holds none.
+-}
+maxInlineIndexInNode : MonoNode -> Int
+maxInlineIndexInNode node =
+    let
+        ofName : Name -> Int -> Int
+        ofName n acc =
+            if String.startsWith "mono_inline_" n then
+                case String.toInt (String.dropLeft 12 n) of
+                    Just i ->
+                        max i acc
+
+                    Nothing ->
+                        acc
+
+            else
+                acc
+
+        ofNames : List Name -> Int -> Int
+        ofNames ns acc =
+            List.foldl ofName acc ns
+
+        ofExpr : MonoExpr -> Int -> Int
+        ofExpr e acc =
+            case e of
+                MonoVarLocal n _ ->
+                    ofName n acc
+
+                MonoLet (Mono.MonoDef n _) _ _ ->
+                    ofName n acc
+
+                MonoLet (Mono.MonoTailDef n params _) _ _ ->
+                    ofNames (n :: List.map Tuple.first params) acc
+
+                MonoDestruct (Mono.MonoDestructor n _ _) _ _ ->
+                    ofName n acc
+
+                MonoClosure info _ _ ->
+                    ofNames (List.map Tuple.first info.params ++ List.map (\( n, _, _ ) -> n) info.captures) acc
+
+                _ ->
+                    acc
+
+        ofBody : MonoExpr -> Int
+        ofBody =
+            Traverse.foldExpr ofExpr (-1)
+    in
+    case node of
+        MonoDefine expr _ ->
+            ofBody expr
+
+        MonoTailFunc params expr _ ->
+            ofNames (List.map Tuple.first params) (ofBody expr)
+
+        MonoPortIncoming expr _ ->
+            ofBody expr
+
+        MonoPortOutgoing expr _ ->
+            ofBody expr
+
+        _ ->
+            -1
+
+
 {-| Returns a fresh local name, `mono_inline_<n>`, and the context with the
 counter advanced.
 -}
@@ -2979,8 +3069,13 @@ body to rewrite is returned as it is.
 optimizeNode : RewriteCtx -> MonoNode -> ( MonoNode, RewriteCtx )
 optimizeNode ctx node =
     let
+        -- The fresh-name counter is per node and kept across the node's rounds
+        -- (plans/incremental-front-end-03-order-free-output.md B2), so that a
+        -- node's names do not depend on the nodes rewritten before it. It starts
+        -- past every `mono_inline_<n>` the node already holds, so no fresh binder
+        -- equals one in the node.
         ctxForNode =
-            { ctx | inlineCountThisFunction = 0 }
+            { ctx | inlineCountThisFunction = 0, varCounter = 1 + maxInlineIndexInNode node }
     in
     case node of
         MonoDefine expr tipe ->

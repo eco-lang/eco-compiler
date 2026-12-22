@@ -1,4 +1,4 @@
-module Eco.Hash exposing (stringWithSeed, string, string64)
+module Eco.Hash exposing (stringWithSeed, string, string64, bytes128, executableHash)
 
 {-| Allocation-free native string hashing, for Elm-side hash tables.
 
@@ -26,10 +26,11 @@ agree bit for bit. A hash is only ever a bucket choice — `Data.HashMap`
 resolves collisions with its own equality — so agreement is a portability
 nicety, never a correctness requirement.
 
-@docs stringWithSeed, string, string64
+@docs stringWithSeed, string, string64, bytes128, executableHash
 
 -}
 
+import Bytes exposing (Bytes)
 import Eco.Kernel.Hash
 
 
@@ -63,3 +64,25 @@ Do NOT use it where the result is PACKED with another hash
 string64 : Int -> String -> Int
 string64 seed s =
     Eco.Kernel.Hash.string64 seed s
+
+
+{-| The 128-bit content hash of the bytes, as 32 lowercase hex digits:
+MurmurHash3\_x86\_128 with seed 0, its four 32-bit lanes written 8 digits
+each. The native, JS and JVM kernels compute the same digits. It names the
+fragments of the incremental front end and hashes their slices
+(plans/incremental-front-end-04-mlir-fragment-cache.md, D4); unlike `string64`
+it reads every byte, so two large inputs that differ anywhere hash apart.
+-}
+bytes128 : Bytes -> String
+bytes128 b =
+    Eco.Kernel.Hash.bytes128 b
+
+
+{-| The 128-bit hash of the running compiler executable's file, as 32 hex
+digits, computed once per process: the build id in the stamp of the
+incremental front end's cache keys. It is the empty string on the JS and JVM
+hosts, which have no executable of their own; the cache is off there.
+-}
+executableHash : String
+executableHash =
+    Eco.Kernel.Hash.executableHash

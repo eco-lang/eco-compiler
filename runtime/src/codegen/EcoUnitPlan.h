@@ -2,25 +2,37 @@
 //
 // The lazy JIT (plans/eco-run-jit-05-lazy-engine.md) lowers a program one
 // *unit* at a time, the first time one of its functions is called. A unit is a
-// *head* function plus the callees certain to run whenever the head runs, so
-// that one first call lowers what the call will need anyway, and calls inside
-// a unit go directly to the bodies instead of through stubs.
+// *head* function plus callees certain to run whenever the head runs, so that
+// one first call lowers what the call will need anyway, and calls inside a
+// unit go directly to the bodies instead of through stubs.
 //
 // A callee is certain to run with its caller when its call sits in a block
 // every path from the caller's entry to a return passes through (the entry and
 // its chain of immediate post-dominators), or in a loop that contains such a
 // block or is entered from one (Julia's rule). Indirect calls and addresses
-// taken do not count. Heads are visited in a fixed order: depth-first
-// pre-order over direct calls from `__eco_init_globals`, then from `main`,
-// then from every other defined function in byte-wise name order. A head not
-// yet placed starts a unit, which then takes, breadth first, each certain
-// callee not yet placed while its op count stays within the cap.
+// taken do not count.
+//
+// Membership is a function of each function's own facts, never of the order
+// anything is visited in (plans/incremental-front-end-03-order-free-output.md
+// B8d, CGEN_106): a function g joins the unit of its *sole caller* f when f is
+// the only function calling g directly, the call is certain to run with f,
+// nothing else names g (no address taken, no global initialiser refers to it)
+// and g is not `__eco_init_globals` or `main`. These sole-caller edges form
+// trees; each tree is a unit, taken breadth first from its root with children
+// in byte-wise name order while the unit's op count stays within the cap; a
+// child past the cap heads a unit of its own with its subtree. So a new caller
+// of g moves g (two units change), and growing a function can split only its
+// own tree. A unit's members are its head, then the others in name order.
+//
+// Unit ids follow the heads in a fixed order: depth-first pre-order over
+// direct calls from `__eco_init_globals`, then from `main`, then from every
+// other defined function in byte-wise name order; unit 0 holds
+// `__eco_init_globals` and the next units the code `main` reaches first. Ids
+// are not part of any cache key (the module name is `eco-unit-<head>`).
 //
 // The plan depends only on the module, so it is the same at every
 // optimisation level, in eager and lazy mode, with any number of compile
-// threads, and with or without a cache (CGEN_106). Unit ids are assigned in
-// construction order: unit 0 holds `__eco_init_globals` and unit 1 `main`
-// when they exist.
+// threads, and with or without a cache (CGEN_106).
 //
 //===----------------------------------------------------------------------===//
 
@@ -62,8 +74,8 @@ struct ProgramIndex {
 };
 
 /**
- * One unit: function indices, the head first, then the certain callees in
- * the order they were added.
+ * One unit: function indices, the head first, then the other members in
+ * byte-wise name order.
  */
 struct Unit {
     std::vector<uint32_t> members;

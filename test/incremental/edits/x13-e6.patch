@@ -1,0 +1,11 @@
+--- a/Compiler/Parse/Kernel.elm
++++ b/Compiler/Parse/Kernel.elm
+@@ -421,7 +421,7 @@
+             Ok alias
+ 
+         Nothing ->
+-            if Name.hasDot home then
++            if List.length (Name.splitDots home) > 1 then
+                 Err (Syntax.KernelDottedWithoutAlias region home)
+ 
+             else

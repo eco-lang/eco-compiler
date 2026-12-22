@@ -36,6 +36,7 @@
 #define ECO_HASH_HPP
 
 #include <cstdint>
+#include <string>
 
 namespace Eco {
 namespace Kernel {
@@ -60,6 +61,20 @@ int64_t stringWithSeed(void* str, int64_t seed);
 /// result is the 64-bit hash reinterpreted as a signed Int, so it may be
 /// negative.
 int64_t string64(void* str, int64_t seed);
+
+/// Returns the 128-bit content hash of the `len` bytes at `data` (null when `len` is 0), as 32
+/// lowercase hex digits: MurmurHash3_x86_128 with seed 0, its four 32-bit lanes h1..h4 each
+/// written as 8 digits, most significant first. It is the hash of the incremental front end's
+/// fragments and slices (plans/incremental-front-end-04-mlir-fragment-cache.md, D4). It uses
+/// only 32-bit arithmetic, so its JS twin (Eco/Kernel/Hash.js) computes the same digits.
+void bytes128Hex(const uint8_t* data, uint64_t len, char out[32]);
+
+/// Returns `bytes128Hex` of the file of the running executable, as 32 hex digits, computed once per
+/// process; empty when the executable cannot be read. It is the compiler's build id in the stamp of
+/// the incremental front end's cache keys (plans/incremental-front-end-04-mlir-fragment-cache.md,
+/// "The reuse check"): a fix in the runtime or the encoder changes the binary without changing the
+/// compiler's sources, so a hash of the sources would not do.
+const std::string& executableHashHex();
 
 } // namespace Hash
 } // namespace Kernel

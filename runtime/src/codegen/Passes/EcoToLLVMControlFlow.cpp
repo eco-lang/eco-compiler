@@ -522,10 +522,10 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
     //
     // The comparison is the `__eco_value_eq` marker or `Elm_Kernel_Utils_equal`, as
     // `valueEqStrCaseEnabled` decides. Each non-empty pattern is built as a
-    // string from its global `__eco_str_case_<id>_<i>`; the empty pattern
-    // is the embedded Empty constant. It is an error if `op` has no
-    // `string_patterns`, and `preMaterializeStringCases` must have given
-    // `op` an id (asserted).
+    // string from its global `__eco_str_<h>` (CGEN_111, the global a literal
+    // of the same text uses); the empty pattern is the embedded Empty
+    // constant. It is an error if `op` has no `string_patterns`, and
+    // `preMaterializeStringCases` must have created the globals (asserted).
     LogicalResult
     lowerStringCase(CaseOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const {
@@ -588,12 +588,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         size_t numPatterns = stringPatternsAttr.size();
 
-        // Only read here: the globals already exist, and nothing is created.
-        auto caseIdIt = runtime.caseIdForOp.find(op.getOperation());
-        assert(caseIdIt != runtime.caseIdForOp.end() &&
-               "string-case globals not pre-materialized");
-        const uint64_t caseId = caseIdIt->second;
-
         for (size_t i = 0; i < numPatterns; ++i) {
             auto patternAttr = cast<StringAttr>(stringPatternsAttr[i]);
             StringRef pattern = patternAttr.getValue();
@@ -607,14 +601,14 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 Value emptyI64 = LLVM::ConstantOp::create(rewriter, loc, i64Ty, emptyStringVal);
                 patternValue = LLVM::IntToPtrOp::create(rewriter, loc, hptrTy, emptyI64);
             } else {
-                // The ASCII test must agree with preMaterializeStringCases,
-                // which chose the global's element type with it: [N x i8]
-                // UTF-8 for ASCII, [N x u16] UTF-16 units otherwise.
-                llvm::SmallString<48> globalName;
-                {
-                    llvm::raw_svector_ostream os(globalName);
-                    os << "__eco_str_case_" << caseId << "_" << i;
-                }
+                // The ASCII test must agree with materializeStringGlobal,
+                // which chose the global's element type with the same test:
+                // [N x i8] UTF-8 for ASCII, [N x u16] UTF-16 units otherwise.
+                // Only read here: the global already exists, named by the
+                // text (CGEN_111), shared with literals of the same text.
+                std::string globalName = stringGlobalName(pattern);
+                assert(runtime.stringGlobals.count(globalName) &&
+                       "string-case global not pre-materialized");
                 auto addrOf = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, globalName);
 
                 if (isAsciiCasePattern(pattern)) {
@@ -1327,8 +1321,9 @@ void eco::detail::populateEcoControlFlowPatterns(
     patterns.add<JumpOpLowering>(typeConverter, ctx, cfCtx);
 }
 
-// Depends only on the bytes, so lowerStringCase and preMaterializeStringCases
-// make the same choice for the same pattern.
+// Depends only on the bytes, so lowerStringCase and materializeStringGlobal
+// (EcoToLLVMTypes.cpp, which has its own copy, isAsciiLiteral) make the same
+// choice for the same pattern.
 static bool isAsciiCasePattern(llvm::StringRef s) {
     for (char c : s)
         if (static_cast<unsigned char>(c) & 0x80) return false;
@@ -1338,71 +1333,17 @@ static bool isAsciiCasePattern(llvm::StringRef s) {
 void eco::detail::preMaterializeStringCases(
     OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand) {
-    auto *ctx = builder.getContext();
-    auto utf16UnitTy = getU16StorageType(ctx);  // String unit, not Char
-    auto i8Ty = IntegerType::get(ctx, 8);
-    // Ids count from 0 in demand order, so the same module gets the same ids.
-    uint64_t caseCounter = 0;
-    auto visit = [&](CaseOp op) {
-        auto ck = op.getCaseKindAttr();
-        if (!(ck && ck.getValue() == "str")) return;
-        auto pats = op.getStringPatternsAttr();
-        if (!pats) return;
-        uint64_t caseId = caseCounter++;
-        runtime.caseIdForOp[op.getOperation()] = caseId;
-        for (size_t i = 0; i < pats.size(); ++i) {
-            StringRef pattern = cast<StringAttr>(pats[i]).getValue();
-            if (pattern.empty()) continue;  // the Empty constant needs no global
-            llvm::SmallString<48> globalName;
-            {
-                llvm::raw_svector_ostream os(globalName);
-                os << "__eco_str_case_" << caseId << "_" << i;
-            }
-            OpBuilder::InsertionGuard guard(builder);
-            builder.setInsertionPointToStart(runtime.module.getBody());
-
-            if (isAsciiCasePattern(pattern)) {
-                size_t byteLen = pattern.size();
-                auto arrayTy = LLVM::LLVMArrayType::get(i8Ty, byteLen);
-                auto globalOp = LLVM::GlobalOp::create(builder,
-                    op.getLoc(), arrayTy, /*isConstant=*/true,
-                    LLVM::Linkage::Internal, globalName, /*value=*/Attribute{});
-                Block *initBlock =
-                    builder.createBlock(&globalOp.getInitializerRegion());
-                builder.setInsertionPointToStart(initBlock);
-                SmallVector<int8_t> byteValues;
-                for (char c : pattern)
-                    byteValues.push_back(static_cast<int8_t>(c));
-                auto denseAttr = DenseElementsAttr::get(
-                    RankedTensorType::get({static_cast<int64_t>(byteLen)}, i8Ty),
-                    ArrayRef<int8_t>(byteValues));
-                auto initValue = LLVM::ConstantOp::create(builder,
-                    op.getLoc(), arrayTy, denseAttr);
-                LLVM::ReturnOp::create(builder, op.getLoc(), initValue.getResult());
-                continue;
-            }
-
-            std::vector<uint16_t> utf16 = utf8ToUtf16(pattern);
-            size_t length = utf16.size();
-            auto arrayTy = LLVM::LLVMArrayType::get(utf16UnitTy, length);
-            auto globalOp = LLVM::GlobalOp::create(builder,
-                op.getLoc(), arrayTy, /*isConstant=*/true,
-                LLVM::Linkage::Internal, globalName, /*value=*/Attribute{});
-            Block *initBlock =
-                builder.createBlock(&globalOp.getInitializerRegion());
-            builder.setInsertionPointToStart(initBlock);
-            SmallVector<int16_t> charValues;
-            for (uint16_t c : utf16)
-                charValues.push_back(static_cast<int16_t>(c));
-            auto denseAttr = DenseElementsAttr::get(
-                RankedTensorType::get({static_cast<int64_t>(length)}, utf16UnitTy),
-                ArrayRef<int16_t>(charValues));
-            auto initValue =
-                LLVM::ConstantOp::create(builder, op.getLoc(), arrayTy, denseAttr);
-            LLVM::ReturnOp::create(builder, op.getLoc(), initValue.getResult());
-        }
-    };
     for (const PreMatDemand &d : demand)
-        for (Operation *o : d.cases)
-            visit(cast<CaseOp>(o));
+        for (Operation *o : d.cases) {
+            auto op = cast<CaseOp>(o);
+            auto ck = op.getCaseKindAttr();
+            if (!(ck && ck.getValue() == "str")) continue;
+            auto pats = op.getStringPatternsAttr();
+            if (!pats) continue;
+            for (Attribute p : pats) {
+                StringRef pattern = cast<StringAttr>(p).getValue();
+                if (!pattern.empty())  // the Empty constant needs no global
+                    materializeStringGlobal(builder, runtime, pattern);
+            }
+        }
 }

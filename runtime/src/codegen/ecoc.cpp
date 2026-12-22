@@ -88,6 +88,9 @@
 #include "Passes.h"
 #include "EcoBackend.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
+#include "llvm/Support/Format.h"
+#include <chrono>
 #include "RuntimeSymbols.h"
 #include "EcoJIT.h"
 #include "EcoProgramLoader.h"
@@ -257,10 +260,29 @@ static llvm::cl::opt<bool> noVerifyParse(
 // Parses the module in `sourceMgr` into `context`, verifying it unless
 // `-no-verify-parse` is given. Returns null after printing a message if
 // parsing fails.
+// The `-load-stats` option: print to stderr how long loading the input took,
+// split into parse, merge and verify for a bundle of fragments
+// (eco::loadProgramModule, plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+static llvm::cl::opt<bool> loadStats(
+    "load-stats",
+    llvm::cl::desc("Print the time of loading the input (parse, merge, verify)"),
+    llvm::cl::init(false));
+
 static OwningOpRef<ModuleOp> loadMLIR(MLIRContext &context,
                                        llvm::SourceMgr &sourceMgr) {
     ParserConfig config(&context, /*verifyAfterParse=*/!noVerifyParse);
-    auto module = parseSourceFile<ModuleOp>(sourceMgr, config);
+    eco::ProgramLoadStats stats;
+    auto t0 = std::chrono::steady_clock::now();
+    auto module = eco::loadProgramModule(sourceMgr, config, &stats);
+    if (loadStats) {
+        double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        llvm::errs() << "load-stats: " << (stats.bundle ? "bundle" : "module")
+                     << " bytes=" << stats.bytes << " fragments=" << stats.fragments
+                     << " duplicates=" << stats.duplicates
+                     << llvm::format(" parse=%.3fs merge=%.3fs verify=%.3fs total=%.3fs\n",
+                                     stats.parseSeconds, stats.mergeSeconds,
+                                     stats.verifySeconds, total);
+    }
     if (!module) {
         llvm::errs() << "Error: Failed to parse MLIR file\n";
         return nullptr;

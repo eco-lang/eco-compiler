@@ -5,7 +5,9 @@ attribute of `eco.type_table` (plans/dynamic.md step 1), and on the layout of
 its records.
 
 `expectTypeTableMeta` compiles a source module with
-`TestLogic.TestPipeline.runToMlir` and checks the first top-level
+`TestLogic.TestPipeline.runToMlirTable`, with `names.typeDescs` off so
+that the program has a type table (the descriptor form is checked by
+`TestLogic.Generate.CodeGen.TypeDescs`) and checks the first top-level
 `eco.type_table`:
 
   - `type_meta` has one entry per entry of `types`, each at least
@@ -30,7 +32,7 @@ import Compiler.IR.Source as Src
 import Expect exposing (Expectation)
 import Mlir.Mlir exposing (MlirAttr(..), MlirModule, MlirOp)
 import TestLogic.Generate.CodeGen.Invariants exposing (Violation, getArrayAttr, violationsToExpectation)
-import TestLogic.TestPipeline exposing (runToMlir)
+import TestLogic.TestPipeline exposing (runToMlirTable)
 
 
 {-| Returns an expectation that `srcModule` compiles and its type table's
@@ -38,7 +40,7 @@ metadata and record layouts pass the checks above.
 -}
 expectTypeTableMeta : Src.Module -> Expectation
 expectTypeTableMeta srcModule =
-    case runToMlir srcModule of
+    case runToMlirTable srcModule of
         Err err ->
             Expect.fail ("Compilation failed: " ++ err)
 

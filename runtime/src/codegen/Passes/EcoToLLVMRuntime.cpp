@@ -2,7 +2,7 @@
 //
 // Defines the `EcoTypeConverter` constructor, `EcoRuntime::getOrCreateFunc`,
 // one `getOrCreateX` member per runtime function, `materializeAllRuntimeDecls`,
-// `emitAllocWithSafepoint` and `utf8ToUtf16`. Their contracts are on the
+// `emitAllocWithSafepoint`, `stringGlobalName` and `utf8ToUtf16`. Their contracts are on the
 // declarations in EcoToLLVMInternal.h.
 //
 // Most of the file is the `getOrCreateX` members. Each one fixes a runtime
@@ -15,6 +15,9 @@
 
 #include "EcoToLLVMInternal.h"
 #include "../dialect/EcoDialect.h"
+#include "llvm/Support/xxhash.h"
+
+#include <cstdio>
 
 using namespace mlir;
 using namespace eco::detail;
@@ -1127,6 +1130,21 @@ Value eco::detail::emitAllocWithSafepoint(
 //===----------------------------------------------------------------------===//
 // String Conversion Utilities
 //===----------------------------------------------------------------------===//
+
+std::string eco::detail::stringGlobalName(StringRef utf8) {
+    static const bool forceClash = [] {
+        const char *e = ::getenv("ECO_TEST_STRING_NAME_CLASH");
+        return e && *e && StringRef(e) != "0";
+    }();
+    if (forceClash)
+        return "__eco_str_" + std::string(32, '0');
+    const llvm::XXH128_hash_t h = llvm::xxh3_128bits(
+        reinterpret_cast<const uint8_t *>(utf8.data()), utf8.size());
+    char hex[33];
+    std::snprintf(hex, sizeof hex, "%016llx%016llx", (unsigned long long)h.high64,
+                  (unsigned long long)h.low64);
+    return std::string("__eco_str_") + hex;
+}
 
 std::vector<uint16_t> eco::detail::utf8ToUtf16(StringRef utf8) {
     std::vector<uint16_t> result;

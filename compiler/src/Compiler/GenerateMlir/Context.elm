@@ -350,9 +350,8 @@ type alias Context =
 `MonoType`, as `eco.dbg` uses for typed printing.
 
 With `names.stable` on (NAME\_001, CGEN\_099) a TypeId is the type's stable
-key, `StableNames.typeKey` (at least 2^32), probed upward past a key another
-type already holds (`typeKeysUsed`; each type that had to move counts once in
-`typeKeyCollisions`). `Compiler.GenerateMlir.TypeTable` writes the table's own
+key, `StableNames.typeKey` (at least 2^32); a key another type already holds
+(`typeKeysUsed`) crashes the compile, so `typeKeyCollisions` stays 0. `Compiler.GenerateMlir.TypeTable` writes the table's own
 ids as ranks in key order and lists the keys in `type_keys`, and the backend's
 `EcoDensifyTypeIds` rewrites the keys written in function bodies to those
 ranks. With it off a TypeId is the dense first-use index, `nextTypeId`, which
@@ -770,10 +769,12 @@ getOrCreateTypeIdForMonoType monoType ctx =
                     c.typeRegistry
 
                 -- With names.typeDescs: the descriptor key, never probed
-                -- (CGEN_109). Else the stable key, probed upward past keys
-                -- other types hold (NAME_001), or the dense first-use index.
+                -- (CGEN_109). Else the stable key (NAME_001), a clash of which
+                -- crashes: probing past it would make the key depend on which
+                -- type was registered first (plans/incremental-front-end-03-order-free-output.md
+                -- B6). With names.stable off, the dense first-use index.
                 descPair =
-                    if c.ecoConfig.names.typeDescs then
+                    if Config.typeDescsOn c.ecoConfig.names then
                         let
                             pair =
                                 StableNames.typeKeyPair mt
@@ -819,15 +820,21 @@ getOrCreateTypeIdForMonoType monoType ctx =
                                 StableNames.typeKey mt
 
                             key =
-                                probeTypeKey reg.typeKeysUsed wanted
+                                if Set.member wanted reg.typeKeysUsed then
+                                    crash
+                                        ("Context.getOrCreateTypeIdForMonoType: stable type key clash: "
+                                            ++ String.fromInt wanted
+                                            ++ " is the key of two types, one of them "
+                                            ++ Mono.monoTypeToDebugString mt
+                                            ++ " (NAME_001)"
+                                        )
+
+                                else
+                                    wanted
                         in
                         ( key
                         , Set.insert key reg.typeKeysUsed
-                        , if key == wanted then
-                            reg.typeKeyCollisions
-
-                          else
-                            reg.typeKeyCollisions + 1
+                        , reg.typeKeyCollisions
                         )
 
                     else
@@ -901,21 +908,12 @@ getOrCreateTypeIdForMonoType monoType ctx =
                     crash "Context.getOrCreateTypeIdForMonoType: a type was not registered by its own registration"
 
 
-{-| Whether code generation writes type descriptors (`names.typeDescs`,
-CGEN\_109) rather than a type table. Crashes when `names.typeDescs` is on and
-`names.stable` off, a combination the flag does not allow.
+{-| Whether code generation writes type descriptors (`names.typeDescs` with
+`names.stable`, CGEN\_109, `Config.typeDescsOn`) rather than a type table.
 -}
 typeDescsOn : Context -> Bool
 typeDescsOn ctx =
-    if ctx.ecoConfig.names.typeDescs then
-        if ctx.ecoConfig.names.stable then
-            True
-
-        else
-            crash "names.typeDescs requires names.stable (CGEN_109): switch names.stable on or names.typeDescs off"
-
-    else
-        False
+    Config.typeDescsOn ctx.ecoConfig.names
 
 
 {-| The descriptor symbol (`__eco_type_<A>_<B>`, CGEN\_109) of the type whose
@@ -944,17 +942,6 @@ typeIdAttr ctx typeId =
 
     else
         IntAttr Nothing typeId
-
-
-{-| Returns `key`, or the first key above it that is not in `used`.
--}
-probeTypeKey : Set.Set Int -> Int -> Int
-probeTypeKey used key =
-    if Set.member key used then
-        probeTypeKey used (key + 1)
-
-    else
-        key
 
 
 {-| Returns the context in which to generate the next alternative region of
@@ -1056,11 +1043,11 @@ addDecoderExpr name expr ctx =
 {-| The declaration recorded for one kernel symbol: its ABI argument and
 result types, and whether it is a gc-leaf.
 
-`gcLeaf` is `True` only when some registration found the kernel's row in
-`KernelFacts` and the row is `gcLeafEligible`; it is `False` for a kernel with
-no row. `registerKernelInstance` looks the row up from the instance key;
-`registerKernelCall` from the symbol, through `KernelFacts.lookupSymbol`, which
-drops an `_Int`, `_Float` or `_Char` suffix.
+`gcLeaf` is `True` only when the kernel's row in `KernelFacts` is
+`gcLeafEligible`; it is `False` for a kernel with no row. Both registrations
+look the row up from the symbol (`kernelGcLeafOfSymbol`), through
+`KernelFacts.lookupSymbol`, which drops an `_Int`, `_Float` or `_Char` suffix,
+so the fact is a function of the symbol (plans/incremental-front-end-04-mlir-fragment-cache.md C2).
 
 -}
 type alias KernelDeclInfo =
@@ -1073,8 +1060,8 @@ type alias KernelDeclInfo =
 
 {-| Returns the context with kernel symbol `name` recorded as a declaration
 whose ABI is the call site's own MLIR types. It is a gc-leaf when the symbol's
-`KernelFacts` row (`KernelFacts.lookupSymbol`, which drops an ABI suffix) is
-`gcLeafEligible`, as for `registerKernelInstance`.
+`KernelFacts` row (`kernelGcLeafOfSymbol`) is `gcLeafEligible`, as for
+`registerKernelInstance`.
 
 Crashes the compile if `name` is already recorded with different argument or
 result types.
@@ -1086,17 +1073,27 @@ registerKernelCall ctx name callSiteArgTypes callSiteReturnType =
         { symbolName = name
         , abiArgTypes = callSiteArgTypes
         , abiResultType = callSiteReturnType
-        , gcLeaf =
-            KernelFacts.lookupSymbol name
-                |> Maybe.map KernelFacts.gcLeafEligible
-                |> Maybe.withDefault False
+        , gcLeaf = kernelGcLeafOfSymbol name
         }
+
+
+{-| Whether the declaration of the kernel symbol `name` is a gc-leaf: its
+`KernelFacts` row (`KernelFacts.lookupSymbol`, which drops an ABI suffix) is
+`gcLeafEligible`. A function of the symbol alone, so that every output unit
+that declares the kernel writes the same declaration
+(plans/incremental-front-end-04-mlir-fragment-cache.md C2).
+-}
+kernelGcLeafOfSymbol : String -> Bool
+kernelGcLeafOfSymbol name =
+    KernelFacts.lookupSymbol name
+        |> Maybe.map KernelFacts.gcLeafEligible
+        |> Maybe.withDefault False
 
 
 {-| Returns the ABI that `KernelAbi.deriveKernelInstanceAbi` gives the kernel
 instance `key`, and the context with its declaration recorded. The
-declaration is a gc-leaf when the kernel's `KernelFacts` row is
-`gcLeafEligible`.
+declaration is a gc-leaf when the `KernelFacts` row of its symbol is
+`gcLeafEligible` (`kernelGcLeafOfSymbol`).
 
 Crashes the compile if the symbol is already recorded with different
 argument or result types.
@@ -1114,10 +1111,7 @@ registerKernelInstance key ctx =
             { symbolName = abi.symbolName
             , abiArgTypes = abi.abiArgTypes
             , abiResultType = abi.abiResultType
-            , gcLeaf =
-                KernelFacts.lookup ( key.prefix, key.home, key.name )
-                    |> Maybe.map KernelFacts.gcLeafEligible
-                    |> Maybe.withDefault False
+            , gcLeaf = kernelGcLeafOfSymbol abi.symbolName
             }
     in
     ( abi, insertKernelDecl ctx info )

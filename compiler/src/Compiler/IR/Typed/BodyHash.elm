@@ -35,12 +35,26 @@ pre-mono passes number their `_eta<n>`, `_kv<n>` and `_pi<n>` binders per
 definition (`Compiler.PreMono.EtaExpand.runWith` and friends), so they are
 already local.
 
-Regions are included: they reach the monomorphized nodes (`MonoVarGlobal`,
-`MonoCall`, kernel call sites) and the messages of `Debug` crashes, so a body
-moved down by an edit above it in its module gets a new hash. The `tvar`
-solver points of `Meta` and `TailDef` are left out: they are points of the
-home module's type-checker store, absent from a decoded graph, and
-monomorphization does not read them.
+Source positions are left out: no region, and no `Located` position of a
+parameter or field name, reaches the hash. A position never reaches what
+monomorphization and code generation emit for the native and JVM back ends:
+the regions the monomorphized nodes carry (`MonoVarGlobal`, `MonoCall`, kernel
+call sites and the rest) are only passed along, `Debug.todo` and `Debug.log`
+take only their message (`Compiler.GenerateMlir.Expr`), Elm has no run-time
+match failure, every MLIR op has an unknown location, and the passes that
+compare expressions (`Compiler.MonoOpt.Cse`, `CafHoist`, `CafDedupe`) zero the
+regions first. Positions reach only compile-time error messages, the
+inliner's report and the JavaScript back end, whose output is not cached. So a
+body moved by an edit above it in its module keeps its hash (step N7 of
+plans/incremental-front-end-01-stable-names.md); the test
+`Compiler.GenerateMlir.PositionFreeMlirTest` fails if a position ever reaches
+MLIR. The `tvar` solver points of `Meta` and `TailDef` are left out too: they
+are points of the home module's type-checker store, absent from a decoded
+graph, and monomorphization does not read them.
+
+On request (`hashNodes True`, for the dump only) the same walk also folds every
+position it passes into a separate _position hash_, a diagnostic that tells an
+edit that only moved a body from one that left it where it was.
 
 An alias is hashed as the hash of its head (home, name and arguments) and the
 hash of its expansion. The expansion is a function of the head in one run, as
@@ -74,11 +88,13 @@ import Data.Set as EverySet
 import Dict exposing (Dict)
 
 
-{-| The body hashes, by `globalName`, and how many links could not be
+{-| The body hashes, by `globalName`; the position hashes of the nodes that are
+not links, when asked for (empty otherwise); and how many links could not be
 followed to a node (expected 0).
 -}
 type alias Result =
     { hashes : Dict String ( Int, Int )
+    , positions : Dict String ( Int, Int )
     , fallbacks : Int
     }
 
@@ -90,27 +106,34 @@ globalName (TOpt.Global (ModuleName.Canonical ( author, project ) moduleName) na
     author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name
 
 
-{-| Returns the body hash of every node of the graph. With `regions` off,
-source regions are left out (a diagnostic, used by the dump to tell edits that
-only moved a body from edits that changed it).
+{-| Returns the body hash of every node of the graph, and with `withPositions`
+the position hash of every node that is not a link (computed by the same walk;
+the dump's diagnostic column).
 -}
 hashNodes : Bool -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> Result
-hashNodes regions nodes =
+hashNodes withPositions nodes =
     let
-        own : Dict String ( Int, Int )
-        own =
+        ( own, positions ) =
             DMap.foldl
-                (\g node ( acc, aliases ) ->
+                (\g node ( ( acc, posAcc ), aliases ) ->
                     case node of
                         TOpt.Link _ ->
-                            ( acc, aliases )
+                            ( ( acc, posAcc ), aliases )
 
                         _ ->
-                            case hashNodeWith regions aliases node of
-                                ( h, aliases1 ) ->
-                                    ( Dict.insert (globalName g) h acc, aliases1 )
+                            case hashNodeWith withPositions aliases node of
+                                ( ( h, pos ), aliases1 ) ->
+                                    ( ( Dict.insert (globalName g) h acc
+                                      , if withPositions then
+                                            Dict.insert (globalName g) pos posAcc
+
+                                        else
+                                            posAcc
+                                      )
+                                    , aliases1
+                                    )
                 )
-                ( Dict.empty, Dict.empty )
+                ( ( Dict.empty, Dict.empty ), Dict.empty )
                 nodes
                 |> Tuple.first
 
@@ -147,12 +170,12 @@ hashNodes regions nodes =
                 TOpt.Link target ->
                     case linkHash 8 target of
                         ( h, fb ) ->
-                            { hashes = Dict.insert (globalName g) h acc.hashes, fallbacks = acc.fallbacks + fb }
+                            { acc | hashes = Dict.insert (globalName g) h acc.hashes, fallbacks = acc.fallbacks + fb }
 
                 _ ->
                     acc
         )
-        { hashes = own, fallbacks = 0 }
+        { hashes = own, positions = positions, fallbacks = 0 }
         nodes
 
 
@@ -166,8 +189,12 @@ type Acc
     = Acc SH.Wide Ids
 
 
+{-| The numberings, the alias memo, and the position hash: `positions` says
+whether it is kept, `pos` is the hash of the positions passed so far.
+-}
 type alias Ids =
-    { regions : Bool
+    { positions : Bool
+    , pos : SH.Wide
     , mvars : Numbering
     , lambdas : Numbering
     , arrows : Numbering
@@ -287,10 +314,13 @@ countSlot (Acc h ids) =
     Acc h { ids | slots = ids.slots + 1 }
 
 
+{-| A source position: left out of the body hash; folded into the position
+hash when it is kept.
+-}
 region : A.Region -> Acc -> Acc
-region (A.Region (A.Position r1 c1) (A.Position r2 c2)) ((Acc _ ids) as acc) =
-    if ids.regions then
-        acc |> int r1 |> int c1 |> int r2 |> int c2
+region (A.Region (A.Position r1 c1) (A.Position r2 c2)) ((Acc h ids) as acc) =
+    if ids.positions then
+        Acc h { ids | pos = ids.pos |> SH.intW r1 |> SH.intW c1 |> SH.intW r2 |> SH.intW c2 }
 
     else
         acc
@@ -319,20 +349,23 @@ index i =
 {-| Returns the body hash of one node, a `Link` written as its target's name
 only (`hashNodes` adds the target's hash).
 -}
-hashNode : Bool -> TOpt.Node TypeIds.MVarId -> ( Int, Int )
-hashNode regions node =
-    Tuple.first (hashNodeWith regions Dict.empty node)
+hashNode : TOpt.Node TypeIds.MVarId -> ( Int, Int )
+hashNode node =
+    Tuple.first (Tuple.first (hashNodeWith False Dict.empty node))
 
 
-hashNodeWith : Bool -> Dict ( Int, Int ) ( Int, Int ) -> TOpt.Node TypeIds.MVarId -> ( ( Int, Int ), Dict ( Int, Int ) ( Int, Int ) )
-hashNodeWith regions aliases node =
+{-| Returns the body hash and the position hash (that of no position unless
+`withPositions`) of one node, and the alias memo grown by it.
+-}
+hashNodeWith : Bool -> Dict ( Int, Int ) ( Int, Int ) -> TOpt.Node TypeIds.MVarId -> ( ( ( Int, Int ), ( Int, Int ) ), Dict ( Int, Int ) ( Int, Int ) )
+hashNodeWith withPositions aliases node =
     let
         acc0 =
-            Acc SH.initW { regions = regions, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, aliases = aliases }
+            Acc SH.initW { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, aliases = aliases }
     in
     case nodeW node acc0 of
         Acc h ids ->
-            ( SH.finishW h, ids.aliases )
+            ( ( SH.finishW h, SH.finishW ids.pos ), ids.aliases )
 
 
 nodeW : TOpt.Node TypeIds.MVarId -> Acc -> Acc

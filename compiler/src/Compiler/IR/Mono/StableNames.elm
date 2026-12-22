@@ -705,11 +705,17 @@ legacyLambdaSymbol (Mono.AnonymousLambda home uid) =
 {-| The stable lambda symbols of a program (`lambdaSymbols`): the symbol of
 each closure by its LambdaId uid, and `dupOwners`, the closures found in more
 than one place (expected 0: every pass that copies a closure gives the copy a
-fresh uid).
+fresh uid). `crossOwners` counts the closures among those found under two
+different owners, whose name would then come from another owner's body; code
+generation refuses them (plans/incremental-front-end-04-mlir-fragment-cache.md
+C1). `owners` maps each symbol to its owner's symbol, which decides the
+closure's output unit (`Compiler.GenerateMlir.Units`).
 -}
 type alias LambdaNaming =
     { symbols : Dict Int String
     , dupOwners : Int
+    , crossOwners : Int
+    , owners : Dict String String
     }
 
 
@@ -725,8 +731,8 @@ is the owner's `registry.symbols` entry.
 So a closure's symbol depends only on its owner's symbol and on its owner's
 final body, never on a uid, a SpecId or the order the nodes are visited in.
 An owner without a stable symbol names none of its closures; they keep the
-legacy name. A uid found under two owners keeps the smaller symbol, and is
-counted in `dupOwners`.
+legacy name. A uid found twice keeps the smaller symbol, and is counted in
+`dupOwners`, and in `crossOwners` too when the two owners differ.
 
 The top-level closure of a define is named too, although it is emitted under
 the specialization's own symbol (LSS\_036); counting it keeps the ordinals
@@ -749,12 +755,39 @@ lambdaSymbols registry nodes =
                     in
                     case Dict.get uid naming.symbols of
                         Nothing ->
-                            ( k + 1, { naming | symbols = Dict.insert uid sym naming.symbols } )
+                            ( k + 1
+                            , { naming
+                                | symbols = Dict.insert uid sym naming.symbols
+                                , owners = Dict.insert sym owner naming.owners
+                              }
+                            )
 
                         Just other ->
+                            let
+                                kept =
+                                    min sym other
+
+                                otherOwner =
+                                    Dict.get other naming.owners
+                            in
                             ( k + 1
-                            , { symbols = Dict.insert uid (min sym other) naming.symbols
+                            , { symbols = Dict.insert uid kept naming.symbols
                               , dupOwners = naming.dupOwners + 1
+                              , crossOwners =
+                                    if otherOwner == Just owner then
+                                        naming.crossOwners
+
+                                    else
+                                        naming.crossOwners + 1
+                              , owners =
+                                    Dict.insert kept
+                                        (if kept == sym then
+                                            owner
+
+                                         else
+                                            Maybe.withDefault owner otherOwner
+                                        )
+                                        naming.owners
                               }
                             )
 
@@ -783,7 +816,7 @@ lambdaSymbols registry nodes =
                 Nothing ->
                     ( i + 1, naming )
         )
-        ( 0, { symbols = Dict.empty, dupOwners = 0 } )
+        ( 0, { symbols = Dict.empty, dupOwners = 0, crossOwners = 0, owners = Dict.empty } )
         nodes
         |> Tuple.second
 

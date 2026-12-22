@@ -1,0 +1,28 @@
+id	origin	description
+nl-e1	names-locality/fixtures/e1-new-function-with-lambda.patch	new function with a lambda in Monomorphize.Prune
+nl-e2	names-locality/fixtures/e2-sibling-lambda.patch	a sibling lambda in Monomorphize.Prune
+nl-e3	names-locality/fixtures/e3-body-edit.patch	body edit in Monomorphize.Prune.pruneUnreachableSpecs
+nl-e4	names-locality/fixtures/e4-new-generic-instance.patch	a new instance of a generic List function
+nl-e5	names-locality/fixtures/e5-new-constructor.patch	a new constructor of a type in Compiler.Config
+nl-e6	names-locality/fixtures/e6-lambda-before-sibling-same-scope.patch	a lambda before a sibling in the same scope
+x12-e1	x12/edits.json (ported)	string literal in leaf CAF Terminal.Main.outro
+x12-e2	x12/edits.json (ported)	add a case branch in Intrinsics.stringIntrinsic
+x12-e3	x12/edits.json (ported)	new top-level Dict String String and a Dict.get call in charIntrinsic
+x12-e4	x12/edits.json (ported)	add field sigVersion : Int to record alias Ctx.FuncSignature (all construction sites)
+x12-e5	x12/edits.json (ported)	rename parameter argTypes -> argTys in Intrinsics.kernelIntrinsic
+x12-e6	x12/edits.json (ported)	add an unused top-level function with a lambda to Compiler.Core.Name
+x12-e7	x12/edits.json (ported)	change the crash message in the polymorphic utility Prelude.head
+x12-e8	x12/edits.json (ported)	new top-level function isTruthy in Builder.Eco.Config, called from one site
+x12-e9	x12/edits.json (ported)	comment-only edit (2 lines) near the top of GenerateMlir.Expr
+x12-e10	x12/edits.json (ported)	extra String.replace in the small, widely used StableNames.canonicalToMLIRName
+x13-e1	x13-factdb/run_x13.py EDITS	comment-only edit in Compiler.Core.Name (146 importers)
+x13-e2	x13-factdb/run_x13.py EDITS	string literal in Terminal.Main.outro (a single-caller CAF)
+x13-e3	x13-factdb/run_x13.py EDITS	new exposed fn Name.isQualified, called from Parse.Kernel.toPrefix
+x13-e4	x13-factdb/run_x13.py EDITS	identity around GenerateMlir.Types.ecoValue's body (a gc-leaf with many callers; X13 used Debug.log)
+x13-e5	x13-factdb/run_x13.py EDITS	Doc.fromChars calls a new 2-deep non-allocating helper
+x13-e6	x13-factdb/run_x13.py EDITS	second caller for Name.splitDots (it stops being inline-once)
+x13-e7	x13-factdb/run_x13.py EDITS	annotation only: Name.toChars : String -> List Char (Name = String)
+x13-e8	x13-factdb/run_x13.py EDITS	rename a parameter in Mono.typeOf
+x13-e9	x13-factdb/run_x13.py EDITS	a lambda in Name.hasDot (one more lambda in the run)
+x13-e10	x13-factdb/run_x13.py EDITS	Type.ErrorType calls Prelude.last (a new requester of a generic function)
+x13-e11	x13-factdb/run_x13.py EDITS	new type Verbosity in Terminal.Main, compared with == in main
