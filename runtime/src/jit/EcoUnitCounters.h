@@ -112,6 +112,17 @@ public:
     uint32_t verdicts() const { return verdicts_.load(std::memory_order_relaxed); }
     uint64_t hotCalls() const { return config_.hotCalls; }
 
+    // The run profile's low bar (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md
+    // Design 7): from the next poll on, `unit` is over at max(1, hotCalls / kProfileLowBarDivisor)
+    // instead of hotCalls. Any thread (a relaxed byte the poll reads); setting it twice, or
+    // after the unit's verdict, changes nothing.
+    void setLowBar(uint32_t unit);
+    // Whether `unit`'s verdict came at the low bar, below the full bar. Any thread, after the
+    // verdict was reported (the poll's thread wrote it before reporting).
+    bool lowBarVerdict(uint32_t unit) const;
+    uint64_t lowBarCalls() const { return lowBarCalls_; }
+    uint32_t lowBarVerdicts() const { return lowBarVerdicts_.load(std::memory_order_relaxed); }
+
 private:
     uint64_t load(uint32_t unit) const;
 
@@ -123,6 +134,10 @@ private:
     std::atomic<uint32_t> verdicts_{0};
     // `poll` only: the counted units without a verdict, in unit order.
     std::vector<uint32_t> pending_;
+    // The low bar (JitRunProfile): per unit, bit 0 = low bar set, bit 1 = verdict at the low bar.
+    std::unique_ptr<std::atomic<uint8_t>[]> lowBar_;
+    uint64_t lowBarCalls_ = 1;
+    std::atomic<uint32_t> lowBarVerdicts_{0};
 };
 
 /**

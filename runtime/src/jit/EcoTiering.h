@@ -168,6 +168,28 @@ inline constexpr TierSwap kDefaultTierSwap = TierSwap::Lazy;
 // ECO_RUN_TIER_TEST_SWAP, applied after it, overrides it.
 bool resolveProductTierSwap(TierSwap &out, std::string &error);
 
+// The tier-0 target profile and the guarded arms it feeds (CGEN_112,
+// CGEN_113; plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md
+// P4): on in every tiered run of the product eco-run at base level 0 since
+// user ruling U20 (2026-12-21), unless ECO_RUN_TIER_PROFILE=off. Every other
+// host leaves it off unless it sets it.
+inline constexpr bool kDefaultTierProfileOn = true;
+
+// The product switch ECO_RUN_TIER_PROFILE: `off` or `on`; unset gives
+// kDefaultTierProfileOn. Anything else returns false with `error` set to
+// "ECO_RUN_TIER_PROFILE: expected off or on, got '<v>'". Run-only (the
+// ECO_RUN_ prefix, JITC_002; plan 01 OQ3): the switch only selects request
+// fields, and the tier-0 request's `profiling=` line and the tier-1
+// request's `feedback=` line carry the difference into every key. A test
+// host's ECO_RUN_TIER_TEST_PROFILE, applied after it, overrides it.
+bool resolveProductTierProfile(bool &on, std::string &error);
+
+// Plan 02's Design 13 rule (LB off while the tier-0 profile runs) was
+// retired by the user's OD11 ruling (2026-12-21): LB runs beside the
+// tier-0 profile. A unit LB tiers early snapshots a smaller profile; when
+// that changes its feedback key, U21's feedback fallback (JITC_001) finds
+// the object the last run built.
+
 // The countdown of a lazy loop word (HEAP_108): a loop requests its entry at
 // the `kTierLoopRequestAfter`-th tier-0 back edge after its unit's tier-1
 // publication. Provisional (step 11's measurement checks it). At most
@@ -188,6 +210,11 @@ inline constexpr uint64_t kTierLoopRequestAfterMax = 65534;
 // ECO_RUN_TIER_TEST_HOT_CALLS overrides it in a test host.
 inline constexpr uint64_t kTierHotCalls = 102400;
 
+// The run profile's low bar (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md Design
+// 7): a unit the profile predicts hot is over at max(1, threshold / kProfileLowBarDivisor).
+// Provisional, not tuned (the plan measures this one value).
+inline constexpr uint64_t kProfileLowBarDivisor = 16;
+
 // The largest threshold a test host may ask for: nothing reaches it, so
 // counted tier-0 code runs and nothing tiers (the detector-only rows).
 inline constexpr uint64_t kTierHotCallsMax = 1ull << 62;
@@ -198,6 +225,11 @@ inline constexpr uint64_t kTierHotCallsMax = 1ull << 62;
 // backed up (wait from verdict to job start: median 4 ms, 95th percentile
 // 0.1 s on the compiler's self-compile with 2 tier threads).
 inline constexpr unsigned kTierThreadsMax = 2;
+
+// U21: while a tier job waits for the program's module (it loads in the
+// background on a warm start) a tier thread with nothing else to do looks
+// again this often; the load sends no notification (HEAP_106).
+inline constexpr unsigned kTierModulePollMs = 10;
 
 // A unit with more ops than this is never lowered again: its tier-1 emission
 // would be the longest thing an exit may wait for (HEAP_106). Frozen by step

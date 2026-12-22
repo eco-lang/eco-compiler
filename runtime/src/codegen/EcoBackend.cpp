@@ -2,6 +2,7 @@
 
 #include "EcoBackend.h"
 #include "EcoObjectLowering.h"
+#include "EcoProfile.h"
 #include "EcoTlsSymbols.h"
 #include "../jit/JitExternalNames.h"
 
@@ -42,6 +43,7 @@
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
 #include "llvm/Transforms/Utils/Local.h"        // callsGCLeafFunction (GCFREE)
+#include "llvm/Transforms/Utils/Cloning.h"      // InlineFunction (inlineArmCalls, CGEN_113)
 #include "llvm/Analysis/TargetLibraryInfo.h"    // TargetLibraryInfo (GCFREE)
 #include "llvm/IR/Statepoint.h"                 // GCStatepointInst (GCFREE)
 #include "llvm/ADT/SCCIterator.h"               // scc_iterator (CAPHOIST)
@@ -2166,13 +2168,37 @@ static bool satFastBackendEnabled() {
     return on;
 }
 
+// Returns whether feedback arms are built (CGEN_113): true unless
+// `ECO_SAT_ARMS` is exactly "0". Read once per process.
+static bool satArmsEnabled() {
+    static const bool on = [] {
+        const char *e = ::getenv("ECO_SAT_ARMS");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // Replaces each `__eco_sat_begin` / `__eco_sat_end` bracket in `m` with the
 // diamond above, then erases the marker declarations once unused. A bracket
 // is dropped instead, leaving only the generic sequence, when the fast path
 // is switched off, the end marker is not in the begin marker's block, an
 // operand that must be constant is not, or the new-argument count is not in
 // 1..8. Prints counts to stderr when `ECO_PAP_HISTO` is set.
-static void expandSatMarkers(Module &m) {
+//
+// With `pp` (a lazy unit's profile side table, CGEN_112/113):
+// - for a begin marker the numbering recorded as a site, the descriptor load
+//   and the generic sequence's block are recorded (the tier-0 site probes);
+// - a begin marker with the call-site attribute `eco-sat-arms` (tier 1,
+//   `applyUnitFeedback`) gets its arms: in `maybe`, after the descriptor
+//   load and before the `sat[N]` load, per pair one compare of the
+//   descriptor with the named descriptor and, on equality, a direct call of
+//   the named entry with the fast call's arguments, merged into `cont`. The
+//   indirect call would have loaded that entry from that descriptor, so the
+//   arm calls the same function. A pair whose descriptor or entry is not in
+//   the module, or whose entry's type is not the fast call's, is dropped;
+//   `ECO_SAT_ARMS=0` drops every arm. The calls are recorded for
+//   `inlineArmCalls`.
+static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
     Function *beginF = m.getFunction("__eco_sat_begin");
     Function *endF = m.getFunction("__eco_sat_end");
     if (!beginF || beginF->use_empty())
@@ -2194,6 +2220,13 @@ static void expandSatMarkers(Module &m) {
 
     MDBuilder mdb(ctx);
     unsigned expanded = 0, dropped = 0;
+    // The numbered sites (tier-0 profile, P4).
+    DenseMap<const Value *, size_t> siteOf;
+    if (pp)
+        for (size_t k = 0; k < pp->sites.size(); ++k)
+            if (Value *v = pp->sites[k].begin)
+                siteOf[v] = k;
+    const bool armsOn = satArmsEnabled();
 
     for (CallInst *B : begins) {
         // Find this bracket's end: the unique __eco_sat_end whose token operand
@@ -2300,6 +2333,50 @@ static void expandSatMarkers(Module &m) {
         IRBuilder<> bm(maybe);
         Value *descSlot = bm.CreateGEP(i8Ty, clo, {bm.getInt64(16)}, "eco.clo.desc");
         Value *desc = bm.CreateAlignedLoad(as0, descSlot, Align(8), "eco.evaldesc");
+        if (pp)
+            if (auto it = siteOf.find(B); it != siteOf.end()) {
+                pp->sites[it->second].desc = desc;
+                pp->sites[it->second].slow = slow;
+            }
+        // The arms (CGEN_113): a compare and a direct call per resolved pair.
+        SmallVector<std::pair<BasicBlock *, CallInst *>, 2> arms;
+        if (pp && armsOn) {
+            const Attribute a = B->getAttributes().getFnAttr(kSatArmsAttr);
+            SmallVector<StringRef, 8> words;
+            if (a.isStringAttribute())
+                a.getValueAsString().split(words, ' ', -1, /*KeepEmpty=*/false);
+            for (size_t k = 0; k + 1 < words.size(); k += 2) {
+                GlobalVariable *gd = m.getNamedGlobal(words[k]);
+                Function *fe = m.getFunction(words[k + 1]);
+                // The entry takes the resolved closure base as `ptr` (getOrCreateSatEntry): it
+                // only loads the captures from it, before its one call. The fast edge's
+                // indirect call passes the `ptr addrspace(1)` as is; a direct call needs the
+                // callee's own type, so the arm casts it (and the cast's value is dead after
+                // the loads, so RS4GC has nothing of it to relocate).
+                FunctionType *feTy = fe ? fe->getFunctionType() : nullptr;
+                if (!gd || !feTy || feTy->getReturnType() != satTy->getReturnType() ||
+                    feTy->getNumParams() != satTy->getNumParams() || feTy->isVarArg() ||
+                    feTy->getParamType(0) != as0)
+                    continue;
+                bool same = true;
+                for (unsigned i = 1; i < feTy->getNumParams(); ++i)
+                    same &= feTy->getParamType(i) == satTy->getParamType(i);
+                if (!same)
+                    continue;
+                BasicBlock *armB = BasicBlock::Create(ctx, "eco.sat.arm", entry->getParent(), slow);
+                BasicBlock *next = BasicBlock::Create(ctx, "eco.sat.test", entry->getParent(), slow);
+                bm.CreateCondBr(bm.CreateICmpEQ(desc, gd), armB, next);
+                IRBuilder<> ba(armB);
+                SmallVector<Value *, 8> armArgs(fastArgs.begin(), fastArgs.end());
+                armArgs[0] = ba.CreateAddrSpaceCast(clo, as0, "eco.sat.arm.clo");
+                CallInst *call = ba.CreateCall(fe, armArgs, "eco.sat.arm.r");
+                ba.CreateBr(cont);
+                arms.push_back({armB, call});
+                pp->armCalls.push_back(call);
+                ++pp->armsEmitted;
+                bm.SetInsertPoint(next);
+            }
+        }
         Value *satSlot = bm.CreateGEP(
             i8Ty, desc, {bm.getInt64(static_cast<int64_t>(offC->getZExtValue()))},
             "eco.sat.slot");
@@ -2319,6 +2396,8 @@ static void expandSatMarkers(Module &m) {
         phi->addIncoming(slowVal, slow);
         slowVal->replaceAllUsesWith(phi);
         phi->setIncomingValue(1, slowVal);
+        for (auto [armB, call] : arms)
+            phi->addIncoming(call, armB);
 
         E->eraseFromParent();
         B->eraseFromParent();
@@ -5372,6 +5451,48 @@ static void runCapInlinePrepass(Module &m,
     }
 }
 
+// Inlines each feedback arm's call (CGEN_113, Design 9) and then the calls
+// its inlined body exposed, site by site, under the prepass's rules: a
+// callee defined in the module (an import copy included), not `noinline`,
+// of at most `ECO_CAP_INLINE_MAX_INSTS` (64) instructions, GC-free when the
+// slot-cast barriers are off or `ECO_CAP_INLINE_GCFREE_ONLY` is set, and
+// called with its own signature (`getCalledFunction` is null otherwise). No
+// attribute is set, so nothing is left for the post-RS4GC pipelines; the
+// import copies are dropped back to declarations afterwards as always. Must
+// run before RS4GC (the prepass's argument).
+static void inlineArmCalls(Module &m, ProfilePoints &pp) {
+    (void)m;
+    if (pp.armCalls.empty())
+        return;
+    unsigned maxInsts = 64;
+    if (const char *e = ::getenv("ECO_CAP_INLINE_MAX_INSTS"))
+        maxInsts = (unsigned)strtoul(e, nullptr, 10);
+    const bool gcfreeOnly =
+        (::getenv("ECO_CAP_INLINE_GCFREE_ONLY") != nullptr) || !slotCastBarriersEnabled();
+    auto inlinable = [&](CallBase *cb) {
+        Function *callee = cb ? cb->getCalledFunction() : nullptr;
+        return callee && !callee->isDeclaration() && !callee->hasFnAttribute(Attribute::NoInline) &&
+               maxInsts && callee->getInstructionCount() <= maxInsts &&
+               (!gcfreeOnly || bodyIsGCCallFree(*callee));
+    };
+    for (WeakVH &h : pp.armCalls) {
+        auto *cb = dyn_cast_or_null<CallBase>(static_cast<Value *>(h));
+        if (!inlinable(cb))
+            continue;
+        InlineFunctionInfo ifi;
+        if (!InlineFunction(*cb, ifi).isSuccess())
+            continue;
+        ++pp.armsInlined;
+        // The typed target the entry calls, now at the arm.
+        SmallVector<CallBase *, 8> exposed(ifi.InlinedCallSites.begin(), ifi.InlinedCallSites.end());
+        for (CallBase *c : exposed)
+            if (inlinable(c)) {
+                InlineFunctionInfo inner;
+                (void)InlineFunction(*c, inner);
+            }
+    }
+}
+
 // A diagnostic experiment: replaces calls to zero-argument functions whose
 // single block returns an integer or floating-point constant with no side
 // effects by that constant. At `level` 2 or more it also constant-folds such
@@ -5645,7 +5766,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // `$sat` fast-path diamond.
     // MUST precede every RS4GC flavour: the fast edge passes `ptr addrspace(1)`
     // arguments straight into the call, and RS4GC is what covers them there.
-    expandSatMarkers(m);
+    expandSatMarkers(m, job.lazyUnit ? job.lazyUnit->profilePoints : nullptr);
 
     // Partition worker: owned functions another partition references
     // become External + hidden BEFORE the prepass, so AlwaysInliner cannot
@@ -5669,6 +5790,9 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                                     ? "  $cap inline prepass (sum over workers)"
                                     : "  $cap inline prepass (serial)");
         runCapInlinePrepass(m, job.partition ? &capMarked : nullptr);
+        // The feedback arms' entries, inlined at each arm only (CGEN_113).
+        if (job.lazyUnit && job.lazyUnit->profilePoints)
+            inlineArmCalls(m, *job.lazyUnit->profilePoints);
     }
 
     // Export the late `$cap`s that survived the prepass; record the deleted
@@ -5904,6 +6028,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                 return err;
             applyLazyCallForms(m);
             addUnitCounters(m, *job.lazyUnit);   // CGEN_108: nothing without a counting form
+            addProfileCounters(m, *job.lazyUnit);   // CGEN_112: nothing without a profiling form
             job.lazyUnit->externalNames = collectExternalNames(m);
         }
         if (cancelled())

@@ -28,6 +28,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -41,6 +42,9 @@
 #include <vector>
 
 namespace cache = eco::run::cache;
+
+// EcoRunProfileTest.cpp: the file library's cases.
+void runProfileLibraryCases(const std::function<void(const std::string &, bool, const std::string &)> &result);
 using eco::jit::CachedKind;
 using eco::jit::CachedUnit;
 using eco::jit::Digest;
@@ -126,6 +130,69 @@ std::unique_ptr<cache::Cache> openCache(const std::string &dir, uint64_t maxByte
     if (!c)
         std::fprintf(stderr, "open %s: %s\n", dir.c_str(), why.c_str());
     return c;
+}
+
+// The heads of `kind` in the last-run record file under <d>/v1/last (decoded from the file, as a
+// later run reads it): the writer's lines of this run, which `lastRunHeads` never returns (it
+// serves the record read at the cache's opening, jit-runtime-opt 02 Design 6).
+std::vector<std::string> recordHeads(const std::string &d, CachedKind kind) {
+    std::vector<std::string> heads;
+    DIR *dir = opendir((d + "/v1/last").c_str());
+    if (!dir)
+        return heads;
+    std::string path;
+    while (dirent *e = readdir(dir)) {
+        const std::string n = e->d_name;
+        if (n.size() > 4 && n.substr(n.size() - 4) == ".run")
+            path = d + "/v1/last/" + n;
+    }
+    closedir(dir);
+    if (path.empty())
+        return heads;
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto r = cache::decodeLastRunRecord(ss.str());
+    if (!r)
+        return heads;
+    for (const auto &l : r->entries)
+        if (l.kind == kind)
+            heads.push_back(cache::unescapeProfileHead(l.head));
+    return heads;
+}
+
+std::unique_ptr<cache::Cache> openProfCache(const std::string &dir,
+                                            cache::RunProfileMode mode = cache::RunProfileMode::Record,
+                                            const std::string &input = "",
+                                            const cache::EngineKey *engine = nullptr) {
+    cache::Config cfg;
+    cfg.enabled = true;
+    cfg.dir = dir;
+    cfg.profileMode = mode;
+    cfg.inputPath = input;
+    cache::EngineKey e = engine ? *engine : processEngine();
+    std::string why;
+    auto c = cache::Cache::open(cfg, e, "00112233445566778899aabbccddeeff00112233", "prog", why);
+    if (!c)
+        std::fprintf(stderr, "open %s: %s\n", dir.c_str(), why.c_str());
+    return c;
+}
+
+eco::run::cache::ProfileSnapshot profSnap(std::vector<std::pair<std::string, bool>> units, uint64_t runMs = 3000) {
+    eco::run::cache::ProfileSnapshot s;
+    s.runMs = runMs;
+    for (auto &[name, hot] : units) {
+        eco::run::cache::ProfileObservation o;
+        const Digest d = llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(name));
+        std::copy(d.begin(), d.end(), o.key.begin());
+        o.verdict = hot ? eco::run::cache::ProfileVerdict::Hot : eco::run::cache::ProfileVerdict::Seen;
+        o.ord = 1;
+        o.firstMs = 5;
+        o.hotMs = hot ? 50 : 0;
+        o.head = hot ? name : "";
+        s.observations.push_back(o);
+    }
+    return s;
 }
 
 Digest contentOf(const std::string &s) { return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(s)); }
@@ -303,6 +370,18 @@ int childMain(const std::string &name, const std::string &dir) {
         w = write(fd, big.data(), big.size());
         (void)w;
         return 3;   // not reached when SIGXFSZ ends the process
+    }
+    if (name == "runprof-exit") {
+        // A snapshot noted while the reader is held (so the writer cannot write it), then the
+        // exit: nothing waits, the snapshot is dropped, no profile file appears.
+        cache::Cache::setTestReaderHold([] { std::this_thread::sleep_for(std::chrono::seconds(10)); });
+        auto c = openProfCache(dir);
+        c->noteProfile(profSnap({{"x", true}}));
+        const uint64_t pending = cache::Cache::processExiting();
+        (void)pending;
+        std::printf("dropped=%llu\n", (unsigned long long)c->counters().profileDropped);
+        std::fflush(stdout);
+        std::_Exit(c->counters().profileDropped == 1 ? 0 : 4);
     }
     if (name == "prefetch-exit") {
         auto c = openCache(dir);
@@ -863,10 +942,16 @@ void recordCases() {
                           LowerReason::Demand, std::nullopt);
             }
             c->waitIdleForTest(5000);
-            ok = waitFor([&] { return c->lastRunHeads(CachedKind::CodeUnit).size() == 3; }, 3000);
-            const auto heads2 = c->lastRunHeads(CachedKind::CodeUnit);
+            ok = waitFor([&] { return recordHeads(d, CachedKind::CodeUnit).size() == 3; }, 3000);
+            const auto heads2 = recordHeads(d, CachedKind::CodeUnit);
             ok = ok && heads2 == std::vector<std::string>{"main", "f", "g"} &&
-                 c->lastRunHeads(CachedKind::DataUnit) == std::vector<std::string>{"data0"};
+                 recordHeads(d, CachedKind::DataUnit) == std::vector<std::string>{"data0"} &&
+                 c->lastRunHeads(CachedKind::CodeUnit).empty();   // the record read at open: none
+        }
+        {
+            // A second run with the same engine key reads the first run's record at open.
+            auto c = openCache(d);
+            ok = ok && c->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"main", "f", "g"};
         }
         cache::EngineInputs other = baseInputs();
         other.cpu = "znver4";
@@ -885,7 +970,7 @@ void recordCases() {
             auto c = openCache(d, 1ull << 30, &ka);
             c->linked(keyFor(*c, "main"), LowerReason::Demand, std::nullopt);
             c->waitIdleForTest(5000);
-            waitFor([&] { return !c->lastRunHeads(CachedKind::CodeUnit).empty(); }, 3000);
+            waitFor([&] { return !recordHeads(d, CachedKind::CodeUnit).empty(); }, 3000);
         }
         cache::EngineInputs b = a;
         b.loweringLines = "optLevel=2\n";
@@ -903,7 +988,7 @@ void recordCases() {
             auto c = openCache(d);
             c->linked(keyFor(*c, "main"), LowerReason::Demand, std::nullopt);
             c->waitIdleForTest(5000);
-            waitFor([&] { return !c->lastRunHeads(CachedKind::CodeUnit).empty(); }, 3000);
+            waitFor([&] { return !recordHeads(d, CachedKind::CodeUnit).empty(); }, 3000);
         }
         std::string record;
         for (const std::string &f : listDir(d + "/v1/last"))
@@ -1023,7 +1108,7 @@ void reviewCases() {
             auto c = openCache(d);
             c->linked(keyFor(*c, "main"), LowerReason::Demand, std::nullopt);
             c->waitIdleForTest(5000);
-            waitFor([&] { return !c->lastRunHeads(CachedKind::CodeUnit).empty(); }, 3000);
+            waitFor([&] { return !recordHeads(d, CachedKind::CodeUnit).empty(); }, 3000);
         }
         std::string record;
         for (const std::string &f : listDir(d + "/v1/last"))
@@ -1195,7 +1280,7 @@ void programCases() {
         const ProgramKey base = programKeyOf(e, "module {}");
         bool ok = base.text.find("eco-run-program-key=1\nengine=" + e.hex() + "\ninput=") == 0 &&
                   base.text.find("\ninput-bytes=9\nitems=module:1 plan:1 facts:2 tierfacts:2 externs:1 "
-                                 "manifest:1\n") != std::string::npos;
+                                 "manifest:2\n") != std::string::npos;
         std::string why = ok ? "" : "text: " + base.text + "; ";
         std::vector<std::pair<std::string, std::function<void(cache::EngineInputs &)>>> rows = {
             {"eco-run-build", [](auto &i) { i.buildId += "0"; }},
@@ -1619,10 +1704,10 @@ void hotCases() {
             UnitCacheKey hot = keyFor(*c, "f", LowerReason::TierUp, CachedKind::HotUnit);
             c->linked(hot, LowerReason::TierUp, unitOf(bytesOf(200, 2), facts));
             c->waitIdleForTest(5000);
-            ok = waitFor([&] { return c->lastRunHeads(CachedKind::HotUnit).size() == 1; }, 3000);
-            ok = ok && c->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"f"} &&
-                 c->lastRunHeads(CachedKind::HotUnit) == std::vector<std::string>{"f"} &&
-                 c->lastRunHeads(CachedKind::DataUnit).empty();
+            ok = waitFor([&] { return recordHeads(d, CachedKind::HotUnit).size() == 1; }, 3000);
+            ok = ok && recordHeads(d, CachedKind::CodeUnit) == std::vector<std::string>{"f"} &&
+                 recordHeads(d, CachedKind::HotUnit) == std::vector<std::string>{"f"} &&
+                 recordHeads(d, CachedKind::DataUnit).empty();
             for (const std::string &f : listDir(d + "/v1/last"))
                 record = readAll(d + "/v1/last/" + f);
             ok = ok && record.find("\nhot " + cache::toHex(hot.digest) + " f\n") != std::string::npos;
@@ -1636,6 +1721,215 @@ void hotCases() {
         ok = ok && c2->lastRunHeads(CachedKind::HotUnit) == std::vector<std::string>{"f"} &&
              c2->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"f"};
         result("HotRecordLines", ok, record + " / " + readAll(report));
+    }
+}
+
+// The run profile in the cache (jit-runtime-opt 02, Design 3-6; JITC_007).
+void runProfileCacheCases() {
+    namespace rp = eco::run::cache;
+    auto profFiles = [](const std::string &d) {
+        std::vector<std::string> out;
+        for (const std::string &f : listDir(d + "/v1/last"))
+            if (f.size() > 5 && f.substr(f.size() - 5) == ".prof")
+                out.push_back(d + "/v1/last/" + f);
+        return out;
+    };
+    {
+        // The reader is asynchronous: while it is held, runProfile() is null, noteProfile and
+        // lastRunHeads (bounded) do not block for long, and neither file is written; once it is
+        // released everything proceeds.
+        const std::string d = caseDir("ProfileReaderAsync");
+        std::atomic<bool> release{false};
+        rp::Cache::setTestReaderHold([&] {
+            while (!release.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        auto c = openProfCache(d);
+        const auto t0 = std::chrono::steady_clock::now();
+        c->linked(keyFor(*c, "main"), LowerReason::Demand, std::nullopt);
+        c->noteProfile(profSnap({{"a", true}}));
+        const long noteMs = (long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        bool ok = c->runProfile() == nullptr && profFiles(d).empty() &&
+                  recordHeads(d, CachedKind::CodeUnit).empty() && noteMs < 100;
+        std::string why = c->runProfile() ? "published while held; " : "";
+        why += profFiles(d).empty() ? "" : "profile written while held; ";
+        why += recordHeads(d, CachedKind::CodeUnit).empty() ? "" : "record written while held; ";
+        release.store(true);
+        ok = ok && waitFor([&] { return c->runProfile() != nullptr; }, 3000);
+        rp::Cache::setTestReaderHold(nullptr);
+        ok = ok && c->flushProfileForTest(5000) && profFiles(d).size() == 1 &&
+             waitFor([&] { return !recordHeads(d, CachedKind::CodeUnit).empty(); }, 3000);
+        result("ProfileReaderAsync", ok, why + "note " + std::to_string(noteMs) + " ms");
+    }
+    {
+        // Record read at open: the second run's own links never show in its lastRunHeads.
+        const std::string d = caseDir("RecordReadAtOpen");
+        {
+            auto c = openCache(d);
+            c->linked(keyFor(*c, "a"), LowerReason::Demand, std::nullopt);
+            c->waitIdleForTest(5000);
+            waitFor([&] { return !recordHeads(d, CachedKind::CodeUnit).empty(); }, 3000);
+        }
+        auto c = openCache(d);
+        c->linked(keyFor(*c, "b"), LowerReason::Demand, std::nullopt);
+        c->waitIdleForTest(5000);
+        waitFor([&] { return recordHeads(d, CachedKind::CodeUnit).size() == 1 &&
+                             recordHeads(d, CachedKind::CodeUnit)[0] == "b"; }, 3000);
+        const auto h = c->lastRunHeads(CachedKind::CodeUnit);
+        result("RecordReadAtOpen", h == std::vector<std::string>{"a"},
+               h.empty() ? "none" : h.back());
+    }
+    {
+        // Two runs merge: the second read the first's file, wrote runs=2; `off` neither reads nor
+        // writes; `record` reads (the base of the merge).
+        const std::string d = caseDir("ProfileTwoRuns");
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        bool ok = true;
+        {
+            auto c = openProfCache(d);
+            c->noteProfile(profSnap({{"a", true}, {"b", true}}));
+            ok = ok && c->flushProfileForTest(5000);
+        }
+        {
+            auto c = openProfCache(d, rp::RunProfileMode::Off);
+            ok = ok && c->runProfile() == nullptr && c->profilePath().empty();
+            c->noteProfile(profSnap({{"z", true}}));
+            c->waitIdleForTest(3000);
+        }
+        std::shared_ptr<const rp::RunProfileRead> read;
+        {
+            auto c = openProfCache(d);
+            ok = ok && waitFor([&] { return (read = c->runProfile()) != nullptr; }, 3000);
+            c->noteProfile(profSnap({{"a", true}, {"b", false}}));
+            ok = ok && c->flushProfileForTest(5000);
+        }
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        const auto files = profFiles(d);
+        auto p = files.size() == 1 ? rp::decodeRunProfile(readAll(files[0]))
+                                   : llvm::Expected<rp::RunProfile>(llvm::createStringError(std::errc::io_error, "files"));
+        std::string why;
+        if (p) {
+            const rp::ProfileSection *s = p->sections.empty() ? nullptr : &p->sections[0];
+            ok = ok && read && read->own() && read->own()->runs == 1 && read->own()->records.size() == 2;
+            ok = ok && p->sections.size() == 1 && s->runs == 2 && s->records.size() == 2;
+            for (const rp::ProfileRecord &r : s->records) {
+                why += r.head + ":" + std::to_string(r.seen) + "/" + std::to_string(r.hot) + " ";
+                if (r.head == "a")
+                    ok = ok && r.seen == 3 && r.hot == 3;
+                else if (r.head == "b")   // seen this run, hot in the first
+                    ok = ok && r.seen == 3 && r.hot == 2;
+                else
+                    ok = false;   // "z" came from the `off` run
+            }
+        } else {
+            ok = false;
+            why = llvm::toString(p.takeError());
+        }
+        const std::string r = readAll(report);
+        ok = ok && r.find("runprof-write\t") != std::string::npos && r.find("runprof-read\t") != std::string::npos;
+        result("ProfileTwoRuns", ok, why);
+    }
+    {
+        // Refused files: corrupt, not private, a FIFO; each is "no profile" (a reason in the
+        // report), the run goes on and the next write replaces it.
+        const std::string d = caseDir("ProfileRefusedFile");
+        std::string path;
+        {
+            auto c = openProfCache(d);
+            path = c->profilePath();
+            c->noteProfile(profSnap({{"a", true}}));
+            c->flushProfileForTest(5000);
+        }
+        const std::string good = readAll(path);
+        const std::string report = d + "/report.tsv";
+        setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
+        bool ok = !good.empty();
+        std::string why;
+        auto readsNothing = [&](const char *name) {
+            auto c = openProfCache(d);
+            std::shared_ptr<const rp::RunProfileRead> r;
+            const bool joined = waitFor([&] { return (r = c->runProfile()) != nullptr; }, 3000);
+            const bool none = joined && !r->profile && !r->ignored.empty();
+            if (!none)
+                why += std::string(name) + " used; ";
+            return none;
+        };
+        std::string bad = good;
+        bad[bad.size() / 2] ^= 1;
+        writeAllTo(path, bad);
+        ok = readsNothing("corrupt") && ok;
+        writeAllTo(path, good);
+        chmod(path.c_str(), 0622);
+        ok = readsNothing("group-writable") && ok;
+        unlink(path.c_str());
+        mkfifo(path.c_str(), 0600);
+        bool fifoOk = false;
+        const bool quick = finishesWithin([&] { fifoOk = readsNothing("fifo"); }, 4000, [&] { unblockFifo(path); });
+        ok = ok && quick && fifoOk;
+        unlink(path.c_str());
+        unsetenv("ECO_RUN_CACHE_REPORT");
+        ok = ok && readAll(report).find("runprof-ignored\t") != std::string::npos;
+        result("ProfileRefusedFile", ok, why + readAll(report).substr(0, 300));
+    }
+    {
+        // At exit a snapshot not yet written is dropped; nothing waits.
+        const std::string d = caseDir("ProfileExitDrops");
+        long ms = 0;
+        auto ex = runChild("runprof-exit", d, {}, ms);
+        result("ProfileExitDrops", ex.exited && ex.code == 0 && ms < 5000 && profFiles(d).empty(),
+               "code " + std::to_string(ex.code) + ", " + std::to_string(ms) + " ms");
+    }
+    {
+        // The profile id includes the input's canonical path: two inputs, two files; no input:
+        // the record's id.
+        const std::string d = caseDir("ProfileIdInput");
+        mkdir((d + "/a").c_str(), 0700);
+        mkdir((d + "/b").c_str(), 0700);
+        writeAllTo(d + "/a/main.mlir", "x");
+        writeAllTo(d + "/b/main.mlir", "y");
+        std::string pa, pb, pn, pa2;
+        {
+            auto c = openProfCache(d, rp::RunProfileMode::Record, d + "/a/main.mlir");
+            pa = c->profilePath();
+        }
+        {
+            auto c = openProfCache(d, rp::RunProfileMode::Record, d + "/a/../a/main.mlir");
+            pa2 = c->profilePath();
+        }
+        {
+            auto c = openProfCache(d, rp::RunProfileMode::Record, d + "/b/main.mlir");
+            pb = c->profilePath();
+        }
+        {
+            auto c = openProfCache(d, rp::RunProfileMode::Record, "");
+            pn = c->profilePath();
+        }
+        const std::string recId = cache::toHex(llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(
+            std::string(std::filesystem::current_path().string()) + "\nprog")));
+        result("ProfileIdInput", pa == pa2 && pa != pb && pn.find(recId + ".prof") != std::string::npos,
+               pa + " " + pa2 + " " + pb + " " + pn);
+    }
+    {
+        // Clean-up: .prof files older than 30 days go, then all but the 32 newest.
+        const std::string d = caseDir("ProfileCleanup");
+        auto c = openProfCache(d);
+        const std::string last = d + "/v1/last/";
+        for (int i = 0; i < 40; ++i) {
+            const std::string p = last + cache::toHex(contentOf("p" + std::to_string(i))) + ".prof";
+            writeAllTo(p, "x");
+            setMtime(p, i == 0 ? 31 * 86400 : 100 + i);
+        }
+        c->evictNowForTest();
+        size_t n = 0;
+        bool oldGone = !exists(last + cache::toHex(contentOf("p0")) + ".prof");
+        bool newestKept = exists(last + cache::toHex(contentOf("p1")) + ".prof");
+        for (const std::string &f : listDir(d + "/v1/last"))
+            n += f.size() > 5 && f.substr(f.size() - 5) == ".prof";
+        result("ProfileCleanup", n == rp::kProfileFilesMax && oldGone && newestKept,
+               std::to_string(n) + " files");
     }
 }
 
@@ -1659,6 +1953,8 @@ int main(int argc, char **argv) {
     configCase();
     hotCases();
     programCases();
+    runProfileCacheCases();
+    runProfileLibraryCases(result);
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

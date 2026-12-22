@@ -17,7 +17,9 @@
 namespace eco::jit {
 
 namespace {
-constexpr llvm::StringLiteral kManifestMagic("eco-unit-manifest=1\n");
+// Version 2 (U21): a tier-1 entry is followed by its request's feedback, one byte (0 none, 1 a
+// digest) and the digest's 32 bytes when there is one; the other kinds have nothing more.
+constexpr llvm::StringLiteral kManifestMagic("eco-unit-manifest=2\n");
 } // namespace
 
 Digest manifestRequestDigest(llvm::StringRef requestLines) {
@@ -33,16 +35,27 @@ std::optional<Digest> ProgramManifest::find(CachedKind kind, uint32_t id, const 
     return it->second.entry;
 }
 
-void ProgramManifest::record(CachedKind kind, uint32_t id, const Digest &request, const Digest &entry) {
+void ProgramManifest::record(CachedKind kind, uint32_t id, const Digest &request, const Digest &entry,
+                             std::optional<HotFeedback> feedback) {
     if (!holds(kind))
         return;
+    const HotFeedback fb = kind == CachedKind::HotUnit && feedback ? *feedback : HotFeedback();
     std::lock_guard<std::mutex> lock(mu_);
     Entry &e = map_[slot(kind, id)];
-    if (e.request == request && e.entry == entry)
+    if (e.request == request && e.entry == entry && e.feedback == fb)
         return;
     e.request = request;
     e.entry = entry;
+    e.feedback = fb;
     ++generation_;
+}
+
+std::optional<ProgramManifest::HotFeedback> ProgramManifest::hotFeedback(uint32_t id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = map_.find(slot(CachedKind::HotUnit, id));
+    if (it == map_.end())
+        return std::nullopt;
+    return it->second.feedback;
 }
 
 uint64_t ProgramManifest::generation() const {
@@ -71,6 +84,11 @@ std::string ProgramManifest::encode() const {
         w.u32((uint32_t)s);
         w.raw(llvm::StringRef(reinterpret_cast<const char *>(e.request.data()), 32));
         w.raw(llvm::StringRef(reinterpret_cast<const char *>(e.entry.data()), 32));
+        if ((CachedKind)(uint32_t)(s >> 32) == CachedKind::HotUnit) {
+            w.u8(e.feedback.present ? 1 : 0);
+            if (e.feedback.present)
+                w.raw(llvm::StringRef(reinterpret_cast<const char *>(e.feedback.digest.data()), 32));
+        }
     }
     return w.take();
 }
@@ -92,6 +110,20 @@ llvm::Error ProgramManifest::decode(llvm::StringRef in) {
         Entry e;
         std::memcpy(e.request.data(), req.data(), 32);
         std::memcpy(e.entry.data(), ent.data(), 32);
+        if ((CachedKind)kind == CachedKind::HotUnit) {
+            const uint8_t has = r.u8();
+            if (!r.ok())
+                break;
+            if (has > 1)
+                return llvm::createStringError("manifest: a feedback flag " + std::to_string(has));
+            if (has) {
+                llvm::StringRef fb = r.raw(32);
+                if (!r.ok())
+                    break;
+                e.feedback.present = true;
+                std::memcpy(e.feedback.digest.data(), fb.data(), 32);
+            }
+        }
         if (!map.emplace(slot((CachedKind)kind, id), e).second)
             return llvm::createStringError("manifest: an entry named twice");
     }

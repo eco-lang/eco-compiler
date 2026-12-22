@@ -882,6 +882,57 @@ void publishAll(UnitScheduler &s, uint32_t n) {
     for (uint32_t u = 0; u < n; ++u) s.demand(u, u);
 }
 
+// JitRunProfile (plans/jit-runtime-opt-02-cached-profiles.md Design 7): class A (full-bar
+// verdicts) before class B (low-bar verdicts), each FIFO; the drain waits for both; totals count
+// class B apart.
+void testTierClassesAThenB() {
+    constexpr uint32_t n = 12;
+    TierFake f(n);
+    f.holdUnit = 0;   // the first job holds the one tier thread while the queues fill
+    auto s = tierScheduler(f, 3, 0, f.options(1));
+    s->markMainStarted();
+    publishAll(*s, n);
+    TEST_ASSERT(s->requestTierUp(0));
+    TEST_ASSERT(waitFor([&] { return f.holdBegun.load(); }));
+    for (uint32_t u : {1u, 2u, 3u}) TEST_ASSERT(s->requestTierUp(u, /*lowBar=*/true));
+    for (uint32_t u : {4u, 5u}) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(s->requestTierUp(6, true));
+    TEST_ASSERT(s->requestTierUp(7));
+    TEST_ASSERT(!s->requestTierUp(1, false));   // queued once, in its class
+    f.release = true;
+    TEST_ASSERT(s->waitTierIdle(60s));
+    std::lock_guard<std::mutex> lock(f.m);
+    TEST_ASSERT((f.order == std::vector<uint32_t>{0, 4, 5, 7, 1, 2, 3, 6}));
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierQueued == 8 && t.tierLowBarQueued == 4 && t.tierPublished == 8);
+}
+
+// JitRunProfile's early facts: after `profileJoined(true)` a tier thread builds the facts with
+// nothing queued; without it, not.
+void testTierPrepareEarly() {
+    {
+        TierFake f(4);
+        auto s = tierScheduler(f, 3, 0, f.options(1));
+        s->markMainStarted();
+        std::this_thread::sleep_for(50ms);
+        TEST_ASSERT(f.prepares == 0);
+        s->profileJoined(/*prepareEarly=*/true);
+        TEST_ASSERT(waitFor([&] { return f.prepares.load() == 1; }));
+        publishAll(*s, 4);
+        TEST_ASSERT(s->requestTierUp(2, true));
+        TEST_ASSERT(waitFor([&] { return s->tierState(2) == TierState::Hot; }));
+        TEST_ASSERT(f.prepares == 1);
+    }
+    {
+        TierFake f(4);
+        auto s = tierScheduler(f, 3, 0, f.options(1));
+        s->markMainStarted();
+        s->profileJoined(/*prepareEarly=*/false);
+        std::this_thread::sleep_for(100ms);
+        TEST_ASSERT(f.prepares == 0);
+    }
+}
+
 // Without TierOptions nothing tiers.
 void testTierOffByDefault() {
     auto s = makeScheduler(4, 3, {}, [](uint32_t, uint32_t) { return true; });
@@ -1474,6 +1525,87 @@ void testTierBadAlloc() {
     TEST_ASSERT(t.tierPolicy == 1 && t.tierNs > 0);
 }
 
+// U21 (warm-run tier stall): while the program's module is not there (it loads in the background
+// on a warm start), a tier job only looks its unit up. A hit publishes at once; a miss is parked,
+// holding no thread, so one waiting miss on the one tier thread blocks no hit behind it. The facts
+// are not built (`prepare` would wait for the module). Once the module is there the facts are
+// built once and the parked units are lowered in the order they became hot.
+void testTierParkedUntilModule() {
+    constexpr uint32_t n = 6;
+    TierFake f(n);
+    std::atomic<bool> module{false};
+    std::atomic<int> lookups{0};
+    TierOptions o = f.options(1);   // one tier thread
+    o.moduleReady = [&] { return module.load(); };
+    // As the engine's prepareTier: it waits for the module.
+    o.prepare = [&](const std::atomic<bool> &cancel) {
+        ++f.prepares;
+        while (!module && !cancel) std::this_thread::sleep_for(1ms);
+        return module.load();
+    };
+    // Odd units miss without the module; even ones hit.
+    o.lookup = [&](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *) {
+        ++lookups;
+        return u % 2 ? TierLowerResult::Deferred : TierLowerResult::Lowered;
+    };
+    auto s = tierScheduler(f, 3, 0, std::move(o));
+    s->markMainStarted();
+    publishAll(*s, n);
+    for (uint32_t u : {1u, 0u, 3u, 2u, 5u, 4u}) TEST_ASSERT(s->requestTierUp(u));
+    TEST_ASSERT(waitFor([&] {
+        return s->tierState(0) == TierState::Hot && s->tierState(2) == TierState::Hot &&
+               s->tierState(4) == TierState::Hot;
+    }));
+    TEST_ASSERT(waitFor([&] { return s->totals().tierParked == 3; }));
+    for (uint32_t u : {1u, 3u, 5u}) TEST_ASSERT(s->tierState(u) == TierState::Queued);
+    TEST_ASSERT(f.prepares == 0 && lookups == 6);
+    for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(f.tierLowered[u] == 0);
+    TEST_ASSERT(!s->waitTierIdle(20ms));   // parked units are queued work
+    module = true;
+    TEST_ASSERT(s->waitTierIdle(60s));
+    for (uint32_t u = 0; u < n; ++u) TEST_ASSERT(s->tierState(u) == TierState::Hot);
+    const eco::jit::LazyTotals t = s->totals();
+    TEST_ASSERT(t.tierLookups == 6 && t.tierLookupHits == 3 && t.tierParked == 3 && t.tierPublished == 6);
+    TEST_ASSERT(t.tierParkedNs >= t.tierParkedMaxNs && t.tierParkedMaxNs > 0);
+    std::lock_guard<std::mutex> lock(f.m);
+    TEST_ASSERT(f.prepares == 1);
+    TEST_ASSERT((f.order == std::vector<uint32_t>{1, 3, 5}));
+}
+
+// U21: parked units at the exit stay Queued and never run (nothing is in flight for them, so the
+// exit does not wait for the module); after a stop they are Abandoned.
+void testTierParkedExitAndStop() {
+    for (bool stop : {false, true}) {
+        TierFake f(4);
+        std::atomic<bool> module{false};
+        TierOptions o = f.options(2);
+        o.moduleReady = [&] { return module.load(); };
+        o.lookup = [](uint32_t, std::chrono::steady_clock::time_point, const std::atomic<bool> *) {
+            return TierLowerResult::Deferred;
+        };
+        auto s = tierScheduler(f, 4, 0, std::move(o));
+        s->markMainStarted();
+        publishAll(*s, 4);
+        for (uint32_t u = 0; u < 4; ++u) TEST_ASSERT(s->requestTierUp(u));
+        TEST_ASSERT(waitFor([&] { return s->totals().tierParked == 4; }));
+        if (stop) {
+            s->stopTiering();
+            for (uint32_t u = 0; u < 4; ++u) TEST_ASSERT(s->tierState(u) == TierState::Abandoned);
+            TEST_ASSERT(s->totals().tierAbandoned == 4);
+            TEST_ASSERT(s->waitTierIdle(60s));
+        } else {
+            eco::jit::ExitWait w = s->finishForExit();
+            TEST_ASSERT(w.first && w.tierJobsWaited == 0);
+            for (uint32_t u = 0; u < 4; ++u) TEST_ASSERT(s->tierState(u) == TierState::Queued);
+        }
+        module = true;
+        std::this_thread::sleep_for(50ms);
+        TEST_ASSERT(f.prepares == 0);
+        for (uint32_t u = 0; u < 4; ++u) TEST_ASSERT(f.tierLowered[u] == 0 && f.tierPublished[u] == 0);
+        TEST_ASSERT(s->totals().tierParkedMaxNs > 0);
+    }
+}
+
 // waitTierIdle: false on its limit while a job runs, true once nothing is queued or running.
 void testTierWaitIdle() {
     TierFake f(4);
@@ -1636,6 +1768,10 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
                                 testSpeculativeBadAllocIsAbsorbed));
 #endif
     suite.add(Testing::TestCase("UnitScheduler: tier: off by default", testTierOffByDefault));
+    suite.add(Testing::TestCase("UnitScheduler: tier: class A before class B (run profile)",
+                                testTierClassesAThenB));
+    suite.add(Testing::TestCase("UnitScheduler: tier: early facts after the run profile's join",
+                                testTierPrepareEarly));
     suite.add(Testing::TestCase("UnitScheduler: tier: only a published cold unit is queued, once",
                                 testTierRequestOnlyPublishedCold));
     suite.add(Testing::TestCase("UnitScheduler: tier: jobs lower on the idle threads, links on thread 0",
@@ -1667,6 +1803,10 @@ void registerUnitSchedulerTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("UnitScheduler: tier: bad_alloc and a refused link abandon the unit",
                                 testTierBadAlloc));
     suite.add(Testing::TestCase("UnitScheduler: tier: waitTierIdle", testTierWaitIdle));
+    suite.add(Testing::TestCase("UnitScheduler: tier: a miss waits for the module parked; hits publish (U21)",
+                                testTierParkedUntilModule));
+    suite.add(Testing::TestCase("UnitScheduler: tier: parked units at the exit and after a stop (U21)",
+                                testTierParkedExitAndStop));
     suite.add(Testing::TestCase("UnitScheduler: tier: a tier publication changes no demand total",
                                 testTierIndependentOfDemandTotals));
     suite.add(Testing::TestCase("UnitScheduler: tier: first calls come before tier jobs",

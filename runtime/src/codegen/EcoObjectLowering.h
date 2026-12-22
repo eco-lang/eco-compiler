@@ -66,6 +66,35 @@ constexpr const char *unitCountingName(UnitCounting c) {
 }
 
 /**
+ * What a tier-0 unit object records for its tier-1 lowering (CGEN_112,
+ * plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md). `Targets`:
+ * the call-site words of each generic call site (`__eco_sat_begin`) of each
+ * owned function, in the unit's block `__eco_prof.<head public name>` (P4;
+ * the default of eco-run's tiered runs at base level 0 since user ruling U20,
+ * `ECO_RUN_TIER_PROFILE`). The branch form of P3 was removed by U20. A tier-1
+ * object and the data unit never record.
+ */
+enum class UnitProfiling : uint8_t {
+    None,
+    Targets,
+};
+
+// "none" or "targets": the value of the request key line.
+constexpr const char *unitProfilingName(UnitProfiling p) {
+    return p == UnitProfiling::Targets ? "targets" : "none";
+}
+
+// The prefix of a unit's profile block symbol (CGEN_112): the engine defines
+// `__eco_prof.<head public name>` as an absolute symbol naming the unit's
+// block in the profile arena. Reserved, as the body prefixes are.
+inline constexpr char kUnitProfilePrefix[] = "__eco_prof.";
+
+// The call-site string attribute that carries a generic call site's feedback
+// arms to `expandSatMarkers` (CGEN_113, P4): "<descriptor> <sat entry> ..."
+// on the site's `__eco_sat_begin` call, set at tier 1 by `applyUnitFeedback`.
+inline constexpr char kSatArmsAttr[] = "eco-sat-arms";
+
+/**
  * The loop-swap form of a unit request (CGEN_109; an experiment behind a
  * test-host switch, plans/eco-run-tiering-08x5-loop-swapping.md). `None` in
  * every shipped host. `Sites`: a tier-0 object carries a swap site on each

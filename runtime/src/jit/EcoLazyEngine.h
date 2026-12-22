@@ -60,6 +60,7 @@
 #include "EcoTiering.h"
 #include "EcoUnitCache.h"
 #include "EcoUnitCounters.h"
+#include "EcoUnitProfile.h"
 #include "EcoProgramManifest.h"
 #include "EcoProgramModuleLoad.h"
 #include "EcoUnitScheduler.h"
@@ -223,6 +224,29 @@ struct LazyEngineOptions {
     // The lazy modes' countdown `N` (HEAP_108): 0 is `kTierLoopRequestAfter`
     // (1 under `LazyOnly`); otherwise at most `kTierLoopRequestAfterMax`.
     uint64_t tierLoopRequestAfter = 0;
+    // The tier-0 profile (CGEN_112; `UnitProfiling` says what each value
+    // records). `Targets` in eco-run's tiered runs unless
+    // ECO_RUN_TIER_PROFILE=off (user ruling U20), `None` in every other host
+    // unless set; a test host's ECO_RUN_TIER_TEST_PROFILE overrides it. Only
+    // with tiering on at base level 0, and only units that may tier.
+    // `tierProfileMin`: the least samples a site's table needs for arms; -1
+    // is `kTierSiteSamplesMin`, 0 arms every named target with a count.
+    UnitProfiling tierProfile = UnitProfiling::None;
+    int64_t tierProfileMin = -1;
+    // U21 (JITC_001's lookup fallback): when a tier job's lookup with this run's feedback misses,
+    // look up the tier-1 entry the program manifest recorded for the unit with the feedback of
+    // the request that recorded it. Only with a manifest and `tierProfile` not `None`. True in
+    // every host; a test host's ECO_RUN_TIER_TEST_FALLBACK=off clears it (for measurement).
+    bool tierFeedbackFallback = true;
+    // The run profile (JitRunProfile, JITC_007; plans/jit-runtime-opt-02-cached-profiles.md):
+    // `runProfile` is ECO_RUN_KEEP_PROFILE (the cache's mode; nothing without `unitCache` or with
+    // tiering off); `runProfileUse` the techniques `On` uses (kRunProfileLB, SD, PT bits;
+    // kRunProfileKeptUse in shipped hosts, ECO_RUN_TIER_TEST_RUNPROF in test hosts). LB runs
+    // beside the tier-0 profile (OD11, 2026-12-21). `runProfileTrust` (test hosts,
+    // ECO_RUN_TIER_TEST_RUNPROF_TRUST=1): every record of the own section is predicted.
+    eco::run::cache::RunProfileMode runProfile = eco::run::cache::RunProfileMode::Off;
+    uint8_t runProfileUse = 0;
+    bool runProfileTrust = false;
     // Today's start-up before tiering 12 (`ECO_RUN_TIER_TEST_STARTUP=eager`,
     // test hosts only): the data unit's slices cloned from the whole data
     // unit and lowered one after another, the engine's symbols defined at
@@ -507,6 +531,18 @@ public:
     // whether `unit`'s tier-0 request has swap sites, and the swap page (null
     // with the mode `Off`, and before `start`).
     TierSwap tierSwap() const { return swapSites_.empty() ? TierSwap::Off : options_.tierSwap; }
+    // The profiling form asked for (CGEN_112; `Targets` by default in eco-run, U20).
+    UnitProfiling tierProfile() const { return options_.tierProfile; }
+    // The run profile (JitRunProfile): the mode in effect (`Off` when the run has none: no cache,
+    // tiering off, or the switch), the reason it is off (empty when on), the techniques in use
+    // (after Design 13's rule) and why some were dropped ("" when none).
+    eco::run::cache::RunProfileMode runProfileMode() const;
+    std::string runProfileOffReason() const;
+    uint8_t runProfileUse() const;
+    std::string runProfileUseDropped() const;
+    // Test hosts (ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1): builds the run's last snapshot now, with
+    // the settle time 0, and notes it with the cache. Any thread but the monitor's.
+    void runProfileFlush();
     bool unitSwapSites(uint32_t unit) const { return unit < swapSites_.size() && swapSites_[unit]; }
     const SwapPage *swapPage() const { return swapPage_.get(); }
     // Lazy loop entries (CGEN_110, HEAP_108; the lazy modes only). The site
@@ -530,6 +566,28 @@ public:
     // The counter words of a run whose detector counts (null otherwise, and
     // before `start`).
     const CounterPage *counterPage() const { return counterPage_.get(); }
+    // The tier-0 profile (CGEN_112): what `unit`'s tier-0 object records
+    // (fixed in `create`; `None` after `start` found no room for the arena),
+    // the arena (null without profiling, and before `start`), why profiling is
+    // off for the run although asked for (empty otherwise), `unit`'s block (0
+    // before its first tier-0 object linked) and its layout, and the feedback
+    // its tier job made from its snapshot (null before, or when no site got
+    // arms).
+    UnitProfiling unitProfiling(uint32_t unit) const {
+        return unit < profiling_.size() ? (UnitProfiling)profiling_[unit] : UnitProfiling::None;
+    }
+    const ProfileArena *profileArena() const { return profileArena_.get(); }
+    const std::string &profileOff() const { return profileOff_; }
+    uint64_t profileBlock(uint32_t unit) const;
+    ProfileLayout profileLayout(uint32_t unit) const;
+    std::shared_ptr<const UnitFeedback> profileFeedback(uint32_t unit) const;
+    // The run's totals of the above (the `--verbose` profile line, CGEN_112).
+    ProfileSummary profileSummary() const;
+    // The descriptors by address (P4), null until the data unit linked with
+    // target profiling on.
+    const DescriptorNames *descriptorNames() const {
+        return descNamesReady_.load(std::memory_order_acquire) ? &descNames_ : nullptr;
+    }
     // k: how many tier jobs are lowered at once (1 under the fallback; 0 with
     // tiering off).
     unsigned tierThreads() const { return tierThreads_; }
@@ -556,7 +614,15 @@ public:
     bool prepareTier(const std::atomic<bool> &cancel);
     TierLowerResult lowerHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                              const std::atomic<bool> *cancel);
+    // U21: the scheduler's `lookup`, a tier job taken before the tier facts are prepared: the
+    // manifest lookups of `lowerHot` (this run's feedback, then the fallback) without the module
+    // or the facts. Lowered keeps a hit for `publishHotUnit`; Deferred keeps nothing, and the
+    // unit's later `lowerHot` does not repeat these lookups.
+    TierLowerResult lookupHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                              const std::atomic<bool> *cancel);
     bool publishHotUnit(uint32_t unit);
+    // U21: whether a tier job's lookup falls back to the manifest's recorded feedback.
+    bool tierFeedbackFallback() const { return options_.tierFeedbackFallback; }
     // The hot source and its monitor; null unless the engine was created
     // with tiering on. They live as long as the engine.
     HotSource *hotSource() const { return hotSource_.get(); }
@@ -658,7 +724,16 @@ private:
     bool manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind kind,
                         const UnitRequest &request, const std::vector<std::string> *dataNames,
                         HeldCacheEntry &entry, LoweredUnit &out,
-                        std::optional<UnitCacheKey> *absent = nullptr);
+                        std::optional<UnitCacheKey> *absent = nullptr, bool count = true);
+    // U21 (JITC_001's lookup fallback): after the manifest lookup of tier-1 unit `unit` with
+    // `request` (this run's feedback) missed, the lookup of the request the manifest recorded for
+    // the unit: `request` with the recorded feedback, used only when its key lines give the
+    // recorded request digest. True on a verified hit, as `manifestLookup`.
+    bool fallbackLookup(uint32_t unit, const UnitRequest &request, HeldCacheEntry &entry,
+                        LoweredUnit &out);
+    // The body of `lowerHot` and `lookupHot`.
+    TierLowerResult tierJob(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                            const std::atomic<bool> *cancel, bool lookupOnly);
     // The scheduler's `Publish` for `unit`: stage 3 of `held_[unit]`, the
     // totals, the unit log's `call:` or start row, the hooks. Returns false
     // after reporting a failure.
@@ -731,6 +806,50 @@ private:
     // `hotSource_` again when it is the count source, to attach the words.
     std::vector<uint8_t> counting_;
     std::unique_ptr<CounterPage> counterPage_;
+    // The tier-0 profile (CGEN_112), all empty without it. Per unit: its
+    // `UnitProfiling`, fixed in `create`; its block's address (set under the
+    // link lock before its first tier-0 object links, read by the symbol
+    // generator and the tier job); and, under `profileMutex_`, its layout,
+    // whether its block is the sink, and the feedback and statistics of its
+    // tier job's snapshot (profile.csv).
+    struct ProfileRecord {
+        ProfileLayout layout;
+        bool linked = false, isVoid = false, read = false;
+        bool byTier = false;   // read for tier-up (verdict, tier job or loop entry), not at exit
+        std::shared_ptr<const UnitFeedback> feedback;
+        ProfileStats stats;
+        // The tier job's lowering with that feedback: whether it was a cache
+        // hit, and what `applyUnitFeedback` did when it was not.
+        bool tierHit = false;
+        // U21: whether the tier job looked up the manifest's recorded feedback, and found its
+        // object that way (profile.csv's `fallback`).
+        bool fallbackLooked = false, fallbackHit = false;
+        ProfileApplied applied;
+        // With the unit log on (P3.5's diagnosis, Design 5a):
+        // the snapshot's words, the unit's counter word and the time when
+        // the block was read (`feedback.txt`).
+        std::vector<uint64_t> snapWords;
+        uint64_t snapCount = 0;
+        int64_t snapNs = 0;
+    };
+    std::vector<uint8_t> profiling_;
+    // Target feedback (P4): the descriptors by address, filled when the data
+    // unit links (thread 0, before main) and immutable once ready.
+    DescriptorNames descNames_;
+    std::atomic<bool> descNamesReady_{false};
+    std::unique_ptr<ProfileArena> profileArena_;
+    std::unique_ptr<std::atomic<uint64_t>[]> profileBlocks_;
+    mutable std::mutex profileMutex_;
+    std::vector<ProfileRecord> profileRecords_;
+    std::string profileOff_;
+    // Reads `unit`'s block once and keeps its feedback: the monitor thread in
+    // the poll that finds the unit hot (P3.5, Design 5a (e)), else the tier
+    // job before stage 1 or a loop entry's job, whichever comes first (all
+    // `byTier`), or the unit log at exit for a unit that never tiered. Never
+    // fails: a unit without a usable block gets none.
+    void readProfile(uint32_t unit, bool byTier);
+    // The unit log's `feedback.txt` (P3.5, Design 5a; sites only since U20).
+    std::string feedbackDump() const;
     // Loop swapping (CGEN_109, HEAP_107), all empty with the mode `Off`. Per
     // unit: whether its tier-0 request has swap sites, fixed in `create`; the
     // swap facts of its tier-0 object, kept at its publication; and its swap
@@ -775,6 +894,16 @@ private:
     // of a wait-mode request that was not armed (the `never` store).
     void logLoopRow(uint32_t site, const char *outcome);
     void endLoopWait(uint32_t site);
+    // The run profile (JitRunProfile; null when the run has none). Defined in EcoLazyEngine.cpp.
+    struct RunProf;
+    std::unique_ptr<RunProf> runProf_;
+    std::string runProfOff_;   // why the run has none (set in `create`)
+    // The monitor's round (afterPoll): the join, then a snapshot when one is due.
+    void runProfileTick(int64_t nowNs, bool last);
+    void runProfileJoin(int64_t nowNs);
+    eco::run::cache::ProfileSnapshot runProfileSnapshot(int64_t nowNs, int64_t settleNs);
+    // A code unit's tier-0 publication with its key (publishHeldWith).
+    void runProfilePublished(uint32_t unit, const UnitCacheKey &key);
     CountSource *countSource_ = nullptr;
     // `hotSource_` again when it is the source over the sampler and the count
     // source (either detector); `countSource_` is then its count source.
@@ -851,9 +980,18 @@ private:
         std::atomic<int64_t> hotNs{0}, startNs{0}, loweredNs{0}, publishedNs{0};
         std::atomic<int> thread{-1};
         std::atomic<uint64_t> objectBytes{0};
-        std::atomic<uint8_t> cache{0};   // the `tier` row's cache column: 0 none, 1 hit, 2 miss
+        std::atomic<uint8_t> cache{0};   // the `tier` row's cache column: 0 none, 1 hit, 2 miss, 3 fallback
     };
     std::unique_ptr<TierRecord[]> tierRecords_;
+    // U21: per unit, what its `lookupHot` found before it was parked (its manifest lookups were
+    // made, and R-B37's key when the manifest's object was absent), read by its later `lowerHot`.
+    // Written and read only by the thread running the unit's tier job; the scheduler's mutex
+    // orders the two jobs.
+    struct TierLookupNote {
+        bool done = false;
+        std::optional<UnitCacheKey> absent;
+    };
+    std::vector<TierLookupNote> tierLookupNotes_;
     // Per function: its tier-1 body once its unit was published hot (0 before).
     std::unique_ptr<std::atomic<uint64_t>[]> hotBody_;
     std::atomic<bool> mainStartedFlag_{false};

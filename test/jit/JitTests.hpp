@@ -79,11 +79,17 @@ void registerJitTierUpTests(Testing::TestSuite& suite);
 void registerJitTierTestEnvTests(Testing::TestSuite& suite);
 // JitCount/*: the counting detector of plans/eco-run-tiering-06x5-counting-detector.md (CGEN_108).
 void registerJitCountTests(Testing::TestSuite& suite);
+void registerJitProfileTests(Testing::TestSuite& suite);
+// JitProfile/* cases that run a program on a heap: each in a spawned process of its own.
+void registerJitProfileRunTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite);
 // JitSwap/*: hot loop swapping (JitSwapTest.cpp, plans/eco-run-tiering-08x5-loop-swapping.md,
 // CGEN_109, HEAP_107).
 void registerJitSwapTests(Testing::TestSuite& suite);
 // Tier-1 objects in the unit cache (plans/eco-run-tiering-07-cache.md): JitTierCache/<name>.
 void registerJitTierCacheTests(Testing::TestSuite& suite);
+// JitRunProf/*: the run profile in the engine (JitRunProfTest.cpp,
+// plans/jit-runtime-opt-02-cached-profiles.md, JITC_007).
+void registerJitRunProfTests(Testing::TestSuite& suite);
 
 // Inline TLS for JIT code (plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104).
 // TlsOffsetsTest.cpp (T1): the host's thread-pointer offsets of the two TLS words, checked on a

@@ -2122,14 +2122,15 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     )
 endif()
 # The eco-run gate (plans/eco-run-jit-10-parity-gate.md): the quick leg in `full` (Stage 1 MLIR of
-# the JIT suite, a checked-in list), and Gate B2 (the whole AOT corpus, parity, Stage 3).
+# the JIT suite, a checked-in list), and Gate B2 (the whole AOT corpus under eco-run, Stage 3).
+# eco-run is judged by each test's own checks, never against the native executable (the user's
+# ruling of 2026-12-22 removed the parity engine).
 #
 #     cmake --build build --target run-jit-run-e2e-quick   # in `full`, after `test`
 #     cmake --build build --target run-jit-run-e2e         # Gate B2, beside run-aot-e2e
-#     cmake --build build --target run-jit-run-e2e-gc      # parity under a 256 KiB nursery
+#     cmake --build build --target run-jit-run-e2e-gc      # Gate B2 under a 256 KiB nursery
 #     cmake --build build --target run-eco-run-process-tests run-eco-run-controls run-eco-run-census
 #     TEST_FILTER=eco-system/ cmake --build build --target run-jit-run-e2e
-#     ECO_RUN_E2E_ENGINE=eco-run cmake --build build --target run-jit-run-e2e   # eco-run alone
 #
 # Mode legs forward flags and variables (Design 2a, 9a): ECO_RUN_EXTRA_FLAGS=--eager
 # ECO_RUN_E2E_TAG=eager; ECO_JIT_UNIT_MAX_OPS=0 ECO_GC_WALK_CHECK=1 ECO_RUN_E2E_TAG=units0;
@@ -2151,7 +2152,7 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET aot-e2e-runner AND TARGET eco-boot-na
         COMMAND sh -c "${_er_process}"
         DEPENDS eco-run eco-boot-native guida
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
-        COMMENT "eco-run process behaviour against the native executable")
+        COMMENT "eco-run process behaviour (stdin, streams, signals, closed pipe)")
     add_custom_target(run-jit-run-e2e-quick
         COMMAND ${_er_runner} --self-test
         COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-kernel-families.py
@@ -2164,35 +2165,35 @@ if(NOT WIN32 AND TARGET eco-run AND TARGET aot-e2e-runner AND TARGET eco-boot-na
         COMMENT "Gate A: eco-run quick leg (test/eco-run-quick.txt, JIT-suite MLIR)")
     add_custom_target(run-jit-run-e2e
         COMMAND ${_er_runner} --self-test
-        COMMAND sh -c "${_er_runner} --engine=$\${ECO_RUN_E2E_ENGINE:-parity} --eco-run=${_er_bin} ${_er_filter}"
+        COMMAND sh -c "${_er_runner} --engine=eco-run --eco-run=${_er_bin} ${_er_filter}"
         COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || python3 ${CMAKE_SOURCE_DIR}/test/scripts/eco-run-kernel-families.py census ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/test/eco-run-e2e/results-last.tsv"
         COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || ${_er_process}"
-        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} --spec-cases -- --engine=parity"
-        DEPENDS aot-e2e-runner aot-port-host eco-run eco-boot-native eco-boot-2
+        COMMAND sh -c "[ -n \"$$TEST_FILTER\" ] || sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh ${_er_runner} ${_er_bin} ${CMAKE_SOURCE_DIR} --spec-cases -- --engine=eco-run"
+        DEPENDS aot-e2e-runner eco-run eco-boot-2
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
-        COMMENT "Gate B2: AOT E2E corpus through eco-run, compared with the native executables")
+        COMMENT "Gate B2: AOT E2E corpus through eco-run, judged by each test's checks")
     add_custom_target(run-jit-run-e2e-gc
         COMMAND ${CMAKE_COMMAND} -E env
             ECO_HEAP_CONFIG=${CMAKE_SOURCE_DIR}/test/support/heap-tiny-nursery.json
-            ECO_RUN_E2E_TIMEOUT_SECONDS=900 ECO_TEST_TIMEOUT_SECONDS=900
-            sh -c "${_er_runner} --engine=parity --checks=parity-only --tag=gc --eco-run=${_er_bin} ${_er_filter}"
-        DEPENDS aot-e2e-runner aot-port-host eco-run eco-boot-native eco-boot-2
+            ECO_RUN_E2E_TIMEOUT_SECONDS=900
+            sh -c "${_er_runner} --engine=eco-run --tag=gc --eco-run=${_er_bin} ${_er_filter}"
+        DEPENDS aot-e2e-runner eco-run eco-boot-2
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
-        COMMENT "eco-run parity under a tiny nursery")
-    # run-jit-run-e2e-tier: the tier legs of the parity gate over the whole corpus (JIT_PARITY_001;
+        COMMENT "Gate B2 under a tiny nursery")
+    # run-jit-run-e2e-tier: the tier legs of Gate B2 over the whole corpus (JIT_E2E_001;
     # plans/eco-run-tiering-10-switch-on.md): tier-all, tier-half, tier-drain, tier-default,
     # tier-gc, tier-gc-caf0 and tier-rtdyld, each its own runner invocation with its own --tag
-    # (test/scripts/run-eco-run-tier-parity.sh). Not in ALL, `check` or `full`: a whole-corpus
-    # parity leg takes 14 to 18 minutes. The quick form (eco-run alone on test/eco-run-quick.txt
+    # (test/scripts/run-eco-run-tier-legs.sh). Not in ALL, `check` or `full`: a whole-corpus
+    # leg takes several minutes. The quick form (eco-run alone on test/eco-run-quick.txt
     # with the JIT suite's MLIR) is the script with `quick` after its four paths.
     if(TARGET eco-run-tiertest)
         add_custom_target(run-jit-run-e2e-tier
             COMMAND ${_er_runner} --self-test
-            COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-eco-run-tier-parity.sh
+            COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/run-eco-run-tier-legs.sh
                 ${_er_runner} ${_er_bin} $<TARGET_FILE:eco-run-tiertest> ${CMAKE_SOURCE_DIR}
-            DEPENDS aot-e2e-runner aot-port-host eco-run eco-run-tiertest eco-boot-native eco-boot-2
+            DEPENDS aot-e2e-runner eco-run eco-run-tiertest eco-boot-2
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL
-            COMMENT "eco-run parity with tiering: forced sync, half, drain, the default, tiny nursery, RuntimeDyld")
+            COMMENT "eco-run with tiering: forced sync, half, drain, the default, tiny nursery, RuntimeDyld")
     endif()
     add_custom_target(run-eco-run-controls
         COMMAND sh ${CMAKE_SOURCE_DIR}/test/scripts/check-eco-run-controls.sh

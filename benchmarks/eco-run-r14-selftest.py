@@ -171,6 +171,31 @@ def reader_cases():
         check("R5", "skipped", lazy.skipped, dict(log.skipped, **{"tier": 1, "tier-loop": 2, "tier-swap": 1}))
         check("R5", "costs", r14.unit_costs(lazy.events), r14.unit_costs(log.events))
         check("R5", "body address", r14.code_table(z, lazy.functions).attribute(0x2012), 4)
+        # R6 (plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md, P2.5/P4, CGEN_112): a
+        # log of a profiled run (every default tiered run since user ruling U20). events.csv's
+        # first line appends `tier_profile=targets`; objects.csv
+        # has a `profile` row for the arena; profile.csv is a file of its own. The reader keeps
+        # the pair and reads everything else as before.
+        pr = os.path.join(d, "profiled")
+        open(pr + ".events.csv", "w").write(
+            first + " tier=on tier_hot_ms=10 tier_level=2 tier_threads=2 tier_eligible=2"
+            " tier_detect=count-loops tier_hot_calls=102400 tier_profile=targets\n" + rest)
+        for ext in ("functions", "plan", "code"):
+            open(f"{pr}.{ext}.csv", "w").write(open(f"{p}.{ext}.csv").read())
+        open(pr + ".objects.csv", "w").write(
+            open(p + ".objects.csv").read() + "profile,-7,7f0000003000,0,7f0000003000,65536,0.001000,\n")
+        open(pr + ".profile.csv", "w").write(
+            "unit,functions,matched,mismatch,sites,armed,arms,emitted,inlined,fallback,void,read\n"
+            "3,1,1,0,1,1,2,2,1,none,0,tier\n")
+        profiled = r14.read_unit_log(pr)
+        check("R6", "header tier_profile", profiled.header.get("tier_profile"), "targets")
+        check("R6", "header without the tier pairs",
+              {k: v for k, v in profiled.header.items() if not k.startswith("tier")}, log.header)
+        check("R6", "events", profiled.events, log.events)
+        check("R6", "functions", profiled.functions, log.functions)
+        check("R6", "plan", profiled.plan, log.plan)
+        check("R6", "costs", r14.unit_costs(profiled.events), r14.unit_costs(log.events))
+        check("R6", "body address", r14.code_table(pr, profiled.functions).attribute(0x2012), 4)
         bad = os.path.join(d, "bad")
         open(bad + ".functions.csv", "w").write("index,name,unit,ops\n")
         open(bad + ".plan.csv", "w").write("# eco-run unit plan v2 plan_hash=0\nunit,ops,members,refs\n")

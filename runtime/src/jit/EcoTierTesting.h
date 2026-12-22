@@ -8,7 +8,7 @@
 //
 // The hosts are those compiled with ECO_RUN_TIER_TESTING: `eco-run-tiertest`'s
 // driver library, `EcoRunner` and `ecoc` (none of them is installed), and the
-// one test source that tests this header. The engine is the same library in
+// test sources that test this header (JitTierTestEnvTest.cpp, JitRunProfTest.cpp). The engine is the same library in
 // every host and knows nothing of the macro.
 //
 // Every function is `inline`: the copies in several translation units are one
@@ -49,6 +49,7 @@ struct TierTestEnvironment {
     bool hold = false;         // ECO_RUN_TIER_TEST_HOLD=lower or lower-no-finish
     bool skipFinish = false;   // ECO_RUN_TIER_TEST_HOLD=lower-no-finish: the host skips finishForExit
     bool cacheSettle = false;  // ECO_RUN_TIER_TEST_CACHE_SETTLE=1: the host waits for the cache's stores
+    bool runProfFlush = false; // ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1: a last snapshot, written before exit
 };
 
 // Reads the test variables into `options`:
@@ -80,6 +81,20 @@ struct TierTestEnvironment {
 //   ECO_RUN_TIER_TEST_SWAP_LOG=<file>     read by `tierTestCheck`: one line per program appended
 //   ECO_RUN_TIER_TEST_STARTUP=eager|lazy  `startupEager` (tiering 12): eager is the start-up
 //                                         before step 12, for the object-identity gate
+//   ECO_RUN_TIER_TEST_PROFILE=off|targets `tierProfile` (CGEN_112, CGEN_113): overrides the
+//                                         product's ECO_RUN_TIER_PROFILE (U20)
+//   ECO_RUN_TIER_TEST_FALLBACK=off|on     `tierFeedbackFallback` (U21, JITC_001): off turns the
+//                                         tier-1 lookup's fallback to the manifest's recorded
+//                                         feedback off, for measurement
+//   ECO_RUN_TIER_TEST_PROFILE_MIN=<n>     `tierProfileMin`, 0 to 2^32 (0: every named target
+//                                         with a count is an arm)
+//   ECO_RUN_TIER_TEST_RUNPROF=<lb,sd,pt|none>   `runProfileUse` (JitRunProfile,
+//                                         plans/jit-runtime-opt-02-cached-profiles.md): the
+//                                         techniques ECO_RUN_KEEP_PROFILE=on uses (pt is not built)
+//   ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1     the host builds a last snapshot before exit and waits at
+//                                         most 2 s for its write
+//   ECO_RUN_TIER_TEST_RUNPROF_TRUST=1     `runProfileTrust`: every record of the own section is
+//                                         predicted
 //
 // A selection and sync mode need forced mode (theta 0: `options.tierHotNs`,
 // else ECO_RUN_TIER_HOT_MS). Returns false with a message in `error` for a
@@ -259,6 +274,55 @@ inline bool applyTierTestEnvironment(LoadOptions &options, std::string &error,
             return false;
         }
         options.moduleLoadFailParse = true;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_PROFILE"); !v.empty()) {
+        env.any = true;
+        if (v == "off") {
+            options.tierProfile = UnitProfiling::None;
+        } else if (v == "targets") {
+            options.tierProfile = UnitProfiling::Targets;
+        } else {
+            error = "ECO_RUN_TIER_TEST_PROFILE: expected off or targets, got '" + v + "'";
+            return false;
+        }
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_FALLBACK"); !v.empty()) {
+        env.any = true;
+        if (v != "off" && v != "on") {
+            error = "ECO_RUN_TIER_TEST_FALLBACK: expected off or on, got '" + v + "'";
+            return false;
+        }
+        options.tierFeedbackFallback = v == "on";
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_PROFILE_MIN"); !v.empty()) {
+        env.any = true;
+        uint64_t n = 0;
+        if (!number("ECO_RUN_TIER_TEST_PROFILE_MIN", v, 0, 1ull << 32, n))
+            return false;
+        options.tierProfileMin = (int64_t)n;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_RUNPROF"); !v.empty()) {
+        env.any = true;
+        if (!eco::run::cache::parseRunProfileUse(v, options.runProfileUse)) {
+            error = "ECO_RUN_TIER_TEST_RUNPROF: expected a list of lb, sd, pt, or none, got '" + v + "'";
+            return false;
+        }
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_RUNPROF_FLUSH"); !v.empty()) {
+        env.any = true;
+        if (v != "1") {
+            error = "ECO_RUN_TIER_TEST_RUNPROF_FLUSH: expected 1, got '" + v + "'";
+            return false;
+        }
+        env.runProfFlush = true;
+    }
+    if (const std::string v = value("ECO_RUN_TIER_TEST_RUNPROF_TRUST"); !v.empty()) {
+        env.any = true;
+        if (v != "1") {
+            error = "ECO_RUN_TIER_TEST_RUNPROF_TRUST: expected 1, got '" + v + "'";
+            return false;
+        }
+        options.runProfileTrust = true;
     }
     if (const std::string v = value("ECO_RUN_TIER_TEST_STARTUP"); !v.empty()) {
         if (v != "eager" && v != "lazy") {

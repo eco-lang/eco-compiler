@@ -712,26 +712,16 @@ inline std::string verifyPatterns(const std::string& output,
 //                    skips the test, and rejects the line without a reason; for behaviour
 //                    the JVM backend cannot have (E8, docs/jvm-backend.md). The native
 //                    harnesses and the JS runners ignore it, as they ignore `-- SKIP-JS:`.
-//   -- PARITY: unordered|exit-only|skip|level <reason>
-//                    how the parity engine of the AOT runner (aot_e2e_main.cpp
-//                    --engine=parity, plans/eco-run-jit-10-parity-gate.md Design 5)
-//                    compares the native run with the eco-run run: `unordered` compares
-//                    the output as a multiset of lines, `exit-only` compares only the exit
-//                    status and signal, `skip` compares nothing. Without it the output is
-//                    compared byte for byte after normalisation. The reason is required;
-//                    at most one line. Every other harness ignores it.
-//                    `level` marks a program whose behaviour depends on the level its
-//                    functions are compiled at (unbounded recursion: folded away at -O2, a
-//                    stack overflow at -O0, an endless loop where only the recursive
-//                    function is at -O2). It is compared in full when eco-run compiles
-//                    every unit at the native level (-O2, no tiering); in an eco-run or
-//                    parity run whose ECO_RUN_EXTRA_FLAGS start units below -O2 or tier
-//                    (the tier legs), the runner does not run it and lists it as skipped
-//                    (PARITY-LEVEL), because no outcome of such a run is wrong.
-//   -- PARITY-MASK: <regex>
-//                    an ECMAScript regex (std::regex); in the parity comparison every
-//                    match, in both outputs, becomes `<MASK>` (repeatable). For printed
-//                    values that legitimately differ between two runs (times, paths).
+//   -- LEVEL-DEPENDENT: <reason>
+//                    a program whose behaviour depends on the level its functions are
+//                    compiled at (unbounded recursion: folded away at -O2, a stack
+//                    overflow at -O0, an endless loop where only the recursive function
+//                    is at -O2). The eco-run engine of the AOT runner (aot_e2e_main.cpp)
+//                    runs it only when eco-run compiles every unit at the native level
+//                    (-O2, no tiering); in a run whose ECO_RUN_EXTRA_FLAGS start units below
+//                    -O2 or tier (the tier legs) it lists it as skipped (LEVEL-DEPENDENT),
+//                    because no outcome of such a run is wrong. The reason is required; at
+//                    most one line. Every other harness ignores it.
 //
 // Child-environment directives (plans/kernel-lib-bug-fixes.md, "Shared
 // infrastructure"). Applied by the JIT harness (ElmE2ETestBase.hpp
@@ -926,56 +916,18 @@ inline bool checkModeOptimizedDirective(const std::string& content) {
     return found;
 }
 
-/// The `-- PARITY:` and `-- PARITY-MASK:` directives (plans/eco-run-jit-10-parity-gate.md,
-/// Design 5): how the parity engine of the AOT runner compares the native and eco-run runs.
-struct ParitySpec {
-    enum class Mode { Full, Unordered, ExitOnly, Skip, Level };   // Level compares as Full
-    Mode mode = Mode::Full;
-    std::string reason;               // for every mode but Full
-    std::vector<std::string> masks;   // ECMAScript regexes; matches become <MASK>
-};
-
-/// Reads a test's parity directives. Throws std::runtime_error on a mode other than unordered /
-/// exit-only / skip / level, on a missing reason, on two `-- PARITY:` lines, or on a mask that std::regex
-/// rejects. `-- PARITY:` does not match `-- PARITY-MASK:` lines: the whole marker, colon
-/// included, is compared.
-inline ParitySpec parityDirectives(const std::string& content) {
-    ParitySpec spec;
-    bool seen = false;
-    detail::forEachDirectiveLine(content, "-- PARITY:", [&](const std::string& rest) {
-        if (seen) throw std::runtime_error("two -- PARITY: lines (at most one is allowed)");
-        seen = true;
+/// The `-- LEVEL-DEPENDENT:` reason, or nullopt when the test has none. Throws
+/// std::runtime_error on a line without a reason or on two lines.
+inline std::optional<std::string> levelDependentReason(const std::string& content) {
+    std::optional<std::string> result;
+    detail::forEachDirectiveLine(content, "-- LEVEL-DEPENDENT:", [&](const std::string& rest) {
+        if (result) throw std::runtime_error("two -- LEVEL-DEPENDENT: lines (at most one is allowed)");
         const std::string t = trimCheckPattern(rest);
-        const size_t sp = t.find_first_of(" \t");
-        const std::string mode = t.substr(0, sp);
-        std::string reason;
-        if (sp != std::string::npos) {
-            const size_t b = t.find_first_not_of(" \t", sp);
-            if (b != std::string::npos) reason = t.substr(b);
-        }
-        if (mode == "unordered") spec.mode = ParitySpec::Mode::Unordered;
-        else if (mode == "exit-only") spec.mode = ParitySpec::Mode::ExitOnly;
-        else if (mode == "skip") spec.mode = ParitySpec::Mode::Skip;
-        else if (mode == "level") spec.mode = ParitySpec::Mode::Level;
-        else
-            throw std::runtime_error("-- PARITY: '" + mode +
-                                     "' (the modes are unordered, exit-only, skip and level)");
-        if (reason.empty())
-            throw std::runtime_error("-- PARITY: " + mode + " needs a reason");
-        spec.reason = reason;
+        const size_t b = t.find_first_not_of(" \t");
+        if (b == std::string::npos) throw std::runtime_error("-- LEVEL-DEPENDENT: needs a reason");
+        result = t.substr(b);
     });
-    detail::forEachDirectiveLine(content, "-- PARITY-MASK:", [&](const std::string& rest) {
-        const std::string t = trimCheckPattern(rest);
-        if (t.find_first_not_of(" \t") == std::string::npos)
-            throw std::runtime_error("-- PARITY-MASK: with no regex");
-        try {
-            std::regex check(t, std::regex::ECMAScript);
-        } catch (const std::regex_error& e) {
-            throw std::runtime_error("-- PARITY-MASK: '" + t + "' is not a valid regex: " + e.what());
-        }
-        spec.masks.push_back(t);
-    });
-    return spec;
+    return result;
 }
 
 /// The `-- ENV: NAME=VALUE` pairs in file order, VALUE unexpanded (see

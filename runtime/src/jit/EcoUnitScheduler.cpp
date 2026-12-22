@@ -132,7 +132,7 @@ UnitScheduler::UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes
       speculative_(units, 0), demanded_(units, 0), specFailed_(units, 0), joined_(units, 0),
       specLowered_(units, 0), requester_(units, kNoRequester), heldBytesOf_(units, 0),
       specNsOf_(units, 0), anchorOf_(units, 0), depthOf_(units, 0), tier_(std::move(tier)),
-      tierStates_(units, TierState::Ineligible), tierQueuedAt_(units) {
+      tierStates_(units, TierState::Ineligible), tierQueuedAt_(units), tierLowBar_(units, 0) {
     threads = std::max(1u, threads);
     if (speculation_.policy == SpeculatePolicy::Default)
         speculation_.policy = SpeculatePolicy::Off;
@@ -853,6 +853,9 @@ ExitWait UnitScheduler::finishForExit() {
         closingAt_ = t0;
         tierExitPending_ = tierBusy();
         tierQueue_.clear();
+        tierLowQueue_.clear();
+        unparkLocked(Unpark::Drop);   // U21: parked units stay Queued, as queued ones do
+        prepareEarly_ = false;
         for (uint32_t u : tierLinkQueue_) {
             tierStates_[u] = TierState::Cancelled;
             totals_.tierCancelled += 1;
@@ -980,14 +983,30 @@ bool UnitScheduler::tierCandidate(uint32_t unit) const {
            (tier_.select.empty() || tier_.select[unit]);
 }
 
-void UnitScheduler::queueTierLocked(uint32_t unit) {
+void UnitScheduler::queueTierLocked(uint32_t unit, bool lowBar) {
     tierStates_[unit] = TierState::Queued;
     tierQueuedAt_[unit] = std::chrono::steady_clock::now();
-    tierQueue_.push_back(unit);
+    tierLowBar_[unit] = lowBar ? 1 : 0;
+    if (lowBar) {
+        tierLowQueue_.push_back(unit);
+        totals_.tierLowBarQueued += 1;
+    } else {
+        tierQueue_.push_back(unit);
+    }
     totals_.tierQueued += 1;
 }
 
-bool UnitScheduler::requestTierUp(uint32_t unit) {
+void UnitScheduler::profileJoined(bool prepareEarly) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!tierOn() || closing_)
+            return;
+        prepareEarly_ = prepareEarly;
+    }
+    queueCv_.notify_all();
+}
+
+bool UnitScheduler::requestTierUp(uint32_t unit, bool lowBar) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (unit >= states_.size() || !tierOn() || closing_ || !mainStarted_ || tier_.sync ||
@@ -995,7 +1014,7 @@ bool UnitScheduler::requestTierUp(uint32_t unit) {
             return false;
         if (states_[unit] != UnitState::Published || tierStates_[unit] != TierState::Cold)
             return false;
-        queueTierLocked(unit);
+        queueTierLocked(unit, lowBar);
     }
     queueCv_.notify_all();
     return true;
@@ -1020,11 +1039,15 @@ void UnitScheduler::stopTieringLocked() {
         dropEntryLocked(job, EntryState::Abandoned);
     entryQueue_.clear();
     entryLinkQueue_.clear();
-    for (uint32_t u : tierQueue_) {
-        tierStates_[u] = TierState::Abandoned;
-        totals_.tierAbandoned += 1;
-    }
+    for (const std::deque<uint32_t> *q : {&tierQueue_, &tierLowQueue_})
+        for (uint32_t u : *q) {
+            tierStates_[u] = TierState::Abandoned;
+            totals_.tierAbandoned += 1;
+        }
     tierQueue_.clear();
+    tierLowQueue_.clear();
+    unparkLocked(Unpark::Abandon);
+    prepareEarly_ = false;
     for (uint32_t u : tierLinkQueue_) {
         tierStates_[u] = TierState::Abandoned;
         totals_.tierAbandoned += 1;
@@ -1049,8 +1072,8 @@ bool UnitScheduler::waitTierIdle(std::chrono::steady_clock::duration limit) {
         return true;
     return stateCv_.wait_for(lock, limit, [&] {
         return !tierBusy() && (tierStopped_ || closing_ ||
-                               (tierQueue_.empty() && tierLinkQueue_.empty() &&
-                                entryQueue_.empty() && entryLinkQueue_.empty()));
+                               (tierQueue_.empty() && tierLowQueue_.empty() && tierLinkQueue_.empty() &&
+                                entryQueue_.empty() && entryLinkQueue_.empty() && tierParked_.empty()));
     });
 }
 
@@ -1066,7 +1089,11 @@ void UnitScheduler::tierWorkEndedLocked() {
 bool UnitScheduler::wantTierPrepare(bool &budgetBound) const {
     budgetBound = false;
     // An entry job needs the split facts too (HEAP_108).
-    if (tierPrepared_ || tierPreparing_ || (tierQueue_.empty() && entryQueue_.empty()))
+    // The run profile's early facts (Design 7): wanted from the join on, with empty queues.
+    if (tierPrepared_ || tierPreparing_ || (!tierWorkQueuedLocked() && !prepareEarly_))
+        return false;
+    // U21: the facts need the module, and their build would wait for it holding this thread.
+    if (!const_cast<UnitScheduler *>(this)->moduleThereLocked())
         return false;
     if (tier_.admit && !tier_.admit(backgroundRunning(), kTierFactsBytes)) {
         budgetBound = true;
@@ -1098,9 +1125,10 @@ void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
     --inFlight_;
     gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
     totals_.tierFactsNs += ns;
-    if (ok)
+    if (ok) {
         tierPrepared_ = true;
-    else if (!closing_)
+        unparkLocked(Unpark::Requeue);   // U21: the parked units are lowered now
+    } else if (!closing_)
         stopTieringLocked();   // tier 0 for the rest of the run
     tierWorkEndedLocked();
     stateCv_.notify_all();
@@ -1109,20 +1137,28 @@ void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
 
 bool UnitScheduler::takeTier(uint32_t &unit, bool &budgetBound, unsigned limit) {
     budgetBound = false;
-    if (!tierPrepared_ || tierQueue_.empty() || tierRunning_ >= limit)
+    // Before the facts are prepared only a job `lookup` can serve is taken (U21).
+    if ((!tierPrepared_ && !tier_.lookup) || (tierQueue_.empty() && tierLowQueue_.empty()) ||
+        tierRunning_ >= limit)
         return false;
     if (tier_.admit && !tier_.admit(backgroundRunning(), kTierJobBytes)) {
         budgetBound = true;
         return false;
     }
-    unit = tierQueue_.front();   // FIFO by the time the unit became hot
-    tierQueue_.pop_front();
+    // Class A (full-bar verdicts) before class B (low-bar verdicts, JitRunProfile); each FIFO by
+    // the time the unit became hot.
+    std::deque<uint32_t> &q = !tierQueue_.empty() ? tierQueue_ : tierLowQueue_;
+    unit = q.front();
+    q.pop_front();
     return true;
 }
 
 bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, unsigned limit,
                              bool enterRole) {
-    if (!mainStarted_ || !tierOn() || closing_ || (tierQueue_.empty() && entryQueue_.empty()))
+    // With nothing queued a tier thread still builds the facts when the run profile asked for
+    // them early (Design 7, "fix B" in profiled runs only).
+    const bool early = prepareEarly_ && !tierPrepared_ && !tierPreparing_ && !tierStopped_;
+    if (!mainStarted_ || !tierOn() || closing_ || (!tierWorkQueuedLocked() && !early))
         return false;
     Thread &self = *threads_[(size_t)number];
     if (!self.tierEntered) {
@@ -1161,7 +1197,45 @@ bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, uns
         queueCv_.wait_for(lock, std::chrono::milliseconds(50));
         return true;
     }
+    // U21: tier work waits for the module, whose load sends no notification: look again soon.
+    if (!tierPrepared_ && !tierPreparing_ && !moduleThereLocked()) {
+        queueCv_.wait_for(lock, std::chrono::milliseconds(kTierModulePollMs));
+        return true;
+    }
     return false;
+}
+
+bool UnitScheduler::moduleThereLocked() {
+    if (!moduleSeen_ && (!tier_.moduleReady || tier_.moduleReady()))
+        moduleSeen_ = true;
+    return moduleSeen_;
+}
+
+void UnitScheduler::unparkLocked(Unpark how) {
+    if (tierParked_.empty())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto &[u, at] : tierParked_) {
+        const uint64_t ns =
+            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - at).count();
+        totals_.tierParkedNs += ns;
+        totals_.tierParkedMaxNs = std::max(totals_.tierParkedMaxNs, ns);
+        if (how == Unpark::Abandon) {
+            tierStates_[u] = TierState::Abandoned;
+            totals_.tierAbandoned += 1;
+        }
+    }
+    if (how == Unpark::Requeue) {
+        // Latest first to the front: the queues' fronts end in the order the units became hot.
+        std::vector<uint32_t> units;
+        for (const auto &p : tierParked_)
+            units.push_back(p.first);
+        std::sort(units.begin(), units.end(),
+                  [&](uint32_t a, uint32_t b) { return tierQueuedAt_[a] > tierQueuedAt_[b]; });
+        for (uint32_t u : units)
+            (tierLowBar_[u] ? tierLowQueue_ : tierQueue_).push_front(u);
+    }
+    tierParked_.clear();
 }
 
 void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint32_t u) {
@@ -1174,14 +1248,18 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     self.tier = true;
     self.cancel.store(false, std::memory_order_relaxed);
     const auto queuedAt = tierQueuedAt_[u];
+    // U21: taken before the facts are prepared, the job only looks its unit up.
+    const bool lookupOnly = !tierPrepared_;
     lock.unlock();
     const auto t0 = std::chrono::steady_clock::now();
     TierLowerResult r;
     try {
-        r = tier_.lower(u, queuedAt, &self.cancel);
+        r = lookupOnly ? tier_.lookup(u, queuedAt, &self.cancel) : tier_.lower(u, queuedAt, &self.cancel);
     } catch (const std::bad_alloc &) {
         r = TierLowerResult::Abandoned;   // no link was begun: tier 0 stays
     }
+    if (r == TierLowerResult::Deferred && !lookupOnly)
+        r = TierLowerResult::Abandoned;   // `lower` never defers
     if (tier_.refreshAdmission)
         tier_.refreshAdmission();
     const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1194,7 +1272,28 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     --inFlight_;
     gTierWorkInFlight.fetch_sub(1, std::memory_order_relaxed);
     totals_.tierNs += ns;
+    if (lookupOnly) {
+        totals_.tierLookups += 1;
+        totals_.tierLookupHits += r == TierLowerResult::Lowered ? 1 : 0;
+    }
     switch (r) {
+    case TierLowerResult::Deferred:
+        // U21: the unit needs the facts. At the exit it stays Queued and never runs, after a stop
+        // it is Abandoned, once the facts are prepared it goes back to its queue's front, and
+        // before that it is parked, holding no thread.
+        totals_.tierParked += 1;
+        if (closing_) {
+            tierStates_[u] = TierState::Queued;
+        } else if (tierStopped_) {
+            tierStates_[u] = TierState::Abandoned;
+            totals_.tierAbandoned += 1;
+        } else {
+            tierStates_[u] = TierState::Queued;
+            tierParked_.push_back({u, std::chrono::steady_clock::now()});
+            if (tierPrepared_)
+                unparkLocked(Unpark::Requeue);
+        }
+        break;
     case TierLowerResult::Lowered:
         totals_.tierLowered += 1;
         if (closing_ || tierStopped_) {
@@ -1387,6 +1486,7 @@ void UnitScheduler::runEntry(std::unique_lock<std::mutex> &lock, int number, con
         }
         break;
     case TierLowerResult::Abandoned:
+    case TierLowerResult::Deferred:   // `lowerEntry` never defers
         entryStates_[job.site] = EntryState::Failed;
         totals_.tierLoopFailed += 1;
         break;

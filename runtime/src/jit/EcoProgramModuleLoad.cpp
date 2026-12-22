@@ -142,6 +142,8 @@ mlir::ModuleOp ProgramModuleLoad::moduleIfReady() const {
     return latch_.ready() ? *module_ : mlir::ModuleOp();
 }
 
+bool ProgramModuleLoad::ended() const { return latch_.done(); }
+
 void ProgramModuleLoad::mainStarted() { latch_.mainStarted(); }
 void ProgramModuleLoad::stopForExit() { latch_.stopForExit(); }
 std::chrono::steady_clock::duration ProgramModuleLoad::loadTime() const { return latch_.runTime(); }

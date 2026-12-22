@@ -1,7 +1,7 @@
-// aot_e2e_main.cpp — AOT E2E test runner, and the eco-run parity gate.
+// aot_e2e_main.cpp — AOT E2E test runner, and the eco-run gate.
 //
 // For each Elm test source of the AOT corpus the runner obtains the program's MLIR, then runs it
-// with one of three engines (--engine=):
+// with one of two engines (--engine=):
 //
 //   aot      (default) lower the MLIR to a native ELF with eco-boot-native, run it, and verify its
 //            output against the test's `-- CHECK:` / `-- CHECK-NOT:` patterns and `-- EXIT:`.
@@ -9,23 +9,22 @@
 //   eco-run  run `eco-run <opt> --program-name=<P> --ready-file=<R> [forwarded] <mlir>` instead of
 //            lowering and linking (plans/eco-run-jit-10-parity-gate.md); the same oracle. The ready
 //            file tells eco-run's own failures (exit 125, before or after the guest's main) from a
-//            program that exits 125 (Design 3).
-//   parity   build and run the native ELF and run eco-run on the same MLIR; judge each run with
-//            the oracle, then compare the two runs (ParityCompare.hpp; `-- PARITY:`,
-//            `-- PARITY-MASK:`, CheckPatterns.hpp). run-jit-run-e2e uses it.
+//            program that exits 125 (Design 3). run-jit-run-e2e uses it. eco-run is judged by
+//            the test's own checks only, never against the native executable (the user's
+//            ruling of 2026-12-22 removed the parity engine).
 //
 // The MLIR comes from (--mlir-from=):
 //   compile  (default) Stage 3's eco-boot-2-runner.js (the kernel-IO, fixed-point-verified JS
 //            compiler) compiles the test into the engine's tree.
 //   jit      the file the JIT E2E suite (build/test/test) wrote with Stage 1,
-//            ${BUILD_DIR}/test/<pkg>/eco-stuff/mlir/<stem>.mlir; eco-run and parity only. No
+//            ${BUILD_DIR}/test/<pkg>/eco-stuff/mlir/<stem>.mlir; eco-run only. No
 //            Stage 3 is needed. run-jit-run-e2e-quick uses it.
 //
 // A test that declares ports `echoOut` and `echoIn` talks to the harness through
 // them, which a standalone executable cannot: it is lowered to a shared library
 // (`<name>.so`) instead and run by aot-port-host (aot_port_host.cpp), which gives it
 // the JIT harness's port echo through the embedding API. eco-run has no port host:
-// the eco-run engine skips such a test, the parity engine runs it natively only.
+// the eco-run engine skips such a test.
 //
 // A test with a `-- SKIP-AOT: <reason>` line is listed as skipped and not run
 // (see skip_aot_reason), as is a `-- LINUX-ONLY: <reason>` test on another host
@@ -33,14 +32,14 @@
 //
 // Output trees, separate from the JIT E2E suite's ${BUILD_DIR}/test/<pkg>/:
 //   aot                ${BUILD_DIR}/test/aot-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
-//   eco-run, parity    ${BUILD_DIR}/test/eco-run-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
+//   eco-run            ${BUILD_DIR}/test/eco-run-e2e/<pkg>/{eco-stuff,aot-bin,run-out}
 //   --mlir-from=jit    ${BUILD_DIR}/test/eco-run-quick/<pkg>/{aot-bin,run-out}
 // Each tree gets results-<engine>[-dev][-<tag>].tsv, and results-last.tsv when no --filter was
 // given: one line per test, `<pkg>/<stem> TAB <verdict> TAB <native> TAB <eco-run> TAB <reason>`.
 //
 // Environment:
-//   AOT_E2E_JOBS                   concurrent tests (default: cores, capped at 16; eco-run and
-//                                  parity: at most 8)
+//   AOT_E2E_JOBS                   concurrent tests (default: cores, capped at 16; eco-run: at
+//                                  most 8)
 //   ECO_E2E_DEV_MODE               dev mode: compile without --optimize, lower and run at -O0
 //   ECO_AOT_EXTRA_FLAGS            extra eco-boot-native flags (blank-split)
 //   ECO_AOT_PACKAGES               replaces the package list (blank-split)
@@ -48,22 +47,20 @@
 //   ECO_RUN_EXTRA_FLAGS            flags appended to every eco-run command (blank-split, no quoting)
 //   ECO_RUN_E2E_TAG                names the results file (as --tag=)
 //   ECO_RUN_E2E_REQUIRE_HOT=1      as --require-hot: each eco-run child writes a unit log and a
-//                                  program that ran no tier-1 code fails (the tier parity legs)
+//                                  program that ran no tier-1 code fails (the tier legs)
 //   ECO_RUN_E2E_TIMEOUT_SECONDS    timeout of each eco-run run (default 600)
-//   ECO_TEST_TIMEOUT_SECONDS       timeout of each native run of the parity engine (default 120)
 //   ECO_TEST_TIMES=1               each result line shows the step times
-// ECO_RUN_REPORT_LOWERING is removed in the eco-run and parity engines: the gate compares output;
+// ECO_RUN_REPORT_LOWERING is removed in the eco-run engine: the gate checks output;
 // ECO_RUN_CRASH_REPORT is set to 0 there (sub-plan 15). Every other variable, ECO_JIT_*,
 // ECO_RUN_*, heap and GC settings, reaches each child unchanged.
 //
 // Prerequisites (CMake handles via DEPENDS):
 //   - test/aot-e2e/<pkg>/ and test/eco-run-e2e/<pkg>/ shadow trees (configure-time scaffold)
 //   - build/compiler/build-kernel/bin/eco-boot-2.js + runner (Stage 3; --mlir-from=compile)
-//   - build/runtime/src/codegen/eco-boot-native (aot, parity), eco-run (eco-run, parity)
+//   - build/runtime/src/codegen/eco-boot-native (aot), eco-run (eco-run)
 
 #include "CheckPatterns.hpp"
 #include "ChildStdin.hpp"
-#include "ParityCompare.hpp"
 #include "SpawnedChildren.hpp"
 #include "TestPort.hpp"
 #include "NodeBigStack.hpp"
@@ -145,7 +142,7 @@ const char* ECO_AOT_PORT_HOST = AOT_PORT_HOST;
 // Engines, MLIR sources and the command line (plans/eco-run-jit-10-parity-gate.md, Design 1-2a).
 // ----------------------------------------------------------------------------
 
-enum class Engine { Aot, EcoRun, Parity };
+enum class Engine { Aot, EcoRun };
 enum class MlirFrom { Compile, Jit };
 
 struct Args {
@@ -161,9 +158,6 @@ struct Args {
     bool ecoRunFromEnv = false;    // ECO_RUN chose it
     std::vector<std::string> ecoRunFlags;   // --eco-run-flag values, then ECO_RUN_EXTRA_FLAGS words
     std::string listFile;
-    bool paritySelf = false;
-    bool keepBinaries = false;
-    bool checksParityOnly = false;
     bool requireHot = false;       // --require-hot / ECO_RUN_E2E_REQUIRE_HOT=1
     std::string tag;
 };
@@ -172,7 +166,6 @@ const char* engine_name(Engine e) {
     switch (e) {
         case Engine::Aot: return "aot";
         case Engine::EcoRun: return "eco-run";
-        case Engine::Parity: return "parity";
     }
     return "?";
 }
@@ -199,11 +192,8 @@ bool preflight(const Args& a) {
             ok = false;
         }
     };
-    if (a.engine == Engine::Aot || a.mlirFrom == MlirFrom::Compile) {
-        check(ECO_BOOT_2_RUNNER);
-        check(ECO_BOOT_NATIVE);
-        check(ECO_AOT_PORT_HOST);
-    } else if (a.engine == Engine::Parity) {
+    if (a.mlirFrom == MlirFrom::Compile) check(ECO_BOOT_2_RUNNER);
+    if (a.engine == Engine::Aot) {
         check(ECO_BOOT_NATIVE);
         check(ECO_AOT_PORT_HOST);
     }
@@ -249,8 +239,8 @@ struct TestCase {
     std::string skip_reason;   // non-empty: "SKIP-AOT: <why>" / "LINUX-ONLY: <why>", not run
     std::optional<std::string> xfail_reason;  // `-- XFAIL-NATIVE: <why>` (CheckPatterns.hpp)
     bool port_host = false;    // needs aot-port-host (needs_port_host)
-    eco_test::ParitySpec parity;      // `-- PARITY:` / `-- PARITY-MASK:`
-    std::string directive_error;      // a malformed parity directive: a FAIL that never XFAILs
+    std::optional<std::string> level_dependent;   // `-- LEVEL-DEPENDENT: <why>`
+    std::string directive_error;      // a malformed LEVEL-DEPENDENT line: a FAIL that never XFAILs
 };
 
 // Packages contributing E2E test sources. Matches the JIT runner's
@@ -359,7 +349,7 @@ std::string stress_flags_json() {
 // the native level: the last of `-O<n>` and `--optimize` decides the level (as eco-run reads
 // them), `-O2` never tiers, and `--optimize` is `-O2` for every unit only with tiering off
 // (`--tier=off`, or `tierEnv` = ECO_RUN_TIER's value "off" when no `--tier` flag is given). A
-// `-- PARITY: level` test runs only then.
+// `-- LEVEL-DEPENDENT:` test runs only then.
 bool eco_run_at_native_level(const std::vector<std::string>& flags, const std::string& tierEnv) {
     int level = 2;
     bool optimize = false;
@@ -413,17 +403,17 @@ std::vector<TestCase> discover_all(const Args& args) {
                 tc.xfail_reason = eco_test::xfailNativeReason(src);
                 tc.port_host = needs_port_host(src);
                 try {
-                    tc.parity = eco_test::parityDirectives(src);
+                    tc.level_dependent = eco_test::levelDependentReason(src);
                 } catch (const std::exception& e) {
                     tc.directive_error = e.what();
                 }
                 if (tc.skip_reason.empty() && tc.port_host && args.engine == Engine::EcoRun)
                     tc.skip_reason = "PORT-HOST: eco-run runs standalone programs only";
-                if (tc.skip_reason.empty() && tc.directive_error.empty() &&
-                    tc.parity.mode == eco_test::ParitySpec::Mode::Level && args.engine != Engine::Aot) {
+                if (tc.skip_reason.empty() && tc.directive_error.empty() && tc.level_dependent &&
+                    args.engine == Engine::EcoRun) {
                     const char* tierEnv = std::getenv("ECO_RUN_TIER");
                     if (!eco_run_at_native_level(args.ecoRunFlags, tierEnv ? tierEnv : ""))
-                        tc.skip_reason = "PARITY-LEVEL: " + tc.parity.reason;
+                        tc.skip_reason = "LEVEL-DEPENDENT: " + *tc.level_dependent;
                 }
             }
             cases.push_back(std::move(tc));
@@ -482,7 +472,6 @@ struct TestResult {
     std::string display_name;
     bool passed = false;
     bool skipped = false;      // not run, counted with the skipped tests (`JIT-SUITE:`)
-    bool both_fail = false;    // --checks=parity-only: the CHECKs failed in both runs alike
     bool startup_failure = false;   // eco-run failed before the guest started
     std::string failure_reason;
     std::string failure_detail;
@@ -699,7 +688,7 @@ ProcResult run_elf(const std::string& elf_path, const std::string& cwd,
     return run_program(spec, cwd, src, stdin_text);
 }
 
-// A run's status for the results file and the parity report.
+// A run's status for the results file.
 std::string status_of(const ProcResult& p) {
     if (p.timed_out) return "timeout";
     if (p.term_signal != 0) return "signal:" + std::to_string(p.term_signal);
@@ -772,7 +761,7 @@ CheckVerdict judge_run(const std::string& src, const ProcResult& p, const char* 
 }
 
 // Applies `-- XFAIL-NATIVE:` to a verdict on a run that happened: a failure passes with a note, a
-// pass fails (XPASS), so a stale mark cannot linger. Never applied to a parity difference, a
+// pass fails (XPASS), so a stale mark cannot linger. Never applied to a
 // directive error or an eco-run failure of its own.
 void apply_xfail(const TestCase& tc, CheckVerdict& v) {
     if (!tc.xfail_reason || !v.ran) return;
@@ -796,7 +785,7 @@ struct EcoRunOutcome {
     bool startup_failure = false;
 };
 
-// --require-hot (plans/eco-run-tiering-10-switch-on.md, Design 5; JIT_PARITY_001): what the unit
+// --require-hot (plans/eco-run-tiering-10-switch-on.md, Design 5): what the unit
 // log of one eco-run child says about tiering. `events` is the text of <prefix>.events.csv.
 // In sync mode (the child ran with ECO_RUN_TIER_TEST_SYNC=1) the program must have run tier-1
 // code with no first call at tier 0: the `tier-check` row's `entries >= 1` and
@@ -902,8 +891,8 @@ EcoRunOutcome run_eco_run(const Args& args, const TestCase& tc, const std::strin
     if (ready_text && *ready_text == "ready\n") {
         o.verdict = judge_run(src, o.p, "eco-run");
         if (args.requireHot) {
-            // A run a signal ended wrote no exit rows: nothing to read, and the parity
-            // comparison judges it as always.
+            // A run a signal ended wrote no exit rows: nothing to read; the test's own
+            // checks judge it as always.
             if (o.p.term_signal != 0) {
                 std::lock_guard<std::mutex> lock(g_hot_notes_mutex);
                 g_hot_notes.push_back("tier leg: not checked (ended by signal " +
@@ -968,7 +957,7 @@ std::string jit_suite_mlir(const Args& args, const TestCase& tc, TestResult& r) 
     return mlir.string();
 }
 
-// Copies a verdict's failure into the result, prefixed with the run's name in the parity engine.
+// Copies a verdict's failure into the result, after `prefix`.
 void take_failure(TestResult& r, const CheckVerdict& v, const char* prefix) {
     r.failure_reason = std::string(prefix) + v.reason;
     if (r.failure_detail.empty()) r.failure_detail = v.detail;
@@ -1071,15 +1060,12 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         }
     }
 
-    // 3. Run the ELF and capture stdout/stderr. The parity engine has a timeout, the aot engine
-    // none.
-    const int native_timeout =
-        args.engine == Engine::Parity ? env_seconds("ECO_TEST_TIMEOUT_SECONDS", 120) : 0;
+    // 3. Run the ELF and capture stdout/stderr.
     ProcResult native;
     {
         const auto t0 = std::chrono::steady_clock::now();
         try {
-            native = run_elf(elf_out, tc.aot_shadow, *src, stdin_text, native_timeout);
+            native = run_elf(elf_out, tc.aot_shadow, *src, stdin_text, 0);
             r.run_s = seconds_since(t0);
         } catch (const std::exception& e) {
             r.failure_reason = std::string("bad test directive: ") + e.what();
@@ -1088,133 +1074,14 @@ TestResult run_one_unmarked(const TestCase& tc, const Args& args) {
         std::ofstream(out_log) << native.output;
     }
     r.native_status = status_of(native);
-    CheckVerdict nv;
-    if (native.timed_out) {
-        nv.who = "ELF";
-        nv.reason = "ELF timed out after " + std::to_string(native_timeout) + " s";
-        nv.detail = truncated_tail(native.output);
-    } else {
-        nv = judge_run(*src, native, "ELF");
-    }
+    CheckVerdict nv = judge_run(*src, native, "ELF");
     apply_xfail(tc, nv);
-
-    if (args.engine == Engine::Aot) {
-        if (!nv.passed) {
-            take_failure(r, nv, "");
-            return r;
-        }
-        r.xfail_note = nv.xfail_note;
-        r.passed = true;
+    if (!nv.passed) {
+        take_failure(r, nv, "");
         return r;
     }
-
-    // The parity engine. A port-host test runs natively only (eco-run has no port host).
-    auto drop_binary = [&]() {
-        if (!args.keepBinaries) fs::remove(elf_out, ignore);
-    };
-    if (tc.port_host) {
-        if (!nv.passed) {
-            take_failure(r, nv, "native: ");
-            return r;
-        }
-        r.xfail_note = nv.xfail_note.empty() ? "eco-run: n/a (port host)"
-                                             : nv.xfail_note + "; eco-run: n/a (port host)";
-        r.passed = true;
-        drop_binary();
-        return r;
-    }
-
-    // The second run: eco-run, or with --parity-self the ELF again.
-    ProcResult second;
-    CheckVerdict sv;
-    const char* second_name = args.paritySelf ? "ELF (2nd)" : "eco-run";
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        try {
-            if (args.paritySelf) {
-                second = run_elf(elf_out, tc.aot_shadow, *src, stdin_text, native_timeout);
-                if (second.timed_out) {
-                    sv.who = second_name;
-                    sv.reason = std::string(second_name) + " timed out after " +
-                                std::to_string(native_timeout) + " s";
-                    sv.detail = truncated_tail(second.output);
-                } else {
-                    sv = judge_run(*src, second, second_name);
-                }
-            } else {
-                EcoRunOutcome o = run_eco_run(args, tc, *src, stdin_text, mlir, bin_dir, run_dir);
-                second = o.p;
-                sv = o.verdict;
-                r.startup_failure = o.startup_failure;
-                r.eco_run_rss_kib = o.p.max_rss_kib;
-            }
-        } catch (const std::exception& e) {
-            r.failure_reason = std::string("bad test directive: ") + e.what();
-            return r;
-        }
-        r.eco_run_s = seconds_since(t0);
-    }
-    r.eco_run_status = status_of(second);
-    apply_xfail(tc, sv);
-
-    // An eco-run failure of its own (start-up, late failure, timeout) always fails.
-    if (!sv.ran) {
-        take_failure(r, sv, "eco-run: ");
-        return r;
-    }
-    if (native.timed_out) {
-        take_failure(r, nv, "native: ");
-        return r;
-    }
-    bool both_fail = false;
-    if (args.checksParityOnly) {
-        if (!nv.passed && !sv.passed) {
-            both_fail = true;
-        } else if (!nv.passed) {
-            take_failure(r, nv, "native: ");
-            return r;
-        } else if (!sv.passed) {
-            take_failure(r, sv, "eco-run: ");
-            return r;
-        }
-    } else {
-        if (!nv.passed) {
-            take_failure(r, nv, "native: ");
-            return r;
-        }
-        if (!sv.passed) {
-            take_failure(r, sv, "eco-run: ");
-            return r;
-        }
-    }
-
-    eco_test::ParityRun a, b;
-    a.output = native.output; a.exitCode = native.exit_code; a.termSignal = native.term_signal;
-    a.port = native.port;
-    b.output = second.output; b.exitCode = second.exit_code; b.termSignal = second.term_signal;
-    b.port = second.port;
-    // The statistics settings are equal when the second run is the ELF again or the eco-run built
-    // in this tree (--eco-run=), not one ECO_RUN names (a Release bundle's, Design 5).
-    const bool stats_config_equal = args.paritySelf || !args.ecoRunFromEnv;
-    const std::string diff = eco_test::compareParity(
-        a, "native", b, second_name, tc.parity, stats_config_equal,
-        (run_dir / (tc.stem + ".native.norm")).string(),
-        (run_dir / (tc.stem + (args.paritySelf ? ".self.norm" : ".eco-run.norm"))).string());
-    if (!diff.empty()) {
-        const size_t nl = diff.find('\n');
-        r.failure_reason = diff.substr(0, nl);
-        r.failure_detail = nl == std::string::npos ? "" : diff.substr(nl + 1);
-        return r;
-    }
-    if (both_fail) {
-        r.both_fail = true;
-        r.failure_reason = "BOTH-FAIL: native: " + nv.reason + "; " + second_name + ": " + sv.reason;
-        drop_binary();
-        return r;
-    }
-    r.xfail_note = nv.xfail_note.empty() ? sv.xfail_note : nv.xfail_note;
+    r.xfail_note = nv.xfail_note;
     r.passed = true;
-    drop_binary();
     return r;
 }
 
@@ -1228,7 +1095,7 @@ TestResult run_one(const TestCase& tc, const Args& args) {
 
 // Default parallelism: system cores when known, else 4. Mirrors
 // ElmE2ETestBase::getMaxParallelCompilations so both E2E suites scale
-// identically out of the box. The eco-run and parity engines take at most 8, as
+// identically out of the box. The eco-run engine takes at most 8, as
 // the JIT suite's children (SpawnedChildren.hpp): each eco-run has its own compile
 // threads and keeps its program's LLVM-dialect module for the whole run.
 int default_jobs(Engine engine) {
@@ -1249,7 +1116,7 @@ bool forwarded_flag_allowed(const std::string& w) {
 
 Args parse_args(int argc, char** argv) {
     Args a;
-    std::string engine = "aot", mlir_from = "compile", checks = "all";
+    std::string engine = "aot", mlir_from = "compile";
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
         if (s == "--help" || s == "-h") {
@@ -1280,12 +1147,6 @@ Args parse_args(int argc, char** argv) {
             a.ecoRunFlags.push_back(f);
         } else if (s.rfind("--list-file=", 0) == 0) {
             a.listFile = s.substr(12);
-        } else if (s == "--parity-self") {
-            a.paritySelf = true;
-        } else if (s == "--keep-binaries") {
-            a.keepBinaries = true;
-        } else if (s.rfind("--checks=", 0) == 0) {
-            checks = s.substr(9);
         } else if (s.rfind("--tag=", 0) == 0) {
             a.tag = s.substr(6);
         } else if (s == "--require-hot") {
@@ -1297,9 +1158,8 @@ Args parse_args(int argc, char** argv) {
     }
     if (engine == "aot") a.engine = Engine::Aot;
     else if (engine == "eco-run") a.engine = Engine::EcoRun;
-    else if (engine == "parity") a.engine = Engine::Parity;
     else {
-        std::cerr << "[eco-run-e2e] --engine=" << engine << ": expected aot, eco-run or parity\n";
+        std::cerr << "[eco-run-e2e] --engine=" << engine << ": expected aot or eco-run\n";
         a.bad = true;
     }
     if (mlir_from == "compile") a.mlirFrom = MlirFrom::Compile;
@@ -1308,24 +1168,14 @@ Args parse_args(int argc, char** argv) {
         std::cerr << "[eco-run-e2e] --mlir-from=" << mlir_from << ": expected compile or jit\n";
         a.bad = true;
     }
-    if (checks == "all") a.checksParityOnly = false;
-    else if (checks == "parity-only") a.checksParityOnly = true;
-    else {
-        std::cerr << "[eco-run-e2e] --checks=" << checks << ": expected all or parity-only\n";
-        a.bad = true;
-    }
     if (a.mlirFrom == MlirFrom::Jit && a.engine == Engine::Aot) {
-        std::cerr << "[eco-run-e2e] --mlir-from=jit needs --engine=eco-run or --engine=parity\n";
-        a.bad = true;
-    }
-    if ((a.paritySelf || a.checksParityOnly) && a.engine != Engine::Parity) {
-        std::cerr << "[eco-run-e2e] --parity-self and --checks=parity-only need --engine=parity\n";
+        std::cerr << "[eco-run-e2e] --mlir-from=jit needs --engine=eco-run\n";
         a.bad = true;
     }
     if (const char* e = std::getenv("ECO_RUN_E2E_REQUIRE_HOT"); e && std::string(e) == "1")
         a.requireHot = true;
     if (a.requireHot && a.engine == Engine::Aot) {
-        std::cerr << "[eco-run-e2e] --require-hot needs --engine=eco-run or --engine=parity\n";
+        std::cerr << "[eco-run-e2e] --require-hot needs --engine=eco-run\n";
         a.bad = true;
     }
     if (a.engine != Engine::Aot) {
@@ -1367,62 +1217,46 @@ Args parse_args(int argc, char** argv) {
 
 void print_help(const char* prog) {
     std::cout
-        << "Usage: " << prog << " [--filter <pat>] [--jobs <N>] [--list] [--engine=aot|eco-run|parity]\n"
+        << "Usage: " << prog << " [--filter <pat>] [--jobs <N>] [--list] [--engine=aot|eco-run]\n"
         << "       [--mlir-from=compile|jit] [--eco-run=<path>] [--eco-run-flag=<flag>]...\n"
-        << "       [--list-file=<path>] [--parity-self] [--keep-binaries]\n"
-        << "       [--checks=all|parity-only] [--tag=<name>] [--require-hot]\n"
+        << "       [--list-file=<path>] [--tag=<name>] [--require-hot]\n"
         << "       " << prog << " --self-test\n"
         << "\n"
         << "Compiles each Elm E2E test via Stage 3's eco-boot-2.js, lowers to\n"
         << "native ELF via eco-boot-native, runs the binary, and verifies its\n"
-        << "stdout against `-- CHECK:` / `-- CHECK-NOT:` patterns. The eco-run and\n"
-        << "parity engines run eco-run on the MLIR instead, or as well and compare the\n"
-        << "two runs (plans/eco-run-jit-10-parity-gate.md).\n"
+        << "stdout against `-- CHECK:` / `-- CHECK-NOT:` patterns. The eco-run engine\n"
+        << "runs eco-run on the MLIR instead, judged by the same checks\n"
+        << "(plans/eco-run-jit-10-parity-gate.md).\n"
         << "\n"
         << "  --filter <pat>  Only run tests whose display name contains <pat>.\n"
         << "  --jobs <N>      Concurrent tests (default: number of system cores; at most 8\n"
-        << "                  for eco-run and parity). Override via AOT_E2E_JOBS or this flag.\n"
+        << "                  for eco-run). Override via AOT_E2E_JOBS or this flag.\n"
         << "  --list          List discovered tests and exit (needs no toolchain).\n"
-        << "  --engine=<e>    aot (default): the native ELF; eco-run: eco-run on the MLIR;\n"
-        << "                  parity: both, compared.\n"
+        << "  --engine=<e>    aot (default): the native ELF; eco-run: eco-run on the MLIR.\n"
         << "  --mlir-from=<s> compile (default): Stage 3 compiles each test; jit: the MLIR\n"
-        << "                  the JIT E2E suite wrote (build/test/test), eco-run and parity only.\n"
+        << "                  the JIT E2E suite wrote (build/test/test), eco-run only.\n"
         << "  --eco-run=<p>   The eco-run binary (ECO_RUN replaces it).\n"
         << "  --eco-run-flag=<f>  One more eco-run flag (repeatable; ECO_RUN_EXTRA_FLAGS adds\n"
         << "                  blank-separated ones after these).\n"
         << "  --list-file=<p> Only the tests named in <p> (<pkg>/<stem> per line, # comments).\n"
-        << "  --parity-self   parity: the second run is the ELF again (calibration).\n"
-        << "  --keep-binaries parity: keep the ELF of a passing test.\n"
-        << "  --checks=<c>    all (default); parity-only: a CHECK failure in both runs alike is\n"
-        << "                  BOTH-FAIL, not a failure (the GC leg).\n"
+
         << "  --tag=<name>    Results file results-<engine>[-dev]-<name>.tsv (ECO_RUN_E2E_TAG).\n"
-        << "  --require-hot   eco-run, parity: each eco-run child writes a unit log, and a program\n"
+        << "  --require-hot   eco-run: each eco-run child writes a unit log, and a program\n"
         << "                  that ran fails unless tier-1 code ran in it (sync mode,\n"
         << "                  ECO_RUN_TIER_TEST_SYNC=1: at least one entry and no first call at\n"
         << "                  tier 0; else: at least one unit published). A program with no\n"
         << "                  eligible unit is exempt and listed (ECO_RUN_E2E_REQUIRE_HOT=1).\n"
-        << "  --self-test     Run the parity comparison's own cases and exit.\n"
+        << "  --self-test     Run the runner's own cases (the level rule, --require-hot) and exit.\n"
         << "  --help          Show this message.\n";
 }
 
 // ----------------------------------------------------------------------------
-// --self-test: the canned cases of the parity comparison (plans/eco-run-jit-10-parity-gate.md,
-// step 3). Needs no toolchain.
+// --self-test: the runner's own canned cases (the LEVEL-DEPENDENT rule, --require-hot). Needs no
+// toolchain.
 // ----------------------------------------------------------------------------
 
 int self_test() {
-    using eco_test::ParityRun;
-    using eco_test::ParitySpec;
-    const std::string norm_a = "", norm_b = "";
     int failures = 0;
-    auto run = [](const std::string& out, int code = 0, int sig = 0, int port = 0) {
-        ParityRun r;
-        r.output = out; r.exitCode = code; r.termSignal = sig; r.port = port;
-        return r;
-    };
-    auto cmp = [&](const ParityRun& a, const ParityRun& b, const ParitySpec& spec, bool stats_equal) {
-        return eco_test::compareParity(a, "native", b, "eco-run", spec, stats_equal, norm_a, norm_b);
-    };
     auto expect = [&](const char* name, const std::string& got, const std::string& want_substr) {
         const bool ok = want_substr.empty() ? got.empty() : got.find(want_substr) != std::string::npos;
         if (ok) {
@@ -1434,93 +1268,23 @@ int self_test() {
                       << ", got '" << got << "'\n";
         }
     };
-    const ParitySpec full;
-    const std::string stats_tail = "\n=== GC Statistics ===\n\nMinor GC cycles: 3\n[caf-permanent] x\n";
-    const std::string header = "\n[gc-stats] normal exit \xE2\x80\x94 printing GC statistics\n";
-
-    // 1. Equal outputs and status.
-    expect("1-equal", cmp(run("hello\nworld\n"), run("hello\nworld\n"), full, true), "");
-    // 2. Outputs that differ only after the same statistics header.
-    {
-        const std::string a = "out\n" + header + stats_tail;
-        const std::string b = "out\n" + header + "\n=== GC Statistics ===\n\nMinor GC cycles: 9\n";
-        expect("2-gc-stats-cut", cmp(run(a), run(b), full, true), "");
-    }
-    // 3. Different header reasons.
-    {
-        const std::string a = "out\n" + header + stats_tail;
-        const std::string b = "out\n\n[gc-stats] SIGINT \xE2\x80\x94 printing GC statistics\n" + stats_tail;
-        expect("3-gc-reason", cmp(run(a), run(b), full, true), "PARITY: gc-stats reason differs");
-    }
-    // 4. A block in one output only: a difference with equal settings, accepted otherwise.
-    {
-        const std::string a = "out\n" + header + stats_tail;
-        expect("4a-gc-one-run", cmp(run(a), run("out\n"), full, true),
-               "PARITY: gc-stats in one run only differs");
-        expect("4b-gc-one-run-other-build", cmp(run(a), run("out\n"), full, false), "");
-    }
-    // 5. The run's own port, as a whole number; a longer number is left alone.
-    {
-        expect("5a-port", cmp(run("url http://127.0.0.1:40123/x\n", 0, 0, 40123),
-                              run("url http://127.0.0.1:40991/x\n", 0, 0, 40991), full, true), "");
-        const auto n = eco_test::normalizeForParity("a 140123 b 40123\n", 40123, {});
-        expect("5b-port-whole-number",
-               n.text == "a 140123 b <ECO_TEST_PORT>\n" ? std::string() : n.text, "");
-    }
-    // 6. A mask makes a timing line agree; without it line 1 differs.
-    {
-        ParitySpec masked;
-        masked.masks.push_back("took [0-9]+ ms");
-        expect("6a-mask", cmp(run("took 12 ms\n"), run("took 345 ms\n"), masked, true), "");
-        const std::string d = cmp(run("took 12 ms\n"), run("took 345 ms\n"), full, true);
-        expect("6b-no-mask", d.find("first difference at line 1") != std::string::npos ? d : std::string(),
-               "PARITY: output differs");
-    }
-    // 7. Exit status; exit-only ignores the output.
-    {
-        expect("7a-exit-status", cmp(run("x\n", 0), run("x\n", 1), full, true), "PARITY: exit status differs");
-        ParitySpec exit_only;
-        exit_only.mode = ParitySpec::Mode::ExitOnly;
-        exit_only.reason = "self-test";
-        expect("7b-exit-only", cmp(run("x\n", 3), run("y\n", 3), exit_only, true), "");
-    }
-    // 8. A signal against an exit with the same shell status.
-    expect("8-signal", cmp(run("x\n", 130, 2), run("x\n", 130, 0), full, true), "PARITY: signal differs");
-    // 9. Unordered: the same lines in any order agree; a multiset difference does not.
-    {
-        ParitySpec unordered;
-        unordered.mode = ParitySpec::Mode::Unordered;
-        unordered.reason = "self-test";
-        expect("9a-unordered", cmp(run("a\nb\nc\n"), run("c\na\nb\n"), unordered, true), "");
-        expect("9b-unordered-count", cmp(run("a\nb\n"), run("a\nb\nb\n"), unordered, true),
-               "PARITY: output lines differs");
-    }
-    // 10. No address rule.
-    expect("10-no-address-rule", cmp(run("p 0x7f12ab34cd00\n"), run("p 0x55aa00112233\n"), full, true),
-           "PARITY: output differs");
-    // 11. The directive parser: modes, the reason, a bad mask, two lines.
+    // 1. The LEVEL-DEPENDENT directive: the reason, a missing reason, two lines.
     {
         auto throws = [](const std::string& src) {
             try {
-                (void)eco_test::parityDirectives(src);
+                (void)eco_test::levelDependentReason(src);
             } catch (const std::exception&) {
                 return true;
             }
             return false;
         };
-        const ParitySpec p = eco_test::parityDirectives(
-            "-- PARITY: unordered two threads print\n-- PARITY-MASK: took [0-9]+ ms\n");
-        const bool ok = p.mode == ParitySpec::Mode::Unordered && p.reason == "two threads print" &&
-                        p.masks.size() == 1 && throws("-- PARITY: sometimes x\n") &&
-                        throws("-- PARITY: skip\n") && throws("-- PARITY-MASK: (\n") &&
-                        throws("-- PARITY: skip a\n-- PARITY: skip b\n") &&
-                        throws("-- PARITY: level\n") &&
-                        eco_test::parityDirectives("-- PARITY: level folds at -O2\n").mode == ParitySpec::Mode::Level &&
-                        eco_test::parityDirectives("-- PARITY-MASK: x\n").mode == ParitySpec::Mode::Full;
-        expect("11-directives", ok ? std::string() : std::string("parser"), "");
+        const auto r = eco_test::levelDependentReason("-- LEVEL-DEPENDENT: folds at -O2\n");
+        const bool ok = r && *r == "folds at -O2" && !eco_test::levelDependentReason("-- CHECK: x\n") &&
+                        throws("-- LEVEL-DEPENDENT:\n") && throws("-- LEVEL-DEPENDENT: a\n-- LEVEL-DEPENDENT: b\n");
+        expect("1-level-directive", ok ? std::string() : std::string("parser"), "");
     }
-    // 11b. `-- PARITY: level`: which eco-run flag sets leave every unit at the native level. The
-    // comparison of a level test that runs is the full one (case 1).
+    // 2. Which eco-run flag sets leave every unit at the native level (a LEVEL-DEPENDENT test
+    // runs only then).
     {
         auto native = [](std::initializer_list<const char*> f, const char* env = "") {
             return eco_run_at_native_level(std::vector<std::string>(f.begin(), f.end()), env);
@@ -1531,13 +1295,9 @@ int self_test() {
                         !native({"--optimize", "--tier=on"}) && !native({"--optimize", "--tier=on"}, "off") &&
                         !native({"-O0", "--tier=on"}) && !native({"-O0"}) && !native({"-O1"}) &&
                         !native({"-O3"}) && !native({"-O2", "--optimize"});
-        const ParitySpec level = eco_test::parityDirectives("-- PARITY: level folds at -O2\n");
-        const std::string same = cmp(run("a\nb\n"), run("a\nb\n"), level, true);
-        const std::string differs = cmp(run("a\nb\n"), run("b\na\n"), level, true);
-        expect("11b-level", ok && same.empty() && differs.rfind("PARITY: output differs", 0) == 0
-                                ? std::string() : std::string("level"), "");
+        expect("2-level", ok ? std::string() : std::string("level"), "");
     }
-    // 12. --require-hot on hand-made unit logs (plans/eco-run-tiering-10-switch-on.md).
+    // 3. --require-hot on hand-made unit logs (plans/eco-run-tiering-10-switch-on.md).
     {
         const std::string head = "# eco-run unit log tier=on tier_hot_ms=0 tier_level=2 tier_threads=2 tier_eligible=3\n"
                                  "unit,trigger,spec\n";
@@ -1548,23 +1308,23 @@ int self_test() {
             return c.kind == HotCheck::Kind::Pass ? std::string("pass")
                  : c.kind == HotCheck::Kind::Exempt ? "exempt: " + c.reason : c.reason;
         };
-        expect("12a-sync-ran", got(head + hot + row("entries=2 first_calls_tier0=0 published=1"), true), "pass");
-        expect("12b-sync-no-entry", got(head + hot + row("entries=0 first_calls_tier0=0 published=1"), true),
+        expect("3a-sync-ran", got(head + hot + row("entries=2 first_calls_tier0=0 published=1"), true), "pass");
+        expect("3b-sync-no-entry", got(head + hot + row("entries=0 first_calls_tier0=0 published=1"), true),
                "tier leg: tier-1 code did not run (0 entries, 0 first calls at tier 0)");
-        expect("12c-sync-tier0-call", got(head + hot + row("entries=5 first_calls_tier0=1 published=2"), true),
+        expect("3c-sync-tier0-call", got(head + hot + row("entries=5 first_calls_tier0=1 published=2"), true),
                "tier leg: tier-1 code did not run (5 entries, 1 first calls at tier 0)");
-        expect("12d-hot-rows-are-not-evidence", got(head + hot + hot, true),
+        expect("3d-hot-rows-are-not-evidence", got(head + hot + hot, true),
                "tier leg: no tier-check row (tiering did not run)");
-        expect("12e-drain-published", got(head + row("entries=0 first_calls_tier0=0 published=1"), false), "pass");
-        expect("12f-drain-none", got(head + row("entries=0 first_calls_tier0=0 published=0"), false),
+        expect("3e-drain-published", got(head + row("entries=0 first_calls_tier0=0 published=1"), false), "pass");
+        expect("3f-drain-none", got(head + row("entries=0 first_calls_tier0=0 published=0"), false),
                "tier leg: no Hot unit");
         const std::string none = "# eco-run unit log tier=on tier_hot_ms=0 tier_level=2 tier_threads=2 tier_eligible=0\n";
-        expect("12g-no-eligible-unit", got(none + row("entries=0 first_calls_tier0=0 published=0"), true),
+        expect("3g-no-eligible-unit", got(none + row("entries=0 first_calls_tier0=0 published=0"), true),
                "exempt: tier leg: no eligible unit");
-        expect("12h-ten-eligible-is-not-zero",
+        expect("3h-ten-eligible-is-not-zero",
                got("# eco-run unit log tier=on tier_eligible=10\n" + row("entries=0 first_calls_tier0=0 published=0"), true),
                "tier leg: tier-1 code did not run (0 entries, 0 first calls at tier 0)");
-        expect("12i-empty-log", got("", true), "tier leg: no tier-check row (tiering did not run)");
+        expect("3i-empty-log", got("", true), "tier leg: no tier-check row (tiering did not run)");
     }
     std::cout << (failures == 0 ? "self-test: all cases pass\n" : "self-test: FAILED\n");
     return failures == 0 ? 0 : 1;
@@ -1731,7 +1491,7 @@ int main(int argc, char** argv) {
 
     // ECO_TEST_TIMES=1 (as for the JIT suites, SpawnedChildren.hpp): each result line also shows
     // the wall seconds of the compile, lower and run steps, e.g. `[1.92 + 0.80 + 0.01 s]`, and
-    // in the eco-run and parity engines the eco-run run's.
+    // in the eco-run engine the eco-run run's.
     const bool show_times = eco_test::showChildTimes();
     auto step_times = [&](const TestResult& r) {
         std::ostringstream t;
@@ -1754,12 +1514,6 @@ int main(int argc, char** argv) {
         } else if (r.skipped) {
             std::cout << g_color.dim() << "SKIP  " << r.display_name << "  ("
                       << r.failure_reason << ")" << g_color.reset() << "\n";
-        } else if (r.both_fail) {
-            std::cout << g_color.yellow() << "BOTH-FAIL" << g_color.reset()
-                      << "  " << r.display_name;
-            if (show_times) std::cout << step_times(r);
-            std::cout << g_color.dim() << "  (" << r.failure_reason << ")"
-                      << g_color.reset() << "\n";
         } else {
             std::cout << g_color.red()   << "FAIL" << g_color.reset()
                       << "  " << r.display_name;
@@ -1785,8 +1539,6 @@ int main(int argc, char** argv) {
         std::cout << g_color.bold() << "[eco-run-e2e] engine=" << engine_name(args.engine)
                   << " mlir-from=" << (args.mlirFrom == MlirFrom::Jit ? "jit" : "compile")
                   << " eco-run=" << args.ecoRun << (args.ecoRunFromEnv ? " (ECO_RUN)" : "")
-                  << (args.paritySelf ? " parity-self" : "")
-                  << (args.checksParityOnly ? " checks=parity-only" : "")
                   << g_color.reset() << "\n"
                   << "[eco-run-e2e] command: " << cmd.str() << "\n";
     }
@@ -1834,13 +1586,12 @@ int main(int argc, char** argv) {
         for (auto& w : workers) w.join();
     }
 
-    std::size_t passed = 0, failed = 0, xfailed = 0, skipped_runs = 0, both_failed = 0,
+    std::size_t passed = 0, failed = 0, xfailed = 0, skipped_runs = 0,
                 startup_failures = 0;
     long max_rss = -1;
     std::string max_rss_test;
     for (const auto& r : results) {
         if (r.skipped) skipped_runs++;
-        else if (r.both_fail) both_failed++;
         else (r.passed ? passed : failed)++;
         if (!r.xfail_note.empty() && r.xfail_note.rfind("XFAIL:", 0) == 0) xfailed++;
         if (r.startup_failure) startup_failures++;
@@ -1862,7 +1613,6 @@ int main(int argc, char** argv) {
             out << tc.display_name << "\tSKIP\t-\t-\t" << tc.skip_reason << "\n";
         for (const auto& r : results) {
             const char* verdict = r.skipped ? "SKIP"
-                                : r.both_fail ? "BOTH-FAIL"
                                 : !r.passed ? "FAIL"
                                 : r.xfail_note.rfind("XFAIL:", 0) == 0 ? "XFAIL" : "PASS";
             const std::string& why = r.passed ? r.xfail_note : r.failure_reason;
@@ -1884,12 +1634,11 @@ int main(int argc, char** argv) {
               << "Tests failed: " << (failed ? g_color.red() : g_color.dim())
               << failed << g_color.reset() << "\n"
               << "Tests skipped: " << skipped.size() + skipped_runs
-              << (eco_run_engine ? " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR, PORT-HOST, PARITY-LEVEL, JIT-SUITE)\n"
+              << (eco_run_engine ? " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR, PORT-HOST, LEVEL-DEPENDENT, JIT-SUITE)\n"
                                  : " (SKIP-AOT, LINUX-ONLY, COMPILE-ERROR)\n")
               << "Of the passes, expected failures: " << xfailed << " (XFAIL-NATIVE)\n";
     if (eco_run_engine) {
-        std::cout << "Both runs failed their checks alike: " << both_failed << " (BOTH-FAIL)\n"
-                  << "eco-run start-up failures: " << startup_failures << "\n"
+        std::cout << "eco-run start-up failures: " << startup_failures << "\n"
                   << "Largest eco-run peak RSS: "
                   << (max_rss < 0 ? std::string("-") : std::to_string(max_rss) + " KiB (" + max_rss_test + ")")
                   << "\n";

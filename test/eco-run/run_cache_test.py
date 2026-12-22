@@ -405,6 +405,54 @@ def count_keys_apart():
     c.finish()
 
 
+def profile_keys_apart():
+    """The tier-0 target profile (CGEN_112, CGEN_113, plans/jit-runtime-opt-01-branch-hints-and-
+    guarded-inlining.md P4), on by default in tiered runs since user ruling U20; keys only, on the
+    test host. Profiled tier-0 objects carry a `profiling=targets` key line, so a run with the
+    product switch ECO_RUN_TIER_PROFILE=off looks up none of a default run's tier-0 keys for the
+    same unit; two default runs with the same behaviour look up the same tier-1 keys, so the second
+    would hit the first's entries. A tier-1 request carries `feedback=<digest>` only when its unit
+    has arms: sync mode tiers every unit inside its first call, from a profile of zeros, so here no
+    unit has feedback and the tier-1 keys are the unprofiled run's (the feedback key itself is
+    JitTierCache/FeedbackKeysApart's and JitProfile's). Until U20 this case ran the branch form."""
+    c = Case("profile-keys-apart")
+    if needs_test_host("profile-keys-apart"):
+        return
+    m = W("TierCacheRun.mlir")
+    env = dict(TIER_ENV, ECO_RUN_TIER_TEST_SYNC="1", ECO_RUN_TIER_TEST_PROFILE_MIN="0")
+    off = c.run(m, cache=c.path("off"), flags=["-O0", "--verbose"], env=dict(env, ECO_RUN_TIER_PROFILE="off"),
+                exe=A.tier_eco_run)
+    a = c.run(m, cache=c.path("a"), flags=["-O0", "--verbose"], env=env, exe=A.tier_eco_run)
+    b = c.run(m, cache=c.path("b"), flags=["-O0"], env=env, exe=A.tier_eco_run)
+    for name, r in (("off", off), ("profiled", a), ("profiled again", b)):
+        c.check(r.rc == 0 and filt_out(r.out) == filt_out(off.out), f"{name}: rc {r.rc} out {filt_out(r.out)[:80]!r}")
+
+    def heads(run, kind):
+        return {e["head"]: e["key"] for e in run.lookups() if e["kind"] == kind}
+
+    t0off, t0a = heads(off, "code"), heads(a, "code")
+    common = [h for h in t0a if h in t0off]
+    same = [h for h in common if t0a[h] == t0off[h]]
+    c.check(re.search(r"^eco-run: tier: profile targets: [0-9]+ units profiled", a.err, re.M),
+            "no profile line in the default run")
+    c.check(not re.search(r"^eco-run: tier: profile", off.err, re.M), "a profile line with ECO_RUN_TIER_PROFILE=off")
+    # Units that may tier are profiled (their keys differ); the others are not (equal keys).
+    c.check(common and len(same) < len(common), "profiling changed no tier-0 key")
+    c.check(not (set(t0off.values()) & {t0a[h] for h in common if t0a[h] != t0off[h]}),
+            "a profiled unit's tier-0 key is also an unprofiled one's")
+    ha, hb = heads(a, "hot"), heads(b, "hot")
+    c.check(ha and ha == hb, f"two profiled runs looked up different tier-1 keys ({len(ha)}, {len(hb)})")
+    hoff = heads(off, "hot")
+    m_ = re.search(r"([0-9]+) units with feedback", a.err)
+    with_fb = int(m_.group(1)) if m_ else -1
+    apart = [h for h in ha if h in hoff and ha[h] != hoff[h]]
+    c.check(with_fb == 0 and not apart and all(ha[h] == hoff[h] for h in ha if h in hoff),
+            f"{with_fb} units with feedback, {len(apart)} tier-1 keys apart from off")
+    print(f"  profile-keys-apart: {len(common) - len(same)} of {len(common)} tier-0 keys apart, "
+          f"{len(ha)} tier-1 keys equal across two profiled runs and to off's, {with_fb} with feedback")
+    c.finish()
+
+
 EVICT_INPUTS = ("HelloRun.mlir", "ArgsRun.mlir", "CacheEditA.mlir")
 
 
@@ -1044,7 +1092,7 @@ def tier_facts_cached():
 
 CASES = [deterministic_keys, bypass, build_id, speculation_store_after_link, racing_processes,
          input_rewritten_during_runs, evict_while_running, file_size_limit, no_cache_dir, off_switch,
-         tier_store_after_publish, tier_warm, count_keys_apart,
+         tier_store_after_publish, tier_warm, count_keys_apart, profile_keys_apart,
          program_cold_warm, program_corrupt_module, program_corrupt_plan, program_corrupt_facts,
          program_key_components, program_input_deleted, program_off_switch, program_short_run,
          program_concurrent, program_exit_serialise, program_exit_serialise_between,

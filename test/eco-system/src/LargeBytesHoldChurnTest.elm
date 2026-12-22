@@ -15,7 +15,6 @@ after the held body is built and 64 MiB more has streamed.
 -- CHECK: read: 2147483648 bytes
 -- CHECK: rss growth under 512 MiB: True
 -- EXIT: 0
--- PARITY-MASK: rss growth KiB: -?[0-9]+
 
 import Bytes exposing (Bytes)
 import Bytes.Encode as E

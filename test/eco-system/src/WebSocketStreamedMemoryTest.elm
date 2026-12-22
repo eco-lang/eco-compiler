@@ -27,7 +27,6 @@ without a major GC, which a program like this never triggers (§10 WS6), so a re
 -- CHECK: client closed: Normal "" clean True
 -- CHECK: server closed: Normal "done" clean True
 -- EXIT: 0
--- PARITY-MASK: \(KiB: -?[0-9]+, -?[0-9]+\)
 
 import Process
 import Socket

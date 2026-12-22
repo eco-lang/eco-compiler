@@ -17,6 +17,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -35,6 +36,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <fcntl.h>
@@ -47,6 +49,47 @@
 #endif
 
 namespace eco::jit {
+
+namespace rp = eco::run::cache;
+
+/**
+ * The run profile's state for one run (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md
+ * Design 2, 5, 6). Per unit: the key and first publication, written once by the publishing thread
+ * before the release store of `ready`; the low-bar vote. The monitor builds snapshots and joins;
+ * no lock but `snapMu` (the monitor against a test host's last snapshot).
+ */
+struct LazyEngine::RunProf {
+    struct KeyHash {
+        size_t operator()(const rp::ProfileKey &k) const {
+            size_t h;
+            std::memcpy(&h, k.data(), sizeof h);
+            return h;
+        }
+    };
+    using Votes = std::unordered_map<rp::ProfileKey, uint8_t, KeyHash>;   // value: 1 predicted
+
+    rp::RunProfileMode mode = rp::RunProfileMode::Off;
+    bool lb = false, sd = false;   // in use (mode On, after Design 13)
+    std::string dropped;           // techniques asked for but off, and why
+    uint32_t units = 0;
+    std::unique_ptr<rp::ProfileKey[]> key;
+    std::unique_ptr<std::atomic<uint8_t>[]> ready;      // 1: key, ord and firstNs written
+    std::unique_ptr<uint32_t[]> ord;
+    std::unique_ptr<int64_t[]> firstNs;                 // hotMonotonicNs of the publication
+    std::unique_ptr<std::atomic<uint8_t>[]> predicted;  // 1: the vote predicts it (LB)
+    std::atomic<uint32_t> nextOrd{0};
+    std::unique_ptr<Votes> votesOwner;
+    std::atomic<const Votes *> votes{nullptr};
+    // The monitor's (and runProfileFlush's, under snapMu).
+    std::mutex snapMu;
+    bool joined = false;
+    int64_t lastSnapNs = 0;
+    size_t lastHot = SIZE_MAX, lastSeen = SIZE_MAX;
+    // Totals (any thread reads).
+    std::atomic<uint32_t> records{0}, runs{0}, predictedCount{0}, seeded{0}, snapshots{0},
+        published{0};
+    std::atomic<int64_t> joinNs{0};
+};
 
 char LinkLeftNoTrace::ID = 0;
 
@@ -133,6 +176,9 @@ public:
         // now, so the files of a prefix are always of one run.
         log->hotPath_ = prefix + ".hot.csv";
         std::remove(log->hotPath_.c_str());
+        log->prefix_ = prefix;
+        std::remove((prefix + ".profile.csv").c_str());   // CGEN_112, likewise
+        std::remove((prefix + ".feedback.txt").c_str());  // P3.5, likewise
         const char *names[] = {"functions", "plan", "events", "code", "objects"};
         for (int k = 0; k < 5; ++k) {
             std::string path = prefix + "." + names[k] + ".csv";
@@ -183,6 +229,16 @@ public:
     void text(File file, const std::string &s) { writeAll(file, s.data(), s.size()); }
     // Writes `<prefix>.hot.csv` with `s` as its whole content. Returns false
     // after a message on stderr when the file cannot be created.
+    // Writes `<prefix>.<name>` (a file written once, at the end of a run)
+    // with `s` as its whole content. Returns false after a message on
+    // stderr when the file cannot be created.
+    bool writeExtra(const std::string &name, const std::string &s) {
+        const std::string saved = hotPath_;
+        hotPath_ = prefix_ + "." + name;
+        const bool ok = writeHot(s);
+        hotPath_ = saved;
+        return ok;
+    }
     bool writeHot(const std::string &s) {
 #if defined(_WIN32)
         int fd = _open(hotPath_.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
@@ -230,6 +286,7 @@ private:
     int fd_[5] = {-1, -1, -1, -1, -1};
     int64_t epochNs_ = 0;
     std::string hotPath_;
+    std::string prefix_;
 };
 
 namespace {
@@ -409,6 +466,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         }
     e->tierZeroAbiStable_.assign(units + 1, 0);
     e->tierLowered_.resize(units + 1);
+    e->tierLookupNotes_.resize(units + 1);
     e->tierRecords_ = std::make_unique<TierRecord[]>(units + 1);
     e->tierOn_ = e->options_.tier == TierPolicy::On;
     e->tierOff_ = e->tierOn_ ? TierOff::None
@@ -473,6 +531,60 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         for (uint32_t u = 0; u < units; ++u)
             if (e->tierEligible_[u])
                 e->counting_[u] = (uint8_t)form;
+    }
+    // The tier-0 profile (CGEN_112; on by default in eco-run, user ruling
+    // U20): which units record, fixed here for the run as the counting form
+    // is. Only with tiering on, at base level 0 (at another level partition
+    // opt runs before the probes and may rewrite or remove the numbered
+    // sites: Design 2), and only units that may tier.
+    if (e->tierOn_ && e->options_.tierProfile != UnitProfiling::None && lowering.optLevel == 0) {
+        e->profiling_.assign(units + 1, (uint8_t)UnitProfiling::None);
+        for (uint32_t u = 0; u < units; ++u)
+            if (e->tierEligible_[u])
+                e->profiling_[u] = (uint8_t)e->options_.tierProfile;
+        e->profileBlocks_ = std::make_unique<std::atomic<uint64_t>[]>(units + 1);
+        for (uint32_t u = 0; u <= units; ++u)
+            e->profileBlocks_[u].store(0, std::memory_order_relaxed);
+        e->profileRecords_.resize(units + 1);
+    }
+    // The run profile (JitRunProfile, JITC_007): only with the cache and tiering on. LB needs
+    // the counting detector; it runs beside the tier-0 profile (Design 13's rule retired by
+    // the user's OD11 ruling, 2026-12-21).
+    if (e->options_.runProfile == rp::RunProfileMode::Off) {
+        e->runProfOff_ = "off";
+    } else if (!e->options_.unitCache) {
+        e->runProfOff_ = "no cache";
+    } else if (!e->tierOn_) {
+        e->runProfOff_ = "tiering off";
+    } else {
+        auto r = std::make_unique<RunProf>();
+        r->mode = e->options_.runProfile;
+        r->units = units;
+        r->key = std::make_unique<rp::ProfileKey[]>(units + 1);
+        r->ready = std::make_unique<std::atomic<uint8_t>[]>(units + 1);
+        r->ord = std::make_unique<uint32_t[]>(units + 1);
+        r->firstNs = std::make_unique<int64_t[]>(units + 1);
+        r->predicted = std::make_unique<std::atomic<uint8_t>[]>(units + 1);
+        for (uint32_t u = 0; u <= units; ++u) {
+            r->ready[u].store(0, std::memory_order_relaxed);
+            r->predicted[u].store(0, std::memory_order_relaxed);
+        }
+        if (r->mode == rp::RunProfileMode::On) {
+            const uint8_t use = e->options_.runProfileUse;
+            r->lb = (use & rp::kRunProfileLB) != 0;
+            r->sd = (use & rp::kRunProfileSD) != 0;
+            auto drop = [&](const char *what) {
+                r->dropped += r->dropped.empty() ? "" : "; ";
+                r->dropped += what;
+            };
+            if (r->lb && e->counting_.empty()) {
+                r->lb = false;
+                drop("lb off: no counting detector");
+            }
+            if (use & rp::kRunProfilePT)
+                drop("pt not built");
+        }
+        e->runProf_ = std::move(r);
     }
     // Loop swapping (CGEN_109, test hosts only): which units' tier-0 objects
     // carry swap sites, fixed here for the run as the counting form is. Only
@@ -550,9 +662,15 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         mc.threadEnding = e->options_.compileThreadHooks.threadEnding;
         // The lazy request path (HEAP_108): after each round the monitor
         // reads the wanted sites' loop words and queues the requested ones.
-        if (e->loopSites_) {
+        // The run profile's join and snapshots (JitRunProfile, Design 5-6) follow it.
+        if (e->loopSites_ || e->runProf_) {
             LazyEngine *engine = e.get();
-            mc.afterPoll = [engine](int64_t, bool) { (void)engine->scanLoopRequests(/*forward=*/true); };
+            mc.afterPoll = [engine](int64_t now, bool last) {
+                if (engine->loopSites_)
+                    (void)engine->scanLoopRequests(/*forward=*/true);
+                if (engine->runProf_)
+                    engine->runProfileTick(now, last);
+            };
         }
         e->hotMonitor_ = std::make_unique<HotMonitor>(*e->hotSource_, mc);
     }
@@ -631,6 +749,17 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             return self->lowerHot(u, queuedAt, cancel);
         };
         tier.publish = [self](uint32_t u) { return self->publishHotUnit(u); };
+        // U21 (warm-run tier stall): with the program manifest a tier job taken before the tier
+        // facts are prepared looks its unit up without the module, and a miss is parked holding
+        // no thread; with the module loading in the background the facts are built only once it
+        // is there (their build would wait for it, holding a tier thread).
+        if (e->options_.unitCache && e->options_.manifest)
+            tier.lookup = [self](uint32_t u, std::chrono::steady_clock::time_point queuedAt,
+                                 const std::atomic<bool> *cancel) { return self->lookupHot(u, queuedAt, cancel); };
+        if (!e->module_ && e->options_.moduleLoad) {
+            std::shared_ptr<ProgramModuleLoad> load = e->options_.moduleLoad;
+            tier.moduleReady = [load] { return load->ended(); };
+        }
         // A lowered object nobody will link (the exit, or a stop): freed, and
         // its row written. Under the scheduler's mutex.
         tier.dropped = [self](uint32_t u, TierState state) {
@@ -667,11 +796,21 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         std::move(spec), std::move(tier));
     e->scheduler_->setPlanTotals(e->plan_.index.functions.size(), units, ops);
     // Detection reaches the scheduler through this one call (HEAP_106): the
-    // monitor's listener runs on the monitor thread with no lock held.
+    // monitor's listener runs on the monitor thread with no lock held. A
+    // profiled unit's block is read first, in the poll that gives the
+    // verdict (CGEN_112; P3.5, Design 5a (e), kept for the sites by U20): the snapshot point is then
+    // the detector's threshold plus at most one poll period, in every run,
+    // and not wherever the tier queue reaches the unit. The tier job finds
+    // the block read and takes its feedback.
     if (e->hotMonitor_) {
         UnitScheduler *scheduler = e->scheduler_.get();
-        e->hotMonitor_->setOverListener(
-            [scheduler](uint32_t unit, uint64_t) { (void)scheduler->requestTierUp(unit); });
+        e->hotMonitor_->setOverListener([self, scheduler](uint32_t unit, uint64_t) {
+            if (!self->profiling_.empty())   // fixed once `start` returned
+                self->readProfile(unit, /*byTier=*/true);
+            // A verdict at the run profile's low bar goes to class B (JitRunProfile, Design 7).
+            const bool lowBar = self->countSource_ && self->countSource_->lowBarVerdict(unit);
+            (void)scheduler->requestTierUp(unit, lowBar);
+        });
     }
     beforeFailure.succeeded = true;
     return std::move(e);
@@ -746,7 +885,29 @@ void LazyEngine::seedSpeculation(std::span<const uint32_t> units) {
 
 namespace {
 
-const char *cacheColumn(uint8_t v) { return v == 1 ? "hit" : v == 2 ? "miss" : "none"; }
+// U21: a feedback digest (64 hex digits, UnitFeedback::digest) as the manifest's 32 bytes and back.
+bool digestFromHex(llvm::StringRef hex, Digest &out) {
+    if (hex.size() != 64)
+        return false;
+    for (size_t i = 0; i < 32; ++i) {
+        unsigned v = 0;
+        if (hex.substr(2 * i, 2).getAsInteger(16, v))
+            return false;
+        out[i] = (uint8_t)v;
+    }
+    return true;
+}
+std::string hexOfDigest(const Digest &d) {
+    static const char hex[] = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : d) {
+        s += hex[b >> 4];
+        s += hex[b & 15];
+    }
+    return s;
+}
+
+const char *cacheColumn(uint8_t v) { return v == 1 ? "hit" : v == 2 ? "miss" : v == 3 ? "fallback" : "none"; }
 
 // The symbol name an object gives a global named `name`.
 std::string objectSymbolName(llvm::StringRef name) {
@@ -830,7 +991,7 @@ llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitReques
 bool LazyEngine::manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind kind,
                                 const UnitRequest &request,
                                 const std::vector<std::string> *dataNames, HeldCacheEntry &entry,
-                                LoweredUnit &out, std::optional<UnitCacheKey> *absent) {
+                                LoweredUnit &out, std::optional<UnitCacheKey> *absent, bool count) {
     ProgramManifest *manifest = options_.manifest.get();
     if (!manifest || !options_.unitCache)
         return false;
@@ -842,7 +1003,8 @@ bool LazyEngine::manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind k
     appendUnitRequestKey(request, lines);
     const std::optional<Digest> key = manifest->find(kind, manifestId, manifestRequestDigest(lines));
     if (!key) {
-        manifest->noteMiss();
+        if (count)
+            manifest->noteMiss();
         return false;
     }
     entry.key.digest = *key;
@@ -867,7 +1029,8 @@ bool LazyEngine::manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind k
             ok = true;
         }
     }
-    (ok ? manifest->noteHit() : manifest->noteMiss());
+    if (count)
+        (ok ? manifest->noteHit() : manifest->noteMiss());
     if (!hit && absent)   // R-B37: the key stands; only the object is missing
         *absent = entry.key;
     if (options_.stats && kind != CachedKind::HotUnit) {
@@ -909,8 +1072,17 @@ bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp modu
         if (known->digest != entry.key.digest)
             options_.manifest->keysDiffer.fetch_add(1, std::memory_order_relaxed);
     }
-    if (options_.manifest && manifestId != UINT32_MAX)   // tiering 12, A4
-        options_.manifest->record(kind, manifestId, manifestRequestDigest(lines), entry.key.digest);
+    if (options_.manifest && manifestId != UINT32_MAX) {   // tiering 12, A4
+        // U21: a tier-1 entry records its request's feedback, from which the fallback lookup of
+        // a later run rebuilds this request's key lines.
+        std::optional<ProgramManifest::HotFeedback> fb;
+        if (kind == CachedKind::HotUnit) {
+            fb.emplace();
+            if (request.feedback)
+                fb->present = digestFromHex(request.feedback->digest, fb->digest);
+        }
+        options_.manifest->record(kind, manifestId, manifestRequestDigest(lines), entry.key.digest, fb);
+    }
     const auto t1 = Clock::now();
     std::optional<CachedUnit> hit;
     if (lookup)
@@ -1377,6 +1549,9 @@ llvm::Error LazyEngine::publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAb
     for (size_t k = 0; k < entries.size(); ++k)
         cache->linked(entries[k].key, why,
                       abi.stable ? std::move(copies[k]) : std::optional<CachedUnit>());
+    // The run profile (JitRunProfile, Design 2): the unit's tier-0 entry key, as published.
+    if (runProf_ && isCode)
+        runProfilePublished(unit, entries[0].key);
     return llvm::Error::success();
 }
 
@@ -1385,6 +1560,7 @@ UnitRequest LazyEngine::request(uint32_t unit) const {
         return dataUnitRequest(lowering_);
     UnitRequest r = unitRequestFor(plan_, unit, lowering_);
     r.counting = unitCounting(unit);   // CGEN_108: None unless a test host's detector counts
+    r.profiling = unitProfiling(unit);   // CGEN_112: Targets by default in eco-run (U20)
     if (unitSwapSites(unit))           // CGEN_109: only with a test host's loop swapping
         r.loopSwap = loopSites_ ? LoopSwap::LazySites : LoopSwap::Sites;   // CGEN_110: lazy
     return r;
@@ -1472,7 +1648,15 @@ llvm::Error LazyEngine::start() {
                               " tier_hot_calls=" + std::to_string(options_.tierHotCalls)) +
                    // Only with loop swapping (CGEN_109).
                    (swapSites_.empty() ? std::string()
-                                       : std::string(" tier_swap=") + tierSwapName(options_.tierSwap)))
+                                       : std::string(" tier_swap=") + tierSwapName(options_.tierSwap)) +
+                   // Only with the tier-0 profile (CGEN_112).
+                   (profiling_.empty() ? std::string()
+                                       : std::string(" tier_profile=") +
+                                             unitProfilingName(options_.tierProfile)) +
+                   // Only with the run profile (JitRunProfile): its mode and the techniques used.
+                   (!runProf_ ? std::string()
+                              : std::string(" runprof=") + rp::runProfileModeName(runProf_->mode) +
+                                    " runprof_use=" + rp::runProfileUseName(runProfileUse())))
                       .c_str());
         log_->text(UnitLog::Events, "unit,trigger,requester_tid,request_s,start_s,lowered_s,"
                                     "published_s,released_s,thread,object_bytes,cache,spec\n");
@@ -1574,6 +1758,51 @@ llvm::Error LazyEngine::start() {
             log_->row(UnitLog::Objects, "counters,-4,%" PRIx64 ",0,%" PRIx64 ",%" PRIu64 ",%.6f,\n",
                       counterPage_->start(), counterPage_->start(), counterPage_->bytes(),
                       log_->seconds(monotonicNs()));
+    }
+    // The profile arena (CGEN_112), only with the tier-0 profile: taken from
+    // the slab here for the reasons the counter page is. Each profiled
+    // unit's block is defined by the generator below once its first tier-0
+    // object is about to link. A slab too small for it turns profiling off
+    // for the run (no unit is lowered yet), never fails it.
+    if (!profiling_.empty()) {
+        auto arenaScope = startScope(stats, "start: profile arena");
+        const uint64_t bytes = profileArenaBytes(jit_->codeSlab().size(),
+                                                 llvm::sys::Process::getPageSizeEstimate());
+        std::string error;
+        if (bytes)
+            profileArena_ = ProfileArena::create(jit_->codeSlab(), bytes, error);
+        if (!profileArena_) {
+            profileOff_ = bytes ? "slab: " + error : std::string("slab");
+            profiling_.clear();
+            if (options_.verbose)
+                std::fprintf(stderr, "%sprofile off (%s)\n", options_.fatalPrefix.c_str(),
+                             profileOff_.c_str());
+        } else {
+            std::atomic<uint64_t> *blocks = profileBlocks_.get();
+            const UnitPlan *plan = &plan_;
+            const std::vector<uint8_t> *profiling = &profiling_;
+            jit_->addAbsoluteGenerator([blocks, plan, profiling](llvm::StringRef name, uint64_t &address,
+                                                                 bool &callable) {
+                if (!name.consume_front(kUnitProfilePrefix))
+                    return false;
+                auto it = plan->index.byName.find(name);
+                if (it == plan->index.byName.end())
+                    return false;
+                const uint32_t u = plan->index.functions[it->second].unit;
+                if (u >= profiling->size() || !(*profiling)[u] || plan->units[u].members[0] != it->second)
+                    return false;
+                const uint64_t at = blocks[u].load(std::memory_order_acquire);
+                if (!at)
+                    return false;
+                address = at;
+                callable = false;
+                return true;
+            });
+            if (log_)
+                log_->row(UnitLog::Objects, "profile,-7,%" PRIx64 ",0,%" PRIx64 ",%" PRIu64 ",%.6f,\n",
+                          profileArena_->start(), profileArena_->start(), profileArena_->bytes(),
+                          log_->seconds(monotonicNs()));
+        }
     }
     // The swap page (CGEN_109, HEAP_107), only with loop swapping: the
     // transfer area and two words per unit, taken from the slab here for the
@@ -2044,7 +2273,24 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
          lowered.swap.entries.size() > siteBase_[unit + 1] - siteBase_[unit]))
         return llvm::make_error<LinkLeftNoTrace>(
             "the unit's lazy swap facts do not fit its region (CGEN_110)");
+    // The tier-0 profile (CGEN_112): a unit names no block but its own, and
+    // only when its request profiles; its facts have a layout exactly then.
+    const bool profiled = !isData && unitProfiling(unit) != UnitProfiling::None && profileArena_;
+    const std::string ownProfile =
+        profiled ? std::string(kUnitProfilePrefix) + plan_.index.functions[plan_.units[unit].members[0]].name
+                 : std::string();
+    if (!profiled && !lowered.profile.empty())
+        return llvm::make_error<LinkLeftNoTrace>(
+            "the unit has a profile layout and its request no profiling form (CGEN_112)");
+    bool namesProfile = false;
     for (const std::string &n : lowered.externalNames) {
+        if (llvm::StringRef(n).starts_with(kUnitProfilePrefix)) {
+            if (n != ownProfile || lowered.profile.words == 0)
+                return llvm::make_error<LinkLeftNoTrace>(
+                    "the unit references the profile block " + n + ", which is not its own (CGEN_112)");
+            namesProfile = true;
+            continue;
+        }
         if (llvm::StringRef(n).starts_with(kUnitCounterPrefix)) {
             if (n != ownCounter)
                 return llvm::make_error<LinkLeftNoTrace>(
@@ -2074,10 +2320,33 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
               plan_.index.byName.contains(llvm::StringRef(n).drop_front(11))))
             outside.push_back(n);
     }
+    if (lowered.profile.words != 0 && !namesProfile)
+        return llvm::make_error<LinkLeftNoTrace>(
+            "the unit's profile layout has words and the object names no block (CGEN_112)");
     if (llvm::Error err = jit_->checkUnitSymbols(outside))
         return llvm::make_error<LinkLeftNoTrace>(llvm::toString(std::move(err)));
     if (llvm::Error err = ledger_.check(lowered.gcReport))
         return llvm::make_error<LinkLeftNoTrace>(llvm::toString(std::move(err)));
+    // The unit's block, before the link that names it (the generator gives
+    // its address): from the arena, or the sink when it is full. A unit has
+    // one block for the run, so a later tier-0 object must have its layout.
+    if (profiled && !lowered.profile.empty()) {
+        std::lock_guard<std::mutex> plock(profileMutex_);
+        ProfileRecord &rec = profileRecords_[unit];
+        if (rec.linked && !(rec.layout == lowered.profile))
+            return llvm::make_error<LinkLeftNoTrace>(
+                "the unit's profile layout differs from its block's (CGEN_112)");
+        if (!rec.linked && namesProfile) {
+            uint64_t at = profileArena_->allocate(lowered.profile.words);
+            if (!at) {
+                at = profileArena_->sink();
+                rec.isVoid = true;
+            }
+            profileBlocks_[unit].store(at, std::memory_order_release);
+        }
+        rec.layout = lowered.profile;
+        rec.linked = true;
+    }
     const auto tLink = std::chrono::steady_clock::now();
     // One object, or the data unit's slices together (JITLink only).
     std::vector<JitObject> linked;
@@ -2101,6 +2370,17 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
     const auto tLinked = std::chrono::steady_clock::now();
     const JitObject *object = &linked[0];
     ledger_.commit(lowered.gcReport);
+    // Target feedback (P4, Design 5): the data unit's descriptors by address,
+    // on this thread before main, sealed once; read without a lock afterwards.
+    if (isData && !descNamesReady_.load(std::memory_order_relaxed) &&
+        options_.tierProfile == UnitProfiling::Targets && !profiling_.empty()) {
+        for (const JitObject &o : linked)
+            for (const JitSymbol &sym : o.symbols)
+                if (llvm::StringRef(sym.name).starts_with("__eco_evaldesc_") && sym.address)
+                    descNames_.add(sym.address, sym.name);
+        descNames_.seal();
+        descNamesReady_.store(true, std::memory_order_release);
+    }
     // The unit's swap facts, for the comparison when its tier-1 object is
     // published (HEAP_107).
     if (sited) {
@@ -2570,6 +2850,18 @@ LazyTotals LazyEngine::totals() const {
     t.tierLoopWanted = loopWanted_.load(std::memory_order_relaxed);
     t.tierLoopRequested = loopRequested_.load(std::memory_order_relaxed);
     t.tierLoopTextBytes = loopTextBytes_.load(std::memory_order_relaxed);
+    if (runProf_) {
+        const RunProf &r = *runProf_;
+        t.runProfRecords = r.records.load();
+        t.runProfRuns = r.runs.load();
+        t.runProfPredicted = r.predictedCount.load();
+        t.runProfSeeded = r.seeded.load();
+        t.runProfSnapshots = r.snapshots.load();
+        t.runProfUnits = r.published.load();
+        t.runProfJoinNs = (uint64_t)r.joinNs.load();   // 0: not joined
+        if (countSource_)
+            t.runProfLowBarVerdicts = countSource_->lowBarVerdicts();
+    }
     return t;
 }
 
@@ -2592,6 +2884,188 @@ void LazyEngine::stopHotDetection(bool writeLog) {
     log_->writeHot(formatHotCsv(hot, *monitor, mainNs_.load(), [scheduler](uint32_t unit) {
         return tierStateName(scheduler->tierState(unit));
     }));
+    // The run profile (JitRunProfile, Design 11): one row per unit published with its key.
+    if (runProf_) {
+        const RunProf &r = *runProf_;
+        const int64_t main = mainNs_.load();
+        std::string csv = "# eco-run run profile v1 runprof=" + std::string(rp::runProfileModeName(r.mode)) +
+                          " runprof_use=" + rp::runProfileUseName(runProfileUse()) +
+                          " runprof_runs=" + std::to_string(r.runs.load()) +
+                          " runprof_records=" + std::to_string(r.records.load()) +
+                          " runprof_predicted=" + std::to_string(r.votesOwner ? r.votesOwner->size() : 0) +
+                          " runprof_seeded=" + std::to_string(r.seeded.load()) +
+                          " runprof_snapshots=" + std::to_string(r.snapshots.load()) +
+                          " runprof_join_s=" +
+                          (r.joinNs.load() ? std::to_string((double)r.joinNs.load() / 1e9) : std::string("-")) + "\n";
+        csv += "unit,predicted,verdict,class,first_s,hot_s,tier_state\n";
+        for (uint32_t u = 0; u < r.units; ++u) {
+            if (!r.ready[u].load(std::memory_order_acquire))
+                continue;
+            const int64_t over = monitor->overAt(u);
+            const bool low = countSource_ && countSource_->lowBarVerdict(u);
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "%u,%d,%s,%s,%.6f,", u, (int)r.predicted[u].load(),
+                          over ? "hot" : "-", over ? (low ? "B" : "A") : "",
+                          r.firstNs[u] > main ? (double)(r.firstNs[u] - main) / 1e9 : 0.0);
+            csv += buf;
+            if (over)
+                csv += std::to_string((double)(over - main) / 1e9);
+            csv += std::string(",") + tierStateName(scheduler->tierState(u)) + "\n";
+        }
+        log_->writeExtra("runprof.csv", csv);
+    }
+    // The tier-0 profile (CGEN_112): one row per unit with a layout, from its
+    // tier job's snapshot (`read` tier) or, for a unit that never tiered,
+    // from one taken now (`read` exit).
+    if (!profiling_.empty() && profileArena_) {
+        std::string csv = "unit,functions,matched,mismatch,sites,armed,arms,emitted,inlined,fallback,void,read\n";
+        for (uint32_t u = 0; u < profileRecords_.size(); ++u) {
+            bool atExit = false;
+            {
+                std::lock_guard<std::mutex> plock(profileMutex_);
+                if (!profileRecords_[u].linked)
+                    continue;
+                atExit = !profileRecords_[u].read;
+            }
+            if (atExit)
+                readProfile(u, /*byTier=*/false);
+            std::lock_guard<std::mutex> plock(profileMutex_);
+            const ProfileRecord &rec = profileRecords_[u];
+            const ProfileStats &st = rec.stats;
+            csv += std::to_string(u) + "," + std::to_string(st.functions) + "," + std::to_string(rec.applied.matched) +
+                   "," + std::to_string(rec.applied.mismatch) + "," + std::to_string(st.sites) + "," +
+                   std::to_string(st.sitesArmed) + "," + std::to_string(st.arms) + "," +
+                   std::to_string(rec.applied.armsEmitted) + "," + std::to_string(rec.applied.armsInlined) +
+                   "," + (rec.fallbackHit ? "hit" : rec.fallbackLooked ? "miss" : "none") + "," +
+                   (rec.isVoid ? "1" : "0") + "," + (atExit ? "exit" : "tier") + "\n";
+        }
+        log_->writeExtra("profile.csv", csv);
+        log_->writeExtra("feedback.txt", feedbackDump());
+    }
+}
+
+std::string LazyEngine::feedbackDump() const {
+    // One block per unit whose profile was read (P3.5's diagnosis, Design
+    // 5a): `unit <u> <head> read <tier|exit> count <counter word at the
+    // snapshot> over_ns <verdict - main> snap_ns <snapshot - main>`, the
+    // layout as `l <line>` (the facts' `profile` lines), `w <words>`, the
+    // canonical text as `t <line>` and `d <digest|->`, then `end`.
+    std::string out = "# eco-run feedback v2 min=" +   // v2 (U20): sites only, no edges
+                      std::to_string(options_.tierProfileMin < 0 ? (int64_t)kTierSiteSamplesMin
+                                                                 : options_.tierProfileMin) +
+                      "\n";
+    const int64_t mainNs = mainNs_.load();
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    for (uint32_t u = 0; u < profileRecords_.size(); ++u) {
+        const ProfileRecord &rec = profileRecords_[u];
+        if (!rec.linked || !rec.read)
+            continue;
+        const int64_t over = hotMonitor_ ? hotMonitor_->overAt(u) : 0;
+        out += "unit " + std::to_string(u) + " " + plan_.index.functions[plan_.units[u].members[0]].name +
+               " read " + (rec.byTier ? "tier" : "exit") + " count " + std::to_string(rec.snapCount) +
+               " over_ns " + std::to_string(over ? over - mainNs : -1) + " snap_ns " +
+               std::to_string(rec.snapNs ? rec.snapNs - mainNs : -1) + " void " + (rec.isVoid ? "1" : "0") +
+               "\n";
+        out += "l words " + std::to_string(rec.layout.words) + " skipped " + std::to_string(rec.layout.skipped) +
+               "\n";
+        for (const ProfileFunction &f : rec.layout.functions) {
+            out += "l f " + std::to_string(f.member) + " " + f.hash + " " + std::to_string(f.blocks) + " " +
+                   (f.lost ? "1" : "0") + "\nl e";
+            for (const ProfileSite &site : f.sites) {   // as the facts write them
+                out += " s" + std::to_string(site.ordinal) + ":" + std::to_string(site.n);
+                if (site.word >= 0)
+                    out += "@" + std::to_string(site.word);
+                if (site.lost)
+                    out += "!";
+            }
+            out += "\n";
+        }
+        out += "w";
+        for (uint64_t w : rec.snapWords)
+            out += " " + std::to_string(w);
+        out += "\n";
+        if (rec.feedback) {
+            llvm::StringRef text = rec.feedback->text;
+            while (!text.empty()) {
+                auto [line, rest] = text.split('\n');
+                out += "t " + line.str() + "\n";
+                text = rest;
+            }
+        }
+        out += "d " + (rec.feedback ? rec.feedback->digest : std::string("-")) + "\nend\n";
+    }
+    return out;
+}
+
+ProfileSummary LazyEngine::profileSummary() const {
+    ProfileSummary out;
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    for (const ProfileRecord &rec : profileRecords_) {
+        if (!rec.linked)
+            continue;
+        ++out.units;
+        out.voidUnits += rec.isVoid;
+        if (!rec.read || !rec.byTier)   // the tier job's read, not the unit log's at exit
+            continue;
+        ++out.read;
+        out.functions += rec.stats.functions;
+        out.withFeedback += rec.feedback != nullptr;
+        out.tierHits += rec.feedback && rec.tierHit;
+        out.matched += rec.applied.matched;
+        out.mismatch += rec.applied.mismatch;
+        out.sites += rec.stats.sites;
+        out.sitesFed += rec.stats.sitesFed;
+        out.sitesArmed += rec.stats.sitesArmed;
+        out.arms += rec.stats.arms;
+        out.armsEmitted += rec.applied.armsEmitted;
+        out.armsInlined += rec.applied.armsInlined;
+        out.fallbackLookups += rec.fallbackLooked;
+        out.fallbackHits += rec.fallbackHit;
+    }
+    return out;
+}
+
+uint64_t LazyEngine::profileBlock(uint32_t unit) const {
+    return profileBlocks_ && unit < profiling_.size() ? profileBlocks_[unit].load(std::memory_order_acquire) : 0;
+}
+
+ProfileLayout LazyEngine::profileLayout(uint32_t unit) const {
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    return unit < profileRecords_.size() ? profileRecords_[unit].layout : ProfileLayout();
+}
+
+std::shared_ptr<const UnitFeedback> LazyEngine::profileFeedback(uint32_t unit) const {
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    return unit < profileRecords_.size() ? profileRecords_[unit].feedback : nullptr;
+}
+
+void LazyEngine::readProfile(uint32_t unit, bool byTier) {
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    if (unit >= profileRecords_.size())
+        return;
+    ProfileRecord &rec = profileRecords_[unit];
+    if (!rec.linked || rec.read)
+        return;
+    rec.read = true;
+    rec.byTier = byTier;
+    const uint64_t block = profileBlocks_[unit].load(std::memory_order_acquire);
+    if (!rec.isVoid && rec.layout.words == 0) {   // every site lost: counted, no feedback
+        (void)quantiseProfile(rec.layout, {}, 1, &rec.stats);
+        return;
+    }
+    if (rec.isVoid || !block)
+        return;
+    const uint64_t count = counterPage_ ? counterPage_->read(unit) : 0;
+    const std::vector<uint64_t> words = snapshotProfile(block, rec.layout.words);
+    const uint64_t min = options_.tierProfileMin < 0 ? kTierSiteSamplesMin : (uint64_t)options_.tierProfileMin;
+    const DescriptorNames *names =
+        descNamesReady_.load(std::memory_order_acquire) ? &descNames_ : nullptr;
+    rec.feedback = quantiseProfile(rec.layout, words, min, &rec.stats, names);
+    if (log_) {   // the unit log's feedback.txt (P3.5, Design 5a)
+        rec.snapWords = words;
+        rec.snapCount = count;
+        rec.snapNs = monotonicNs();
+    }
 }
 
 SpeculationNote LazyEngine::speculationNote(uint32_t unit) const {
@@ -2867,6 +3341,49 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
 
 TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                                      const std::atomic<bool> *cancel) {
+    return tierJob(unit, queuedAt, cancel, /*lookupOnly=*/false);
+}
+
+TierLowerResult LazyEngine::lookupHot(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                                      const std::atomic<bool> *cancel) {
+    return tierJob(unit, queuedAt, cancel, /*lookupOnly=*/true);
+}
+
+bool LazyEngine::fallbackLookup(uint32_t unit, const UnitRequest &request, HeldCacheEntry &entry,
+                                LoweredUnit &out) {
+    // Only where this run's request may carry feedback at all: ECO_RUN_TIER_PROFILE=off (the
+    // profile, and so every arm, off) takes no object built from feedback (CGEN_113).
+    if (!options_.tierFeedbackFallback || profiling_.empty() || !options_.manifest)
+        return false;
+    const std::optional<ProgramManifest::HotFeedback> recorded = options_.manifest->hotFeedback(unit);
+    if (!recorded)
+        return false;
+    // The recorded request's feedback: its key line names the digest only, so a feedback holding
+    // just the digest rebuilds the request's key lines exactly. Never lowered: a miss below
+    // lowers this run's own request.
+    std::shared_ptr<UnitFeedback> fb;
+    if (recorded->present) {
+        fb = std::make_shared<UnitFeedback>();
+        fb->digest = hexOfDigest(recorded->digest);
+    }
+    if ((fb ? fb->digest : std::string()) == (request.feedback ? request.feedback->digest : std::string()))
+        return false;   // this run's own request, whose lookup just missed
+    UnitRequest previous = request;
+    previous.feedback = std::move(fb);
+    // The manifest's entry is used only when the rebuilt request's digest equals the recorded
+    // one: the request differs from this run's in its feedback alone.
+    const bool hit = manifestLookup(unit, unit, CachedKind::HotUnit, previous, nullptr, entry, out,
+                                    /*absent=*/nullptr, /*count=*/false);
+    std::lock_guard<std::mutex> plock(profileMutex_);
+    if (unit < profileRecords_.size()) {
+        profileRecords_[unit].fallbackLooked = true;
+        profileRecords_[unit].fallbackHit = hit;
+    }
+    return hit;
+}
+
+TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                                    const std::atomic<bool> *cancel, bool lookupOnly) {
     TierRecord &rec = tierRecords_[unit];
     // The scheduler's clock is the log's (CLOCK_MONOTONIC), as the driver's
     // epoch assumes.
@@ -2884,7 +3401,8 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
     // Every path ends here. A job that ends without an object writes its row
     // now; a lowered one when it is linked or dropped.
     auto finish = [&](TierLowerResult result, const std::string &why) {
-        rec.loweredNs.store(monotonicNs(), std::memory_order_relaxed);
+        if (result != TierLowerResult::Deferred)   // a parked job writes its row when it ends
+            rec.loweredNs.store(monotonicNs(), std::memory_order_relaxed);
         if (result == TierLowerResult::Abandoned) {
             logTierRow(unit, "abandoned");
             noteTierAbandoned(unit, why);
@@ -2908,14 +3426,25 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
     }
     if (cancelled())
         return finish(TierLowerResult::Cancelled, "");
-    if (!tierFactsUsed_)
+    // Only after the facts were prepared (the scheduler's mutex orders their write before this
+    // read); a lookup-only job (U21) never reads them.
+    if (!lookupOnly && !tierFactsUsed_)
         return finish(TierLowerResult::Abandoned, "lowering: the tier split facts were not built");
     // Stage 1 with the tier facts, then the cache (kind hot, JITC_001) or
     // stage 2 at the tier level with hot bodies. No statistics (the shared
     // phase rows stay tier 0's). Running out of memory here abandons the
     // unit: no link was begun.
+    // The unit's tier-0 profile, read once, before stage 1 (CGEN_112, Design
+    // 5), and its feedback attached to the request: keyed (`feedback=`) and
+    // applied by the lowering as arms (CGEN_113).
+    std::shared_ptr<const UnitFeedback> feedback;
+    if (!profiling_.empty()) {
+        readProfile(unit, /*byTier=*/true);
+        feedback = profileFeedback(unit);
+    }
     try {
         UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
+        req.feedback = feedback;
         // Loop entries (CGEN_109), for a unit whose tier-0 object has swap
         // sites, unless the mode only measures the check.
         // Under the lazy modes (CGEN_110) a unit object carries no form: it is
@@ -2929,17 +3458,39 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
         const bool looked =
             options_.unitCache && tierLookupsOpen_.load(std::memory_order_acquire);
         // Tiering 12, A4: the entry through the manifest first, in this job (the hot rule of
-        // JITC_001 unchanged), with no tier-1 unit module built.
+        // JITC_001 unchanged), with no tier-1 unit module built. U21: then, on a miss, the
+        // entry of the request the manifest recorded for the unit (the fallback). A unit parked
+        // by its lookup-only job made both lookups then: they are not repeated.
         std::optional<UnitCacheKey> absentKey;   // R-B37
-        bool hit = looked && manifestLookup(unit, unit, CachedKind::HotUnit, req, nullptr, job.entry,
-                                            job.lowered, &absentKey);
+        TierLookupNote &note = tierLookupNotes_[unit];
+        bool hit = false, viaFallback = false;
+        if (looked && !note.done) {
+            hit = manifestLookup(unit, unit, CachedKind::HotUnit, req, nullptr, job.entry, job.lowered,
+                                 &absentKey);
+            if (!hit)
+                hit = viaFallback = fallbackLookup(unit, req, job.entry, job.lowered);
+        } else if (note.done) {
+            absentKey = note.absent;
+        }
+        if (!hit && lookupOnly) {
+            // U21: the unit needs the module and the facts; the scheduler parks it.
+            note.done = looked;
+            note.absent = absentKey;
+            return finish(TierLowerResult::Deferred, "");
+        }
         std::optional<mlir::OwningOpRef<mlir::ModuleOp>> m;
         if (!hit) {
             auto mod = sourceModule();   // A5: after the module's latch
             if (!mod)
                 return finish(TierLowerResult::Abandoned,
                               "lowering: " + oneLine(llvm::toString(mod.takeError())));
-            auto built = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit);
+            // Feedback arms (CGEN_113): each descriptor's sat[n] entry from its
+            // initializer, and the symbols the arms need in the module (the
+            // key is unchanged: the text names the descriptors).
+            req.feedback = resolveFeedbackArms(*tierFactsUsed_, req.feedback);
+            const std::vector<std::string> extra =
+                req.feedback ? armImportNames(*tierFactsUsed_, *req.feedback) : std::vector<std::string>();
+            auto built = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit, extra);
             if (!built)
                 return finish(TierLowerResult::Abandoned,
                               "lowering: " + oneLine(llvm::toString(built.takeError())));
@@ -2969,6 +3520,12 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
             }
             job.lowered = std::move(*lowered);
         }
+        if (feedback) {   // CGEN_112: what the feedback did (a hit reports nothing)
+            std::lock_guard<std::mutex> plock(profileMutex_);
+            ProfileRecord &pr = profileRecords_[unit];
+            pr.tierHit = hit && !viaFallback;   // a fallback hit is counted apart (U21)
+            pr.applied = hit ? ProfileApplied() : job.lowered.profileApplied;
+        }
         if (m)
             m->release()->erase();
         if (!job.lowered.abiStable) {
@@ -2989,7 +3546,7 @@ TierLowerResult LazyEngine::lowerHot(uint32_t unit, std::chrono::steady_clock::t
             job.copy = std::move(copy);
         }
         job.lowered.diagnostics.clear();   // the unit printed its own at tier 0
-        job.cache = !looked ? 0 : hit ? 1 : 2;
+        job.cache = !looked ? 0 : viaFallback ? 3 : hit ? 1 : 2;
         rec.cache.store(job.cache, std::memory_order_relaxed);
         rec.objectBytes.store(job.lowered.object->getBufferSize(), std::memory_order_relaxed);
         tierLowered_[unit] = std::move(job);
@@ -3203,10 +3760,19 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
         auto mod = sourceModule();   // A5: after the module's latch
         if (!mod)
             return finish(TierLowerResult::Abandoned, oneLine(llvm::toString(mod.takeError())));
-        auto m = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit);
+        UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
+        // The unit's feedback (CGEN_112): an entry continues its unit's
+        // tier-1 code with the same arms (CGEN_113). The read is
+        // the unit's one read.
+        if (!profiling_.empty()) {
+            readProfile(unit, /*byTier=*/true);
+            req.feedback = resolveFeedbackArms(*tierFactsUsed_, profileFeedback(unit));
+        }
+        const std::vector<std::string> extra =
+            req.feedback ? armImportNames(*tierFactsUsed_, *req.feedback) : std::vector<std::string>();
+        auto m = buildUnitModuleFor(*mod, *tierFactsUsed_, plan_, unit, extra);
         if (!m)
             return finish(TierLowerResult::Abandoned, oneLine(llvm::toString(m.takeError())));
-        UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
         req.loopSwap = LoopSwap::Entry;
         req.loopEntry = entry;
         req.moduleName = "eco-loop-" + entry.substr(sizeof(kLoopEntryPrefix) - 1);
@@ -3436,5 +4002,179 @@ void installDefaultFatalHandlers(llvm::StringRef prefix) {
 }
 
 unsigned LazyEngine::compileThreads() const { return scheduler_->threads(); }
+
+// ========== The run profile (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md) ==========
+
+rp::RunProfileMode LazyEngine::runProfileMode() const {
+    return runProf_ ? runProf_->mode : rp::RunProfileMode::Off;
+}
+
+std::string LazyEngine::runProfileOffReason() const { return runProf_ ? std::string() : runProfOff_; }
+
+uint8_t LazyEngine::runProfileUse() const {
+    if (!runProf_)
+        return 0;
+    return (runProf_->lb ? rp::kRunProfileLB : 0) | (runProf_->sd ? rp::kRunProfileSD : 0);
+}
+
+std::string LazyEngine::runProfileUseDropped() const { return runProf_ ? runProf_->dropped : std::string(); }
+
+void LazyEngine::runProfilePublished(uint32_t unit, const UnitCacheKey &key) {
+    RunProf &r = *runProf_;
+    if (unit >= r.units || unit >= tierEligible_.size() || !tierEligible_[unit] ||
+        r.ready[unit].load(std::memory_order_relaxed))
+        return;
+    std::copy(key.digest.begin(), key.digest.end(), r.key[unit].begin());
+    r.ord[unit] = mainStartedFlag_.load(std::memory_order_relaxed) ? r.nextOrd.fetch_add(1) + 1 : 0;
+    r.firstNs[unit] = hotMonotonicNs();
+    // Ordered against the join's map (seq_cst on both sides, Design 6): whichever of the two
+    // comes second marks the unit.
+    r.ready[unit].store(1, std::memory_order_seq_cst);
+    r.published.fetch_add(1, std::memory_order_relaxed);
+    const RunProf::Votes *votes = r.votes.load(std::memory_order_seq_cst);
+    if (votes && votes->count(r.key[unit])) {
+        uint8_t no = 0;
+        if (r.predicted[unit].compare_exchange_strong(no, 1)) {
+            r.predictedCount.fetch_add(1, std::memory_order_relaxed);
+            if (r.lb && countSource_)
+                countSource_->setLowBar(unit);
+        }
+    }
+}
+
+rp::ProfileSnapshot LazyEngine::runProfileSnapshot(int64_t nowNs, int64_t settleNs) {
+    const RunProf &r = *runProf_;
+    rp::ProfileSnapshot snap;
+    const int64_t main = mainNs_.load();
+    snap.runMs = nowNs > main ? (uint64_t)(nowNs - main) / 1000000 : 0;
+    // Forced mode: every eligible unit published is hot (Design 2).
+    const bool forced = options_.tierHotNs == 0 || options_.tierSync;
+    auto msOf = [main](int64_t ns) { return ns > main ? (uint64_t)(ns - main) / 1000000 : 0; };
+    for (uint32_t u = 0; u < r.units; ++u) {
+        if (!r.ready[u].load(std::memory_order_acquire))
+            continue;
+        const int64_t over = hotMonitor_ ? hotMonitor_->overAt(u) : 0;
+        rp::ProfileObservation o;
+        o.key = r.key[u];
+        o.ord = r.ord[u];
+        o.firstMs = msOf(r.firstNs[u]);
+        if (over != 0 || forced) {
+            o.verdict = rp::ProfileVerdict::Hot;
+            o.hotMs = over ? msOf(over) : o.firstMs;
+            o.head = headName(u);
+        } else if (nowNs - r.firstNs[u] >= settleNs) {
+            o.verdict = rp::ProfileVerdict::Seen;
+        } else {
+            continue;   // `none`: called too recently
+        }
+        snap.observations.push_back(std::move(o));
+    }
+    return snap;
+}
+
+void LazyEngine::runProfileJoin(int64_t nowNs) {
+    RunProf &r = *runProf_;
+    std::shared_ptr<const rp::RunProfileRead> read = options_.unitCache->runProfile();
+    if (!read)
+        return;   // the reader is not done: the next round asks again
+    r.joined = true;
+    r.joinNs.store(std::max<int64_t>(1, nowNs - mainNs_.load()));
+    const rp::ProfileSection *own = read->own();
+    if (own) {
+        r.records.store((uint32_t)own->records.size());
+        r.runs.store(own->runs);
+    }
+    if (r.mode != rp::RunProfileMode::On)
+        return;   // `record` uses nothing
+    // 1. The votes of the own section (Design 4), at most kProfilePredictMax.
+    std::vector<const rp::ProfileRecord *> predicted;
+    if (own)
+        for (const rp::ProfileRecord &rec : own->records)
+            if (options_.runProfileTrust || rp::profileVote(rec.seen, rec.hot).predicted)
+                predicted.push_back(&rec);
+    if (predicted.size() > rp::kProfilePredictMax) {
+        std::sort(predicted.begin(), predicted.end(), [](const rp::ProfileRecord *a, const rp::ProfileRecord *b) {
+            const int ha = std::popcount((unsigned)a->hot), hb = std::popcount((unsigned)b->hot);
+            return ha != hb ? ha > hb : a->ord < b->ord;
+        });
+        predicted.resize(rp::kProfilePredictMax);
+    }
+    auto votes = std::make_unique<RunProf::Votes>();
+    for (const rp::ProfileRecord *rec : predicted)
+        votes->emplace(rec->key, 1);
+    const RunProf::Votes *published = votes.get();
+    r.votesOwner = std::move(votes);
+    r.votes.store(published, std::memory_order_seq_cst);
+    // 2. The units already published.
+    for (uint32_t u = 0; u < r.units; ++u) {
+        if (!r.ready[u].load(std::memory_order_seq_cst) || !published->count(r.key[u]))
+            continue;
+        uint8_t no = 0;
+        if (r.predicted[u].compare_exchange_strong(no, 1)) {
+            r.predictedCount.fetch_add(1, std::memory_order_relaxed);
+            if (r.lb && countSource_)
+                countSource_->setLowBar(u);
+        }
+    }
+    // 3. Early facts (LB with at least one predicted record).
+    if (r.lb && !published->empty())
+        scheduler_->profileJoined(/*prepareEarly=*/true);
+    // SD (Design 9): the record's code units in first-link order, mapped by head, without those
+    // already published.
+    if (r.sd) {
+        std::vector<uint32_t> seeds;
+        for (const std::string &head : options_.unitCache->lastRunHeads(CachedKind::CodeUnit)) {
+            auto it = plan_.index.byName.find(head);
+            if (it == plan_.index.byName.end())
+                continue;
+            const uint32_t u = plan_.index.functions[it->second].unit;
+            if (u >= r.units || plan_.index.functions[plan_.units[u].members[0]].name != head ||
+                r.ready[u].load(std::memory_order_acquire))
+                continue;
+            seeds.push_back(u);
+        }
+        if (!seeds.empty())
+            scheduler_->seedSpeculation(seeds);
+        r.seeded.store((uint32_t)seeds.size());
+    }
+}
+
+void LazyEngine::runProfileTick(int64_t nowNs, bool last) {
+    RunProf &r = *runProf_;
+    // The last round builds nothing and joins nothing (Design 5): nothing waits at exit.
+    if (last || !mainStartedFlag_.load(std::memory_order_relaxed))
+        return;
+    const int64_t main = mainNs_.load();
+    if (main == 0)
+        return;
+    std::lock_guard<std::mutex> lock(r.snapMu);
+    if (!r.joined)
+        runProfileJoin(nowNs);
+    const int64_t first = std::chrono::nanoseconds(rp::kProfileFirstSnapshot).count();
+    const int64_t period = std::chrono::nanoseconds(rp::kProfileSnapshotPeriod).count();
+    if (nowNs - main < first || (r.lastSnapNs && nowNs - r.lastSnapNs < period))
+        return;
+    r.lastSnapNs = nowNs;
+    rp::ProfileSnapshot snap = runProfileSnapshot(nowNs, std::chrono::nanoseconds(rp::kProfileSettle).count());
+    size_t hot = 0, seen = 0;
+    for (const rp::ProfileObservation &o : snap.observations)
+        (o.verdict == rp::ProfileVerdict::Hot ? hot : seen) += 1;
+    if (hot == r.lastHot && seen == r.lastSeen)
+        return;   // nothing changed
+    r.lastHot = hot;
+    r.lastSeen = seen;
+    r.snapshots.fetch_add(1, std::memory_order_relaxed);
+    options_.unitCache->noteProfile(std::move(snap));
+}
+
+void LazyEngine::runProfileFlush() {
+    if (!runProf_ || !mainStartedFlag_.load() || mainNs_.load() == 0)
+        return;
+    RunProf &r = *runProf_;
+    std::lock_guard<std::mutex> lock(r.snapMu);
+    rp::ProfileSnapshot snap = runProfileSnapshot(hotMonotonicNs(), /*settleNs=*/0);
+    r.snapshots.fetch_add(1, std::memory_order_relaxed);
+    options_.unitCache->noteProfile(std::move(snap));
+}
 
 } // namespace eco::jit

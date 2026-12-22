@@ -612,6 +612,12 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     eo.tierDetect = options.tierDetect;
     eo.tierHotCalls = options.tierHotCalls;
     eo.tierCountScanNs = options.tierCountScanNs;
+    eo.tierProfile = options.tierProfile;
+    eo.tierProfileMin = options.tierProfileMin;
+    eo.tierFeedbackFallback = options.tierFeedbackFallback;
+    eo.runProfile = options.runProfile;
+    eo.runProfileUse = options.runProfileUse;
+    eo.runProfileTrust = options.runProfileTrust;
     eo.tierLoopRequestAfter = options.tierLoopRequestAfter;
     eo.tierSwap = options.tierSwap;
     eo.startupEager = options.startupEager;

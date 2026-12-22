@@ -46,6 +46,8 @@ public:
     // blocked is counted and timed; `waited` gets its time (zero when it did not block).
     bool wait(std::string &why, std::chrono::steady_clock::duration *waited = nullptr);
     bool ready() const;
+    // Whether the work ended (ready, failed or parked): a wait would not block. Never waits.
+    bool done() const;
     void mainStarted();
     // See the file comment. Idempotent.
     void stopForExit();

@@ -1,6 +1,6 @@
 // Tier publication under ThreadSanitizer (plans/eco-run-tiering-03-concurrent-publication.md,
 // Step 10, HEAP_105) and hot detection beside it (plans/eco-run-tiering-05-hot-sampler.md,
-// SYS_014). Ten arms (swap and lazy below), each printing "ok <arm>":
+// SYS_014). Eleven arms (swap, lazy and profile below), each printing "ok <arm>":
 //
 // - slots: smoke only. EcoSlot.h compiles and runs here; one writer stores 10^6 values into a
 //   slot while four readers load it, and every value read is one of the two bodies. The
@@ -45,6 +45,7 @@
 #include "EcoSlot.h"
 #include "EcoLoopSwapPage.h"
 #include "EcoUnitCounters.h"
+#include "EcoUnitProfile.h"
 #include "StackMap.hpp"
 
 #include <atomic>
@@ -442,6 +443,88 @@ void armCount() {
                 (unsigned long long)source.scans());
 }
 
+// ---- count with the low bar ------------------------------------------------------------------
+
+// The run profile's low bar (plans/jit-runtime-opt-02-cached-profiles.md, JitRunProfile): as
+// `count`, with a third thread calling `setLowBar` on the units u % 4 == 1 (which stay one below
+// the full bar) while the monitor polls. Each such counted unit is over exactly once and at the
+// low bar; the even counted units are over once at the full bar; no other unit is over.
+void armCountLowBar() {
+    constexpr uint32_t kUnits = 4096;
+    constexpr uint64_t kHot = 1000;
+    auto slabOr = eco::jit::CodeSlab::create(1 << 20);
+    if (!slabOr)
+        fail("count-lowbar", llvm::toString(slabOr.takeError()));
+    std::string error;
+    auto page = eco::jit::CounterPage::create(**slabOr, kUnits, error);
+    if (!page)
+        fail("count-lowbar", error);
+    eco::jit::CountSource::Config cc;
+    cc.counted.assign(kUnits, 0);
+    for (uint32_t u = 0; u < kUnits; ++u)
+        cc.counted[u] = u % 3 != 0;
+    cc.hotCalls = kHot;
+    eco::jit::CountSource source(cc);
+    source.attach(page->words());
+    std::vector<std::atomic<uint32_t>> told(kUnits), toldLow(kUnits);
+    eco::jit::HotMonitor::Config mc;
+    mc.units = kUnits;
+    mc.period = std::chrono::milliseconds(1);
+    eco::jit::HotMonitor monitor(source, mc);
+    monitor.setOverListener([&](uint32_t unit, uint64_t) {
+        told[unit].fetch_add(1, std::memory_order_relaxed);
+        if (source.lowBarVerdict(unit))
+            toldLow[unit].fetch_add(1, std::memory_order_relaxed);
+    });
+    std::string why;
+    if (!monitor.start(why))
+        fail("count-lowbar", why);
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+        auto *words = reinterpret_cast<std::atomic<uint64_t> *>(page->address(0));
+        for (uint64_t round = 1; round <= kHot; ++round)
+            for (uint32_t u = 0; u < kUnits; ++u)
+                if (round < kHot || u % 2 == 0)
+                    words[u].store(round, std::memory_order_relaxed);
+        done.store(true, std::memory_order_release);
+    });
+    std::thread joiner([&] {
+        for (uint32_t u = 1; u < kUnits; u += 4)
+            source.setLowBar(u);
+    });
+    std::thread reader([&] {
+        uint64_t sum = 0;
+        while (!done.load(std::memory_order_acquire))
+            sum += source.lowBarVerdicts() + monitor.unitsOver() + source.lowBarVerdict(5);
+        (void)sum;
+    });
+    writer.join();
+    joiner.join();
+    reader.join();
+    const uint64_t scans = source.scans();
+    while (source.scans() < scans + 2)
+        std::this_thread::yield();
+    monitor.stop();
+    uint32_t wrong = 0, low = 0;
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        const bool counted = u % 3 != 0;
+        const bool lowSet = u % 4 == 1;
+        const uint32_t expect = counted && (u % 2 == 0 || lowSet) ? 1 : 0;
+        wrong += told[u].load() != expect;
+        if (counted && lowSet) {
+            ++low;
+            wrong += toldLow[u].load() != 1;
+        } else {
+            wrong += toldLow[u].load() != 0;
+        }
+    }
+    if (wrong != 0 || source.lowBarVerdicts() != low)
+        fail("count-lowbar", std::to_string(wrong) + " units with the wrong verdict, " +
+                                 std::to_string(source.lowBarVerdicts()) + " low-bar verdicts of " +
+                                 std::to_string(low));
+    std::printf("ok count-lowbar (%u low-bar verdicts)\n", low);
+}
+
 // ---- either -----------------------------------------------------------------------------------
 
 // The sampler's stand-in for the either arm: `poll` names each unit u with u % 5 == 0 once its
@@ -748,6 +831,121 @@ void armLazy() {
                 (unsigned long long)nevers.load(), kSites);
 }
 
+// ---- profile ----------------------------------------------------------------------------------
+
+// The tier-0 target profile's reader (CGEN_112, CGEN_113, plans/jit-runtime-opt-01-branch-hints-
+// and-guarded-inlining.md P4): blocks of a `ProfileArena` (from a `CodeSlab`) handed out one by one
+// and published with a release store, as `linkAndPublish` publishes a unit's block; a writer
+// standing in for tier-0 code runs the site probes of each published block for 1,000 calls of two
+// closures (relaxed atomic loads and stores in place of JIT code's plain ones, which
+// ThreadSanitizer cannot see): `reached`, then the first pair holding the descriptor or the first
+// empty one (claimed); two readers standing in for the monitor's snapshot read and quantise every
+// published block while it is written. After the writer, every block holds its exact table and
+// quantises to the expected arms. (Until user ruling U20 the arm wrote branch edges and solved
+// their flow.)
+void armProfile() {
+    constexpr uint32_t kUnits = 256;
+    constexpr uint32_t kCalls = 1000;
+    auto slabOr = eco::jit::CodeSlab::create(8 << 20);
+    if (!slabOr)
+        fail("profile", llvm::toString(slabOr.takeError()));
+    std::string error;
+    auto arena = eco::jit::ProfileArena::create(**slabOr, 8ull * eco::kTierProfileUnitWordsMax + (64 << 10), error);
+    if (!arena)
+        fail("profile", error);
+    // One function with one site at word 0 (reached, generic, four pairs, other).
+    eco::ProfileLayout layout;
+    eco::ProfileFunction f;
+    f.hash = "0123456789abcdef";
+    f.blocks = 1;
+    f.sites = {eco::ProfileSite{0, 1, 0, false}};
+    layout.functions.push_back(f);
+    layout.words = eco::kProfileSiteWords;
+    eco::jit::DescriptorNames names;
+    names.add(0x1000, "dB");
+    names.add(0x2000, "dA");
+    names.seal();
+    std::vector<std::atomic<uint64_t>> blocks(kUnits);
+    std::atomic<uint32_t> published{0};
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+        auto word = [](uint64_t block, uint32_t w) {
+            return std::atomic_ref<uint64_t>(reinterpret_cast<uint64_t *>(block)[w]);
+        };
+        auto bump = [&](uint64_t block, uint32_t w) {
+            auto x = word(block, w);
+            x.store(x.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        };
+        uint32_t finished = 0;
+        while (finished < kUnits) {
+            const uint32_t n = published.load(std::memory_order_acquire);
+            for (; finished < n; ++finished) {
+                const uint64_t b = blocks[finished].load(std::memory_order_acquire);
+                for (uint32_t i = 0; i < kCalls; ++i) {
+                    const uint64_t desc = i % 4 == 0 ? 0x2000 : 0x1000;   // dA 250, dB 750
+                    bump(b, 0);                                            // reached
+                    bool counted = false;
+                    for (uint32_t e = 0; e < eco::kProfileSiteEntries && !counted; ++e) {
+                        auto d = word(b, 2 + 2 * e);
+                        const uint64_t have = d.load(std::memory_order_relaxed);
+                        if (have == desc) {
+                            bump(b, 3 + 2 * e);
+                            counted = true;
+                        } else if (have == 0) {
+                            d.store(desc, std::memory_order_relaxed);
+                            word(b, 3 + 2 * e).store(1, std::memory_order_relaxed);
+                            counted = true;
+                        }
+                    }
+                    if (!counted)
+                        bump(b, 10);   // other
+                }
+            }
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::atomic<uint64_t> snapshots{0};
+    auto reader = [&] {
+        while (!done.load(std::memory_order_acquire)) {
+            const uint32_t n = published.load(std::memory_order_acquire);
+            for (uint32_t u = 0; u < n; ++u) {
+                const uint64_t b = blocks[u].load(std::memory_order_acquire);
+                const std::vector<uint64_t> words = eco::jit::snapshotProfile(b, layout.words);
+                eco::jit::ProfileStats st;
+                (void)eco::jit::quantiseProfile(layout, words, eco::jit::kTierSiteSamplesMin, &st, &names);
+                snapshots.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::thread r1(reader), r2(reader);
+    // The linker's stand-in: one block per unit, under no lock but this thread's.
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        const uint64_t b = arena->allocate(layout.words);
+        if (!b)
+            fail("profile", "the arena is full");
+        blocks[u].store(b, std::memory_order_relaxed);
+        published.store(u + 1, std::memory_order_release);
+        if (u % 16 == 0)
+            std::this_thread::yield();
+    }
+    writer.join();
+    r1.join();
+    r2.join();
+    const std::string want = "m 0 0123456789abcdef\ns 0 dB dA\n";
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        const std::vector<uint64_t> w = eco::jit::snapshotProfile(blocks[u].load(), layout.words);
+        if (w[0] != kCalls || w[1] != 0 || w[2] != 0x2000 || w[3] != 250 || w[4] != 0x1000 || w[5] != 750 ||
+            w[6] != 0 || w[10] != 0)
+            fail("profile", "unit " + std::to_string(u) + " does not hold its table of 1000 calls");
+        eco::jit::ProfileStats st;
+        auto fb = eco::jit::quantiseProfile(layout, w, eco::jit::kTierSiteSamplesMin, &st, &names);
+        if (!fb || fb->text != want)
+            fail("profile", "unit " + std::to_string(u) + " quantises to '" + (fb ? fb->text : "") + "'");
+    }
+    std::printf("ok profile (%u units, %llu snapshots while writing)\n", kUnits,
+                (unsigned long long)snapshots.load());
+}
+
 } // namespace
 
 int main() {
@@ -758,9 +956,11 @@ int main() {
     armIndex();
     armRing();
     armCount();
+    armCountLowBar();
     armEither();
     armSwap();
     armLazy();
+    armProfile();
     std::printf("ok\n");
     return 0;
 }

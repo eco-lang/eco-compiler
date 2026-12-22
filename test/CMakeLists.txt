@@ -104,8 +104,8 @@ foreach(pkg IN LISTS ELM_TEST_PACKAGES)
     )
 endforeach()
 
-# The same shadow tree for the eco-run and parity engines of the AOT runner
-# (test/eco-run-e2e/<pkg>/, plans/eco-run-jit-10-parity-gate.md), whose .mlir, ELF,
+# The same shadow tree for the eco-run engine of the AOT runner
+# (test/eco-run-e2e/<pkg>/, plans/eco-run-jit-10-parity-gate.md), whose .mlir,
 # run-capture and ready-file outputs must not collide with the AOT engine's. The
 # scaffold (elm.json, src link) survives clean; the per-package outputs do not.
 foreach(pkg IN LISTS ELM_TEST_PACKAGES)
@@ -187,8 +187,10 @@ add_executable(test
         jit/JitTierUpTest.cpp
         jit/JitTierTestEnvTest.cpp
         jit/JitCountTest.cpp
+        jit/JitProfileTest.cpp
         jit/JitSwapTest.cpp
         jit/JitTierCacheTest.cpp
+        jit/JitRunProfTest.cpp
         jit/TlsOffsetsTest.cpp
         jit/TlsRelocRewriteTest.cpp
         jit/TlsJitLinkTest.cpp
@@ -293,9 +295,12 @@ if(DEFINED ECO_PUBLIC_UNWIND_LOCKED)
         COMPILE_DEFINITIONS "ECO_PUBLIC_UNWIND_LOCKED=${ECO_PUBLIC_UNWIND_LOCKED}")
 endif()
 # JitTier/TestEnv tests the test hosts' header (runtime/src/jit/EcoTierTesting.h), which only
-# compiles with this macro; it is the one `test` source that includes it
+# compiles with this macro; it and JitRunProfTest.cpp are the `test` sources that include it
 # (plans/eco-run-tiering-06-tier-scheduler.md, 06.5).
 set_property(SOURCE jit/JitTierTestEnvTest.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS ECO_RUN_TIER_TESTING=1)
+# JitRunProfTest.cpp includes it too (applyTierTestEnvironment).
+set_property(SOURCE jit/JitRunProfTest.cpp APPEND PROPERTY
     COMPILE_DEFINITIONS ECO_RUN_TIER_TESTING=1)
 # The embedding headers, as a host includes them: <eco/eco_embed.h>, <eco/eco_embed.hpp>.
 target_include_directories(test PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)

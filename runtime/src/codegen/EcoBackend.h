@@ -64,6 +64,7 @@ class TargetMachine;
 namespace eco {
 
 class LoweringStats;
+struct ProfilePoints;   // EcoProfile.h (CGEN_112)
 
 //===----------------------------------------------------------------------===//
 // Target machine configuration
@@ -289,6 +290,14 @@ struct LazyUnitNames {
     // adds 1 to `__eco_count.<owned[0]>` at its entry (and, under
     // `EntriesAndLoops`, in each loop latch), after the renaming.
     UnitCounting counting = UnitCounting::None;
+    // `UnitRequest::profiling` (CGEN_112): with anything but `None`, the
+    // sites `profilePoints` holds get their probes of
+    // `__eco_prof.<owned[0]>`, beside the counters.
+    UnitProfiling profiling = UnitProfiling::None;
+    // The side table `numberProfileSites` made on the translated module
+    // (EcoProfile.h); owned by `lowerUnitModule`, null without a form or
+    // feedback arms. Its lost flags and arm counts are outputs.
+    ProfilePoints *profilePoints = nullptr;
     // Output: `bodyPrefix` plus `<n>` for each of `owned`, in the same order.
     std::vector<std::string> bodies;
     // Output: the names the final module uses but does not define

@@ -8,7 +8,7 @@
 #   usage: check-eco-run-controls.sh <runner> <eco-run> <repo-root> [--spec-cases] -- <runner mode args>
 #
 # The mode arguments are the gate target's (`--engine=eco-run --mlir-from=jit` in the quick leg,
-# `--engine=parity` in Gate B2). --spec-cases adds the two cases of 06's speculation fixtures.
+# `--engine=eco-run` in Gate B2). --spec-cases adds the two cases of 06's speculation fixtures.
 set -u
 
 RUNNER=${1:?usage: check-eco-run-controls.sh <runner> <eco-run> <repo-root> [--spec-cases] -- <mode args>}

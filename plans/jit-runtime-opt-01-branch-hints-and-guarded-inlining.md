@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-20
+status: partial
+updated: 2026-12-22
+remaining: "U20 (2026-12-21) applied: P3 removed, P4 on by default (ECO_RUN_TIER_PROFILE=off|on, run-only). U21 (2026-12-21) applied as P6: warm-run tier stall fixed (lookups before the tier facts, parked misses; manifest v2 feedback-digest lookup fallback). Gates on the user's go (2026-12-21/22, this machine): bootstrap passed; `full` passed after a test-harness fix (11 JitProfile cases that run a program on a heap moved to the isolated suite JitProfileRun, HEAP_007: the whole suite had left the parent with a live heap; whole unit binary 4041/4041) except run-eco-run-tests 168/170 (the 2 gdb cases crash-parked-listed(-tier), since removed by the user's ruling of 2026-12-22); run-max-smoke passed alone; run-jit-run-e2e-tier 1726/1735, the same 9 parity failures in every leg, all unmasked nondeterministic output (temp paths, ports, timings, backtrace addresses, a port mask hitting a line number), not this series; the user's ruling of 2026-12-22 removed parity checking (plans/eco-run-jit-10-parity-gate.md, \"Ruling 2026-12-22\"), so the tier legs now judge each program by its own checks. Not done: P3.5 (f) hysteresis (moot for branches), the phase-change record (Design 10), FeedbackKeyStable for sites, naming the form in the load's tier line (Design 11)."
 ---
 
 # JIT run-time optimisation 01: branch hints and guarded direct calls (one profile, two consumers, one static source)
@@ -60,7 +61,7 @@ plan never uses it. It says **target feedback** for what tier-0 code records at 
    calls, set sizes, target monomorphism); bars are written here before any measurement; each part
    has a keep/drop rule and a removal list.
 5. **Nothing changes by default.** Every part lands with its switch off (the tiering index's
-   Part 2 rule, kept by this series: steps land with tiering behaviour unchanged). A part's switch-on sub-step (P1.6, P3.5, P4.6) only **prepares
+   Part 2 rule, kept by this series: steps land with tiering behaviour unchanged). A part's switch-on sub-step (P1.6, P3.6, P4.6) only **prepares
    the record** for the user: defaults change **only on a user ruling** after the measurement, as for
    tiering step 10 and U13. Passing a bar makes a part eligible for that ruling; it does not switch it on.
    Scope: lambda-set dispatch (P1) is in this plan by **user ruling U16** (2026-12-20, relayed by the
@@ -348,28 +349,17 @@ points.
 
 ### 2. What tier 0 records
 
-**Branches (edge counts, one increment per execution).** For each `branch` point a run of words, one
-per successor:
-
-- **Conditional `br`:** two words. Before the terminator: `i = zext(not c)`, then a plain
-  load/add/store of word `base + i`. No branch, no CFG change, one increment per execution.
-- **`switch` with d distinct successors:** d words. Successor j is counted at the first insertion
-  point of its block when that block's only predecessor edge is this one; otherwise the edge is split
-  (`SplitCriticalEdge`) and the increment goes into the new block. A constructor `case`'s alternative
-  blocks each have the switch block as their only predecessor (D.14: one block per alternative), so
-  splitting is rare (P0 counts it). Cases with the same destination share that destination's word;
-  Design 7 divides it.
-
-**Why direct edge counting and not a Ball-Larus spanning tree (`CFGMST.h` is in
-`/opt/llvm-mlir/include/llvm/Transforms/Instrumentation/CFGMST.h`, verified).** A spanning tree
-saves increments by deriving counts from flow conservation over the *whole* CFG at the instrumentation
-point. Here the instrumentation point is after RS4GC, where the CFG has the marker expansions' extra
-blocks (capacity checks, allocation slow paths, tag reads, the fast edge), while the identity is the
-translated IR's terminators. Deriving translated-edge counts from a post-expansion tree needs the
-mapping in both directions and is exactly the kind of approximate matching this plan refuses. Direct
-counting costs one increment per executed conditional terminator; the counted period of a unit ends
-when it tiers (about 10^5 entries plus loop iterations, `kTierHotCalls`); P0 measures the increment
-cost, and if it fails bar H3 the spanning tree is the named follow-up (Later phases L5), not built.
+**Branches: spanning-tree edge counts (Design 2a).** Superseded on 2026-12-20, after P0: the first
+form counted every edge directly (a conditional `br`: `i = zext(not c)` and one increment of word
+`base + i`; a `switch`: one word per distinct successor, split edges where needed), one increment per
+executed conditional terminator. P0.2 measured that form at **+11.5 %** on jit-core at `-O0`, above the
+10 % early bar, so P3 may be built only with L5. L5 is Design 2a: count only the edges off a
+maximum-weight spanning tree of each owned function's translated CFG, and recover the rest by flow
+conservation at tier-up. The earlier objection to a spanning tree ("deriving translated-edge counts from
+a post-expansion tree needs the mapping in both directions") does not apply to 2a. Its tree, its
+graph and its solve all live on the translated CFG at the numbering point (Design 1). Only the
+increments are placed after RS4GC, and each one is placed so that it runs once for each traversal of
+its translated edge.
 
 **Call sites (target feedback).** For each `site` point, 11 words: `reached` (closures that passed
 the fast edge's c-checks and reached `maybe`), `generic` (executions of the `slow` block, which is
@@ -422,6 +412,105 @@ excludes the data unit and pinned units; `lowerUnitModule` refuses a profiling f
 tell (the hot prefix, and an empty member list, i.e. the data unit, as for counting,
 `EcoUnitLowering.cpp:333-339`): it does not know which units are pinned. Tier-1 objects never record.
 
+### 2a. Counter placement: a maximum-weight spanning tree (L5; planned 2026-12-20, built in P2)
+
+This is the method of Knuth (1973) and Ball and Larus (1994). LLVM's `PGOInstrumentation` does the
+same with `CFGMST` (`/opt/llvm-mlir/include/llvm/Transforms/Instrumentation/CFGMST.h`, verified).
+eco's version is its own, about 100 lines in `runtime/src/codegen/EcoProfile.cpp`. It does not use
+`CFGMST` because that runs on the instrumented function and uses BPI/BFI weights. eco needs a tree
+that is a pure function of the translated CFG, so that the facts alone (Design 4) fix it for both
+the writer and the reader.
+
+- **Graph (per owned function with at least one branch point).** The nodes are the function's
+  blocks, in block order, plus one virtual node `v`. The edges come in a fixed order:
+  - edge 0 is `v -> entry`;
+  - then, block by block, one edge per *distinct* successor in successor order, with a switch's
+    default first. Case values that share a destination share its edge;
+  - a block with no successor (`ret`, `unreachable`) gets one edge `block -> v`.
+
+  A **branch point** is a block with 2 or more distinct successors. Its ordinal counts the branch
+  points in block order (Design 1's ordinal). This LLVM's terminators are `CondBrInst`,
+  `UncondBrInst`, `SwitchInst`, `ReturnInst` and `UnreachableInst` (P0's finding). A function with
+  any other terminator (`invoke`, `indirectbr`, `callbr`, `resume`) is not numbered and is counted
+  as `skipped` in the layout. That number was 0 over all 6,651 Bench units and 74,802 compiler units
+  that may tier (`eco-native-lower-check --hot-all --profile`, P2).
+- **Static weights.** `w(e) = 840 * 8^min(d, 6) / k`, where:
+  - `d` is the source block's cycle depth (`CycleInfo`, the analysis BPI takes in this LLVM);
+  - `k` is the source's number of distinct successors (840 = lcm(1..8), so the division is exact
+    for the common k);
+  - the weight is doubled when counting the edge would need a block of its own (Placement, below),
+    so such edges go on the tree when they can.
+
+  `v -> entry` weighs `UINT64_MAX`: it is always on the tree, so no function pays an entry
+  increment that it does not need. The weights use loop depth and not BPI's guesses: they are
+  cheap, deterministic, and need no analysis that `-O0` would not run.
+- **Tree.** Kruskal over the edges by descending weight, ties in edge order (a stable sort), with a
+  union-find over the blocks plus `v`. The edges **not** on the tree are **counted**: E - N of them
+  for N blocks (the cyclomatic number). Their words are numbered in function order, then edge order,
+  from the unit's word 0. A self-loop is never on a tree, so it is always counted.
+- **Placement (after RS4GC, `addProfileCounters`).** For a counted edge `s -> d`:
+  - if `s` has one distinct successor, or the edge is `s -> v`: the increment goes at the head of
+    `s` (after the allocas in the entry block);
+  - otherwise, if `d`'s only predecessor is `s`: at the head of `d`;
+  - otherwise in a new block `eco.prof.edge` on that edge, with `d`'s PHIs and every case value of
+    `s` that targets `d` redirected to it.
+
+  The increment is a plain load/add/store with no call and no safepoint (CGEN_108's argument).
+  Blocks and terminators are found again through the `WeakVH` side table that `numberProfileSites`
+  fills (`ProfilePoints`). The successor index is resolved on the terminator at instrumentation
+  time. The backend's marker expansions only split a translated block internally: each translated
+  edge stays one edge from the block that holds `s`'s terminator to `d`'s head block.
+  `JitProfile/FlowRecoversEdges` shows this: after a run, every node conserves flow exactly. If a
+  handle is null, or a terminator's successor count changed, the function is **lost**. Its words
+  stay at zero and it gets no weights.
+- **Branch-free (`zext`) placement is rejected for this form.** It counts once per branch execution,
+  which is exactly the cost the tree is meant to avoid.
+- **Cost bound (why the saving is modest).** Every `entry -> ... -> exit -> v -> entry` cycle and
+  every loop cycle contains at least one counted edge. So a function with a branch point pays at
+  least one increment per call and per loop iteration. A function with exactly one branch on every
+  path pays what direct counting paid. The tree saves only on paths that cross several branch points
+  where the static weights guess the hot side. fib is an example that cannot improve.
+  `JitProfile/FlowRecoversEdges` checks the saving on its fixture: `pick` takes fewer increments
+  than its 2,000 branch executions. H3' measures the real effect.
+- **Solving at tier-up (`solveProfileFlow`, `runtime/src/jit/EcoUnitProfile.cpp`).** Repeatedly take
+  a node with exactly one unknown incident edge (self-loops are left out; they are counted and
+  cancel) and set that edge from conservation (in = out) at the node. The solve uses only the
+  layout and the words, no IR. A value that would be negative is clamped to 0, and an edge left
+  unknown (impossible for a valid layout) is reported. Either way the function is **inconsistent**
+  and gets no weights (`profile.csv`, `inconsistent`).
+- **When flow is not conserved.**
+  - **Frames in flight at the snapshot.** A frame has entered but not left, so `v` is off by the
+    number of live frames. This is small next to the 64-sample minimum; at worst a clamp, and then
+    the function is inconsistent.
+  - **Exceptions through JIT frames.** `Elm_Kernel_Bytes_decode` (`elm-kernel/src/bytes/BytesExports.cpp:453-468`)
+    catches `Elm::BytesDecodeFailure`, which is thrown by a failing read
+    (`throw Elm::BytesDecodeFailure{}`, `:500`). The throw unwinds compiled Elm decoder frames, whose
+    exits are never counted. This acts like a permanent in-flight frame per failed decode, with the
+    same consequence.
+  - **noreturn calls.** `eco_crash` (`runtime/src/allocator/RuntimeExports.cpp:3257`),
+    `eco_terminate_process` (`:3307`) and `eco_primitive_box_forbidden` (`:1615`) end the process, so
+    no snapshot is ever read after them. Their `unreachable` block's edge to `v` is simply never
+    taken.
+  - **longjmp.** There is no `setjmp`/`longjmp` in `runtime/src`, `elm-kernel/src` or `eco-kernel`
+    (grep, 2026-12-20).
+- **Lazy loop-swap sites (CGEN_110).** A transfer happens only after `publishHot` (HEAP_108). The
+  tier job reads the block earlier, before stage 1 (Design 5), so no transfer perturbs a count that
+  is read. A swap redirect keeps the latch terminator and its successor indices, and placement
+  resolves successor i on that terminator, so the latch's edge words still count. It is UNVERIFIED that the eager
+  `Sites` rewrite (the `on` swap mode) keeps every translated edge. No test profiles with it; a
+  broken edge would show as `lost` or `inconsistent`, never as wrong weights. Swap sites are never
+  profile points.
+- **Site feedback (P4).** Call-site words are a value profile (which descriptor), not a flow, so they
+  stay direct and are not part of the graph. 2a changes only the branch form.
+- **Identity (Design 1).** The hash now covers the **whole** CFG, not only the numbered points,
+  because the tree depends on every edge. It covers the name, the type, the block and instruction
+  counts, and per block its opcodes, its successor indices and its switch case values. Equal hashes
+  mean equal graphs, and so equal trees and words in both tiers. P2 verified equal layouts for every
+  unit that may tier: Bench, 6,651 units; the compiler, 74,802 units; `differ 0`.
+- **Keys (Design 6).** There is no new key line: `profiling=branches` names the one placement this
+  build has. A placement change is a code change, so the build id in the cache key covers it
+  (`eco-run/cache-build-id`).
+
 ### 3. Storage: one profile block per unit in a profile arena of the slab
 
 - **The arena.** `ProfileArena::create(slab, bytes)` in `start()`, right after the counter page and
@@ -459,9 +548,13 @@ tell (the hot prefix, and an empty member list, i.e. the data unit, as for count
 
 ### 4. Facts: the tier-0 object says what it recorded
 
-`LoweredUnit::profile` (`ProfileLayout`): per member, the CFG hash and the list of profile points
-(kind, ordinal, word offset in the unit's block, successor count or 11, lost flag), plus the block's
-word count. Carried in an optional facts section `profile`, so entries of requests without the form
+`LoweredUnit::profile` (`ProfileLayout`, `runtime/src/codegen/EcoProfileLayout.h`, LLVM-free).
+Per numbered function: the member index, the CFG hash, the block count, the lost flag, and the whole
+edge list of Design 2a, with each counted edge's word. The tree is then the uncounted edges, so the
+reader can solve the flow from the facts alone. The layout also holds the unit's word count and the
+number of functions skipped. The text is `words <w> skipped <s>`, then per function
+`f <member> <hash> <blocks> <0|1>` and `e <src>-<dst>[@word] ...` (`v` for the virtual node). Site
+points are added by P4. Carried in an optional facts section `profile`, so entries of requests without the form
 are unchanged and a tier-0 cache hit knows its layout. **Order:** today the decoder reads any line
 after the six fixed sections as the `swap` section and accepts `swap-sites` only right after it
 (`EcoUnitDigest.cpp:93-97, 196-230`). `profile` therefore goes **last**: after the six, after `swap`
@@ -476,7 +569,9 @@ refusal deletes the entry and lowers afresh (the 6.5 rule for counters).
 ### 5. Reading at tier-up: snapshot, thresholds, quantisation, the feedback
 
 **When.** In `lowerHot`, before extraction (extraction must know the arms' import copies, Design 9):
-the tier thread reads the unit's block with relaxed 8-byte loads. The mutator may still be running
+the tier thread reads the unit's block with relaxed 8-byte loads. **Changed by P3.5 (Design 5a (e)):**
+the monitor thread reads the block in the poll that finds the unit hot, before `requestTierUp`; the
+tier job (or a loop entry's job) reads it only when that read did not happen. The mutator may still be running
 the unit's tier-0 code (frames in flight, and calls until `publishHot` redirects the slots); the
 snapshot is not consistent across words, which is acceptable for a heuristic. Counts keep growing
 after the snapshot; nobody reads them again (no re-tier, Design 10). Overflow: 64-bit words; not
@@ -493,7 +588,11 @@ so its hot paths have about 10^5 executions by then (estimate). Per point:
 **Quantisation** (so that the tier-1 object, and its cache key, depend on the program's behaviour
 and not on exact counts):
 
-- branch successor i with share p_i goes into one of **four coarse classes**: `never` (count 0),
+- **Changed by P3.5 (Design 5a):** three classes with one edge, `likely` above 90 %, `cold` below
+  10 % (a never-taken successor included; `never` is no longer produced), `even` between, and a
+  flow deficit within a small slack no longer makes a function inconsistent. The P3 text below is
+  kept for the record;
+- (P3) branch successor i with share p_i goes into one of **four coarse classes**: `never` (count 0),
   `cold` (p_i < 2 %), `even` (2 % to 90 %), `likely` (above 90 %). A terminator is weighted only if
   at least one successor is `never`, `cold` or `likely`; an all-`even` terminator gets no weight
   (LLVM's static heuristics stay; the profile adds little there and a fine bucket would only flip).
@@ -522,6 +621,51 @@ threads without a lock. An address with no name (a kernel's descriptor) is dropp
 per descriptor (UNVERIFIED count; P0 reports it). Whether the link result exposes the object's symbol
 addresses for both linkers without a lookup is UNVERIFIED (P2.4 checks; fallback: the lookups, made on
 thread 0 right after the data unit link, before `main`).
+
+### 5a. Feedback key stability (P3.5; planned 2026-12-20 after P3's K1 row, on the user's request)
+
+**The problem P3 measured.** On the warm self-compile, 132 of 1,426 units with feedback (9.3 %) got a
+different `feedback=` key than in the fill run of the same program, so K1 fell from 98.4 % (off) to
+92.9 % and warm tier-1 lowering rose from 0.76 s to 5.49 s. Two suspected causes:
+
+- **The snapshot point is not deterministic.** The block is read in the tier job (`readProfile`,
+  before stage 1), after the monitor's poll (every `kTierMonitorPeriod`, 10 ms) has seen the unit's
+  counter at or above `kTierHotCalls` and after the tier queue reached the unit. The queue's delay
+  differs between a fill run (every tier job lowers) and a warm run (most jobs are cache hits), so
+  the same unit is read at different points of the program's progress.
+- **The quantisation has fragile edges:** `never` against `cold` (a count of 0 against 1), the
+  64-sample minimum (a point just below it has no weight), and the 2 % and 90 % class edges.
+
+**Method (data first).** A test-host dump under the unit log, `<prefix>.feedback.txt`, holds for each
+unit whose block was read: the unit's counter word at the snapshot (entries plus loop iterations),
+the monitor's verdict time and the snapshot time, the layout, the raw words, the canonical text and
+its digest. One fill and one warm self-compile with `branches` (diagnostic, not timed rows) give two
+snapshots per unit. Every changed text is classified by cause. An offline replay tool
+(`/tmp/ecorun/jit-opt/01/p35/replay.py`, scratch) applies candidate rules to the recorded words and
+predicts, per candidate, the share of units whose text is equal in both runs, and what the
+candidate loses against P3's quantisation (weighted terminators and units dropped or blurred).
+
+**Candidates.**
+
+- (a) `never` merged into `cold` (or `never` only below an absolute small count);
+- (b) a softer or different minimum-samples rule;
+- (c) other or fewer class edges (e.g. rare < 5 %, likely > 95 %, or three classes);
+- (d) a snapshot normalisation, if the data shows that timing drives the flips;
+- (e) **a deterministic snapshot point**: the monitor thread reads the block in the same poll that
+  gives the unit its verdict, before `requestTierUp`, instead of the tier job reading it after the
+  queue. The remaining jitter is one monitor period of execution, not the queue's delay; the
+  counter word at the snapshot measures it;
+- (f) **cache-assisted hysteresis**: on an exact-key miss, reuse feedback stored for the same unit by
+  an earlier run when the current shares fit its classes within a band. The object stays exactly
+  f(key) (JITC_001 holds), but an earlier run's profile steers the choice, which touches U15's
+  narrowed non-goal ("profile-guided code from an earlier run"). Built only if (a)-(e) leave K1
+  clearly below the off rate, default off behind its own test switch, and flagged for the user's
+  ruling.
+
+The rule chosen is recorded in "As built: P3.5" with the data that chose it. Everything stays off by
+default (U18); with profiling off, objects are byte-identical to P3. **For P4:** the site part of the
+canonical text follows the same stability rules (its arm-share edge and its sample minimum are the
+same kind of edge).
 
 ### 6. Requests, keys, cache
 
@@ -893,13 +1037,18 @@ Bars are fixed in Acceptance **before** P0 runs. Every row follows tiering index
   `Tier0RequestLinesUnchanged` (unchanged). Then `UnitProfiling`, `UnitFeedback`, the request fields,
   key lines and field counts; `lowerUnitModule`'s refusals (profiling with the hot prefix or the data
   unit; feedback with the lazy prefix).
-- **P2.2** `numberProfileSites` and the CFG hash. Tests: on the `test/codegen` pipeline fixtures and
+- **P2.2** `numberProfileSites`, the CFG hash and the spanning tree of Design 2a (the graph, the static
+  weights, Kruskal, the words). Tests: `JitProfile/SpanningTree` (counted edges = E - N, the entry
+  edge never counted, words in edge order), `JitProfile/SolveInconsistent`, on the `test/codegen` pipeline fixtures and
   the synthetic program, tier-0 and tier-1 extraction of every unit give equal hashes and ordinals
   (`JitProfile/HashesEqualAcrossTiers`, over Bench and HttpEcho units through
   `eco-native-lower-check --hot-all --profile`); a deliberately changed function gives a different
   hash.
 - **P2.3** `ProfileArena`, the sink, the per-unit symbol in `linkAndPublish`, the `profile` facts
-  section, the foreign-symbol refusal. Tests: `JitProfile/Arena` (page states after `Packed` and
+  section, the foreign-symbol refusal, and `addProfileCounters` with 2a's placement (P2 builds the
+  branch increments as the placement form, behind the test-host switch, so H3' can be measured
+  before P3). Tests: `JitProfile/FlowRecoversEdges` (exact counts recovered from the words of a
+  run), `ObjectNamesItsBlock`. Tests: `JitProfile/Arena` (page states after `Packed` and
   `FreshPages` links: read-write, never code; exhaustion goes to the sink), `ForeignProfileRefused`,
   `CacheHitKeepsLayout`.
 - **P2.4** The snapshot, quantisation and canonical text; the descriptor name table. Tests:
@@ -909,20 +1058,43 @@ Bars are fixed in Acceptance **before** P0 runs. Every row follows tiering index
   --profile` (dumps layouts), test host variable. `benchmarks/eco-run-r14-selftest.py` gains a log
   with the new pair.
 
-### P3. Branch hints
+### P3. Branch hints (built 2026-12-20, code removed by user ruling U20 on 2026-12-21; see As built, U20)
 
+- **P3.0** Gate: H3' (below) as measured at the end of P2. If it is above 10 %, P3 stops and that
+  is recorded.
 - **P3.1** Tests first (`test/jit/JitProfileTest.cpp`, suite `JitProfile`): `BranchCountsExact` (a
-  fixture with a known 3:1 branch and a 4-way switch, k calls: exact words); `NoCallNoSafepoint`
+  fixture with a known 3:1 branch and a 4-way switch, k calls: the flow-solved edge counts of Design
+  2a, P2's `FlowRecoversEdges` extended to the tier-1 read); `NoCallNoSafepoint`
   (counted and uncounted lowerings give equal `gcReport`; no new call instruction);
   `UnprofiledObjectUnchanged`; `SwapSitesKeepCounts` (a loop unit with lazy sites: the latch's words
   count).
-- **P3.2** `addProfileCounters` for branches; the side table.
+- **P3.2** The spanning-tree increments exist since P2 (Design 2a). P3 adds the remaining
+  `JitProfile` cases on them, including `SwapSitesKeepCounts` with lazy sites.
 - **P3.3** `applyUnitFeedback` for weights. Tests: `WeightsOnTier1` (the tier-1 module's translated
   terminators carry the quantised weights, read back from the object's IR dump); `HashMismatchNoWeights`;
   `LoopEntryInheritsWeights`; `SiteDigestsUnchanged` (lazy site digests with and without feedback);
   `JitTierCache/FeedbackKeysApart` (two quantised profiles, two keys; equal profiles, one key).
 - **P3.4** Legs (Gates) and measurement (Acceptance H1-H3).
-- **P3.5** Record for the user's switch-on ruling, or drop.
+- **P3.6** Record for the user's switch-on ruling, or drop. (Numbered P3.5 until 2026-12-20; P3.5 is
+  now the step below.)
+
+### P3.5. Feedback key stability (Design 5a; between P3 and P4, user request 2026-12-20; its branch parts removed by U20)
+
+- **P3.5.1** Diagnose. Test-host dump `<prefix>.feedback.txt` under `ECO_RUN_UNIT_LOG` (per read
+  unit: counter word, verdict and snapshot times, layout, words, text, digest). One fill and one
+  warm self-compile with `branches` (`hello.py --workload self --arms warm`, diagnostic). Classify
+  every changed text: never/cold flip, minimum-samples crossing, 2 %/90 % edge crossing,
+  all-even/weighted, inconsistent or lost toggles, layout or hash change, other. Report the shares.
+- **P3.5.2** Replay candidates (a)-(e) offline over the recorded words; estimate (e) from the counter
+  words at the snapshot. Per candidate: predicted stability and information lost against P3.
+- **P3.5.3** Build the best combination, tests first: `JitProfile/Quantise` texts updated; a jitter
+  test (two snapshots of one fixture at different counts give one text);
+  `JitTierCache/FeedbackKeyStable` (Design 6). Default off (U18). Identity with profiling off
+  re-checked with P3's commands. (f) only under Design 5a's condition.
+- **P3.5.4** Measure once: fill and warm self-compile with `branches` on the new binary (label
+  `p35-branches`) against P3's rows: K1, warm tier-1 lowering, warm wall and CPU, weighted units and
+  terminators.
+- **P3.5.5** As built, `remaining:`, results.md; P3's suites once at the end.
 
 ### P4. Target feedback and guarded inlining (JIT tier 1)
 
@@ -935,13 +1107,14 @@ Bars are fixed in Acceptance **before** P0 runs. Every row follows tiering index
 - **P4.4** `applyUnitFeedback` adds or reorders `__eco_sat_arms`. Tests: `ArmsInObservedOrder`,
   `NeverSeenStaticArmDropped`, `ArmOutsideStaticSet`, `MissTakesFastEdge` (a closure that is no arm:
   output equal); `SiteDigestsUnchanged` extended to feedback arms (Design 12);
-  `JitTierCache/FeedbackKeyStable` (Design 6); `ArmDeclFromExtraction` (an arm whose bodies are too
+  `JitTierCache/FeedbackKeyStable` (Design 6; written in P3.5 for branches, extended to sites); `ArmDeclFromExtraction` (an arm whose bodies are too
   large to import: its entry and descriptor are role-3 declarations with the owner's `eco-cap-*`
   attributes; the split's fact check passes). Phase-change record: the no-tier whole-run dump
   (Design 10).
 - **P4.5** Legs and measurement (Acceptance G1-G3).
 - **P4.6** Record for the user's switch-on ruling, or drop (P3 and P4 share `ECO_RUN_TIER_PROFILE`; its values at switch-on are
-  `off|on` meaning the kept parts).
+  `off|on` meaning the kept parts). **Done by U20 (2026-12-21):** P4 is on by default in `eco-run`,
+  `ECO_RUN_TIER_PROFILE=off|on` (run-only), P3 removed (As built, U20).
 
 ### P5. Invariants, documentation, As built
 
@@ -949,6 +1122,28 @@ CGEN_112, CGEN_113 and the amendments (below); `closures-and-calls.md` (arms; fe
 `design_docs/theory/backend/native-drivers.md` (tier-1 inputs gain the profile); `docs/eco-run.md`
 and `docs/options.md` only for parts switched on; this file's "As built"; its row in the series index
 (`plans/jit-runtime-opt.md`).
+
+### P6. Warm-run tier stall (U21; added 2026-12-21 on user ruling U21)
+
+U20's Hello warm row tiered up nothing. The fix has two parts, both approved by the user ("Lets
+do this"):
+
+1. **Scheduler.** A tier job that misses the cache while the module is still loading must not
+   hold a tier thread. Park it, so the thread takes the next job (hits publish at once), and
+   queue parked jobs again once the module is there. The exit and stop paths stay correct: tiering
+   12's A5 rule holds (no compile thread may still wait on a held module load when the scheduler
+   joins). Parked jobs are dropped or finished at the exit, and the sync and drain test modes
+   keep working.
+2. **Lookup fallback.** Objects stay keyed by exactly the feedback that built them; only the
+   lookup falls back. Each unit records the feedback digest of its last tier-1 object, in a
+   record written in the default configuration. On a later run's tier-1 miss, the job looks up
+   the key built with the recorded digest and publishes a hit (safe by CGEN_113). The record has
+   a bounded size. Fallback hits are reported in the unit log, the `--verbose` exit lines and
+   `profile.csv`. A test host can switch the fallback off. An optional plausibility check (arm
+   targets seen in this run's site table) is built only if cheap.
+
+Method: expose each bug as a failing test first, add TSan coverage of parking, and keep identity
+(AOT unchanged; with the fallback off and nothing parked, tier objects equal the pre-U21 binary's).
 
 ---
 
@@ -968,9 +1163,9 @@ words or IR.
 | `JitProfile/Arena`, `ForeignProfileRefused`, `CacheHitKeepsLayout` | P2.3 |
 | `JitProfile/Quantise`, `DescriptorNames` | P2.4 |
 | `JitProfile/BranchCountsExact`, `NoCallNoSafepoint`, `UnprofiledObjectUnchanged`, `SwapSitesKeepCounts` | P3.1 |
-| `JitProfile/WeightsOnTier1`, `HashMismatchNoWeights`, `LoopEntryInheritsWeights`, `SiteDigestsUnchanged` | P3.3 |
+| `JitProfile/WeightsOnTier1`, `HashMismatchNoWeights`, `LoopEntryInheritsWeights`, `SiteDigestsUnchanged`, `WeightsChangeCode` (added after P3) | P3.3 |
 | `JitTierCache/FeedbackKeysApart` | P3.3 |
-| `JitProfile/SiteFeedbackExact`, `GenericCountedSeparately`, `ArmImportCopies`, `ArmFromAnotherUnit`, `ArmsInObservedOrder`, `NeverSeenStaticArmDropped`, `ArmOutsideStaticSet`, `MissTakesFastEdge` | P4 |
+| `JitProfile/SiteFeedbackExact`, `GenericCountedSeparately`, `ArmImportCopies`, `ArmFromAnotherUnit`, `ArmsInObservedOrder`, `NeverSeenStaticArmDropped`, `ArmOutsideStaticSet`, `MissTakesFastEdge` (as built: `SiteArmsRule`, `QuantiseSiteJitter`, `SiteFactsRoundTrip`, `ArmsRunEqual`, `ArmDeclFromExtraction`, `ArmsAddNoInstruction` added; the two static-set tests N/A without P1) | P4 |
 | `JitTier/TestEnvSelect` (06's, extended) | the profile values, a bad value |
 | `jit-tier-tsan`, new arm `profile` | the snapshot reader against a writer thread (relaxed stores; not race evidence for JIT code, Design 2's argument is) |
 | `run-eco-run-tests.sh` case `tier-profile` | `--verbose` line, `profile.csv` present, outputs equal |
@@ -1029,11 +1224,15 @@ set on the development set and frozen before any evaluation row. Results in
   counting cost against the gain).
 - **H3** Untiered `-O0` jit-core with profiling on is at most **5 %** slower than off (the tier-0
   cost the run pays until tier-up).
+- **H3'** (added 2026-12-20 with L5, measured at the end of P2): H3 with the spanning-tree
+  placement of Design 2a. Untiered `-O0` jit-core geomean with `ECO_RUN_TIER_TEST_PROFILE=branches`
+  against off, same binary, must be at most **5 %** slower. Above **10 %**: P3 stops and that is
+  recorded. From 5 % to 10 %: recorded, and the user decides whether P3 goes on.
 - **Inconclusive (R-H):** a bar whose threshold is below 2 x the recorded spread for that metric on
   that machine (Measurement rules) is **inconclusive**, not passed or failed; the record says so and the
   user decides (re-measure on a quieter machine, or drop). This applies to every bar below (H1-H3,
   G1-G3, S1-S2, K1).
-- **Keep rule:** H1 and H2 pass: keep, and record for the user's switch-on ruling (P3.5). H1
+- **Keep rule:** H1 and H2 pass: keep, and record for the user's switch-on ruling (P3.6). H1
   passes, H2 fails: keep off, record (user decides). H1 fails: drop (Removal). Any of them
   inconclusive: record, user decides.
 
@@ -1142,7 +1341,7 @@ for switched-on parts. `THEORY.md` only if a theory file's list changes.
 | inlined arm entries break GC (a raw pointer across a statepoint) | walk-check legs | the prepass rules apply unchanged; a failure is a correctness blocker, fixed with a failing test |
 | descriptors not unique in some build | P0.5 | arms miss (correct, slow); fix the build's linkage before keeping P1 |
 | phase changes make feedback stale | the no-tier whole-run comparison (Design 10) | Design 10's later options; nothing in the product |
-| quantised keys still differ run to run | K1 (`tier-warm-rate`) | fewer classes (e.g. weight only `never`/`likely`), or a later extension through plan 02; measured, not guessed |
+| quantised keys still differ run to run | K1 (`tier-warm-rate`) | fewer classes (e.g. weight only `never`/`likely`), or a later extension through plan 02; measured, not guessed. **P3.5 applied** one class edge, a deficit slack and the snapshot at the verdict: K1 92.9 % -> 97.2 % (off 98.4 %); hysteresis (Design 5a (f)) waits for the user |
 | profile arena does not fit a small slab | `profile off (slab)` | by design (Design 3); `JitProfile/SmallSlab` pins it |
 | step 12 lands first and changes extraction | hash mismatches | the hash catches it; re-read 12's code |
 | P1 changes AOT output for users | AOT hash change | only with its setting on; S3 gates it |
@@ -1215,12 +1414,1089 @@ For the tiering index's Part 3 (the contract this series keeps), applied when ea
 - **L3** Restart from entry (literature R8): on a failed guard inside a self-recursive loop, tail-call
   the unguarded body with the loop-carried arguments; valid by purity except `Debug.*` effects.
 - **L4** Weights for import copies from the owning unit's profile when its hash matches.
-- **L5** Spanning-tree placement of edge counters on the translated CFG.
+- **L5** Spanning-tree placement of edge counters on the translated CFG. **Promoted into this plan on
+  2026-12-20** (Design 2a, built in P2, bar H3').
 - **L6** A bounded re-tier with back-off, or misses persisted across runs as a later extension
   through plan 02 (Design 10).
 - **L7** `_dispatch` for the named members of ⊤-with-members and lower-bound sets (Open question 2).
 
 ---
+
+## As built
+
+### P0 (2026-12-20)
+
+Measured with scratch patches only (diffs kept under `/tmp/ecorun/jit-opt/01/p0/`; the 7 touched
+files restored, md5 verified, binaries rebuilt). Every figure on one machine: Intel Xeon 6521P, 24
+CPUs, 15 GiB RAM, Docker container, LLVM assertions off. Full table, method and deviations:
+`benchmarks/jit-runtime-opt-01/p0.md`; baselines (JIT self-compile, the development benchmark, and the
+Hello build, the start-up baseline): `benchmarks/jit-runtime-opt-01/results.md`.
+
+Verdicts against "Go / no-go after P0", applied as written (U18):
+
+| part | verdict | key figures |
+|---|---|---|
+| Branch hints (P3) | **built** | self-compile: 42.4 % of 17.1 e9 conditional-terminator executions at p >= 0.9, 61.6 % not LLVM's static guess (10.9 % strictly against it); jit-core pooled 64.9 % / 69.0 % |
+| Counter cost (H3 early) | **> 10 %: P3 only with L5 planned first. L5 is now planned (Design 2a, bar H3') and built in P2; see "P2" below for H3'** | jit-core `-O0` geomean +11.5 % (off-pass spread 0.36 %); self-compile wall +26.6 % (no recorded spread: information only) |
+| Guarded inlining (P4) | **built** | AOT self-build: generic calls 5.09 % of Elm-level calls, 74.4 % of them at sites with top target >= 90 % |
+| Static dispatch (P1) | **not built** | generic calls at complete 2..4-member sets: 0.0015 % of Elm-level calls in the AOT self-build, 0 on every jit-core workload |
+
+Findings that change the design text:
+
+- **Where `case` branches are.** In translated unit IR, constructor and list `case` reach LLVM as a
+  call of `__eco_get_tag_inline` / `__eco_list_node_kind_inline` followed by `icmp` + `br` (2
+  alternatives) or a `switch`; the constant/heap `cond_br` of Current state D.14 occurs at 14 static
+  points. Get-tag `br`s are 23 % of self-compile executions, list-kind 9 %, get-tag `switch`es 5.5 %.
+- **The generic calls are ⊤ and single-member sets**, not 2..4-member ones (self-build: ⊤ 54 %,
+  complete 1-member 24 %, unclassified 15 %, set variable 6.5 %). L7 / Open question 2 is where a
+  static source would have to look.
+- **Words and arena.** Words per unit: median 6, p99 118, max 1,298 (`kTierProfileUnitWordsMax`
+  8,192 holds); all units of the self-compile 1.7 MiB; no split edges; no numbered terminator had
+  `!prof`; lost handles 0.28 % at `-O0`.
+- **P0.5.** 17,114 descriptors in the compiler, one symbol each (AOT by address, JIT by IR).
+- **LLVM API.** This LLVM has `CondBrInst` / `UncondBrInst` instead of `BranchInst`, and
+  `BranchProbabilityInfo` takes a `CycleInfo`; Design 2's numbering and P3's code must use them.
+- **Elm-level calls** (the P0.3 denominator) were not defined; P0 counted generated Elm function
+  entries plus kernel calls, before LLVM inlining. P4's bar is re-read with the same definition.
+
+### P2 (2026-12-20): the shared profile infrastructure, with L5's spanning-tree counters
+
+Every figure below is from one machine: Intel Xeon 6521P, 24 CPUs, 15 GiB RAM, Docker container.
+The numbers are in `benchmarks/jit-runtime-opt-01/results.md` ("P2"). Test output is under
+`/tmp/ecorun/jit-opt/01/build/p2-*.txt`. Nothing is committed.
+
+**Landed.** All of it sits behind the test-host switch `ECO_RUN_TIER_TEST_PROFILE=off|branches`
+(and `ECO_RUN_TIER_TEST_PROFILE_MIN=<n>`). Every shipped host leaves `UnitProfiling::None`.
+
+- `runtime/src/codegen/EcoProfileLayout.h` (new, LLVM-free): `ProfileLayout`, `ProfileFunction`,
+  `ProfileEdge`, `UnitFeedback`, `kTierProfileUnitWordsMax`.
+- `runtime/src/codegen/EcoProfile.{h,cpp}` (new): `numberProfileSites` (Design 1 and 2a: graph, hash,
+  weights, Kruskal, words, `ProfilePoints` side table) and `addProfileCounters` (2a's placement).
+- `EcoObjectLowering.h`: `UnitProfiling`, `unitProfilingName`, `kUnitProfilePrefix = "__eco_prof."`.
+- `EcoUnitLowering.{h,cpp}`:
+  - `UnitRequest` gains `profiling` and `feedback` (7 -> 9);
+  - `LoweredUnit::profile`;
+  - the four refusals (tier-1 profiling, data unit, forms other than branches "not built", tier-0
+    feedback);
+  - numbering after `finishReachability`;
+  - `profileCensus` (numbering only, for tests and the tool).
+- `EcoBackend.{h,cpp}`: `LazyUnitNames` gains `profiling` and `profilePoints` (5 -> 7), and
+  `addProfileCounters` is called right after `addUnitCounters`.
+- `EcoUnitLoweringKey.cpp`: the field counts, plus key lines `profiling=` and `feedback=` written
+  only when set.
+- `EcoUnitDigest.cpp`: the `profile` facts section, last. Optional sections are read by name in the
+  fixed order swap, swap-sites, profile.
+- `runtime/src/jit/EcoUnitProfile.{h,cpp}` (new): `ProfileArena` (from the slab, with a sink of
+  `kTierProfileUnitWordsMax` words), `profileArenaBytes`, `snapshotProfile`, `solveProfileFlow`,
+  `quantiseProfile` (Design 5's classes and canonical text, BLAKE3 digest).
+- `EcoLazyEngine.{h,cpp}`:
+  - per-unit profiling, fixed in `create` (tiering on, base level 0, eligible units);
+  - the arena in `start()` after the counter page. A slab too small for it turns profiling off,
+    reported by `profileOff()`;
+  - the `__eco_prof.` symbol generator;
+  - in `linkAndPublish`, the block allocation (or the sink) and the CGEN_112 refusals
+    (`LinkLeftNoTrace`);
+  - `lowerHot` reads the block once before stage 1 and keeps the feedback. **The feedback is not
+    attached to the request: P3 does that;**
+  - unit log: ` tier_profile=branches` in events.csv, an `objects.csv` row `profile,-7,...`, and
+    `profile.csv` (one row per unit with a layout, read `tier` or `exit`);
+  - accessors for the tests.
+- `EcoProgramLoader.{h,cpp}`: `tierProfile`, `tierProfileMin`. `EcoTierTesting.h`: the two
+  variables.
+- `EcoNativeLowerCheck.cpp`: `--profile`, used with `--hot-unit`/`--hot-all`. It numbers each eligible
+  unit on the base and on the tier-1 unit module, writes `profile-<k>.txt`, and fails on a
+  difference.
+
+**Tests** (all green, each run once):
+
+- `JitProfile/*`, 13 cases (`test/jit/JitProfileTest.cpp`, new; registered in `test/CMakeLists.txt`,
+  `test/main.cpp`, `test/jit/JitTests.hpp`):
+  - RefusedRequests, ObjectNamesItsBlock (one more undefined symbol, its own block; equal
+    `gcReport` and bodies, so no call and no safepoint);
+  - SpanningTree, HashesEqualAcrossTiers, HashChanges (a changed constant keeps the hash; a changed
+    opcode or case value changes it);
+  - FlowRecoversEdges (exact conservation at every node after a run; the solved branch splits equal
+    the fixture's, 250/750 and 4 x 250; `pick` pays fewer than 2,000 increments);
+  - Quantise, SolveInconsistent, Arena, SmallSlab (1 MiB slab: profiling off, run fine);
+  - ForeignProfileRefused, TierJobReadsProfile, NotProfiledWhenOff (also at base level 1).
+
+  Output: `p2-jitprofile-3.txt`. The first two runs (`-1`, `-2`) found test bugs only: wrong
+  expected edge counts, and block ids, which the lowering reorders, so the checks became
+  shape-free. A third finding was that in sync mode main's tier-1 object inlines `pick` and `spin`,
+  so only main is lowered.
+- `eco-unit-digest-test`: 22/22, including ProfilingRequestKey, FeedbackRequestKey,
+  ProfileSectionAlone, ProfileAfterSwap and ProfileBeforeSwapRefused. Tier0RequestLinesUnchanged
+  and KeyFieldCounts are unchanged and pass.
+- `JitTier/TestEnvSelect` extended with the profile variables.
+- `eco-native-lower-check --hot-all --profile -O0`: Bench 6,651 units, 2,755 functions, 23,303 words,
+  `differ 0`; the compiler 74,802 units, 20,659 functions, 178,006 words, `differ 0`, skipped 0
+  (`p2-nlc-{bench,compiler}.txt`).
+
+**Byte identity with every switch off** (Bench `bench.mlir`; binaries before and after P2):
+
+- AOT `eco-boot-native --emit=obj` at `-O0` and `-O2`: equal sha256.
+- JIT eager tier-0 objects (`--eager -O0`, 6,656 object rows of `objects.csv`): equal hashes.
+- Tiered sync run (`ECO_RUN_TIER_HOT_MS=0 ECO_RUN_TIER_TEST_SYNC=1`, 154 rows, tier-1 included):
+  equal hashes.
+- Compiler MLIR: no Elm source changed, and p2-off's self-compile output equals the reference
+  `c0cdf4d5e4bade12...`.
+
+**End-of-P2 suites** (once each):
+
+- `test --filter Jit`: 230/230.
+- `--filter Unit`: 77/77.
+- `run-eco-run-cache-test`: 54/54.
+- `check-run-cache-env.py` and `check-run-cache-env-test.sh`: green. They are part of `check`;
+  `check-run-cache-env` is not a target.
+- `jit-tier-tsan`: the target only builds the harness; it was run once, all `ok`, no TSan report.
+- `run-eco-run-tests`: 164/167. The 3 failures are gdb cases: crash-compile-thread-speculative,
+  crash-parked-listed and crash-parked-listed-tier.
+  - Their eco-run lines are right. gdb's inferior `call` fails in this container ("Couldn't write
+    extended state status: Bad address"), and in one case gdb lost a thread ("Cannot find
+    user-level thread for LWP").
+  - The same gdb `call` fails the same way on the pre-P2 binary, so the failures are environmental
+    and predate P2. Recorded, not fixed.
+
+**Measurements** (results.md):
+
+- p2-off self-compile: cold 102.68 s, fill 104.46 s, warm 74.96 s, against base-0's 100.28 / 103.42
+  / 74.67 s. With one run per arm and no recorded spread, these match within what one run can
+  show; objects are byte-identical.
+- **H3' passes: +2.2 %** on the jit-core geomean (195.54 -> 199.77 ms; spread 0.49 %), against the
+  5 % bar. The worst workloads are binary-trees +10.2 %, ctor-tokens +6.7 % and fib +6.1 %. P3 may
+  proceed.
+
+**Deviations from the plan's P2 text:**
+
+- **No `defineAbsolute` after links (P2.1's `DefineAbsoluteAfterLink` is not written).**
+  `__eco_prof.<head>` comes from a second absolute-symbol generator (step 12's
+  `addAbsoluteGenerator`; ORC takes several per JITDylib). It returns the unit's block address,
+  which `linkAndPublish` stores (release, under `profileMutex_`) before the link that names it. This
+  stretches the generator contract's "read only what is fixed before the first link": the address
+  is fixed before the first link that can ask for it.
+- **The hash covers the whole CFG**, not only the numbered points (Design 2a needs it).
+- **Branch increments are built in P2**, not P3, so H3' could be measured. They are behind the
+  test-host switch.
+- **`DescriptorNames` (P2.4) is deferred to P4**, its only consumer. The forms `targets` and `all`
+  are refused as not built.
+- **`CacheHitKeepsLayout` is not written as an engine test.** The facts round-trip is covered by the
+  digest tests.
+- **P2.5's `eco-run-r14-selftest.py` log and a jit-tier-tsan `profile` arm are not done.** The
+  snapshot's relaxed loads against the mutator's plain stores follow CGEN_108's counter page.
+- **`profile.csv` columns.** `matched`, `mismatch`, `sites`, `arms` and `inlined` are written as 0
+  until P3/P4 fill them. `inconsistent` and `read` were added.
+- **Identity checks cover Bench only, not HttpEcho.** The compiler MLIR is the second program for the
+  hash check.
+
+**UNVERIFIED (P2):**
+
+- That every translated edge stays one edge after the eager `Sites` swap rewrite (Design 2a).
+- The H3' figure for the self-compile (not measured; P0.2's self-compile row was information only).
+
+### P3 (2026-12-20): branch hints, default off (code removed by U20, 2026-12-21)
+
+**What landed** (profiling still reaches only the test hosts: `eco-run-tiertest` and the
+`ECO_RUN_TIER_TESTING` objects, `ECO_RUN_TIER_TEST_PROFILE`, `..._MIN`; the product `eco-run` ignores
+them, U18):
+
+- `applyUnitFeedback(llvm::Module &, owned, const UnitFeedback &)` (`runtime/src/codegen/EcoProfile.cpp`).
+  It renumbers the tier-1 module with `numberProfileSites` and matches each feedback function by member
+  and CFG hash; a missing member, a missing function or an unequal hash is a `mismatch` and gets no
+  weights. On a match it walks the function's branch points in block order and calls LLVM's
+  `setBranchWeights(..., IsExpected=false)` on each terminator. Weights come from
+  `branchClassWeights` (`EcoProfileLayout.h`): never 1, cold 2^10, likely 2^20, and 2^16 shared among
+  the `even` successors. Successor slots that reach the same block share its weight, and no weight is
+  0. A terminator that already has `!prof` keeps it (`kept`). The result is `ProfileApplied {matched,
+  mismatch, weighted, kept}`, which is not part of the facts.
+- `lowerUnitModule` applies the feedback right after `finishReachability` / `numberProfileSites` and
+  before loop swapping, so loop-entry clones inherit the weights. `LoweredUnit::profileApplied`
+  reports the counts. `feedbackCensus` (`EcoUnitLowering.cpp`) is the same path, ending in the
+  printed module, for tests.
+- Engine (`EcoLazyEngine.cpp`):
+  - `lowerHot` and `lowerLoopEntry` read the profile at tier-up (`readProfile(unit, byTier=true)`)
+    and put `profileFeedback(unit)` on the request, which gives the `feedback=<digest>` key line
+    (P2). The minimum sample count and the quantisation are P2's `quantiseProfile`.
+  - `ProfileRecord` gains `byTier`, `tierHit` and `applied`. `profile.csv` now fills `matched` and
+    `mismatch`.
+  - `profileSummary()` feeds a new verbose line on the test hosts:
+    `eco-run: tier: profile <form>: N units profiled (V void), R read at tier-up: F functions, P
+    branch points, C classed, L lost, I inconsistent; W units with feedback (H tier-1 cache hits),
+    M functions matched, X mismatched, T terminators weighted in U units`.
+- **Bug found by the first self-compile attempt, fixed test first.** Cold arm, exit 125:
+  `cannot lower or link Mlir_Bytecode_VarInt_encode9Bytes_$_32100: the unit's profile layout has
+  words and the object names no block (CGEN_112)`.
+  - Cause: the unit's one profiled function lost both of its counted edges at instrumentation, so no
+    increment named `__eco_prof.<head>`. The reported layout still had 2 words, and the link check
+    (P2) refused the object. A P2 bug: P2 never lowered the whole compiler with the profiling form,
+    only numbered it (`--profile`).
+  - Test first: `JitProfile/AllLostNamesNoBlock` failed (`p3-alllost-1.txt`), then passed
+    (`p3-alllost-2.txt`).
+  - Fix: new `settleProfileLayout` (`EcoProfile.cpp`), called by `lowerUnitModule`. It marks lost
+    functions, and when the object names no block it reports the layout with 0 words and no counted
+    edge, every function lost. `readProfile` counts such a unit's functions as lost and gives no
+    feedback.
+  - New check: `eco-native-lower-check --profile=lower` lowers every tier-eligible unit's tier-0
+    object as a tiering run asks for it (branches, count-loops, lazy sites) and fails a unit whose
+    object and layout disagree. On the compiler, `--hot-all --profile=lower`: 74,802 units lowered,
+    55 lost functions, 0 unnamed, 36.5 s (`p3-nlc-compiler.txt`).
+  - Facts written by the earlier binary for such units (test hosts only, scratch caches) are refused
+    at link as before. No facts version bump.
+
+**Tests** (outputs under `/tmp/ecorun/jit-opt/01/build/`):
+
+- `JitProfile` (`test/jit/JitProfileTest.cpp`, new fixture `kSkewFixture`: a 16:1008 branch and an
+  `i % 3` switch with a never-taken case):
+  - BranchCountsExact, NoCallNoSafepoint (`.llvm_stackmaps` sizes equal), UnprofiledObjectUnchanged,
+    SwapSitesKeepCounts (lazy sites);
+  - WeightsOnTier1 (`!prof` tuples `1024, 1048576` and `21846, 21846, 21846, 1`),
+    HashMismatchNoWeights, LoopEntryInheritsWeights, SiteDigestsUnchanged;
+  - CacheHitKeepsLayout (P2's leftover, through an in-memory `UnitObjectCache`), AllLostNamesNoBlock.
+- `JitTierCache/FeedbackKeysApart` (`JitTierCacheTest.cpp`). Quantised {990,10}, {995,5} and {980,0}
+  give the expected equal and unequal key lines. Two sync engine runs of the same program give equal
+  digests and key lines.
+- jit-tier-tsan: new arm `profile` (256 arena blocks, relaxed writer, two snapshot readers). Output:
+  `ok profile (256 units, 1538 snapshots while writing)`, no TSan report (`p3-suite-tier-tsan-run.txt`).
+- `run-eco-run-tests.sh` case `tier-profile`: PASS. `run_cache_test.py` case `profile-keys-apart`:
+  PASS ("43 of 43 tier-0 keys apart, 43 tier-1 keys equal across two profiled runs, 21 with feedback,
+  21 apart from off").
+- `eco-run-r14-selftest.py` case R6 (P2.5's leftover): a log with `tier_profile=branches`, a
+  `profile,-7,` objects row and `profile.csv`; ALL OK (`p3-r14-selftest.txt`).
+
+**Suites, once each on the final binaries:**
+
+| suite | result | output |
+|---|---|---|
+| `test --filter Jit` | 241/241 | `p3-suite-jit.txt` |
+| `test --filter Unit` | 77/77 | `p3-suite-unit.txt` |
+| `run-eco-unit-digest-test` | 22/22 | `p3-suite-digest.txt` |
+| `check-run-cache-env.py`, `check-run-cache-env-test.sh` and `run-eco-run-cache-test` | green; 54/54 | `p3-suite-cache-env.txt` |
+| jit-tier-tsan | 11 arms ok, no report | `p3-suite-tier-tsan*.txt` |
+| `run-eco-run-tests` | 166/169 | `p3-suite-eco-run-tests.txt` |
+
+In `run-eco-run-tests`, the 3 failures are gdb crash cases: crash-parked-listed,
+crash-parked-listed-tier and crash-tier-facts. P2's failing three had crash-compile-thread-speculative
+in place of crash-tier-facts; this time crash-compile-thread-speculative passed. In crash-tier-facts
+the eco-run line is the expected one, but gdb printed no "Program terminated". This is the same
+container gdb behaviour as P2's; profiling is off in these cases. Recorded, not fixed.
+
+**Identity with profiling off** (Bench, P2's commands, final P3 binaries against
+`/tmp/ecorun/jit-opt/01/p2/hash-new`, output in `/tmp/ecorun/jit-opt/01/p3/hash-p3-final/`):
+
+- AOT `-O0` and `-O2` objects: equal sha256.
+- Eager tier-0 objects: 6,656 rows, equal hashes.
+- Sync tiered run: 154 rows, equal hashes.
+- The self-compile output equals the reference `c0cdf4d5e4bade12...` in all six rows.
+
+p2-off stays the product baseline: no `p3-off` row was needed.
+
+**Self-compile** (results.md, "P3"):
+
+- Both arms ran on the same `eco-run-tiertest` (sha256 `01626d9b339c95f3...`), because the profile
+  switch reaches only the test hosts.
+- Wall: `branches` against `off` is -0.3 % cold, -2.0 % fill and +1.7 % warm. Each arm ran once and
+  there is no recorded spread for the self-compile, so none of these is decided. The warm +1.7 % is
+  above H2's 1 %. An earlier `off` row on the pre-fix binary (identical off-path objects) differed
+  from this one by 0.4 % cold, 1.7 % fill and 0.2 % warm. It is information only, not a spread.
+- Feedback applied: about 1,430 units per run (9,115 / 9,077 terminators weighted), 0 mismatched,
+  7 functions lost, 13 / 15 / 10 inconsistent.
+- K1 (`tier-warm-rate`, warm row tier-1 cache hits over tier-ups): 92.9 % with `branches`
+  (2267/2441) against 98.4 % off (2396/2434). Of the 1,426 units with feedback on the warm row,
+  1,294 hit and 132 were lowered again (9.3 % of keys flipped between fill and warm). Warm tier-1
+  lowering went from 0.76 s to 5.49 s and warm CPU from 135.2 s to 142.8 s (+5.7 %).
+- The keep/drop judgement (H1, H2, K1) waits for the evaluation round.
+
+**Deviations from the plan's P3 text:**
+
+- `applyUnitFeedback` takes the module, the owned names and the feedback. It renumbers the tier-1
+  module instead of using a side table.
+- WeightsOnTier1 and LoopEntryInheritsWeights read the IR through `feedbackCensus`, not through an
+  object IR dump.
+- FeedbackKeysApart checks key lines and digests directly, not through a cache.
+- The verbose summary line, `byTier`, `--profile=lower` and AllLostNamesNoBlock are additions.
+- `matched` and `mismatch` are unknown on a tier-1 cache hit, so the summary counts hits separately.
+- CGEN_112's invariant rows are still owed, in P5.
+
+**UNVERIFIED (P3):**
+
+- H1: jit-core held-out, steady state, `branches` against `off`. Not measured; owed in the evaluation
+  round.
+- Whether the warm +1.7 % and the K1 drop are real: one run per arm, and no spread recorded for the
+  self-compile.
+- ~~Whether LLVM's `-O2` pipeline uses the weights as intended (block placement): only their presence
+  on the tier-1 IR is tested.~~ Checked 2026-12-20, see below.
+
+**Do the weights change `-O2` code? Yes (checked 2026-12-20, after P3).** New test
+`JitProfile/WeightsChangeCode` (`test/jit/JitProfileTest.cpp`). It lowers the tier-1 unit of the
+fixture's `skew` twice with `lowerUnitModule` at the tier level, once without and once with its
+feedback (the branch is 16 : 1008, so `cold` : `likely`, plus a switch with one `never` case). The
+request is otherwise the same, and the feedback adds only `!prof`, no instruction. The test checks
+that the two objects differ. It passed (`/tmp/ecorun/jit-opt/01/build/p3-wcheck-1.txt`). The
+objects are both 696 bytes, under `/tmp/ecorun/jit-opt/01/p3/weights-check/{plain,weighted}.o`,
+with their disassembly in `*.s` beside them. In the disassembly:
+- Without weights, LLVM if-converts the skew branch into a branch-free `cmove`.
+- With weights, it keeps a `je` to the rare side and places that block out of line, after the
+  function's last `ret` (`movl $0x7` then `jmp` back). The hot path falls through.
+- The switch part is the same in both objects. Its `never` case changes nothing visible in a
+  function this small.
+
+So the weights reach the backend and change select-versus-branch decisions and block placement.
+Whether that pays on real units is still H1's question, for the evaluation round.
+
+### P3.5 (2026-12-20): feedback key stability (Design 5a)
+
+Every figure is from one machine: Intel Xeon 6521P, 24 CPUs, 15 GiB RAM, Docker container. Numbers
+and tables: `benchmarks/jit-runtime-opt-01/results.md` ("P3.5"). Test output:
+`/tmp/ecorun/jit-opt/01/build/p35-*.txt`. Scratch (dumps, replay tool, runs):
+`/tmp/ecorun/jit-opt/01/p35/`. Nothing is committed. Profiling still reaches only the test hosts
+(U18).
+
+**Diagnosis.** A fill and a warm self-compile with `branches` and the new dump (below) gave two
+snapshots of 1,724 units; 128 of the 1,430 with feedback changed text (P3's row: 132 of 1,426). By
+primary cause: the 2 % edge 35.9 %, the 90 % edge 18.0 % (nearly all a point turning weighted or
+unweighted), never/cold 17.2 %, the 64-sample minimum 15.6 %, a function inconsistent in one run
+only 13.3 % (deficits of 1 to 8 counts), layout or hash 0. Timing drives most of it: the units whose
+counter words at the snapshot were within 5 % of each other changed 2.5 % of the time; at a ratio of
+2 or more, 39.7 %. The coordinator's reading was right in kind but the queue delay is mostly in the
+fill run's tail (verdict to snapshot p90 44 ms fill against 0.6 ms warm, medians 0.4 / 0.3 ms); the
+counter's overshoot within a monitor period is the other part. P3's rule has two edges on every
+two-way branch (90 % and 98 %), which doubles the exposure.
+
+**Built** (all on the profiled path only; with profiling off nothing changes):
+
+- **One class edge** (`quantiseProfile`, `EcoUnitProfile.{h,cpp}`): `likely` above
+  `kTierProfileLikelyPercent` (90), `cold` below 100 minus it (10 %), a never-taken successor
+  included, `even` between; shares exactly at an edge are `even`. On a two-way branch `likely` and
+  `cold` coincide, so it has one edge. `never` is no longer produced (the enum value and its weight
+  stay for the text format and hand-made feedback in tests). Weights are P3's: cold 2^10, likely
+  2^20, 2^16 shared among the evens.
+- **Deficit slack** (`profileSlack`; `solveProfileFlow` gains an optional `deficit` out-parameter):
+  a deficit up to `kTierProfileSlackWords` (16) plus the largest counted word /
+  `kTierProfileSlackDivisor` (1,024) is clamped and the function stays usable. A larger one, or an
+  undetermined edge, is still `inconsistent`.
+- **Snapshot at the verdict** (Design 5a (e); `EcoLazyEngine.cpp`, the over-listener): the monitor
+  thread calls `readProfile(unit, byTier=true)` in the poll that finds the unit hot, before
+  `requestTierUp`. The tier job and the loop entry's job keep their reads for a unit read nowhere
+  else (sync test modes, a loop entry requested before the verdict). `profileMutex_` is a leaf lock
+  on this path.
+- **Diagnostic dump** (test hosts, unit log): `<prefix>.feedback.txt`, one block per unit read (the
+  counter word at the snapshot, verdict and snapshot times after main, the layout, the raw words,
+  the canonical text and digest); written beside `profile.csv`; the record keeps the words only
+  when the unit log is on.
+- Not built: (b) another sample minimum (no candidate helped: it only moves the edge), (d)
+  normalisation (nothing left to normalise once the snapshot is at the verdict), (f) (below).
+
+Why this combination: of the replayed rules, the one-edge rule at 10/90 % cut changes from 117 to 72
+(all units, with slack) and from 40 to 23 on the subset that stands for (e), while keeping every
+weighted point and unit (+1.0 % points, +0.4 % units). "Likely only" was a little more stable (59;
+16) but drops the rare cases of switches (-2.6 % points, -3.6 % units); rules with edges at 95 % or
+99 % drop 7 % to 20 % of the points for no stability gain over 10/90 %. **Information blurred:**
+1,504 of 9,283 weighted points (two-way branches at 90-98 %) are now told 2^20 : 2^10 instead of
+2^20 : 2^16, an overstated skew; 5,932 never-taken successors get 2^10 instead of 1. Whether that
+costs code quality is H1's question for the evaluation round.
+
+**Tests** (tests first: on the binary with the P3 rule and the P3 listener put back temporarily,
+Quantise, QuantiseJitter, SnapshotAtVerdict, BranchCountsExact and WeightsOnTier1 failed,
+`p35-testsfirst-fail.txt`; then the code was restored and they passed, `p35-jitprofile-2.txt`; the
+first run on the new code, `-1`, found two test mistakes: sorted class letters and an exact 90 %):
+
+- `JitProfile/Quantise`: texts of the one-edge rule (`lcc` for 98.1/1.9/0; `eec` for a 1.1 % case
+  among evens; exact 90/10 unweighted).
+- `JitProfile/QuantiseJitter` (new): two snapshots of one two-function fixture at different counts
+  (97 % against 99.2 %, a rare case at 1.0 % against 3.1 %, 3 counts against 0, a deficit of 3) give
+  one text and digest; a deficit of 18 against a slack of 17 is still inconsistent.
+- `JitProfile/SnapshotAtVerdict` (new): with every tier job held until exit
+  (`tierHoldLower`), skew's feedback exists after main, read for tier-up, with its classes.
+- `JitTierCache/FeedbackKeyStable` (new; Design 6's test): two monitor-driven runs (count-loops,
+  4,096 calls, 1 ms scans, not sync) of a program whose branches sit far from the edge give equal
+  feedback and equal tier-1 key lines. It passes on P3's code too: it pins the property, not the
+  change.
+- Updated to the new classes: `BranchCountsExact` (`eeec`), `WeightsOnTier1` (`21846 x 3, 1024`),
+  `FeedbackKeysApart` (the unequal profile is now 10/990).
+
+**Identity with profiling off** (P3's commands on Bench, against
+`/tmp/ecorun/jit-opt/01/p3/hash-p3-final/`; output `/tmp/ecorun/jit-opt/01/p35/hash/`): AOT `-O0`
+and `-O2` objects equal sha256; eager tier-0 run (`eco-run --no-cache --eager -O0 bench.mlir --
+--json --warmup 0 --runs 1 fib=20`) 6,657 object rows equal; sync tiered run (`eco-run-tiertest
+--no-cache --optimize --speculate=off`, `ECO_RUN_TIER_HOT_MS=0 ECO_RUN_TIER_TEST_SYNC=1`) 157 rows
+equal. Both self-compile rows' output equals the reference `c0cdf4d5e4bade12...`.
+
+**Measured once** (`p35-branches`, fill and warm, against P3's rows):
+
+- K1 **97.2 %** (2,375 / 2,444) against 92.9 % (P3 branches) and 98.4 % (off). 31 of 1,443 units
+  with feedback were lowered again on the warm row (2.1 %), against 132 (9.3 %); the replay
+  predicted about 2.8 %.
+- Warm tier-1 lowering 1.97 s (P3 5.49 s, off 0.76 s). Warm wall 74.70 s (P3 branches 76.28 s, off
+  74.98 s), CPU 137.2 s (142.8 s, 135.2 s). Fill wall 105.09 s (104.35 s, 106.47 s). One run per
+  arm, no recorded spread: the wall differences are undecided (R-H).
+- Weighted: 9,317 terminators in 1,446 units (fill; P3 9,077 in 1,428); inconsistent 0 (P3 13 / 15
+  / 10).
+
+**(f) not built.** With (a)-(e), K1 is 1.2 points below off (31 extra misses, about 1.2 s of warm
+tier-1 lowering). The replay estimates that hysteresis would rescue 35 % to 40 % of the remaining
+changes (26-30 of 72 without (e)), so about 11-12 units here: K1 about 97.7 %. That is not "clearly
+below" in the coordinator's sense, and (f) touches U15's narrowed non-goal ("profile-guided code
+from an earlier run"), so it is left for **the user's ruling**. Its design is Design 5a (f): an
+index from the feedback-free tier-1 key to the feedback texts stored for it, consulted only on an
+exact-key miss, accepting a stored text when every current share fits its classes within a band.
+
+**Suites, once each on the final binaries:**
+
+| suite | result | output |
+|---|---|---|
+| `test --filter Jit` | 245/245 | `p35-suite-jit.txt` |
+| `test --filter Unit` | 77/77 | `p35-suite-unit.txt` |
+| `run-eco-unit-digest-test` | 22/22 | `p35-suite-digest.txt` |
+| `check-run-cache-env.py`, `check-run-cache-env-test.sh`, `run-eco-run-cache-test` | green; 54/54 | `p35-suite-cache-env.txt` |
+| jit-tier-tsan | 11 arms ok (`profile` included), no report | `p35-suite-tier-tsan*.txt` |
+| `run-eco-run-tests` | 167/169 | `p35-suite-eco-run-tests.txt` |
+
+The 2 failures of `run-eco-run-tests` are the container's gdb crash cases crash-parked-listed and
+crash-parked-listed-tier (P3's three minus crash-tier-facts, which passed this time); profiling is
+off in them. `tier-profile` and `cache-profile-keys-apart` pass. Not fixed, as in P2 and P3.
+
+**Deviations from the P3.5 text:**
+
+- The diagnostic dump is `feedback.txt`, not a `profile.csv` column set.
+- The diagnostic pair ran with the dump on the P3 rule and the P3 listener; its rows are not timed.
+- (e)'s effect was estimated from the small-lag subset, not replayed: the words at the verdict were
+  not recorded in the diagnostic runs (P3 read at the tier job).
+- `hello.py` (scratch) gained `{row}` in `--env` values, for one unit log per row.
+
+**For P4 (what changed in the key and quantisation code):**
+
+- The canonical text is unchanged in form (`m`, `b` lines) but its classes now come from one edge,
+  and `n` no longer appears; P4's `s <ordinal> <descriptor>...` lines join the same text.
+- The site part should follow the same rules: **one edge per decision** (an arm is a target above
+  `kTierArmShareMin`; do not also key the arms' order on exact shares: order arms by a coarse rule,
+  e.g. the target above 50 % first, else descriptor name, so two targets near equal share do not
+  swap between runs); shares of a site taken against the sum of its table's counts plus `other` (one
+  snapshot of words written in different instructions is not atomic, as the deficit showed); the
+  site's 64-`reached` minimum is an edge too, made rarer by the verdict snapshot.
+- The snapshot is now taken on the monitor thread: P4's descriptor-name table (`DescriptorNames`)
+  must be readable there without a lock (it is immutable after main, Design 5), and P4's site reads
+  belong in the same `readProfile`.
+- Replay tool `/tmp/ecorun/jit-opt/01/p35/replay.py` and the dump can be extended to sites to check
+  P4's key stability before measuring.
+
+**UNVERIFIED (P3.5):**
+
+- Whether the overstated 90-98 % branches (1,504 points) cost code quality: H1, evaluation round.
+- Whether K1 97.2 % is stable from run to run: one warm pair.
+- The (f) estimate (replay without (e)).
+- `units profiled` was 8,891 in both p35 rows against 8,892 in P3's and the diagnostic rows; not
+  looked into (a unit linked in some runs only, e.g. by speculation, is the likely reason).
+
+### P4 (2026-12-21): target feedback and guarded inlining, default off (switched on by U20, 2026-12-21)
+
+Every figure is from one machine: Intel Xeon 6521P, 24 CPUs, 15 GiB RAM, Docker container. Numbers
+and tables: `benchmarks/jit-runtime-opt-01/results.md` ("P4"). Test output:
+`/tmp/ecorun/jit-opt/01/build/p4-*.txt`. Scratch: `/tmp/ecorun/jit-opt/01/p4/`. Nothing is
+committed. Profiling still reaches only the test hosts (U18): `ECO_RUN_TIER_TEST_PROFILE` now takes
+`targets` and `all` as well.
+
+**What landed:**
+
+- **Site probes** (`EcoProfile.{h,cpp}`, `EcoProfileLayout.h`). `numberProfileSites` numbers the
+  `__eco_sat_begin` calls of a function, in block order, under `targets` and `all`. Each site gets
+  `kProfileSiteWords` (11) words after the edge words: `reached`, `generic`, four (descriptor,
+  count) pairs (V8-style, filled in order of first appearance), and `other`. The words are a value
+  profile and stay out of L5's flow solve. The CFG hash gains `s <block> <N> <KC> <RC>` lines, but
+  only for functions that have sites, so branch-only layouts and their hashes are unchanged.
+  `expandSatMarkers` records each site's descriptor load and its `slow` block in `ProfilePoints`.
+  After RS4GC, `addProfileCounters` adds the following, all plain relaxed loads and stores, with no
+  call and no safepoint (CGEN_108's argument):
+  - `reached += 1` after the descriptor load;
+  - the pair compare and claim chain;
+  - `generic += 1` at the head of `slow`.
+
+  The facts section carries the sites as `s<ord>:<n>[@word][!]` tokens on the `e` line
+  (`EcoUnitDigest.cpp`). A site whose words overlap others is refused.
+- **`DescriptorNames`** (`EcoUnitProfile.h`) is a sorted address-to-name table of the
+  `__eco_evaldesc_*` symbols. Compile thread 0 fills it in `linkAndPublish` of the data unit,
+  before main, then seals it and publishes it with a release store. The monitor thread's
+  `readProfile` reads it with an acquire load and no lock. A descriptor it cannot name (a kernel's,
+  say) is never an arm, but its count still goes into the site total.
+- **Arm rule** (`quantiseProfile`, Design 5a's stability rules):
+  - Shares are taken against the sum of the table's counts plus `other`, not against `reached`.
+  - A site needs at least `kTierSiteSamplesMin` (64) of that sum; minimum 0 turns the check off.
+  - An arm is a named target above `kTierArmShareMin` (5 %); that is the one edge.
+  - A site gets at most `kTierArmsMax` (2) arms.
+  - Order: a target above half the total comes first, otherwise arms go by descriptor name. Exact
+    shares never order arms.
+
+  The canonical text gains `s <ordinal> <descriptor>...` lines. The descriptor names are all the
+  key needs, so a manifest hit needs no module.
+- **Resolution and imports** (`EcoUnitLowering.cpp`, `EcoSplit.cpp`, `EcoLazyEngine.cpp`). On a
+  miss, `lowerHot` and the loop-entry job run `resolveFeedbackArms`. It reads each descriptor's
+  `sat[N]` entry from its MLIR initializer (the `insertvalue` at [6, N]). `armImportNames` lists
+  the descriptors, the entries and the entries' callees. `buildUnitModuleFor` passes them on as
+  `UnitModuleSpec::extraImports`:
+  - a defined function of at most `kArmImportMaxOps` (128) ops becomes a role-2
+    `available_externally` copy;
+  - anything else becomes a role-3 declaration;
+  - a descriptor is a declaration.
+- **Arms** (`applyUnitFeedback`, `expandSatMarkers`). At tier 1, the feedback becomes a call-site
+  string attribute, `eco-sat-arms` (`kSatArmsAttr`), on the `__eco_sat_begin` call. It adds no
+  instruction (`ArmsAddNoInstruction`). `expandSatMarkers` turns each (descriptor, entry) pair into
+  a block in `maybe`: compare the loaded descriptor with the descriptor's address, and on a match
+  make a direct call to the entry, which goes to `cont`. A miss falls through to today's `sat[N]`
+  load and indirect call, then to the generic path. `ECO_SAT_ARMS=0` emits no arm.
+- **`inlineArmCalls`** (`EcoBackend.cpp`) runs after the `$cap` prepass, at levels above `-O0`. It
+  inlines each arm call whose callee is defined, not `noinline`, and at most 64 instructions, then
+  the calls that inlining exposes (the entry's call to its target). This happens before RS4GC, and
+  the later deletion of import copies turns what is left back into declarations.
+- **Logs:**
+  - `profile.csv` fills `sites`, `arms` and `inlined`.
+  - The verbose profile line gains `N sites (M with samples), K with arms, A arms; E arms
+    emitted, I inlined`, under `targets` and `all` only, so the `branches` line is unchanged.
+  - The feedback dump prints site tokens.
+
+**A finding while testing (fixed): the entry's closure parameter is `ptr`, not
+`ptr addrspace(1)`.** `getOrCreateSatEntry` declares the resolved closure base as `ptr`. Today's
+indirect fast call passes the `addrspace(1)` value through a function pointer of the site's own
+type, so the mismatch never showed. A direct call needs the callee's type, so with the first draft
+every arm was dropped (`ArmImportCopies`: emitted 0). The arm now casts the closure base to `ptr`
+(`addrspacecast`) for its call. GC safety: the entry only loads the captures through that pointer,
+before its one call (pointer captures are loaded at `ptr addrspace(1)`, so RS4GC tracks them). After
+inlining, the cast value is dead before any safepoint, so there is nothing to relocate. The walk-check
+leg below exercised it.
+
+**Tests.** Honest order: the engine code was drafted before the tests (across a context break),
+then the tests were written and run before any measurement. Their first runs found the type mismatch
+above, a heap-less fixture run (the fixture allocates closures, so P4's run tests now run main on a
+program thread with a heap, `onHeap`), and two mistakes in the tests' own expectations:
+
+- `JitProfile/SiteFeedbackExact`. The fixture has sites with 1, 2 and 5 distinct codes, 1,000
+  calls each. It checks exact tables: T0 1,000; T1 250 then T0 750 (order of first appearance);
+  T0..T3 200 each with T4's 200 in `other`. `reached` is 1,000 at each, `generic` 0.
+- `GenericCountedSeparately`. W, of 17 parameters, passes the guards, but its descriptor has no
+  `sat[1]`, so each of its 100 calls is counted in `reached`, in the table and in `generic`. Under
+  `all` the same table sits beside the branch words.
+- `SiteArmsRule` (with `DescriptorNames`). Covers the dominant target first, order by name, 4 % and
+  exactly 5 % as no arm, an unnamed target, the minimum, minimum 0, `other` in the total, no names,
+  and a lost site.
+- `QuantiseSiteJitter` (P3.5's QuantiseJitter for sites). Two snapshots give one text and digest
+  when:
+  - three targets below half swap which one leads;
+  - the dominant share moves from 70 % to 92 %, with a third target at 1 % against 3 %;
+  - `reached` lags its table.
+- `SiteFactsRoundTrip`. Sites survive the facts round trip, including a function with sites and no
+  edge. An edge inside a site's words is refused.
+- `ArmsInObservedOrder`. Four tier jobs give apply1 `T0`, apply2 `T0 T1` (75 % first), apply5
+  `T0 T1` (by name) and applyw `W`. The summary reports 4 sites with arms and 6 arms. 5 arms are
+  emitted, because W has no entry.
+- `ArmsRunEqual` (`ArmFromAnotherUnit` and `MissTakesFastEdge` together). With one function per
+  unit and the arms published, main's output is unchanged: T2..T4 miss every arm and W takes the
+  generic path. The same holds with `ECO_SAT_ARMS=0` (0 emitted).
+- `ArmImportCopies`. In apply2's tier-1 module:
+  - both entries are `available_externally` and both descriptors are declarations;
+  - 2 arms are emitted and 2 inlined;
+  - the object no longer refers to either entry.
+
+  Unresolved feedback (the key's form) gives no arm.
+- `ArmDeclFromExtraction`. T4, at 80 volatile loads, is too large to copy, so it comes in as a
+  hidden declaration; its descriptor comes in as a hidden declaration with no initializer. T0 comes
+  in as a copy. An unknown name is ignored.
+- `ArmsAddNoInstruction` (`SiteDigestsUnchanged` for arms, Design 12). The tier-1 census of apply2
+  has the same number of lines with and without arms; only the attribute differs.
+- Updated: `RefusedRequests` (the P4 forms lower now), `JitTier/TestEnvSelect` (`targets` and `all`
+  are accepted; the error text names all four forms).
+
+**Identity with P4 off** (P3.5's commands on Bench; output `/tmp/ecorun/jit-opt/01/p4/hash/`,
+compared against `/tmp/ecorun/jit-opt/01/p35/hash/`):
+
+- the AOT `-O0` and `-O2` objects have equal sha256;
+- the eager tier-0 run has 6,657 rows, all equal;
+- the sync tiered run (`--optimize --speculate=off`) has 157 rows, all equal.
+
+The P3.5 rows therefore stay the baselines. The self-compile output of all three p4-all rows
+equals the reference `c0cdf4d5e4bade12...`.
+
+**Correctness leg with `all`** (`/tmp/ecorun/jit-opt/01/p4/legs/`). This is the tiered test host
+(`eco-run-tiertest --optimize --speculate=off`, count-loops, real thresholds) on 8 jit-core workloads: list-fold, dc-list-mapn,
+cb-list-filter-pap, dict, list-map, ctor-tokens, binary-trees and seqdict-int. It ran with
+`ECO_RUN_TIER_TEST_PROFILE=all ECO_RUN_TIER_TEST_PROFILE_MIN=0 ECO_GC_WALK_CHECK=1` and the tiny
+nursery (68,349 minor GCs, 69,341 checked walks). Results:
+- every workload's `ok` and size are equal to the off run;
+- 37 units tiered;
+- 3 sites, 2 arms emitted and 2 inlined.
+
+Bench reaches few generic sites, so this is a thin leg. The self-compile rows are the large one:
+about 508 arms emitted per row, all outputs equal. `run-eco-run-tests-tier` with `all` was not run:
+in sync mode a unit tiers inside its first call, so no site has counts and no arm would be made.
+
+**Measured once** (`p4-all`, cold, fill and warm, against `p35-branches`, results.md):
+
+- **Wall:** fill 104.61 s (p35 105.09 s), warm 75.36 s (74.70 s, +0.9 %), cold 101.29 s (P3 branches
+  102.15 s).
+- **Main and pauses:** to guest main 8.69 / 0.73 s; lazy pauses 22.08 / 3.72 s.
+- **Tier-ups:** 2,329 on cold and fill, against p35's 2,413. Fewer units reach the threshold,
+  plausibly because inlined arms take entries away from their targets' units (not checked).
+- **Arms:** 554 sites; 449 sites with samples and arms; 518 arms; 507
+  emitted, 502 inlined (fill).
+- **G3:** tier-1 objects in the cache after fill and warm are 14,157,992 bytes (2,433 objects),
+  against 13,877,752 (2,482): **+2.0 %** in total, +4.1 % per object. That is within the 10 % bar.
+- **K1: 95.6 %** (2,268 / 2,372), against p35's 97.2 %. 51 of 1,569 units with feedback were lowered
+  again on the warm row, against 31 of 1,443, so site texts add about 20 changed keys. Warm tier-1
+  lowering took 2.56 s (p35 1.97 s).
+
+One run per arm and no recorded spread: no wall difference is decided (R-H). The keep or drop
+judgement (G1-G3, K1) is for the evaluation round.
+
+**Suites, once each on the final binaries:**
+
+| suite | result | output |
+|---|---|---|
+| `test --filter Jit` | 255/255 | `p4-suite-jit.txt` |
+| `test --filter Unit` | 77/77 | `p4-suite-unit.txt` |
+| `run-eco-unit-digest-test` | 22/22 | `p4-suite-digest.txt` |
+| `check-run-cache-env.py`, `check-run-cache-env-test.sh`, `run-eco-run-cache-test` | green; 54/54 | `p4-suite-cache-env.txt` |
+| jit-tier-tsan | 12 `ok`, no report | `p4-suite-tier-tsan*.txt` |
+| jit-scheduler-tsan | ok, no report | `p4-suite-sched-tsan*.txt` |
+| `run-eco-run-tests` | 167/169 | `p4-suite-eco-run-tests.txt` |
+
+The 2 `run-eco-run-tests` failures are the container's known gdb crash cases, crash-parked-listed
+and crash-parked-listed-tier, the same as in P3.5. `tier-profile` passes.
+
+**Deviations from the P4 text:**
+
+- P1 was not built, so there is no static arm set. Feedback arms are only added (none reordered),
+  and `NeverSeenStaticArmDropped` and `ArmOutsideStaticSet` do not apply. The marker is a call-site
+  attribute (`eco-sat-arms`), not a `__eco_sat_arms` operand.
+- `JitTierCache/FeedbackKeyStable` was not extended to sites. A monitor-driven run of a closure
+  program needs a heap in that test. Site-text stability is covered by `QuantiseSiteJitter` and by
+  the K1 row.
+- `ArmFromAnotherUnit` and `MissTakesFastEdge` are one test (`ArmsRunEqual`).
+- `ArmDeclFromExtraction` checks hidden declarations; it does not check the owner's `eco-cap-*`
+  attributes.
+- The phase-change record (Design 10, the no-tier whole-run dump per workload) was not made.
+- The arm's `addrspacecast` of the closure base (above) is not in the design text.
+- `p4-targets` was not measured.
+
+**UNVERIFIED (P4):**
+
+- G1 (jit-core held-out, `all` against `branches`) and G2 on Hello: owed in the evaluation round.
+- ~~Why tier-ups fell from about 2,413 to 2,329~~: explained in the evaluation round (inlined arms
+  take their targets' entries). Whether K1 is stable: the evaluation round measured 95.7 % again.
+  Which site texts changed was not looked into.
+- ~~In the fixture, pick5's tier-1 object (an if-chain that LLVM turns into a switch table) was
+  refused by CGEN_107 (`.data.rel.ro..Lswitch.table`); not checked with profiling off.~~ Checked in
+  the evaluation round: the refusal happens with no profile at all, so it predates plan 01.
+- Profiled tier-0 objects grow with `targets`/`all` (cache non-tier bytes +3.9 %). That affects
+  only the test host.
+
+### Evaluation round (2026-12-21): decision record for P3 (with P3.5) and P4
+
+Every figure is from one machine: Intel Xeon 6521P, 24 CPUs, 15 GiB RAM, Docker container, Linux
+6.12, LLVM assertions off. Every timed row ran once on one binary, `eco-run-tiertest` sha256
+`782a09e1c3a43ed5...` (the P4 binary, unchanged through the round), under the quiet gate with
+nothing else running. Tables, commands and raw paths: `benchmarks/jit-runtime-opt-01/results.md`,
+"Evaluation round". Outputs equal to the references in every row.
+
+**Two P4 loose ends, checked first (not timed):**
+
+- **pick5's tier-1 refusal is pre-existing.** The fixture's `pick5`, lowered alone by
+  `eco-native-lower-check --hot-all` with no profiling form and no feedback, is refused the same way
+  (`writable data section .data.rel.ro..Lswitch.table.pick5`). LLVM's `-O2` turns the if-chain over
+  five globals into a lookup table of relocated pointers, and CGEN_107's hot-object check refuses a
+  writable section. The limitation belongs to tiering (step 02's check), not to plan 01, so there is
+  no failing test and no fix here. Recorded. It costs tier 1 for any unit whose `-O2` code gets
+  such a table.
+- **Fewer tier-ups with `all` is explained by arms.** One diagnostic `all` run with a unit log was
+  compared with P3.5's diagnostic `branches` log. 86 units tier under `branches` only; 84 of them are
+  arm entries (`__closure_sat_*`) or their targets, and their counters at exit fell to a median of
+  0.41 x. Once a caller's tier-1 code calls or inlines a target directly, the target's tier-0 entry
+  counter no longer sees those calls, so fewer targets reach the threshold. 5 units tier only under
+  `all`; none of them is a target.
+
+**Noise.** The self-compile had no recorded spread on this machine, so the round recorded one extra
+`off` self-compile, labelled as a spread record only. |off1 - off2| / mean was cold 1.2 %, fill
+0.9 %, warm 0.9 %; for K1 and the tier-1 bytes the spread was 0. For jit-core, the spread is the
+baseline pass's own per-process geomean spread on the held-out half: off 1.08 %, branches 2.99 %.
+The Hello build has no recorded spread.
+
+**P3, branch hints (with P3.5), `branches` against `off`:**
+
+| bar | threshold | measured | 2 x spread | verdict |
+|---|---|---|---|---|
+| H1 | jit-core H geomean >= 2 % better, no workload worse > 3 % | -1.41 % (72.57 against 73.61 ms); worst base64 +2.7 % | 2.16 % | **inconclusive** |
+| H2 | self-compile and Hello not worse > 1 % | self cold -0.0 %, fill +1.5 %, warm +1.9 %; Hello not run with `branches` | 2.4 / 1.8 / 1.8 % | **inconclusive** |
+| H3 | untiered `-O0` jit-core <= 5 % slower | +2.09 % (P2: +2.2 %) | 1.62 % | **pass** |
+| K1 | >= 80 % | self 96.9 % (off 98.4 %); bytes-dynamic, array-map-captured, kernel-callbacks 100 % | 0 | **pass** |
+
+**Keep rule: any inconclusive → record, the user decides.** Read beside the thresholds, H1's point
+estimate (-1.4 %) is short of the 2 % gain the bar asks for. The warm self-compile has gone the same
+way in three rows now (+1.7 % P3, -0.4 % P3.5, +1.9 % here), each within this round's spread. Warm
+tier-1 lowering costs 1.2 s more than off, from the 2.5 % of keys that still change.
+
+**P4, guarded inlining, `all` against `branches`:**
+
+| bar | threshold | measured | 2 x spread | verdict |
+|---|---|---|---|---|
+| G1 | H geomean >= 2 %, or >= 5 % on bytes-dynamic, array-map-captured, kernel-callbacks; none worse > 3 % | H -0.50 %; the three -0.9 / 0.0 / -2.8 % (geomean -1.2 %); worst ctor-tokens +4.0 % | 5.98 % | **inconclusive** |
+| G2 | self-compile and Hello not worse > 1 % | self cold +0.9 %, fill -2.4 %, warm +0.5 %; Hello (`all` against `off`) cold +2.1 %, fill -0.1 %, warm -2.7 % | 2.4 / 1.8 / 1.8 %; Hello none | **inconclusive** |
+| G3 | tier-1 bytes <= +10 % | +2.9 % | 0 | **pass** |
+| K1 | >= 80 % | self 95.7 %; jit-core 100 % | 0 | **pass** |
+
+**Keep rule: record, the user decides.** The point estimates are short of both G1 thresholds. Bench
+reaches few generic sites (P0.3), so G1 has little to measure. The self-compile, which has 518 arms,
+shows no wall gain beyond its spread.
+
+`targets` against `off`, for information (that bar applies only if P3 is dropped): jit-core H
++0.01 %; self cold -2.0 %, fill -0.3 %, warm 0.0 %; K1 97.7 %; tier-1 bytes +0.8 %.
+
+**Nothing is dropped and nothing is switched on.** Both parts stay default off (U18, OQ6), and their
+code stays in the tree. The record goes to the user for the rulings. The options per part are to
+switch it on (OQ3 then decides how `ECO_RUN_TIER_PROFILE` is keyed), to keep it off, to re-measure
+on a quieter machine (R-H), or to drop it (Removal lists).
+
+**AOT.** No AOT output changed, because P1 was not built. On the final binaries the `-O0` and `-O2`
+objects of Bench and of the compiler MLIR are byte-identical to the pre-plan ones: Bench against
+P2's recorded hashes, the compiler against the pre-plan `eco-boot-native` kept in
+`/tmp/ecorun/jit-opt/01/p2/bin-base/`. With identical objects an AOT timing row would measure only
+noise, so neither AOT Bench nor the AOT self-build was timed (S1/S2 do not apply without P1).
+
+**Final suites, once each on the final binaries** (output under `/tmp/ecorun/jit-opt/01/eval-suites/`):
+
+| suite | result |
+|---|---|
+| `test --filter Jit` | 255/255 |
+| `test --filter Unit` | 77/77 |
+| `run-eco-unit-digest-test` | 22/22 |
+| `check-run-cache-env.py`, `check-run-cache-env-test.sh` | green |
+| `run-eco-run-cache-test` | 54/54 |
+| `run-eco-run-tests` | 167/169 |
+| `jit-tier-tsan` | 12 `ok`, no report |
+| `jit-scheduler-tsan` | `ok`, no report |
+
+The 2 `run-eco-run-tests` failures are the container's known gdb crash cases, crash-parked-listed
+and crash-parked-listed-tier (as in P3.5 and P4). `tier-profile` and `cache-profile-keys-apart`
+pass. Neither the elm-tests nor `test/codegen` was run: plan 01 touched no compiler source and no
+codegen test input.
+
+**Long-run re-assessment (plan 03, 2026-12-21).** `plans/jit-runtime-opt-03-long-run-hint-assessment.md`
+("Results and decision record") and `benchmarks/jit-runtime-opt-03/results.md` re-measure both parts
+on the same binary, with long processes (24-39 s, 3 per arm, after tier-up has settled), 10 B-set
+Bench workloads, 2 controls and 6 continuation-passing / branch workloads. Plan 03 also finds
+that this round's `--warmup 1 --runs 5` window timed unsettled code, by up to +67 % (list-fold) and
++27 % (seqdict-int). Rule outcomes there:
+- **P3: recommend drop.** B-set -1.89 %, inconclusive; targeted C-set +2.1 %, worse; branch-skew
+  +5.7 %, decided.
+- **P4: keep the code, switched off.** Targeted C-set -9.6 %; B-set -2.9 %, inconclusive by R-H;
+  json-parser -16 %, decided; no workload decidedly worse.
+- **Late arm (16 x hot threshold): no finding.** The snapshot point does not limit P3.
+
+The rulings stay the user's.
+
+### P5 (2026-12-21): invariants and documentation
+
+- `design_docs/invariants.csv`:
+  - **CGEN_112 `JitUnitProfile`** and **CGEN_113 `GuardedDirectCalls`** are added after CGEN_111,
+    both with status `tested` and both default off. Their text describes what was built:
+    - the spanning-tree counters, the arena and its generator, the snapshot at the verdict, the
+      quantisation constants and the facts section;
+    - CGEN_113 covers feedback arms only, through the `eco-sat-arms` call-site attribute,
+      `extraImports`, `inlineArmCalls` and `ECO_SAT_ARMS`. It says the static `_dispatch` source
+      and its marker were not built.
+  - Amended where true of what was built:
+    - CGEN_106: the profiling form and feedback are object inputs;
+    - CGEN_107: a tier-1 module carries the arm imports;
+    - CGEN_108: tier-1 objects never record;
+    - CGEN_109 and CGEN_110: swap sites are never profile points, and entry clones inherit weights;
+    - JITC_001: nine request fields, the two lines, and the arm imports in the digest.
+  - CGEN_072 is unchanged: arms are ordinary calls.
+- `design_docs/theory/closures-and-calls.md` gets a paragraph on arms after the fast edge and a
+  "relies on" item on descriptor uniqueness. It also gains code and invariant references.
+  `lambda-set-specialization.md` is unchanged, because P1 was not built.
+- `design_docs/theory/backend/native-drivers.md`: tier-1 lowering takes the tier-0 profile as an
+  input (off by default), and the code references gain the profile files. No figures appear in
+  `design_docs/`.
+- `docs/eco-run.md` and `docs/options.md` are untouched, because no part is switched on. `THEORY.md`
+  is unchanged.
+- The tiering index (`plans/eco-run-tiering.md`), this plan's "Contract changes":
+  - 3.1: the names, the constants (with where they live: `runtime/src/jit/EcoUnitProfile.h`,
+    `EcoProfileLayout.h`, `EcoSplit.h`, not `EcoTiering.h`), the test switches and the verbose
+    line;
+  - 3.5: `tier_profile=`, the `profile` object row, `profile.csv` and `feedback.txt`;
+  - 3.6: the nine request fields;
+  - 3.7: CGEN_112 and CGEN_113 are marked added, and the amendments are listed;
+  - 3.8: the two test variables.
+
+  `ECO_RUN_TIER_PROFILE` is recorded as not built.
+
+### U20 (2026-12-21): P3 removed, P4 switched on
+
+User ruling U20 (2026-12-21, `plans/jit-runtime-opt.md`): drop the branch hints (P3) entirely, keep
+the guarded inlining (P4) and switch it on by default.
+
+**Removed (P3 and P3.5's branch parts).**
+
+- Runtime:
+  - `numberProfileSites` numbers only `__eco_sat_begin` sites. Branch points, the branch words, the
+    spanning-tree placement (Design 2a, L5), the virtual node and `ProfileEdge` are gone.
+  - The reader has no `solveProfileFlow`. The lost and inconsistent marking, the quantisation
+    classes, the deficit slack (`kTierProfileSlack*`), the one-edge rule, `kTierProfileMinSamples`
+    and `kTierProfileLikelyPercent` are gone.
+  - `applyUnitFeedback` no longer sets branch weights. It checks the hash and writes the arms.
+  - `UnitProfiling` has two values, `None` and `Targets` (`Branches` and `All` are gone).
+  - The facts section's `e` lines hold sites only. A non-site token or a function without a site is
+    refused.
+  - The feedback text holds `m` and `s` lines only. `feedback.txt` is now `v2`.
+  - `profile.csv` is now
+    `unit,functions,matched,mismatch,sites,armed,arms,emitted,inlined,void,read`.
+  - The verbose exit line drops its branch counts: `eco-run: tier: profile targets: ... E arms
+    emitted, I inlined`.
+- Test switch: `ECO_RUN_TIER_TEST_PROFILE=off|targets` (`branches` and `all` are refused).
+- Tests deleted:
+  - JitProfile: SpanningTree, FlowRecoversEdges, Quantise, QuantiseJitter, SolveInconsistent,
+    BranchCountsExact, SwapSitesKeepCounts, WeightsOnTier1, WeightsChangeCode,
+    LoopEntryInheritsWeights and SiteDigestsUnchanged.
+  - JitTierCache/FeedbackKeyStable (branch classes).
+
+**Kept (P2 infrastructure for P4, unchanged in behaviour).**
+
+- The profiling form, the 11 site words and DescriptorNames.
+- The arena with its `__eco_prof.<head>` generator, and the facts `profile` section.
+- The CFG and site hash. Its text is the same as before for a function with sites, so the
+  numbering and hashes equal the old `targets` form.
+- The snapshot at the hot verdict, `kTierSiteSamplesMin`, `quantiseProfile`'s arm rule and the
+  `feedback=<digest>` key line.
+- `extraImports`, `inlineArmCalls`, `eco-sat-arms` and `ECO_SAT_ARMS`.
+- `eco-native-lower-check --profile`, now reporting sites and `lost_sites`.
+
+The infrastructure cases of JitProfile now run on the site fixture: RefusedRequests,
+ObjectNamesItsBlock, HashesEqualAcrossTiers, HashChanges, SmallSlab, ForeignProfileRefused,
+TierJobReadsProfile, NotProfiledWhenOff, SnapshotAtVerdict, NoCallNoSafepoint,
+UnprofiledObjectUnchanged, CacheHitKeepsLayout, AllLostNamesNoBlock and SiteFactsRoundTrip.
+HashMismatchNoWeights became HashMismatchNoArms. The P4 cases are unchanged except for these
+three:
+- GenericCountedSeparately lost its `all` half.
+- ArmsRunEqual moved from `all` to `targets`.
+- SiteFactsRoundTrip lost its edge parts.
+
+The suite has 25 cases.
+
+**The switch (P4.6, OQ3).**
+
+- `ECO_RUN_TIER_PROFILE=off|on`, default `on` (`kDefaultTierProfileOn`).
+  `resolveProductTierProfile` in `EcoTiering.cpp` reads it.
+- `EcoRunDriver` turns it into `LoadOptions::tierProfile = Targets`. The driver is shared by
+  `eco-run` and `eco-run-tiertest`, so both default on.
+- A bad value fails before any work, with status 125 and `ECO_RUN_TIER_PROFILE: expected off or
+  on, got '<v>'`.
+- `ECO_RUN_TIER_TEST_PROFILE` still overrides it in the test host.
+- `LoadOptions` itself and every other host still default to `None`.
+- Profiling runs only with tiering on and at base level 0, as before.
+- The variable is run-only (OQ3, as recommended). It takes this status by the `ECO_RUN_` prefix,
+  and `EcoRunCacheEnv.def` gives the reason in a comment.
+- `ECO_SAT_ARMS=0` stays the kill switch for the arms alone.
+- Deviation from Design 11: the load's `tier: on (...)` line does not name the form. The exit
+  line `eco-run: tier: profile targets: ...` does, and it is printed only when the arena exists.
+- The design principle: the default form is the old test-host `targets` form byte for byte. The
+  hash text, word layout, facts format, feedback text and the `profiling=targets` key line are all
+  unchanged. So `eco-run-tiertest` before U20 with `ECO_RUN_TIER_TEST_PROFILE=targets` and the new
+  default must produce the same tier-0 objects (checked below).
+- Cache effect: in a default tiered run, every unit that may tier has a tier-0 key with the extra
+  `profiling=targets` line. The first run after U20 misses those units once. A `--tier=off` run and
+  a tiered run no longer share those units' tier-0 entries.
+- Plan 02 Design 13 is kept exactly: LB and PT are off while the tier-0 profile is not None, so LB
+  is off in every default tiered run. The rule now hangs on one constant,
+  `kTierProfileTurnsLowBarOff` in `EcoTiering.h`, so changing it is a one-line change. This waits
+  for the user's OD11 answer (plan 02).
+
+**Tests changed deliberately (no hash repaired).**
+
+- EcoUnitDigest:
+  - ProfilingRequestKey uses `targets`.
+  - The facts cases use site layouts. The refusal list now covers overlapping site words, a
+    function without a site, and a leftover branch token.
+- JitTierCache/FeedbackKeysApart quantises site tables: two arm lists give two keys; equal arms
+  with different counts give one.
+- JitRunProf/lbOffUnderTierProfile uses `Targets`.
+- JitTier/TestEnvSelect refuses `on`, `branches` and `all`. The new case
+  JitTier/ProductProfileSwitch covers the switch: unset is on, `off` and `on` work, bad values are
+  refused, `LoadOptions` defaults to None, and the test variable overrides the switch.
+- `jit-tier-tsan` `profile`: the writer runs the site probes' pair-claiming protocol, and two
+  readers snapshot and quantise while it runs.
+- `run-eco-run-tests.sh`:
+  - New case `tier-profile-switch`: the default run and `on` print the `profile targets` exit line,
+    and `off` prints none.
+  - New `bad-tier8`.
+  - `tier-profile` runs the default form.
+  - The four unit-log header regexes (`tier-unit-log`, `tier-unit-log-counting`,
+    `tier-detect-sample`, `tier-detect-both`) now require ` tier_profile=targets`. All four failed
+    in the suite's one run because the default header gained that pair; the fixed regex was checked
+    against a reproduced header.
+- `run_cache_test.py` `profile-keys-apart`:
+  - Compares `ECO_RUN_TIER_PROFILE=off` with the default: the tier-0 keys differ.
+  - Two default runs have equal tier-1 keys.
+  - In sync mode no unit has feedback, so the tier-1 keys equal off's.
+- `eco-run-r14-selftest.py` R6 uses the new header and `profile.csv`.
+
+**Checked and measured (2026-12-21).** The machine for every figure: Intel Xeon 6521P, 24 CPUs,
+15 GiB, Docker. Tables are in `benchmarks/jit-runtime-opt-01/results.md`, section "U20".
+
+- **Suites**, each run once:
+  - `test --filter Jit` 250/250 and `--filter Unit` 79/79;
+  - `run-eco-unit-digest-test` 22/22 and `run-eco-run-cache-test` 66/66;
+  - `check-run-cache-env.py` and its test;
+  - `jit-tier-tsan` (all arms, `profile` included) and `jit-scheduler-tsan`, both without a
+    ThreadSanitizer warning;
+  - `run-eco-run-tests` 170 cases with 6 failures. Two are the known gdb cases. The other four
+    are the header regexes, fixed afterwards as described above and not re-run.
+- **Identity:**
+  - AOT objects (Bench and compiler, `-O0` and `-O2`) equal the pre-change binary's.
+  - With `ECO_RUN_TIER_PROFILE=off`, every object made in both runs is byte-identical to the
+    pre-change binary's: Bench 570 and the self-compile 20,416 (tier-0, tier-1, loop entries and
+    data).
+  - The new default against the pre-change test host with `targets`: every tier-0 object is
+    identical. 1 of 141 tier-1 objects (Bench) and 2 of 2,322 (self-compile) differ, each through
+    a different feedback digest caused by snapshot timing.
+- **Correctness leg:** walk check plus the tiny nursery, on 8 jit-core workloads, with off,
+  default and MIN=0: every workload `ok` with equal sizes.
+- **JIT E2E corpus:** default and off each 1,693 passed and 9 failed. The 9 are the same in both
+  passes: the environmental "no current JIT-suite MLIR" set.
+- **Timing against the pre-change binary with profiling off:**
+  - Self-compile: cold +1.0 %, fill +0.6 %, warm -1.9 %, all inside 2 x the recorded spread.
+    Outputs are identical. In the warm row all 312 units with feedback hit their tier-1 entries.
+  - Hello: cold +1.6 %, fill +0.9 %. The warm row's -5.9 % comes from no unit tiering, a
+    head-of-line block that predates U20 (results.md). Recorded, not fixed.
+  - Untiered `-O0` probe cost on jit-core: +0.67 % (geomean). The branch profile cost +2.09 %.
+  - Long runs (plan 03's driver, 9 workloads x 3 processes): no workload worse, geomean -7.55 %.
+    cps-mono -18.8 %, cps-poly -15.0 %, json-parser -14.6 %.
+
+
+### P6 (2026-12-21): warm-run tier stall (U21)
+
+**Diagnosis.** It corrected U20's explanation. A diagnostic warm Hello on a copy of U20's cache,
+with a unit log, showed the actual stall:
+- On a warm start (CGEN_111) the module loads in the background, about 3.9 s for Hello.
+- The tier facts build (`prepareTier` -> `sourceModule()`) waited on the module's latch, holding a
+  tier thread.
+- `takeTier` requires the facts to be prepared, so no tier job could start, cache hits included,
+  until the module was there.
+- U20's warm row exited first (4.1-4.4 s): `0 units tiered up of 34 queued ... 2.659 s facts
+  (loaded in 0.087 s)`.
+
+The two feedback jobs were not the cause. A manifest hit needs neither the module nor the facts;
+only the miss path does.
+
+**Scheduler** (`EcoUnitScheduler.{h,cpp}`, HEAP_106):
+- `TierOptions::moduleReady` is a non-blocking predicate, asked under the mutex: the background
+  module load has ended (`ProgramModuleLoad::ended`, `LoadLatch::done`). `wantTierPrepare` holds
+  the facts build back until it returns true.
+- Tier threads with tier work and nothing to do look again every `kTierModulePollMs` (10 ms,
+  `EcoTiering.h`). The facts build therefore never waits on the latch with a thread held, and
+  tiering 12's A5 rule (no compile thread waiting on a held module load at the join) holds by
+  construction.
+- `TierOptions::lookup` serves the jobs taken before the facts are prepared (`takeTier` admits
+  them when `lookup` is set). It returns `Lowered` (a hit, sent to thread 0's link queue like any
+  object) or the new `TierLowerResult::Deferred`.
+- A deferred unit goes back to `Queued` and is parked (`tierParked_`, with the time it was
+  parked). It holds no thread.
+- `unparkLocked` handles the three ways out:
+  - `Requeue`, after a successful prepare: parked units go back to the front of their class's
+    queue, sorted by the time they became hot, so FIFO order is kept.
+  - `Abandon`, at a stop: parked units become `Abandoned`.
+  - `Drop`, at `finishForExit`: parked units stay `Queued` and never run. Nothing is in flight
+    for them, so the exit never waits on the module.
+- `waitTierIdle` (the drain) waits for parked units. Sync mode is unchanged: it prepares on the
+  demanding thread.
+- The totals gain `tierLookups`, `tierLookupHits`, `tierParked`, `tierParkedNs` and
+  `tierParkedMaxNs`. `--verbose` prints `eco-run: tier: before the facts: L lookups, H found, P
+  parked (X s longest, Y s in all)` when any were made.
+- In the engine (`tierJob`, which serves both `lowerHot` and `lookupHot`), the `!tierFactsUsed_`
+  check is skipped for lookup-only jobs.
+- The lookup's result is noted per unit (`tierLookupNotes_`): done, plus the absent key. A
+  parked unit is therefore not looked up again when it is lowered.
+- A fill run (with a manifest but no hit) also parks the jobs taken during the facts build (Hello
+  6, self-compile 22). Before, they waited in the queue for the same facts.
+
+**Lookup fallback** (`EcoLazyEngine.cpp` `fallbackLookup`, `EcoProgramManifest`, JITC_001,
+JITC_006):
+- **Where the record lives.** In the program manifest, which is written in every default run
+  with the program cache on. The run profile was not used because `ECO_RUN_KEEP_PROFILE` is off
+  by default, and the last-run record has no per-unit data.
+  - Manifest version 2: after each tier-1 (`HotUnit`) entry, one byte (0 or 1), then, if 1, the
+    32-byte feedback digest of the request that entry keyed.
+  - The item version (`kProgramItemVersions`) is 2, so every program key changes once and old
+    manifests are never misread.
+- **Bound.** 33 bytes per tier-1 entry at most. The manifest already holds at most one entry per
+  (kind, id), and a newer record replaces an older one.
+- **The digest, not the text.** The request's key line is `feedback=<digest>`, so the digest
+  alone rebuilds the previous request.
+- **Lookup.** On a tier job's manifest miss, only when this run profiles (so never under
+  `ECO_RUN_TIER_PROFILE=off`) and the fallback is on:
+  - Rebuild this run's request with a stub feedback carrying the recorded digest, or with no
+    feedback when none was recorded.
+  - Skip it when the recorded digest equals this run's.
+  - Accept the manifest entry only when the rebuilt key lines hash to the recorded request
+    digest. This proves the two requests differ in the feedback alone; it is stronger than
+    keying the record by the tier-0 entry key, which the brief suggested.
+  - Look the entry up without counting it in the manifest's hit and miss totals.
+- **A hit.**
+  - It is published like any hot hit; every arm is guarded (CGEN_113).
+  - It records nothing in the manifest: the record keeps naming the request that built the
+    object.
+  - Its tier row's cache column is `fallback`.
+  - A miss lowers this run's own request as before.
+- **Reports.**
+  - `profile.csv` gains a `fallback` column (`hit`, `miss` or `none`) before `void`.
+  - The tier rows of `events.csv` carry `fallback` in the cache column.
+  - `--verbose` prints `eco-run: tier: feedback fallback on|off: H hits of L lookups`.
+- **Switch.** `ECO_RUN_TIER_TEST_FALLBACK=off|on` (test hosts, `EcoTierTesting.h`,
+  `LoadOptions::tierFeedbackFallback`), on by default.
+- **No program cache, no fallback.** With `ECO_RUN_CACHE_PROGRAM=0` there is no manifest. The
+  module is then loaded synchronously, so nothing stalls.
+- **Plausibility check (arm targets seen in this run's site table): not built.** It is not
+  needed: every arm is a descriptor compare, so a stale arm costs one compare and never changes
+  a result (CGEN_113). It would also refuse the very case the fallback serves: a 4-entry
+  first-come table whose second target flips between runs.
+
+**Tests, failing first.** Each new test ran once on the code with only the API surface added,
+and failed (`/tmp/ecorun/jit-opt/u21/testfirst-before.txt`):
+- `UnitScheduler`, "a miss waits for the module parked; hits publish (U21)", and "parked units at
+  the exit and after a stop (U21)".
+- `JitTierCache/hitsWhileModuleHeld`: the warm run with `ModuleLoadHold::UntilExit` publishes
+  every tier-1 hit while the module is held. It uses a new `test/jit/JitMemoryProgramCache.hpp`,
+  moved out of `JitTierCacheTest.cpp`.
+- `JitProfile/FeedbackFallback`: four runs; a fallback hit without feedback, none with the switch
+  off, and a fallback hit back to feedback.
+
+All of them pass after the fix, as does `TestEnvSelect` with the new switch. TSan coverage:
+`jit-scheduler-tsan` has parked tier rounds (a module that loads on a `LoadLatch` at a random
+time, lookups that hit or defer at random, early exits), and `jit-tier-tsan` is clean.
+
+Deliberate expectation updates:
+- the `profile.csv` header in `JitProfile/TierJobReadsProfile`;
+- `run-eco-run-tests.sh` tier-profile;
+- `benchmarks/eco-run-r14-selftest.py`, R6;
+- `EcoRunCacheTest`, `manifest:2`.
+
+**Suites (each once, `/tmp/ecorun/jit-opt/u21/*.txt`):**
+- `test --filter Jit` 253/253, `--filter Unit` 81/81, `--filter UnitScheduler` 53/53;
+- `run-eco-unit-digest-test` 22/22, `run-eco-run-cache-test` 66/66;
+- `check-run-cache-env.py` and its test;
+- `jit-scheduler-tsan` and `jit-tier-tsan` ok, with no TSan warnings;
+- `eco-run-r14-selftest.py` ALL OK;
+- `run-eco-run-tests`: 170 cases, 2 failed. These are the known gdb `crash-parked-listed`
+  pair; U20's four header failures now pass.
+
+**Identity, correctness leg and measurements:** in `benchmarks/jit-runtime-opt-01/results.md`,
+section "U21: warm-run tier stall".
+- The AOT objects are byte-identical.
+- Cold JIT objects with the fallback off are identical wherever the feedback digest is equal.
+- The walk check and tiny nursery pass, including new warm-cache arms.
+- Hello warm tier-ups went from 0/34 to 32/32 (wall flat, 4.30 -> 4.28 s), and the self-compile
+  warm run took 2 objects through the fallback (wall +0.4 %).
+
+Machine: Intel Xeon 6521P, 24 CPUs, Docker.
+
+**Not done:**
+- The full gate, bootstrap and `run-jit-run-e2e-tier`; they are owed on the user's go, together
+  with U20's.
+- A Hello row with a fallback hit (the digests did not change in the measured runs).
+- A `run_cache_test.py` case.
 
 ## Open questions / decisions for the user
 
@@ -1235,7 +2511,9 @@ For the tiering index's Part 3 (the contract this series keeps), applied when ea
    for complete sets of 2..4 members; P0.3 reports how many generic calls the others hold. Include
    them (L7) if the share is large?
 3. **Switch keying.** `ECO_RUN_TIER_PROFILE` run-only (this plan) or keyed like
-   `ECO_RUN_TIER_SWAP` (U13's precedent)?
+   `ECO_RUN_TIER_SWAP` (U13's precedent)? **Recorded at U20 (2026-12-21): run-only**, as
+   recommended, on the task's instruction to take this plan's recommendation; the user has not
+   ruled on it separately.
 4. **The go/no-go bars** of Acceptance: confirm or change. **Must be answered before P0 runs**
    (bars are written before measuring).
 5. **AOT output change** (P1): the tiering series' AOT byte-identity rule is relaxed for P1 only, behind its
@@ -1243,7 +2521,8 @@ For the tiering index's Part 3 (the contract this series keeps), applied when ea
    before P0 runs** (P0.3/P0.4 build scratch AOT variants only, but P1.2 lands compiler code).
 6. **Switch-on rulings.** Every default change (P1's compiler setting, P3/P4's
    `ECO_RUN_TIER_PROFILE`) is made only on the user's ruling after the measurement record (Goal 5).
-   Confirm that a passing record is presented, not acted on.
+   Confirm that a passing record is presented, not acted on. **U20 (2026-12-21):** the user ruled
+   on the record: drop P3, keep P4 and switch it on.
 7. **P1's JIT self-compile row** needs a compiler MLIR built with `lss-dispatch` on, i.e. a compiler
    self-build (P1.5). Go for that run when P1.5 is reached, or accept P1's JIT bar on Bench only?
 
@@ -1254,7 +2533,8 @@ For the tiering index's Part 3 (the contract this series keeps), applied when ea
 - That no upstream MLIR conversion puts `!prof` on translated terminators (A.5; P0.1 checks).
 - How list `case`s on hot paths are lowered (D.14).
 - How `symgraph::EdgeKind` classifies a function address passed to a call (B.8; P1.3).
-- That `defineAbsolute` after links began is sound on JITLink and RuntimeDyld (C.9; P2.1).
+- ~~That `defineAbsolute` after links began is sound on JITLink and RuntimeDyld (C.9; P2.1).~~ Not
+  needed: P2 defines `__eco_prof.<head>` through a second absolute-symbol generator (As built, P2).
 - That RS4GC keeps or strips custom metadata on terminators and loads (Design 2 avoids relying on it).
 - That every `__eco_evaldesc_*` has exactly one run-time address in AOT executables (E.18; P0.5);
   the JIT case follows from verified extraction code but is not run-checked either.
@@ -1263,7 +2543,8 @@ For the tiering index's Part 3 (the contract this series keeps), applied when ea
 - How `__eco_sat_begin` is declared (GC-leaf, `checkMarkerDecls`), the model for `__eco_sat_arms`
   (Design 8; P1.3).
 - That HotSpot C2 inlines eco's JVM closure calls at hot sites (Non-goals; not measured).
-- That the four branch classes give stable keys across identical runs (Design 5; bar K1 measures).
+- ~~That the four branch classes give stable keys across identical runs (Design 5; bar K1 measures).~~
+  Measured in P3 (K1 92.9 %) and improved in P3.5 (97.2 %, one warm pair; As built P3.5).
 - That a call-site string attribute on `__eco_sat_begin` survives translation, cloning for loop
   entries and the backend up to `expandSatMarkers` (Design 8; P4.4's tests show it; LLVM keeps
   call-site attributes through `CloneFunction`, which is LLVM behaviour, not eco code).

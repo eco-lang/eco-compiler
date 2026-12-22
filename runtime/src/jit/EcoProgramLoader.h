@@ -97,6 +97,22 @@ struct LoadOptions {
     TierDetect tierDetect = kDefaultTierDetect;
     uint64_t tierHotCalls = 0;
     uint64_t tierCountScanNs = 0;
+    // The tier-0 profile (CGEN_112; `LazyEngineOptions` says what each does).
+    // eco-run's driver sets `Targets` unless ECO_RUN_TIER_PROFILE=off (user
+    // ruling U20, resolveProductTierProfile); every other host leaves the
+    // default; a test host may set both (`ECO_RUN_TIER_TEST_PROFILE`,
+    // `ECO_RUN_TIER_TEST_PROFILE_MIN`).
+    UnitProfiling tierProfile = UnitProfiling::None;
+    int64_t tierProfileMin = -1;
+    // U21: `LazyEngineOptions::tierFeedbackFallback`; a test host's ECO_RUN_TIER_TEST_FALLBACK=off
+    // clears it.
+    bool tierFeedbackFallback = true;
+    // The run profile (JitRunProfile; `LazyEngineOptions` says what each does). The driver sets
+    // the mode from ECO_RUN_KEEP_PROFILE and `runProfileUse` to kRunProfileKeptUse; a test host
+    // may choose the techniques (ECO_RUN_TIER_TEST_RUNPROF) and trust (…_RUNPROF_TRUST).
+    eco::run::cache::RunProfileMode runProfile = eco::run::cache::RunProfileMode::Off;
+    uint8_t runProfileUse = 0;
+    bool runProfileTrust = false;
     // Hot loop swapping (CGEN_109; `TierSwap` says what each value does).
     // `Off` in every shipped host; a test host may choose another
     // (`ECO_RUN_TIER_TEST_SWAP`). With tiering off it changes nothing.

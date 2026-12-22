@@ -26,8 +26,8 @@ consteval std::size_t fieldCount() {
 // raise the count.
 constexpr std::size_t kObjectLoweringOptionsFields = 7;
 // optLevel, flavour, unitMaxOps, verbose, functionSections, dataSliceGlobals, jitInlineTls
-constexpr std::size_t kUnitRequestFields = 7;
-// moduleName, owned, bodyPrefix, lowering, counting, loopSwap, loopEntry
+constexpr std::size_t kUnitRequestFields = 9;
+// moduleName, owned, bodyPrefix, lowering, counting, loopSwap, loopEntry, profiling, feedback
 // bodyPrefix: keyed, by a line only when it is not kLazyBodyPrefix, so the lines of a tier-0
 // request are the ones written before the field existed (CGEN_107).
 // counting: keyed, by a line only when it is not UnitCounting::None, so the lines of an
@@ -39,6 +39,11 @@ constexpr std::size_t kUnitRequestFields = 7;
 // loopEntry: keyed, by a line only when it is not empty (only with LoopSwap::Entry), so the
 // lines of every other request are unchanged and two entries of one unit never share an entry
 // (CGEN_110).
+// profiling: keyed, by a line only when it is not UnitProfiling::None, so the lines of an
+// unprofiled request are unchanged and a profiled object never shares an entry with an
+// unprofiled one (CGEN_112).
+// feedback: keyed, by `feedback=<digest of its canonical text>` only when set (tier 1 only), so
+// objects lowered with different arms never share an entry (CGEN_112, CGEN_113).
 constexpr std::size_t kCodegenOptionsFields = 3;   // dwarfUnwindAlways, useInitArray, functionSections
 constexpr std::size_t kBackendJobFields = 18;
 // kind, tm, optLevel, needsFramePointerAttr, preRS4GCDumpPath, postRS4GCDumpPath, objectFilePath,
@@ -68,9 +73,12 @@ constexpr std::size_t kPartitionWorkerInfoFields = 6;
 // index: 0 in every unit (a constant of lowerUnitModule, covered by the build ID); exports:
 // UnitRequest::owned (keyed in the request lines); exportsLate: empty in every unit (a
 // constant); deletedLate, markedSurvivors, gcReport: outputs (gcReport reaches the facts).
-constexpr std::size_t kLazyUnitNamesFields = 5;
+constexpr std::size_t kLazyUnitNamesFields = 7;
 // bodyPrefix: UnitRequest::bodyPrefix (keyed); owned: UnitRequest::owned (keyed); counting:
-// UnitRequest::counting (keyed); bodies, externalNames: outputs (in the facts).
+// UnitRequest::counting (keyed); profiling: UnitRequest::profiling (keyed); profilePoints: side
+// state derived from the translated module and the keyed profiling and feedback fields (its
+// site lost flags reach the facts' profile section); bodies, externalNames: outputs (in the
+// facts).
 static_assert(fieldCount<eco::PartitionWorkerInfo>() == kPartitionWorkerInfoFields,
               "PartitionWorkerInfo: classify the new field for the eco-run cache key");
 static_assert(fieldCount<eco::LazyUnitNames>() == kLazyUnitNamesFields,
@@ -173,6 +181,11 @@ void appendUnitRequestKey(const eco::UnitRequest &request, std::string &out) {
     // And the one entry of an entry object (CGEN_110), absent when empty.
     if (!request.loopEntry.empty())
         line(out, "", "loopEntry", escapeValue(request.loopEntry));
+    // The profiling form and the feedback (CGEN_112), each absent by default.
+    if (request.profiling != eco::UnitProfiling::None)
+        line(out, "", "profiling", eco::unitProfilingName(request.profiling));
+    if (request.feedback)
+        line(out, "", "feedback", escapeValue(request.feedback->digest));
     objectLoweringLines(request.lowering, "lowering.", out);
 }
 

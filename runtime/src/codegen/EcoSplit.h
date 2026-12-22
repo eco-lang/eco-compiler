@@ -256,7 +256,23 @@ struct UnitModuleSpec {
     llvm::ArrayRef<uint32_t> owned;   // graph node indices of the unit's functions
     bool withGlobals = false;         // the data unit: every global definition, no function
     bool hiddenProgramDecls = false;  // lazy units: program symbols declared hidden
+    // Tier 1 with feedback arms (CGEN_113, P4): symbols the arms name that the
+    // module must hold whether or not the owned functions name them. A
+    // defined function not owned and of at most kArmImportMaxOps operations
+    // becomes an import copy (`available_externally`, fact-checked, its own
+    // import closure followed); anything else a declaration as extraction
+    // makes it (the owner's attributes, hidden for program symbols).
+    llvm::ArrayRef<uint32_t> extraImports;
 };
+
+// The largest function (MLIR operations, the split's cost) an arm's import
+// list copies rather than declares (P4, Design 9). Provisional.
+inline constexpr uint64_t kArmImportMaxOps = 128;
+
+// The top-level operation of `name` in the facts' (bound) module, or null.
+mlir::Operation *splitFactsOp(const SplitFacts &facts, llvm::StringRef name);
+// The functions `name` calls directly (graph `Call` edges), in edge order.
+std::vector<std::string> splitFactsCallees(const SplitFacts &facts, llvm::StringRef name);
 
 // Builds one module holding `spec.owned` (cloned, never moved), their import
 // copies and the declarations they need, as `lowerMlirSplit` builds a

@@ -10,6 +10,8 @@
 //     v1/<build-id hex>/<k0k1>/<key>.o  entries
 //     v1/tmp/<pid>-<16 hex>.tmp         entries and records being written
 //     v1/last/<program id>.run          the last-run record of one program
+//     v1/last/<profile id>.prof         the run profile of one program (JitRunProfile, JITC_007;
+//                                       plans/jit-runtime-opt-02-cached-profiles.md)
 //
 // - The key (Design 4). The *engine key* is BLAKE3 of a text computed once
 //   per run: the build IDs of eco-run and its shared libraries, the LLVM
@@ -39,8 +41,12 @@
 //   temporary files and records and the trees of other eco-run binaries; after
 //   a run that stored, the least recently used entries of every tree above the
 //   cap. Only names of the store's own patterns are removed.
-// - Prefetch (Design 10): a thread reads the entries the program's last run
-//   linked ahead (posix_fadvise), so a cold page cache costs little.
+// - The reader (Design 10; jit-runtime-opt 02 Design 6): a thread parses the
+//   last-run record and (with the run profile on) the profile once, at the
+//   cache's opening, publishes both, then reads the entries the program's last
+//   run linked ahead (posix_fadvise), so a cold page cache costs little. The
+//   writer writes neither file until the reader parsed them, and never waits
+//   for it.
 //
 // No cache problem changes what the program does or its exit status: each is
 // a miss, or turns the cache off. No lock is shared between processes.
@@ -54,6 +60,7 @@
 #define ECO_RUN_CACHE_H
 
 #include "EcoProgramCache.h"
+#include "EcoRunProfile.h"
 #include "EcoUnitCache.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -205,6 +212,11 @@ struct Config {
     // ECO_RUN_CACHE_PROGRAM=0, the unit level staying on.
     bool programEnabled = true;
     bool verbose = false;             // "eco-run: cache: " lines on stderr (the driver sets it)
+    // The run profile (ECO_RUN_KEEP_PROFILE; plans/jit-runtime-opt-02-cached-profiles.md): with
+    // `Off` its file is neither read nor written. `inputPath` names the program for the
+    // profile id (Design 3).
+    RunProfileMode profileMode = RunProfileMode::Off;
+    std::string inputPath;
 };
 
 // The settings from the command line and ECO_RUN_CACHE, ECO_RUN_CACHE_MAX_SIZE.
@@ -212,6 +224,30 @@ Config resolveConfig(llvm::StringRef cliCacheDir, bool cliNoCache);
 
 // Appends the `off` line to the ECO_RUN_CACHE_REPORT file, if one is named.
 void reportOff(llvm::StringRef reason);
+
+/**
+ * A parsed last-run record (Design 10.1): its engine key, the engine key's text line by line,
+ * its entries in first-link order (heads escaped) and tiering 12's `program` line.
+ */
+struct LastRunRecord {
+    std::string engineHex;
+    std::vector<std::string> keyText;
+    struct Line {
+        eco::jit::CachedKind kind;
+        eco::jit::Digest key;
+        std::string head;   // escaped
+    };
+    std::vector<Line> entries;
+    std::string program;
+};
+
+// Parses the bytes of a last-run record; std::nullopt when malformed (a reader refuses a record
+// with an unknown line kind whole). Pure: tests decode the file a cache wrote with it.
+std::optional<LastRunRecord> decodeLastRunRecord(llvm::StringRef text);
+
+// The id of a program's run profile (Design 3): BLAKE3 of the current directory, the program
+// name and the input's canonical absolute path, newline-separated, as lowercase hex.
+std::string profileIdFor(llvm::StringRef cwd, llvm::StringRef programName, llvm::StringRef canonicalInput);
 
 /**
  * The counts of one run; read from atomics, safe at exit.
@@ -223,6 +259,8 @@ struct Counters {
     uint64_t storeMicros = 0, evictMicros = 0;
     // The program level: items loaded, missed (absent or rejected), stored; sets evicted.
     uint64_t programHits = 0, programMisses = 0, programStored = 0, programEvicted = 0;
+    // The run profile: files written, writes that failed, snapshots dropped at exit.
+    uint64_t profileWrites = 0, profileWriteFailed = 0, profileDropped = 0;
 };
 
 struct WriterState;
@@ -250,7 +288,15 @@ public:
     void linked(const eco::jit::UnitCacheKey &key, eco::jit::LowerReason linkedBy,
                 std::optional<eco::jit::CachedUnit> toStore) override;
     void loadFailed(const eco::jit::UnitCacheKey &key, llvm::StringRef reason) override;
+    // The record as the reader parsed it at the cache's opening (waits for the reader at most
+    // 2 s; the writer's own lines of this run are never returned).
     std::vector<std::string> lastRunHeads(eco::jit::CachedKind kind) override;
+    // The run profile (JitRunProfile): null until the reader is done (and always with the mode
+    // `Off`); `noteProfile` replaces a snapshot not yet written and returns at once.
+    std::shared_ptr<const RunProfileRead> runProfile() override;
+    void noteProfile(ProfileSnapshot snapshot) override;
+    // The profile file's path ("" with the mode `Off`).
+    std::string profilePath() const;
 
     // The program level (EcoProgramCache.h).
     std::optional<eco::jit::LoadedProgramModule> loadModule(const eco::jit::ProgramKey &key) override;
@@ -296,12 +342,18 @@ public:
     void setTestHookBeforeWrite(std::function<void()> hook);
     // Runs Design 9's eviction now, on the calling thread, then the program sets' (A3).
     void evictNowForTest();
+    // Every reader a later `open` starts runs `hold` first (null: none): the profile tests'
+    // blocked reader.
+    static void setTestReaderHold(std::function<void()> hold);
 #endif
 #if defined(ECO_RUN_CACHE_TESTING) || defined(ECO_RUN_CACHE_SETTLE)
     // Waits until the writer's queue is empty and it is idle, at most `ms`. Also in the test
     // host's copy of the library (ECO_RUN_CACHE_SETTLE: ECO_RUN_TIER_TEST_CACHE_SETTLE, tiering
     // 12); never in the library eco-run links.
     bool waitIdleForTest(unsigned ms);
+    // Writes a noted run-profile snapshot now (no rate limit) and waits at most `ms` for it
+    // (ECO_RUN_TIER_TEST_RUNPROF_FLUSH); false when it was not written in time.
+    bool flushProfileForTest(unsigned ms);
 #endif
 
 private:

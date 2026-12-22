@@ -6,6 +6,7 @@
 
 #include "llvm/Support/Process.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 
@@ -48,6 +49,21 @@ CountSource::CountSource(Config config) : config_(std::move(config)) {
             pending_.push_back(u);
             countedUnits_ += 1;
         }
+    const size_t n = config_.counted.size() ? config_.counted.size() : 1;
+    lowBar_ = std::make_unique<std::atomic<uint8_t>[]>(n);
+    for (size_t u = 0; u < n; ++u)
+        lowBar_[u].store(0, std::memory_order_relaxed);
+    const uint64_t full = config_.hotCalls ? config_.hotCalls : 1;
+    lowBarCalls_ = std::max<uint64_t>(1, full / kProfileLowBarDivisor);
+}
+
+void CountSource::setLowBar(uint32_t unit) {
+    if (unit < config_.counted.size())
+        lowBar_[unit].fetch_or(1, std::memory_order_relaxed);
+}
+
+bool CountSource::lowBarVerdict(uint32_t unit) const {
+    return unit < config_.counted.size() && (lowBar_[unit].load(std::memory_order_acquire) & 2) != 0;
 }
 
 void CountSource::attach(const uint64_t *words) {
@@ -76,7 +92,14 @@ void CountSource::poll(int64_t, std::vector<HotVerdict> &over) {
     for (size_t k = 0; k < pending_.size(); ++k) {
         const uint32_t u = pending_[k];
         const uint64_t n = load(u);
+        const bool low = (lowBar_[u].load(std::memory_order_relaxed) & 1) != 0;
         if (n >= threshold) {
+            over.push_back({u, n});
+            verdicts_.fetch_add(1, std::memory_order_relaxed);
+        } else if (low && n >= lowBarCalls_) {
+            // Below the full bar: a class-B verdict (JitRunProfile).
+            lowBar_[u].fetch_or(2, std::memory_order_release);
+            lowBarVerdicts_.fetch_add(1, std::memory_order_relaxed);
             over.push_back({u, n});
             verdicts_.fetch_add(1, std::memory_order_relaxed);
         } else {

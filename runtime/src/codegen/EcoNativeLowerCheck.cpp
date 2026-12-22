@@ -12,7 +12,7 @@
 //                          [--hot-unit=<head>]... [--hot-all]
 //                          [--count-units[=loops]]
 //                          [--swap-census] [--swap-sites[=lazy]] [--loop-entries]
-//                          [--lazy-entries]
+//                          [--lazy-entries] [--profile[=lower]]
 //   eco-native-lower-check <in.mlir> -O<l> --data-slices-check[=<n>]
 //   eco-native-lower-check <in.mlir> -O<l> --program-items-check [--twice]
 //
@@ -69,6 +69,25 @@
 // and one line on stdout: `hot: units <n> lowered <n> refused <n>
 // abi_unstable <n> import_copies tier0 <n> tier1 <n>`. The exit status is 1
 // if a chosen unit failed to lower, was refused, or is not abi_stable.
+//
+// `--profile` (with `--hot-unit` or `--hot-all`; CGEN_112, plan
+// jit-runtime-opt-01 Design 1 and 2a) numbers the branch points of each chosen
+// unit that may tier twice, on the unit module extracted with the base facts
+// (as tier 0 records) and on the tier-1 unit module (as tier 1 would read),
+// and writes the first layout:
+//
+//   <dir>/profile-<k>.txt   `words <n> skipped <n>`, then per function
+//                           `f <member> <hash> <blocks>` and its sites
+//                           `e s<ordinal>:<n>[@word] ...`
+//
+// One more line on stdout: `profile: units <n> functions <n> words <n>
+// skipped <n> differ <n>`; a unit whose two layouts differ is a failure.
+// `--profile=lower` also lowers each such unit's tier-0 object with the
+// profiling form `targets` (and count-loops counters and lazy swap sites, as
+// a tiering run's tier-0 request has them) and checks what the engine's link checks: the
+// object names its unit's block `__eco_prof.<head>` exactly when its layout
+// has words. The line then ends `lowered <n> lost_sites <n> unnamed <n>`
+// (units whose object names no block although its layout has words: failures).
 //
 // `--count-units` lowers the tier-0 object of every unit that may tier
 // (`eco::jit::tierEligible`: not pinned, at most kTierMaxUnitOps ops) with
@@ -148,7 +167,8 @@ int usage() {
     llvm::errs() << "usage: eco-native-lower-check <in.mlir> -O<0-3> --out=<dir> "
                     "[--unit-max-ops=<n>] [--units=<k,...>] [--jit-inline-tls] "
                     "[--hot-unit=<head>]... [--hot-all] [--count-units[=loops]] "
-                    "[--swap-census] [--swap-sites[=lazy]] [--loop-entries] [--lazy-entries]\n";
+                    "[--swap-census] [--swap-sites[=lazy]] [--loop-entries] [--lazy-entries] "
+                    "[--profile[=lower]]\n";
     return 2;
 }
 
@@ -169,7 +189,28 @@ struct HotResult {
     bool refused = false;
     bool abiStable = false;
     uint64_t copiesTier0 = 0, copiesTier1 = 0;
+    // --profile: whether the unit was numbered, and its layout's counts.
+    bool profiled = false, profileDiffers = false;
+    uint64_t profileFunctions = 0, profileWords = 0, profileSkipped = 0;
+    // --profile=lower: the tier-0 object with the form.
+    bool profileLowered = false, profileUnnamed = false;
+    uint64_t profileLost = 0;
 };
+
+// The text of `--profile`'s profile-<k>.txt (file comment).
+std::string profileLayoutText(const eco::ProfileLayout &l) {
+    std::string t = "words " + std::to_string(l.words) + " skipped " + std::to_string(l.skipped) + "\n";
+    for (const eco::ProfileFunction &f : l.functions) {
+        t += "f " + std::to_string(f.member) + " " + f.hash + " " + std::to_string(f.blocks) + "\ne";
+        for (const eco::ProfileSite &s : f.sites) {
+            t += " s" + std::to_string(s.ordinal) + ":" + std::to_string(s.n);
+            if (s.word >= 0)
+                t += "@" + std::to_string(s.word);
+        }
+        t += "\n";
+    }
+    return t;
+}
 
 // Writes `bytes` to `path`; returns false after printing a message.
 bool writeFile(const std::string &path, llvm::StringRef bytes) {
@@ -500,6 +541,8 @@ int main(int argc, char **argv) {
     bool swapCensus = false, swapSites = false, loopEntries = false;
     // CGEN_110: lazy sites at tier 0; one entry object per admitted loop.
     bool lazySites = false, lazyEntries = false;
+    bool profile = false;   // --profile (CGEN_112)
+    bool profileLower = false;   // --profile=lower
     unsigned dataSlicesCheck = 0;   // --data-slices-check: globals per slice, 0 off
     bool programItems = false, twice = false;   // --program-items-check [--twice]
     for (int i = 1; i < argc; ++i) {
@@ -525,6 +568,11 @@ int main(int argc, char **argv) {
             swapSites = lazySites = true;
         } else if (a == "--lazy-entries") {
             lazyEntries = true;
+        } else if (a == "--profile") {
+            profile = true;
+        } else if (a == "--profile=lower") {
+            profile = true;
+            profileLower = true;
         } else if (a == "--program-items-check") {
             programItems = true;
         } else if (a == "--module-format=text") {
@@ -892,6 +940,54 @@ int main(int argc, char **argv) {
                 if (!tier)
                     return failed(tier.takeError());
                 r.copiesTier1 = importCopies(**tier);
+                // --profile: the two numberings of the unit (file comment).
+                if (profile && eco::jit::tierEligible(plan->units[u].ops, plan->units[u].pinned, false)) {
+                    auto l0 = eco::profileCensus(**base, eco::unitRequestFor(*plan, u, lowering));
+                    if (!l0)
+                        return failed(l0.takeError());
+                    auto l1 = eco::profileCensus(**tier, eco::hotUnitRequestFor(*plan, u, lowering));
+                    if (!l1)
+                        return failed(l1.takeError());
+                    r.profiled = true;
+                    r.profileDiffers = !(*l0 == *l1);
+                    r.profileFunctions = l0->functions.size();
+                    r.profileWords = l0->words;
+                    r.profileSkipped = l0->skipped;
+                    if (!writeFile(out + "/profile-" + std::to_string(u) + ".txt", profileLayoutText(*l0)))
+                        ++failures;
+                    if (r.profileDiffers)
+                        report(what, llvm::createStringError("its tier-0 and tier-1 profile layouts differ"));
+                    if (profileLower) {
+                        auto m0 = eco::buildUnitModuleFor(*module, **facts, *plan, u);
+                        if (!m0)
+                            return failed(m0.takeError());
+                        eco::UnitRequest q = eco::unitRequestFor(*plan, u, lowering);
+                        // As the engine's tier-0 request of a tiering run (count-loops,
+                        // lazy swap sites: the defaults since U6 and U13).
+                        q.profiling = eco::UnitProfiling::Targets;
+                        q.counting = eco::UnitCounting::EntriesAndLoops;
+                        q.loopSwap = eco::LoopSwap::LazySites;
+                        auto lo = eco::lowerUnitModule(**m0, q);
+                        if (!lo)
+                            return failed(lo.takeError());
+                        const std::string own =
+                            std::string(eco::kUnitProfilePrefix) + q.owned.front();
+                        const bool names = std::find(lo->externalNames.begin(), lo->externalNames.end(), own) !=
+                                           lo->externalNames.end();
+                        r.profileLowered = true;
+                        for (const eco::ProfileFunction &f : lo->profile.functions)
+                            for (const eco::ProfileSite &s : f.sites)
+                                r.profileLost += s.lost;
+                        r.profileUnnamed = lo->profile.words != 0 && !names;
+                        if (r.profileUnnamed || (names && lo->profile.words == 0))
+                            report(what, llvm::createStringError(
+                                             std::string(names ? "its profiled tier-0 object names its block and its layout has no words ("
+                                                               : "its profiled tier-0 layout has words and its object names no block (") +
+                                             std::to_string(lo->profile.words) + " words, " +
+                                             std::to_string(lo->profile.functions.size()) + " functions, " +
+                                             std::to_string(r.profileLost) + " lost sites)"));
+                    }
+                }
                 // The lazy entries (CGEN_110), before the unit's own lowering
                 // consumes nothing: the census gives the admitted loops.
                 std::vector<std::string> wanted;
@@ -1071,6 +1167,24 @@ int main(int argc, char **argv) {
         llvm::outs() << "hot: units " << hotList.size() << " lowered " << lowered << " refused "
                      << refused << " abi_unstable " << unstable << " import_copies tier0 " << c0
                      << " tier1 " << c1 << "\n";
+        if (profile) {
+            uint64_t pu = 0, pf = 0, pw = 0, ps = 0, pd = 0, pl = 0, plost = 0, pn = 0;
+            for (const HotResult &r : hotResults) {
+                pl += r.profileLowered;
+                plost += r.profileLost;
+                pn += r.profileUnnamed;
+                pu += r.profiled;
+                pf += r.profileFunctions;
+                pw += r.profileWords;
+                ps += r.profileSkipped;
+                pd += r.profileDiffers;
+            }
+            llvm::outs() << "profile: units " << pu << " functions " << pf << " words " << pw << " skipped "
+                         << ps << " differ " << pd;
+            if (profileLower)
+                llvm::outs() << " lowered " << pl << " lost_sites " << plost << " unnamed " << pn;
+            llvm::outs() << "\n";
+        }
     }
     return failures ? 1 : 0;
 }

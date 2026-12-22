@@ -49,11 +49,14 @@ void clearEnvironment() {
                           "ECO_RUN_TIER_TEST_SYNC", "ECO_RUN_TIER_TEST_DRAIN", "ECO_RUN_TIER_TEST_HOLD",
                           "ECO_RUN_TIER_TEST_DETECT", "ECO_RUN_TIER_TEST_HOT_CALLS",
                           "ECO_RUN_TIER_TEST_COUNT_SCAN_MS", "ECO_RUN_TIER_TEST_SWAP",
-                          "ECO_RUN_TIER_TEST_SWAP_LOG", "ECO_RUN_TIER_TEST_LOOP_AFTER"})
+                          "ECO_RUN_TIER_TEST_SWAP_LOG", "ECO_RUN_TIER_TEST_LOOP_AFTER",
+                          "ECO_RUN_TIER_TEST_PROFILE", "ECO_RUN_TIER_TEST_PROFILE_MIN",
+                          "ECO_RUN_TIER_TEST_FALLBACK"})
         unsetenv(v);
 }
 
-// TestEnvSelect: half, list:<file>, SYNC, DRAIN and HOLD; a selection and sync need forced mode.
+// TestEnvSelect: half, list:<file>, SYNC, DRAIN and HOLD; a selection and sync need forced mode;
+// the swap, loop-countdown and profile variables.
 void testEnvSelect() {
     inChild([] {
         clearEnvironment();
@@ -231,6 +234,53 @@ void testEnvSelect() {
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_SWAP: expected ", 0) == 0);
         }
+        // The tier-0 profile (CGEN_112, CGEN_113): off or targets, each overriding what the
+        // product switch set; anything else is refused, the branch forms of P3 included (removed
+        // by U20); the sample minimum 0 to 2^32.
+        clearEnvironment();
+        for (const auto &[text, want] :
+             {std::pair<const char *, eco::UnitProfiling>{"off", eco::UnitProfiling::None},
+              {"targets", eco::UnitProfiling::Targets}}) {
+            setenv("ECO_RUN_TIER_TEST_PROFILE", text, 1);
+            LoadOptions o;
+            o.tierProfile = want == eco::UnitProfiling::None ? eco::UnitProfiling::Targets
+                                                             : eco::UnitProfiling::None;   // overwritten
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env) && env.any && o.tierProfile == want);
+        }
+        for (const char *bad : {"on", "branches", "all"}) {
+            setenv("ECO_RUN_TIER_TEST_PROFILE", bad, 1);
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error == std::string("ECO_RUN_TIER_TEST_PROFILE: expected off or targets, got '") + bad + "'");
+        }
+        unsetenv("ECO_RUN_TIER_TEST_PROFILE");
+        setenv("ECO_RUN_TIER_TEST_PROFILE_MIN", "0", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(o.tierProfileMin == -1);
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierProfileMin == 0);
+        }
+        for (const char *bad : {"-1", "4294967297", "x"}) {
+            setenv("ECO_RUN_TIER_TEST_PROFILE_MIN", bad, 1);
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_PROFILE_MIN: expected ", 0) == 0);
+        }
+        clearEnvironment();
+        // U21: the feedback fallback's switch, on by default.
+        CHILD_CHECK(LoadOptions().tierFeedbackFallback);
+        for (const auto &[text, want] : {std::pair<const char *, bool>{"off", false}, {"on", true}}) {
+            setenv("ECO_RUN_TIER_TEST_FALLBACK", text, 1);
+            LoadOptions o;
+            o.tierFeedbackFallback = !want;
+            CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierFeedbackFallback == want);
+        }
+        setenv("ECO_RUN_TIER_TEST_FALLBACK", "0", 1);
+        {
+            LoadOptions o;
+            CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
+            CHILD_CHECK(error == "ECO_RUN_TIER_TEST_FALLBACK: expected off or on, got '0'");
+        }
         clearEnvironment();
         setenv("ECO_RUN_TIER_TEST_SYNC", "1", 1);   // sync without forced mode
         {
@@ -244,6 +294,40 @@ void testEnvSelect() {
 
 // TestCheckFails: the per-program check fails a forced run whose tier-1 code did not run, and
 // passes or exempts the others.
+// ProductProfileSwitch (user ruling U20, CGEN_112, CGEN_113): the product switch
+// ECO_RUN_TIER_PROFILE is on when unset (kDefaultTierProfileOn), off and on as given, and any
+// other value is refused with the message eco-run prints before any work. The default of every
+// LoadOptions stays None: only eco-run's driver turns the switch into `Targets`.
+void testProductProfileSwitch() {
+    inChild([] {
+        clearEnvironment();
+        unsetenv("ECO_RUN_TIER_PROFILE");
+        std::string error;
+        bool on = false;
+        CHILD_CHECK(eco::jit::kDefaultTierProfileOn);
+        CHILD_CHECK(eco::jit::resolveProductTierProfile(on, error) && on && error.empty());
+        setenv("ECO_RUN_TIER_PROFILE", "off", 1);
+        CHILD_CHECK(eco::jit::resolveProductTierProfile(on, error) && !on);
+        setenv("ECO_RUN_TIER_PROFILE", "on", 1);
+        CHILD_CHECK(eco::jit::resolveProductTierProfile(on, error) && on);
+        for (const char *bad : {"", "targets", "1", "branches"}) {
+            setenv("ECO_RUN_TIER_PROFILE", bad, 1);
+            error.clear();
+            CHILD_CHECK(!eco::jit::resolveProductTierProfile(on, error));
+            CHILD_CHECK(error == std::string("ECO_RUN_TIER_PROFILE: expected off or on, got '") + bad + "'");
+        }
+        unsetenv("ECO_RUN_TIER_PROFILE");
+        LoadOptions o;
+        CHILD_CHECK(o.tierProfile == eco::UnitProfiling::None);
+        // A test host's variable overrides what the driver set from the product switch.
+        o.tierProfile = eco::UnitProfiling::Targets;
+        setenv("ECO_RUN_TIER_TEST_PROFILE", "off", 1);
+        CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierProfile == eco::UnitProfiling::None);
+        clearEnvironment();
+        return 0;
+    });
+}
+
 void testCheckFails() {
     inChild([] {
         bool exempt = true;
@@ -301,6 +385,7 @@ void registerJitTierTestEnvTests(Testing::TestSuite &suite) {
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("JitTier/TestEnvSelect", testEnvSelect));
     suite.add(Testing::TestCase("JitTier/TestCheckFails", testCheckFails));
+    suite.add(Testing::TestCase("JitTier/ProductProfileSwitch", testProductProfileSwitch));
 #else
     (void)suite;
 #endif

@@ -682,6 +682,7 @@ struct IsolatedSuites {
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> gcPressure;
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> kernelIsolated;
     std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> jitTierRun;
+    std::unique_ptr<IsolatedTestRunner::IsolatedTestCaseSuite> jitProfileRun;
 };
 
 static IsolatedSuites buildIsolatedSuites() {
@@ -736,6 +737,11 @@ static IsolatedSuites buildIsolatedSuites() {
     // engine and one program run per process.
     s.jitTierRun = std::make_unique<IsolatedTestRunner::IsolatedTestCaseSuite>("JitTierRun");
     registerJitTierRunTests(*s.jitTierRun);
+
+    // JitProfile cases that run a program on a heap (plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md):
+    // spawned per case, so no earlier case's heap is inherited (HEAP_007).
+    s.jitProfileRun = std::make_unique<IsolatedTestRunner::IsolatedTestCaseSuite>("JitProfileRun");
+    registerJitProfileRunTests(*s.jitProfileRun);
 
     // Sustained-pressure GC tests (multi-MB nursery + old gen, real eco_alloc_*).
     // Run each case in a spawned child so a SEGV/abort in one test only fails
@@ -853,7 +859,8 @@ static int runIsolatedChild(int argc, char* argv[]) {
     if (kind == "case" && args.size() == 3) {
         IsolatedSuites s = buildIsolatedSuites();
         for (auto* suite : {s.platformServices.get(), s.sliceCrashers.get(), s.largeBodyChurn.get(),
-                            s.gcPressure.get(), s.kernelIsolated.get(), s.jitTierRun.get()}) {
+                            s.gcPressure.get(), s.kernelIsolated.get(), s.jitTierRun.get(),
+                            s.jitProfileRun.get()}) {
             if (suite->getName() == args[1]) return suite->runCaseInChild(result, args[2]);
         }
         std::cerr << "isolated child: no isolated suite named '" << args[1] << "'\n";
@@ -1366,10 +1373,14 @@ int main(int argc, char* argv[]) {
     registerJitTierUpTests(jitTierTests);
     registerJitTierTestEnvTests(jitTierTests);
     registerJitCountTests(jitTierTests);
+    registerJitProfileTests(jitTierTests);
     registerJitSwapTests(jitTierTests);
     // Tier-1 objects in the unit cache (plans/eco-run-tiering-07-cache.md)
     Testing::TestSuite jitTierCacheTests("JitTierCache");
     registerJitTierCacheTests(jitTierCacheTests);
+    // Run profiles kept between runs (plans/jit-runtime-opt-02-cached-profiles.md)
+    Testing::TestSuite jitRunProfTests("JitRunProf");
+    registerJitRunProfTests(jitRunProfTests);
     // Hot detection by sampling (plans/eco-run-tiering-05-hot-sampler.md)
     Testing::TestSuite jitTieringTests("JitTiering");
     registerJitTieringTests(jitTieringTests);
@@ -1624,6 +1635,7 @@ int main(int argc, char* argv[]) {
     auto gcPressureTests = std::move(isolated.gcPressure);
     auto kernelIsolatedTests = std::move(isolated.kernelIsolated);
     auto jitTierRunTests = std::move(isolated.jitTierRun);
+    auto jitProfileRunTests = std::move(isolated.jitProfileRun);
 
     // Codegen tests (MLIR lowering and JIT execution) - parallel isolated execution
     //
@@ -1726,7 +1738,9 @@ int main(int argc, char* argv[]) {
     suite.add(std::move(jitLinkTests));
     suite.add(std::move(jitTierTests));
     suite.add(std::move(jitTierCacheTests));
+    suite.add(std::move(jitRunProfTests));
     suite.add(std::move(jitTierRunTests));
+    suite.add(std::move(jitProfileRunTests));
     suite.add(std::move(jitTieringTests));
     suite.add(std::move(tlsOffsetsTests));
     suite.add(std::move(tlsRelocRewriteTests));

@@ -14,7 +14,7 @@
 #                   elm-time and eco-kernel (STORM_FAMILIES replaces the list);
 #   eco-run         the target run-eco-run-tests;
 #   eco-run-e2e     only with --with-eco-run-e2e: the eco/system programs of the AOT corpus through
-#                   the eco-run binary (TEST_FILTER=eco-system/ ECO_RUN_E2E_ENGINE=eco-run, target
+#                   the eco-run binary (TEST_FILTER=eco-system/, target
 #                   run-jit-run-e2e). It belongs with Gate B2.
 #
 # A leg passes when its suite passes and the storm reached its programs:
@@ -68,7 +68,7 @@ for f in $FAMILIES; do
 done
 leg eco-run cmake --build "$BUILD" --target run-eco-run-tests
 if [ "$WITH_E2E" = 1 ]; then
-    leg eco-run-e2e env TEST_FILTER=eco-system/ ECO_RUN_E2E_ENGINE=eco-run \
+    leg eco-run-e2e env TEST_FILTER=eco-system/ \
         cmake --build "$BUILD" --target run-jit-run-e2e
 fi
 

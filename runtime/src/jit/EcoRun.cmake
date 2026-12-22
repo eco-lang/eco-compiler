@@ -15,7 +15,7 @@ set(_eco_run_version "${ECO_VERSION_USER_FACING}")
 
 # The eco-run object cache (plans/eco-run-jit-13-warm-start-cache.md, Design 5-11): LLVM Support
 # only, no MLIR and no runtime.
-add_library(EcoRunCache STATIC ${_eco_run_dir}/EcoRunCache.cpp)
+add_library(EcoRunCache STATIC ${_eco_run_dir}/EcoRunCache.cpp ${_eco_run_dir}/EcoRunProfile.cpp)
 target_include_directories(EcoRunCache PUBLIC ${_eco_run_dir})
 target_link_libraries(EcoRunCache PUBLIC LLVMSupport Threads::Threads)
 target_compile_features(EcoRunCache PUBLIC cxx_std_20)
@@ -93,7 +93,8 @@ target_link_libraries(EcoRunDriverTierTest PUBLIC EcoProgramLoader EcoJitSymbols
 # The test host's copy of the cache (tiering 12, ECO_RUN_TIER_TEST_CACHE_SETTLE): compiled again
 # with ECO_RUN_CACHE_SETTLE, which adds `Cache::waitIdleForTest`, so a test host can wait for the
 # writer before it exits. The EcoRunCache library that eco-run links has no such call (M8).
-add_library(EcoRunCacheTierTest STATIC EXCLUDE_FROM_ALL ${_eco_run_dir}/EcoRunCache.cpp)
+add_library(EcoRunCacheTierTest STATIC EXCLUDE_FROM_ALL ${_eco_run_dir}/EcoRunCache.cpp
+    ${_eco_run_dir}/EcoRunProfile.cpp)
 target_include_directories(EcoRunCacheTierTest PUBLIC ${_eco_run_dir})
 target_link_libraries(EcoRunCacheTierTest PUBLIC LLVMSupport Threads::Threads)
 target_compile_features(EcoRunCacheTierTest PUBLIC cxx_std_20)
@@ -161,6 +162,7 @@ endif()
 if(NOT WIN32)
     add_executable(eco-run-cache-test EXCLUDE_FROM_ALL
         ${CMAKE_SOURCE_DIR}/test/jit/EcoRunCacheTest.cpp ${_eco_run_dir}/EcoRunCache.cpp
+        ${CMAKE_SOURCE_DIR}/test/jit/EcoRunProfileTest.cpp ${_eco_run_dir}/EcoRunProfile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../platform/Spawn.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../platform/SignalReserve.cpp)
     target_compile_definitions(eco-run-cache-test PRIVATE ECO_RUN_CACHE_TESTING=1)

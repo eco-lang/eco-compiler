@@ -30,7 +30,11 @@
 ECO_RUN_CACHE_ENV_KEYED("ECO_RUN_TIER_SWAP", "EcoTiering.cpp resolveProductTierSwap, EcoRunDriver.cpp")
 
 // Run-only: eco-run's own settings (M23; among them ECO_RUN_CACHE_PROGRAM, which turns the
-// program level of the cache off, plans/eco-run-tiering-12-lazy-cached-startup.md A1), the heap
+// program level of the cache off, plans/eco-run-tiering-12-lazy-cached-startup.md A1, and
+// ECO_RUN_KEEP_PROFILE, the run profile, JITC_007, which changes no object; and
+// ECO_RUN_TIER_PROFILE, the tier-0 target profile's product switch, user ruling U20, CGEN_112:
+// run-only as plan 01's OQ3 recommends, since its values give different request key lines
+// already, `profiling=targets` at tier 0 and `feedback=<digest>` at tier 1), the heap
 // configuration (HEAP_082: no lowering code reads it), the harnesses.
 ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_RUN_")
 ECO_RUN_CACHE_ENV_RUN_ONLY_PREFIX("ECO_GC_")

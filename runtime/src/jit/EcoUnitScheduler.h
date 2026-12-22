@@ -95,9 +95,12 @@ enum class TierState : uint8_t {
 const char *tierStateName(TierState s);
 
 /**
- * How a `TierOptions::lower` call ended.
+ * How a `TierOptions::lower` or `TierOptions::lookup` call ended. `Deferred`
+ * comes only from `lookup`: the unit's object was not found without the
+ * module and nothing was kept, so the unit waits, parked, for the tier facts
+ * (user ruling U21).
  */
-enum class TierLowerResult : uint8_t { Lowered, Abandoned, Cancelled };
+enum class TierLowerResult : uint8_t { Lowered, Abandoned, Cancelled, Deferred };
 
 /**
  * The state of one lazy loop site's entry job (HEAP_108,
@@ -165,6 +168,23 @@ struct TierOptions {
     // `finishForExit`. False (or std::bad_alloc) stops tiering for the run
     // unless the scheduler is closing. Null: nothing to build.
     std::function<bool(const std::atomic<bool> &cancel)> prepare;
+    // U21 (plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md P6):
+    // whether the program's module is there for `prepare`, which would wait for
+    // it while holding a tier thread. Non-blocking, called under the mutex; once
+    // true it is not asked again. Null: always. The facts are built only once it
+    // is true; tier threads look again every kTierModulePollMs while a job waits.
+    std::function<bool()> moduleReady;
+    // U21: the part of a tier job that needs neither the module nor the facts
+    // (the engine: its cache lookups through the program manifest), run instead
+    // of `lower` for a job taken before the facts are prepared. Lowered: the
+    // object is kept for `publish` as `lower`'s; Deferred: nothing kept, and the
+    // unit goes back to Queued, parked (it holds no thread), until the facts
+    // are prepared, then to the front of its class's queue in the order it
+    // became hot; Abandoned and Cancelled as `lower`'s. Null: no job is taken
+    // before the facts are prepared (the behaviour before U21).
+    std::function<TierLowerResult(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
+                                  const std::atomic<bool> *cancel)>
+        lookup;
     // Lowers `unit` at the tier-up level and keeps the object for `publish`.
     // `queuedAt` is when the unit became hot. Once `cancel` is set it may
     // return Cancelled. std::bad_alloc counts as Abandoned. Never on compile
@@ -343,6 +363,7 @@ struct LazyTotals {
     uint8_t tierPolicy = 0;           // 1 when tiering was running as main started
     uint16_t tierThreads = 0;         // k (1 under the fallback)
     uint32_t tierQueued = 0;          // units queued
+    uint32_t tierLowBarQueued = 0;    // of them, in class B (JitRunProfile's low bar)
     uint32_t tierLowered = 0;         // tier jobs that produced an object
     uint32_t tierPublished = 0;       // units that reached Hot
     uint32_t tierAbandoned = 0;       // units abandoned
@@ -350,6 +371,14 @@ struct LazyTotals {
     uint64_t tierNs = 0;              // wall time of lower + publish, summed over threads
     uint64_t tierFactsNs = 0;         // wall time of `prepare`
     uint64_t tierExitWaitNs = 0;      // from finishForExit to the last tier work in flight ending
+    // U21: jobs `lookup` ran (before the facts were prepared), those it published,
+    // and the units it parked, with their parked time (summed and longest; a unit
+    // dropped at exit or by a stop counts until then).
+    uint32_t tierLookups = 0;
+    uint32_t tierLookupHits = 0;
+    uint32_t tierParked = 0;
+    uint64_t tierParkedNs = 0;
+    uint64_t tierParkedMaxNs = 0;
     // Filled by the engine: first calls after main that returned a tier-1
     // body (plus 1 when eco_main's unit is Hot as main starts), and, in sync
     // mode, first calls of a unit of the sync set that returned a tier-0 body.
@@ -374,6 +403,13 @@ struct LazyTotals {
              tierLoopFailed = 0, tierLoopCancelled = 0, tierLoopAbandoned = 0;
     uint64_t tierLoopNs = 0, tierLoopLatencyNsSum = 0, tierLoopLatencyNsMax = 0;
     uint64_t tierLoopTextBytes = 0;
+    // The run profile (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md Design 11),
+    // filled by the engine, all 0 with it off: the own section's records and runs as read, units
+    // predicted (LB vote), units seeded (SD), snapshots noted, units published with a key ready,
+    // low-bar verdicts (class B), and the time from main to the join (0: not joined).
+    uint32_t runProfRecords = 0, runProfRuns = 0, runProfPredicted = 0, runProfSeeded = 0;
+    uint32_t runProfSnapshots = 0, runProfUnits = 0, runProfLowBarVerdicts = 0;
+    uint64_t runProfJoinNs = 0;
 };
 
 // The requester of a unit no call asked for (start-up, pinned and eager
@@ -527,7 +563,14 @@ public:
     // fixes the set. Otherwise returns false and changes nothing, so a unit
     // is queued at most once. The one way detection reaches the scheduler;
     // any thread, takes only the mutex.
-    bool requestTierUp(uint32_t unit);
+    // `lowBar` (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md Design 7): the verdict
+    // came at the run profile's low bar, below the detector's full bar: the unit is queued in
+    // class B, after every class-A unit (full-bar verdicts, FIFO); class B is FIFO too.
+    bool requestTierUp(uint32_t unit, bool lowBar = false);
+    // The run profile joined (Design 6, step 3): with `prepareEarly` the tier facts are built as
+    // soon as a tier thread is free, before any unit is queued (the early facts, Open decision
+    // 10). Any thread, takes only the mutex.
+    void profileJoined(bool prepareEarly);
     // Lazy loop entries (HEAP_108): site `site` of `unit` was seen requested.
     // Queues its entry job and returns true when the site is None, `unit` is
     // Hot, main has started and tiering runs (on, not stopped, not closing);
@@ -606,7 +649,19 @@ private:
     // Whether `unit` is eligible, Cold and admitted by the selection.
     bool tierCandidate(uint32_t unit) const;
     // Queues a candidate (Cold -> Queued).
-    void queueTierLocked(uint32_t unit);
+    void queueTierLocked(uint32_t unit, bool lowBar = false);
+    // Whether any tier unit job (class A or B, parked ones included) or entry job is queued.
+    bool tierWorkQueuedLocked() const {
+        return !tierQueue_.empty() || !tierLowQueue_.empty() || !entryQueue_.empty() ||
+               !tierParked_.empty();
+    }
+    // U21: whether the program's module is there (`TierOptions::moduleReady`, asked until true).
+    bool moduleThereLocked();
+    // U21: the parked units leave the park: back to the front of their class's queue in the
+    // order they became hot (`Requeue`, once the facts are prepared), Abandoned (`Abandon`, a
+    // stop) or left Queued and never run (`Drop`, the exit). Their parked time is counted.
+    enum class Unpark { Requeue, Abandon, Drop };
+    void unparkLocked(Unpark how);
     // The speculative and tier jobs running and the facts build.
     unsigned backgroundRunning() const {
         return speculativeRunning_ + tierRunning_ + (tierPreparing_ ? 1u : 0u);
@@ -719,6 +774,12 @@ private:
     std::vector<TierState> tierStates_;
     std::vector<std::chrono::steady_clock::time_point> tierQueuedAt_;
     std::deque<uint32_t> tierQueue_, tierLinkQueue_;
+    std::deque<uint32_t> tierLowQueue_;   // class B: low-bar verdicts (JitRunProfile)
+    std::vector<uint8_t> tierLowBar_;     // per unit: queued in class B
+    // U21: units whose `lookup` deferred them, with when; parked until the facts are prepared.
+    std::vector<std::pair<uint32_t, std::chrono::steady_clock::time_point>> tierParked_;
+    bool moduleSeen_ = false;             // `moduleReady` said true (or there is none)
+    bool prepareEarly_ = false;           // the run profile asked for early facts
     unsigned tierRunning_ = 0, tierLinking_ = 0;
     bool tierPrepared_ = false, tierPreparing_ = false, tierStopped_ = false;
     std::atomic<bool> tierPrepareCancel_{false};   // set by finishForExit

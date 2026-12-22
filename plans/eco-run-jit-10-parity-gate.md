@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-17
-remaining: "Every corpus-sized run waits for the user's go: the whole quick leg inside `full` (its 2-minute budget is unmeasured), Stage 3 (`eco-boot-verify`) and then steps 11 (self-parity over the corpus; the static pre-pass is done only for printed RSS values), 12 (Gate B2 and the census), 12a.2-5 (eager, units0, spec-off, spec-plan legs), 13.3 (filtered and whole GC leg, the latter at the series end with ECO_HEAP_VALIDATE), 14 (dev mode), the whole JIT suite lazy and with ECO_JIT_EAGER=1, and `run-aot-e2e` to show the aot engine's verdicts unchanged."
+updated: 2026-12-22
+remaining: "User ruling 2026-12-22: the parity engine is removed (see \"Ruling 2026-12-22\" at the end); eco-run is judged by each test's own checks only, so step 11 (self-parity) is dropped. Every corpus-sized run waits for the user's go: the whole quick leg inside `full` (its 2-minute budget is unmeasured), Stage 3 (`eco-boot-verify`) and then steps 12 (Gate B2 and the census), 12a.2-5 (eager, units0, spec-off, spec-plan legs), 13.3 (filtered and whole GC leg, the latter at the series end with ECO_HEAP_VALIDATE), 14 (dev mode), the whole JIT suite lazy and with ECO_JIT_EAGER=1, and `run-aot-e2e` to show the aot engine's verdicts unchanged."
 ---
 
 # `eco run` JIT 10: the parity gate
@@ -2166,3 +2166,29 @@ information, not measurements against a bar):
 Not measured (the user's go): the quick leg's wall time inside `full`, Gate B2 and its legs, the
 GC leg, dev mode, the Stage 2-4 build time.
 
+## Ruling 2026-12-22: no parity checking
+
+The user ruled that eco-run need not match the native executable exactly: passing each E2E test's
+ordinary checks is enough. Removed:
+
+- The `parity` engine of `test/aot_e2e_main.cpp` (with `--parity-self`, `--checks=parity-only`,
+  `--keep-binaries`, BOTH-FAIL, the native-run timeout) and `test/ParityCompare.hpp`. The runner has
+  the `aot` and `eco-run` engines; `--self-test` keeps the level rule and `--require-hot` cases.
+- The `-- PARITY:` and `-- PARITY-MASK:` directives (`test/CheckPatterns.hpp`, the JVM runner's
+  list). The one use of `-- PARITY: level` became `-- LEVEL-DEPENDENT: <reason>`: the eco-run engine
+  skips such a test unless eco-run compiles every unit at -O2 (a skip, not a comparison).
+- Gate B2 (`run-jit-run-e2e`), its GC leg and the tier legs (`run-jit-run-e2e-tier`, script renamed
+  `test/scripts/run-eco-run-tier-legs.sh`) run the eco-run engine. The GC legs no longer forgive a
+  check that fails natively as well (BOTH-FAIL): such a test now fails.
+- `test/scripts/check-eco-run-process.sh` checks eco-run against expected results only; the native
+  probes are not built.
+- `test/eco-run/run-eco-run-tests.sh`: the cases hello-parity, args-parity, exit-parity,
+  gc-small-nursery-parity, crash-null-native-parity and stack-overflow-parity are removed
+  (stack-overflow keeps eco-run's own check as `stack-overflow`); deep-recursion,
+  gc-small-nursery(-speculate), pipe-closed and crash-overflow check expected values instead of the
+  native run (DeepRecursionRun's executable still measures the native stack depth). The gdb cases
+  crash-parked-listed and crash-parked-listed-tier are removed too (gdb 13.1 cannot make the
+  injected call on this AMX host; `JitToolingTest` covers the parked listing).
+- Invariant JIT_PARITY_001 is replaced by JIT_E2E_001.
+
+Step 11 (self-parity calibration) is dropped: it existed only for the comparison.

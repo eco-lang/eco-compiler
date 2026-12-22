@@ -68,6 +68,10 @@ struct Options {
     std::string readyFile;              // --ready-file; empty: none
     bool reportLowering = false;        // --report-lowering or ECO_RUN_REPORT_LOWERING=1
     bool verbose = false;               // --verbose: "eco-run: ..." progress lines on stderr
+    // ECO_RUN_KEEP_PROFILE (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md) as
+    // checked by the parser: "off", "record" or "on"; empty when the variable is not set (then
+    // cache::kRunProfileDefaultMode, `on`).
+    std::string runProfile;
     std::vector<std::string> guestArgs; // every argument after the first --
 };
 

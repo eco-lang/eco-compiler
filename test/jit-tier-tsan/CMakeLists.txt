@@ -12,7 +12,8 @@
 #   cmake --build build --target jit-tier-tsan
 #   build/test/jit-tier-tsan/jit-tier-tsan
 #
-# Pass: "ok slots", "ok slab-pages", "ok coresync", "ok stackmap", "ok index", "ok ring", "ok",
+# Pass: "ok slots", "ok slab-pages", "ok coresync", "ok stackmap", "ok index", "ok ring", the
+# count, either, swap, lazy and profile arms (runtime/src/jit/EcoUnitProfile.cpp, CGEN_112), "ok",
 # exit 0, no
 # "WARNING: ThreadSanitizer".
 #
@@ -31,7 +32,8 @@ llvm_map_components_to_libnames(ECO_TSAN_LLVM_LIBS support)
 set(ECO_JIT ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/jit)
 set(ECO_ALLOCATOR ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/allocator)
 add_executable(jit-tier-tsan tier_race.cpp ${ECO_JIT}/CodeSlab.cpp ${ECO_JIT}/EcoCoreSync.cpp
-    ${ECO_JIT}/EcoHotSampler.cpp ${ECO_JIT}/EcoUnitCounters.cpp ${ECO_JIT}/EcoLoopSwapPage.cpp ${ECO_ALLOCATOR}/StackMap.cpp)
+    ${ECO_JIT}/EcoHotSampler.cpp ${ECO_JIT}/EcoUnitCounters.cpp ${ECO_JIT}/EcoLoopSwapPage.cpp
+    ${ECO_JIT}/EcoUnitProfile.cpp ${ECO_ALLOCATOR}/StackMap.cpp)
 # ${ECO_JIT}/.. for EcoHotSampler.cpp's "platform/SignalReserve.hpp" (constants only).
 target_include_directories(jit-tier-tsan PRIVATE ${ECO_JIT} ${ECO_ALLOCATOR} ${ECO_JIT}/..)
 target_include_directories(jit-tier-tsan SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})

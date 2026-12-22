@@ -2,6 +2,8 @@
 
 #include "EcoUnitLowering.h"
 
+#include "EcoProfile.h"
+
 #include "EcoLoopSwap.h"
 
 #include "LoweringStats.h"
@@ -225,7 +227,7 @@ UnitRequest dataUnitRequest(const ObjectLoweringOptions &lowering) {
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
 buildUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
-                   const UnitPlan &plan, uint32_t u) {
+                   const UnitPlan &plan, uint32_t u, llvm::ArrayRef<std::string> extraImports) {
     if (u >= plan.units.size())
         return llvm::createStringError(std::errc::invalid_argument,
                                        "no unit %u in the plan", u);
@@ -241,8 +243,67 @@ buildUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
     UnitModuleSpec spec;
     spec.owned = nodes;
     spec.hiddenProgramDecls = true;
+    std::vector<uint32_t> extra;
+    if (!extraImports.empty()) {
+        std::vector<llvm::StringRef> en(extraImports.begin(), extraImports.end());
+        for (uint32_t i : splitFactsNodes(facts, en))
+            if (i != UINT32_MAX)
+                extra.push_back(i);
+        spec.extraImports = extra;
+    }
     PartitionWorkerInfo info;
     return cloneUnitModule(module, facts, spec, info);
+}
+
+std::shared_ptr<const UnitFeedback> resolveFeedbackArms(const SplitFacts &facts,
+                                                        std::shared_ptr<const UnitFeedback> feedback) {
+    if (!feedback)
+        return feedback;
+    bool any = false;
+    for (const FeedbackFunction &f : feedback->functions)
+        any = any || !f.sites.empty();
+    if (!any)
+        return feedback;
+    auto out = std::make_shared<UnitFeedback>(*feedback);
+    for (FeedbackFunction &f : out->functions)
+        for (FeedbackSite &site : f.sites) {
+            site.entries.assign(site.descs.size(), "");
+            for (size_t k = 0; k < site.descs.size(); ++k) {
+                auto g = llvm::dyn_cast_or_null<mlir::LLVM::GlobalOp>(splitFactsOp(facts, site.descs[k]));
+                if (!g || site.n == 0 || g.getInitializerRegion().empty())
+                    continue;
+                for (mlir::Operation &op : g.getInitializerRegion().front()) {
+                    auto iv = llvm::dyn_cast<mlir::LLVM::InsertValueOp>(&op);
+                    if (!iv)
+                        continue;
+                    llvm::ArrayRef<int64_t> pos = iv.getPosition();
+                    if (pos.size() != 2 || pos[0] != 6 || pos[1] != (int64_t)site.n)
+                        continue;
+                    if (auto a = iv.getValue().getDefiningOp<mlir::LLVM::AddressOfOp>())
+                        site.entries[k] = a.getGlobalName().str();
+                }
+            }
+        }
+    return out;
+}
+
+std::vector<std::string> armImportNames(const SplitFacts &facts, const UnitFeedback &feedback) {
+    std::vector<std::string> out;
+    auto add = [&](const std::string &n) {
+        if (!n.empty() && std::find(out.begin(), out.end(), n) == out.end())
+            out.push_back(n);
+    };
+    for (const FeedbackFunction &f : feedback.functions)
+        for (const FeedbackSite &site : f.sites)
+            for (size_t k = 0; k < site.descs.size() && k < site.entries.size(); ++k) {
+                if (site.entries[k].empty())
+                    continue;
+                add(site.descs[k]);
+                add(site.entries[k]);
+                for (const std::string &c : splitFactsCallees(facts, site.entries[k]))
+                    add(c);
+            }
+    return out;
 }
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
@@ -357,6 +418,16 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     }
     if (request.loopSwap != LoopSwap::Entry && !request.loopEntry.empty())
         return fail("a loop entry is named without the entry form (CGEN_110)");
+    // Only a tier-0 code unit records a profile, and only tier 1 is told one
+    // (CGEN_112).
+    if (request.profiling != UnitProfiling::None) {
+        if (hot)
+            return fail("a tier-1 request carries no profiling form (CGEN_112)");
+        if (request.owned.empty())
+            return fail("the data unit carries no profiling form (CGEN_112)");
+    }
+    if (request.feedback && !hot)
+        return fail("a tier-0 request carries no feedback (CGEN_112)");
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     if (cancelled())
         return llvm::make_error<LoweringCancelled>();
@@ -407,6 +478,18 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (hasReachabilityStamp(*lm))
         if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
             return fail(llvm::toString(std::move(err)));
+    // The profile's numbering (CGEN_112), here, where both tiers have the
+    // same IR: before the loop-swap transforms and every backend pass.
+    ProfileLayout profile;
+    ProfilePoints profilePoints;
+    if (request.profiling != UnitProfiling::None)
+        numberProfileSites(*lm, request.owned, kTierProfileUnitWordsMax, profile, &profilePoints);
+    // The tier-1 feedback (CGEN_113, Design 8): the arms as call-site
+    // attributes, here, before the loop-swap transforms (whose loop entries
+    // then clone them) and every backend pass. No instruction.
+    ProfileApplied profileApplied;
+    if (request.feedback)
+        profileApplied = applyUnitFeedback(*lm, request.owned, *request.feedback);
     // Loop swapping (CGEN_109), on the translated IR, which is the same for
     // both tiers: swap sites at tier 0, loop entries at tier 1.
     // The lazy forms (CGEN_110): lazy sites at tier 0; one loop entry, the
@@ -464,6 +547,13 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (!entry)
         names.owned = request.owned;
     names.counting = request.counting;
+    if (request.profiling != UnitProfiling::None && !profile.functions.empty()) {
+        names.profiling = request.profiling;
+        names.profilePoints = &profilePoints;
+    }
+    // Tier 1 with feedback: the side table carries the arm calls (CGEN_113).
+    if (request.feedback && profileApplied.arms > 0)
+        names.profilePoints = &profilePoints;
     llvm::SmallVector<char, 0> buffer;
 
     EcoBackendJob job;
@@ -526,12 +616,76 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         if (!refusal.empty())
             return fail("tier-1 object refused (CGEN_107): " + refusal);
     }
+    // The layout says what the object does (CGEN_112): lost sites marked, and
+    // no words when every site was lost and so no probe names the block.
+    if (!profile.empty())
+        settleProfileLayout(profile, profilePoints,
+                            !request.owned.empty() &&
+                                std::find(names.externalNames.begin(), names.externalNames.end(),
+                                          std::string(kUnitProfilePrefix) + request.owned.front()) !=
+                                    names.externalNames.end());
+    out.profile = std::move(profile);
+    out.profileApplied = profileApplied;
+    out.profileApplied.armsEmitted = profilePoints.armsEmitted;
+    out.profileApplied.armsInlined = profilePoints.armsInlined;
     out.bodies = std::move(names.bodies);
     out.swap = std::move(swap);
     out.gcReport = std::move(info.gcReport);
     out.externalNames = std::move(names.externalNames);
     out.diagnostics = std::move(llvmDiags.warnings);
     return std::move(out);
+}
+
+llvm::Expected<ProfileLayout> profileCensus(mlir::ModuleOp unitModule, const UnitRequest &request) {
+    llvm::LLVMContext ctx;
+    std::unique_ptr<llvm::Module> lm = mlir::translateModuleToLLVMIR(
+        unitModule, ctx, request.moduleName, /*disableVerification=*/true);
+    if (!lm)
+        return llvm::make_error<LoweringError>(LoweringStage::Backend,
+                                               request.moduleName + ": translation failed");
+    if (llvm::Function *mf = lm->getFunction("main"))
+        mf->setName("eco_main");
+    if (hasReachabilityStamp(*lm))
+        if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
+            return llvm::make_error<LoweringError>(LoweringStage::Backend,
+                                                   request.moduleName + ": " + llvm::toString(std::move(err)));
+    ProfileLayout layout;
+    numberProfileSites(*lm, request.owned, kTierProfileUnitWordsMax, layout, nullptr);
+    return std::move(layout);
+}
+
+llvm::Expected<std::string> feedbackCensus(mlir::ModuleOp unitModule, const UnitRequest &request,
+                                           ProfileApplied *applied) {
+    auto fail = [&](const std::string &what) -> llvm::Error {
+        return llvm::make_error<LoweringError>(LoweringStage::Backend, request.moduleName + ": " + what);
+    };
+    llvm::LLVMContext ctx;
+    std::unique_ptr<llvm::Module> lm = mlir::translateModuleToLLVMIR(
+        unitModule, ctx, request.moduleName, /*disableVerification=*/true);
+    if (!lm)
+        return fail("translation failed");
+    if (llvm::Function *mf = lm->getFunction("main"))
+        mf->setName("eco_main");
+    if (hasReachabilityStamp(*lm))
+        if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
+            return fail(llvm::toString(std::move(err)));
+    ProfileApplied done;
+    if (request.feedback)
+        done = applyUnitFeedback(*lm, request.owned, *request.feedback);
+    if (applied)
+        *applied = done;
+    if (request.loopSwap == LoopSwap::Entries)
+        addLoopEntries(*lm, request.owned);
+    else if (request.loopSwap == LoopSwap::Entry) {
+        auto one = addLoopEntry(*lm, request.owned, request.loopEntry);
+        if (!one)
+            return fail(llvm::toString(one.takeError()));
+    }
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    lm->print(os, nullptr);
+    os.flush();
+    return std::move(text);
 }
 
 llvm::Expected<std::vector<LoopCensusRow>> loopSwapCensus(mlir::ModuleOp unitModule,

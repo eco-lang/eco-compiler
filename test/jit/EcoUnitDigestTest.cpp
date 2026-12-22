@@ -412,6 +412,101 @@ int main() {
         bool ok = one != two && count(nl) == count(two) && nl.find("\nmoduleName=y\n") == std::string::npos;
         result("RequestKeyInjective", ok, one + "|" + two + "|" + nl);
     }
+    {
+        // CGEN_112. ProfilingRequestKey: a profiled request is the same request plus one
+        // `profiling=targets` line; an unprofiled one keeps its bytes.
+        eco::UnitRequest r;
+        r.moduleName = "eco-unit-x";
+        r.owned = {"x", "y"};
+        std::string plain, targets;
+        eco::jit::appendUnitRequestKey(r, plain);
+        r.profiling = eco::UnitProfiling::Targets;
+        eco::jit::appendUnitRequestKey(r, targets);
+        auto without = [](std::string s, const std::string &line) {
+            const size_t at = s.find(line);
+            return at == std::string::npos ? std::string("?") : s.erase(at, line.size());
+        };
+        result("ProfilingRequestKey",
+               plain.find("profiling") == std::string::npos &&
+                   without(targets, "profiling=targets\n") == plain,
+               targets);
+        // FeedbackRequestKey: a tier-1 request with feedback is the same request plus one
+        // `feedback=<digest>` line; two digests, two keys.
+        eco::UnitRequest h;
+        h.moduleName = "eco-hot-x";
+        h.owned = {"x"};
+        h.bodyPrefix = eco::kHotBodyPrefix;
+        std::string hot, f1, f2;
+        eco::jit::appendUnitRequestKey(h, hot);
+        auto fb = std::make_shared<eco::UnitFeedback>();
+        fb->text = "m 0 0123456789abcdef\ns 0 __eco_evaldesc_a\n";
+        fb->digest = std::string(64, 'a');
+        h.feedback = fb;
+        eco::jit::appendUnitRequestKey(h, f1);
+        auto fb2 = std::make_shared<eco::UnitFeedback>(*fb);
+        fb2->digest = std::string(64, 'b');
+        h.feedback = fb2;
+        eco::jit::appendUnitRequestKey(h, f2);
+        result("FeedbackRequestKey",
+               hot.find("feedback") == std::string::npos && f1 != f2 &&
+                   without(f1, "feedback=" + std::string(64, 'a') + "\n") == hot &&
+                   without(f2, "feedback=" + std::string(64, 'b') + "\n") == hot,
+               f1);
+    }
+    {
+        // CGEN_112. The profile layout round-trips as an optional last section `profile`, alone
+        // or after `swap` and `swap-sites`; the facts of a unit without one are unchanged; the
+        // decoder refuses it before `swap`, twice, and malformed layouts (a site's words outside
+        // the block or overlapping, a function without a site, a token that is not a site: the
+        // branch edges of P3, removed by U20).
+        eco::LoweredUnit u = sampleUnit(), back;
+        const std::string base = eco::jit::encodeUnitFacts(u);
+        u.profile.words = 22;
+        u.profile.skipped = 1;
+        eco::ProfileFunction f;
+        f.member = 1;
+        f.hash = "00112233445566ff";
+        f.blocks = 3;
+        f.sites = {eco::ProfileSite{0, 1, 0, false}, eco::ProfileSite{1, 2, 11, false}};
+        u.profile.functions.push_back(f);
+        f.member = 2;
+        f.lost = true;
+        f.sites = {eco::ProfileSite{0, 3, -1, true}};
+        f.blocks = 1;
+        u.profile.functions.push_back(f);
+        const std::string alone = eco::jit::encodeUnitFacts(u);
+        llvm::Error err = eco::jit::decodeUnitFacts(alone, back);
+        bool ok = !err && back.profile == u.profile && sameFacts(u, back) &&
+                  alone.substr(0, base.size()) == base && base.find("profile=") == std::string::npos &&
+                  alone == base + "profile=5\nwords 22 skipped 1\nf 1 00112233445566ff 3 0\n"
+                                  "e s0:1@0 s1:2@11\nf 2 00112233445566ff 1 1\ne s0:3!\n";
+        if (err) llvm::consumeError(std::move(err));
+        result("ProfileSectionAlone", ok, alone);
+        u.swap.digest = "0123456789abcdef";
+        u.swap.entries = {"__eco_loop.0.a"};
+        u.swap.siteDigests = {"1111111111111111"};
+        const std::string after = eco::jit::encodeUnitFacts(u);
+        eco::LoweredUnit back2;
+        llvm::Error err2 = eco::jit::decodeUnitFacts(after, back2);
+        ok = !err2 && back2.profile == u.profile && back2.swap == u.swap;
+        if (err2) llvm::consumeError(std::move(err2));
+        result("ProfileAfterSwap", ok, after);
+        const std::string prof = alone.substr(base.size());
+        ok = true;
+        for (const std::string &text :
+             {base + prof + "swap=2\nx\ny\n", alone + prof,
+              base + "profile=2\nwords 1 skipped 0\nf 0 00112233445566ff 2 0\n",
+              base + "profile=3\nwords 11 skipped 0\nf 0 00112233445566ff 2 0\ne s0:1@1\n",
+              base + "profile=3\nwords 22 skipped 0\nf 0 00112233445566ff 2 0\ne s0:1@0 s1:1@5\n",
+              base + "profile=3\nwords 11 skipped 0\nf 0 00112233445566ff 2 0\ne\n",
+              base + "profile=3\nwords 12 skipped 0\nf 0 00112233445566ff 2 0\ne v-0 0-1@11 s0:1@0\n"}) {
+            eco::LoweredUnit bad;
+            llvm::Error e = eco::jit::decodeUnitFacts(text, bad);
+            ok = ok && !!e;
+            if (e) llvm::consumeError(std::move(e));
+        }
+        result("ProfileBeforeSwapRefused", ok);
+    }
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

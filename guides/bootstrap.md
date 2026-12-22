@@ -88,13 +88,13 @@ cmake --build build --target run-aot-e2e
 
 Outputs land under `build/test/aot-e2e/<pkg>/` so they coexist with the JIT E2E outputs at `build/test/<pkg>/`.
 
-### Gate B2: eco-run parity
+### Gate B2: eco-run
 
-Beside Gate B, `run-jit-run-e2e` runs the same corpus through the parity engine of the AOT runner
-(plans/eco-run-jit-10-parity-gate.md): each program is compiled once by Stage 3, built and run as a
-native executable, and run under `eco-run` on the same MLIR; both runs are checked against the
-test's CHECK lines and compared with each other (output, exit status, signal). Then a kernel census,
-the process-behaviour script and the negative controls run. Outputs land under
+Beside Gate B, `run-jit-run-e2e` runs the same corpus through the eco-run engine of the AOT runner
+(plans/eco-run-jit-10-parity-gate.md): each program is compiled once by Stage 3 and run under
+`eco-run`, and the run is judged by the test's own CHECK and EXIT lines, as Gate B judges the
+native executable. eco-run is not compared with the native executable. Then a kernel census, the
+process-behaviour script and the negative controls run. Outputs land under
 `build/test/eco-run-e2e/<pkg>/`.
 
 ```bash
@@ -210,7 +210,7 @@ cmake --build build --target full                 # Gate A: JIT E2E suite via gu
 cmake --build build --target eco-boot             # Stage 2
 cmake --build build --target eco-boot-verify      # Stages 3+4 + JS fixed-point check
 cmake --build build --target run-aot-e2e          # Gate B: AOT E2E suite
-cmake --build build --target run-jit-run-e2e      # Gate B2: eco-run parity
+cmake --build build --target run-jit-run-e2e      # Gate B2: the corpus under eco-run
 cmake --build build --target eco-compiler-mlir    # Stage 5
 cmake --build build --target eco-compiler         # Stage 6
 cmake --build build --target eco-compiler-boot    # Stage 7

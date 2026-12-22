@@ -40,6 +40,7 @@
 
 #include "EcoBackend.h"
 #include "EcoObjectLowering.h"
+#include "EcoProfileLayout.h"
 #include "EcoSplit.h"
 #include "EcoUnitPlan.h"
 
@@ -91,6 +92,15 @@ struct UnitRequest {
     // With `Entry` only (CGEN_110): the one loop entry `__eco_loop.<k>.<f>`
     // the object defines. Keyed by a line when it is not empty.
     std::string loopEntry;
+    // The profiling form (CGEN_112): `None` except for a tier-0 unit that may
+    // tier in a run with profiling on at base level 0. Keyed when it is not
+    // `None`. `lowerUnitModule` refuses it with `kHotBodyPrefix` and for the
+    // data unit.
+    UnitProfiling profiling = UnitProfiling::None;
+    // The tier-1 feedback (CGEN_112): set only on a tier-1 request. Keyed by
+    // `feedback=<digest>` when set. `lowerUnitModule` refuses it with
+    // `kLazyBodyPrefix`. Applied by `applyUnitFeedback` (arms, CGEN_113).
+    std::shared_ptr<const UnitFeedback> feedback;
 };
 
 /**
@@ -128,7 +138,30 @@ struct LoweredUnit {
     // and when no loop of the unit is admitted. With `Entries` the object
     // defines `swap.entries` beside `bodies`, and `abiStable` covers them.
     LoopSwapFacts swap;
+    // What a request with a profiling form records (CGEN_112): empty
+    // otherwise. The object names `__eco_prof.<head>` exactly when `words`
+    // is not 0.
+    ProfileLayout profile;
+    // What the request's feedback did (CGEN_112, `applyUnitFeedback`): all
+    // zero without feedback. Not in the facts.
+    ProfileApplied profileApplied;
 };
+
+// Translates `unitModule` as `lowerUnitModule` does and returns the profile
+// layout its owned functions would get under `Targets` (the numbering and
+// hash of CGEN_112), whatever `request.profiling` says.
+// Lowers nothing. Used by `eco-native-lower-check --profile` and the tests
+// that compare the tiers' numbering.
+llvm::Expected<ProfileLayout> profileCensus(mlir::ModuleOp unitModule, const UnitRequest &request);
+
+// Translates `unitModule` as `lowerUnitModule` does up to the backend: the
+// tier-1 feedback of `request` (CGEN_112, `applyUnitFeedback`) and then its
+// tier-1 loop-swap form (`Entries` or `Entry`) are applied, and the module's
+// text is returned, with what the feedback did in `applied` (when not null).
+// Lowers nothing. For the tests that read the arms' call-site attributes of
+// the translated module (`JitProfile/ArmsAddNoInstruction`).
+llvm::Expected<std::string> feedbackCensus(mlir::ModuleOp unitModule, const UnitRequest &request,
+                                           ProfileApplied *applied);
 
 /**
  * One loop of a unit, for the census of loop swapping
@@ -174,9 +207,29 @@ UnitRequest dataUnitRequest(const ObjectLoweringOptions &lowering);
 // Stage 1 for a unit of `plan`: clones unit `u` out of `module` (prepared by
 // `prepareSplitSource` and frozen) with hidden program declarations.
 // Thread-safe for one frozen module.
+//
+// `extraImports` (tier 1 with feedback arms, CGEN_113): symbols the module
+// must hold besides what the members name (`UnitModuleSpec::extraImports`;
+// names not in the module are ignored), as `armImportNames` lists them.
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
 buildUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
-                   const UnitPlan &plan, uint32_t u);
+                   const UnitPlan &plan, uint32_t u,
+                   llvm::ArrayRef<std::string> extraImports = {});
+
+// The feedback arms resolved (CGEN_113, P4, Design 8): a copy of `feedback`
+// in which each site's `entries` holds, per descriptor, the `sat[n]` entry
+// its initializer in `facts`' module names (the symbol of the address at
+// position [6, n] of the descriptor's initializer), or "" when the slot is
+// null, the descriptor is not a global with such an initializer, or the
+// site's n is 0. Text and digest are kept (the key does not change). Null
+// stays null; a feedback without sites is returned as it is.
+std::shared_ptr<const UnitFeedback> resolveFeedbackArms(const SplitFacts &facts,
+                                                        std::shared_ptr<const UnitFeedback> feedback);
+
+// What a tier-1 unit module needs for the resolved arms of `feedback`
+// (Design 9): every arm's descriptor and entry, and the functions each entry
+// calls directly (its typed target), in a fixed order without repeats.
+std::vector<std::string> armImportNames(const SplitFacts &facts, const UnitFeedback &feedback);
 
 // Stage 1 for the data unit: every global definition of `module`, with the
 // declarations its initialisers need (hidden for program symbols).

@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-20
+status: partial
+updated: 2026-12-22
+remaining: "Ruled 2026-12-21: OD11, Design 13's rule (LB off while profiling) retired; OD2, LB + SD ship (kRunProfileKeptUse) and the run profile is on by default (ECO_RUN_KEEP_PROFILE, `off` to disable); PT not built (Open decision 4). Gates on the user's go (2026-12-21/22, this machine): bootstrap passed; `full` passed after a test-harness fix (11 JitProfile cases that run a program on a heap moved to the isolated suite JitProfileRun, HEAP_007: the whole suite had left the parent with a live heap; whole unit binary 4041/4041) except run-eco-run-tests 168/170 (the 2 gdb cases crash-parked-listed(-tier), since removed by the user's ruling of 2026-12-22); run-max-smoke passed alone; run-jit-run-e2e-tier 1726/1735, the same 9 parity failures in every leg, all unmasked nondeterministic output (temp paths, ports, timings, backtrace addresses, a port mask hitting a line number), not this series; the user's ruling of 2026-12-22 removed parity checking (plans/eco-run-jit-10-parity-gate.md, \"Ruling 2026-12-22\"), so the tier legs now judge each program by its own checks. Not run: Hello start-up rows with the profile on by default on a quiet machine, the whole-corpus `tier-runprof` parity leg with walk check and tiny nursery (only its quick form ran), `stress`, `eco run` through the launcher. Open: Open decision 10 (early facts in profiled runs only, built), the plan-12 cadence rulings U11/U14 for this plan (Open decision 3)."
 ---
 
 # JIT run-time optimisation 02: run profiles kept between runs
@@ -9,7 +10,7 @@ Plan 02 of the series indexed in `plans/jit-runtime-opt.md` (JIT run-time optimi
 step 14 of the `eco run` tiering series and moved by user ruling U17, 2026-12-20). It builds on the
 tiering series, whose index `plans/eco-run-tiering.md` ("the tiering index") Part 3 is the contract
 and wins over this plan on any name, constant or rule until this plan's "Contract changes" are
-applied to it. This file is a plan only: nothing in it is built. Another agent implements it from this
+applied to it. This file was a plan only; it is now built in part (section "As built", 2026-12-21). Another agent implemented it from this
 file alone, after re-reading every file it cites.
 
 **Scope ruling: U15, confirmed (Open decision 1).** The tiering index's Part 1 non-goals said
@@ -122,7 +123,7 @@ step 07 (`CachedKind::HotUnit`, the tier job's lookup); step 06's sync mode (the
 | scheduler | three tier-queue classes (detector, low bar, prepare); `TierOptions::prepareEarly` (also read by `tierTurn`); `TierState::Prepared` (PT only); `UnitScheduler::profileJoined(...)` (sets early facts, queues PT candidates, seeds) |
 | detector | `CountSource::setLowBar(unit)` (per-unit threshold `config.hotCalls / 16`, at least 1) |
 | constants | `kProfileLowBarDivisor` (16), `kProfileWindowRuns` (8), `kProfileFirstSnapshot` (1 s), `kProfileSnapshotPeriod` (2 s), `kProfileSettle` (4 s), `kProfileMaxBytes` (4 MiB), `kProfileSectionsMax` (4), `kProfileRecordsMax` (16,384), `kProfileHeadMax` (1 KiB), `kProfileFilesMax` (32), `kProfilePredictMax` (4,096), `kProfilePrepareMax` (1,024), `kProfilePreparedBytes` (64 MiB), `kProfileMaxAgeSeconds` (30 days) (Design 3-8; `kProfileLowBarDivisor` in `EcoTiering.h`, the file constants in `EcoRunProfile.h`) |
-| switches | `ECO_RUN_KEEP_PROFILE=off\|record\|on` (shipped, run-only); test hosts: `ECO_RUN_TIER_TEST_RUNPROF=<lb,sd,pt>`, `ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1`, `ECO_RUN_TIER_TEST_RUNPROF_WAIT=1`, `ECO_RUN_TIER_TEST_RUNPROF_TRUST=1` |
+| switches | `ECO_RUN_KEEP_PROFILE=off\|record\|on` (shipped, run-only); test hosts: `ECO_RUN_TIER_TEST_RUNPROF=<lb,sd,pt>`, `ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1`, `ECO_RUN_TIER_TEST_RUNPROF_WAIT=1`, `ECO_RUN_TIER_TEST_RUNPROF_TRUST=1`, `ECO_RUN_TIER_TEST_RUNPROF_LB_WITH_PROFILE=1` (OD11) |
 | tool | `eco-run-cache-tool runprof <file>` (prints the records; used by the E2E cases) |
 | tests | `test/jit/EcoRunProfileTest.cpp` (target `run-eco-run-cache-test`), `test/jit/JitRunProfTest.cpp` (suite `JitRunProf`), scheduler cases, `run_cache_test.py` cases `runprof-*`, parity leg `tier-runprof` |
 | unit log | `events.csv` first-line keys `runprof=...`; new file `runprof.csv` |
@@ -619,7 +620,9 @@ error).
   `ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1` (Design 5), `ECO_RUN_TIER_TEST_RUNPROF_WAIT=1` (the join waits
   on the monitor, at most 120 s, until every PT candidate is `Prepared`, dropped or terminal, before
   `main` returns its first demand: so the parity leg's PT path is deterministic), and
-  `ECO_RUN_TIER_TEST_RUNPROF_TRUST=1` (Design 4).
+  `ECO_RUN_TIER_TEST_RUNPROF_TRUST=1` (Design 4), and (added 2026-12-21 for Open decision 11's
+  measurement) `ECO_RUN_TIER_TEST_RUNPROF_LB_WITH_PROFILE=1` (`LoadOptions::runProfileLbWithTierProfile`:
+  LB runs beside plan 01's tier-0 profile, bypassing `kTierProfileTurnsLowBarOff` for the run).
 - **`--verbose`:** `eco-run: run profile: on (<r> records of <n> runs; joined at <ms> ms; <p>
   predicted, <c> prepare candidates, <s> units seeded)`, `eco-run: run profile: record`, or `eco-run:
   run profile: off (<reason>)` with `default`, `ECO_RUN_KEEP_PROFILE=off`, `no cache`, `tiering off`,
@@ -666,6 +669,14 @@ error).
   never depends on this rule (every object is still made from this run's data and keyed); it keeps
   Principle 1 true and keeps plan 01's measurements clean. Open decision 11 offers a later combined design
   (keying both) instead.
+- **Since user ruling U20 (2026-12-21)** plan 01's target profile is on by default in `eco-run`
+  (`ECO_RUN_TIER_PROFILE=off|on`, default `on`, at base level 0 with tiering on), and its branch
+  profile is removed. The rule above is kept exactly as it was, so **LB and PT are off in every
+  default tiered run**. With `ECO_RUN_KEEP_PROFILE=on` a default run uses recording and SD only;
+  LB needs `ECO_RUN_TIER_PROFILE=off`. The rule hangs on one constant,
+  `kTierProfileTurnsLowBarOff` (`runtime/src/jit/EcoTiering.h`), read at the one check in
+  `EcoLazyEngine.cpp`. A change after Open decision 11 is answered is therefore that constant, plus
+  a key for LB-shaped feedback if both are kept. Pending the user's OD11 answer.
 - Plan 01's earlier note that this plan depends on its P2 was corrected by the coordinator (neither
   plan depends on the other).
 
@@ -682,6 +693,185 @@ error).
   (added by the coordinator, 2026-12-20; "Applied to the tiering index").
 
 ---
+
+## Notes (02.0, re-verified against the code on 2026-12-21)
+
+Tiering step 12 and plan 01 are built (uncommitted). Corrections to "Current state" and to names this
+plan used:
+
+- **Step 12's manifest fills the entry key.** `LazyEngine::manifestLookup`
+  (`EcoLazyEngine.cpp`, the function around `manifest->find(...)`) sets `entry.key.digest` from the
+  manifest before its lookup, and every computed key is recorded with `manifest->record`. So the key
+  the run profile records at publication (`HeldCacheEntry::key` of the first object, in
+  `publishHeldWith` after `cache->linked`) is the tier-0 entry key whether it came from the manifest
+  or was computed. No new UNVERIFIED item.
+- **Record line kinds.** `readRecord` accepted step 12's `program <hex>` line and `hot` entries
+  (kind `HotUnit`); `decodeLastRunRecord` keeps both. The settle switch exists:
+  `ECO_RUN_TIER_TEST_CACHE_SETTLE=1` (driver `finishRun`, `Cache::waitIdleForTest`), which now also
+  waits for a pending profile snapshot.
+- **`lastRunHeads` and seeding.** `lastRunHeads` re-read the record file on every call (so it could
+  return this run's own lines: Current state 4.3 confirmed), and **nothing in the product called it
+  or `seedSpeculation`**: only tests did. SD is therefore the first product caller of either.
+- **Prefetch thread.** Started in `Cache::open` only when a record existed (`lstatAt` of the record
+  path). It is now the cache's reader, started on every open.
+- **Line numbers.** The `file:line` anchors of Current state predate step 12 and plan 01 and are off by
+  60 to 800 lines throughout (`EcoRunCache.cpp` grew to 2,372 lines; `EcoLazyEngine.cpp` to about
+  3,400). Functions are named below instead of lines: `Cache::open`, `prefetchMain` (now
+  `readerMain`), `writerMain`, `writeRecord`, `cleanup`, `processExiting`, `LazyEngine::create` (the
+  hot-monitor block and the over-listener), `publishHeldWith`, `markMainStarted`, `stopHotDetection`,
+  `UnitScheduler::{requestTierUp, queueTierLocked, takeTier, tierTurn, wantTierPrepare,
+  waitTierIdle, stopTieringLocked, finishForExit}`, `CountSource::poll`.
+- **The monitor's afterPoll** was set only with lazy loop sites (`loopSites_`); it is now set when
+  either loop sites or the run profile exist and calls both.
+- **Plan 01's additions** (request fields, unit-log fields, `feedback=`/`profiling=` key lines,
+  `profile.csv`, `feedback.txt`) do not touch this plan's format: the profile keys records by the
+  tier-0 entry key, which already digests plan 01's request lines when its profiling is on; Design
+  13's rule (LB off under `tierProfile != None`) is built as written.
+- **Input path under `eco run`** (Design 3's open question): **not stable.** `eco run` writes the
+  program to `eco-stuff/.../build/eco-run-<Root>-<pid>.mlir` (`Terminal/Make.elm`, the `Run` output)
+  and passes `--delete-input`. The profile id therefore uses the input's canonical path only when
+  eco-run is not given `--delete-input`, and falls back to the record's id (current directory and
+  program name) otherwise, as Design 3 provided; the same-stem collision stays a named risk for
+  `eco run`. A direct `eco-run <file>` uses the canonical path.
+- **Events first line.** The run's records, runs and predictions are known only after the join, which
+  comes after the unit log's first line is written. The first line carries `runprof=<mode>
+  runprof_use=<list>` only; the counts are in `runprof.csv`'s first line (`# eco-run run profile v1
+  runprof=... runprof_runs= runprof_records= runprof_predicted= runprof_seeded= runprof_snapshots=
+  runprof_join_s=`), written with `hot.csv`.
+
+### Open decisions: the choices taken for this implementation (each the plan's recommendation)
+
+| OD | choice | note |
+|---|---|---|
+| 2 | not applied: the coordinator's instruction forbids switching anything on, so `on` uses nothing (`kRunProfileKeptUse = 0`) and the default stays `off` whatever the bars say; the decision record gives each bar's verdict for the user's ruling; no code is removed | a part whose keep rule says drop is reported, not removed |
+| 3 | the coordinator's instruction replaced it: the JIT self-compile is the development benchmark (cold and warm), Hello the start-up row; one checkpoint of the eco-run script legs | |
+| 4 | PT not built: LB was not kept | |
+| 5 | never at exit (JITC_003); test hosts flush (`ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1`) | |
+| 6 | the tier-0 entry key | |
+| 7 | divisor 16, window 8, one hot run predicts, settle 4 s, untuned | |
+| 8 | seeds from the last-run record | |
+| 9 | last writer wins | |
+| 10 | fix B in profiled runs only (`UnitScheduler::profileJoined(prepareEarly)`), built with LB | needs the user's ruling to stay |
+| 11 | Design 13's rule | user 2026-12-21: keep the rule, re-measure; re-measured (Open decisions, 11): recommend keep the rule |
+
+## As built (2026-12-21)
+
+Built by an agent on the coordinator's instructions, uncommitted, **every part default off**.
+`ECO_RUN_KEEP_PROFILE` defaults to `off`; `on` uses `kRunProfileKeptUse`, which is empty (no technique
+switched on: the coordinator's instruction, whatever the bars say), so in the product `on` records
+and reads but changes nothing. The techniques run only in test
+hosts (`ECO_RUN_TIER_TEST_RUNPROF`). Numbers: `benchmarks/jit-runtime-opt-02/results.md`.
+
+Per step:
+
+- **02.0** Notes above. Corrections: line anchors stale, `lastRunHeads` and `seedSpeculation` had no
+  product caller, manifest fills the entry key, `eco run`'s input is not stable (profile id falls
+  back to the record id under `--delete-input`).
+- **02.1** `runtime/src/jit/EcoRunProfile.{h,cpp}`: the format of Design 3 (`eco-run-profile=1`,
+  `section`, `u`, `end <BLAKE3>`), merge (mask shift, hot creates, seen updates, halving means,
+  eviction), votes, head escaping, every bound and refusal. `RunProfile::section`/`records` are
+  inline (ecoc links the engine without the cache library). Tests `test/jit/EcoRunProfileTest.cpp`
+  (round trip, 15 refused files plus 1,000 random mutations, encoder fit with timing, merge and
+  votes, switch parsing).
+- **02.2** `EcoRunCache.{h,cpp}`: the prefetch thread became the reader, started on every open; it
+  parses the record and the profile (owner-only, regular, bounded) before prefetching;
+  `lastRunHeads` serves the record read at open (waits at most 2 s), fixing the read of this run's
+  own record; the writer writes the record and profile only once the reader is done; snapshots
+  merged with the profile read at open, written by tmp+rename, skipped when the bytes are equal;
+  `processExiting` drops a pending snapshot; `.prof` clean-up (30 days, 32 newest, never the
+  run's own); report events `runprof-read|ignored|write|write-failed|dropped`;
+  `eco-run-cache-tool runprof` (smoke-tested by hand on one profile, no test); `UnitObjectCache::{runProfile, noteProfile}` with empty defaults.
+  The five record tests named in 02.2 decode the record file; new cases `RecordReadAtOpen`,
+  `ProfileReaderAsync`, `ProfileTwoRuns`, `ProfileRefusedFile`, `ProfileExitDrops`,
+  `ProfileIdInput`, `ProfileCleanup`.
+- **02.3** Engine recording (`EcoLazyEngine.cpp`, struct `RunProf`): per-unit key, publication
+  order and first-call time captured at publication (`publishHeldWith`), verdict from the counting
+  detector; snapshots on the hot monitor's `afterPoll` (first at 1 s after main, then every 2 s,
+  skipped when nothing changed); `runprof.csv`, events first-line keys, `--verbose` line, report
+  rows; test flush. Off reasons: `off`, `no cache`, `tiering off`.
+- **02.4** Join on the monitor (never on the mutator; a late reader joins later); SD seeds the
+  scheduler from the last-run record mapped to unit heads not yet published.
+- **02.5** LB: `CountSource::setLowBar` (one atomic byte per unit), verdict at
+  max(1, hotCalls/16), queued in a second, lower class (`UnitScheduler`); early facts from the join
+  (fix B, OD10). Off with plan 01's `tierProfile != None` ("lb off: tier profile on") and without
+  the counting detector.
+- **02.6** PT **not built** (OD4: LB is not kept until the user rules; nothing is). `_WAIT` and the
+  `prepared` outcome do not exist.
+- **02.7/02.8** below; the held gates are not run.
+
+Deviations from the plan text:
+
+- `TierOptions::prepareEarly` is `UnitScheduler::profileJoined(bool prepareEarly)`.
+- The events first line carries only `runprof=` and `runprof_use=`; the counts are in the first
+  line of `runprof.csv` (the join comes after the first line is written).
+- `runprof_predicted` counts predicted units **published in this run**, not the profile's votes.
+- The JitRunProf cases are `recordsVerdicts`, `offModes` (covers no cache, tiering off, `off`),
+  `lowBarTiersPredicted`, `lbOffUnderTierProfile`, `joinIsAsynchronous`, `seedsFromRecord`. Not
+  written: `shortRunWritesNothing` (covered by the cache case `ProfileExitDrops` and the snapshot
+  timer), `objectsUnchanged` (byte identity is not a test; Acceptance 2 was checked once by script, see Verification state),
+  `lateReaderJoinsLater`, `seedSkipsPublishedAndMissing`, `editedUnitNotPredicted`, `fullBarFirst`
+  (covered at scheduler level by `testTierClassesAThenB`), `contradictingProfileTiersNothingExtra`,
+  `earlyFacts` (scheduler level: `testTierPrepareEarly`).
+- **Tests were written together with the code, not shown red first**, against the plan's
+  tests-first rule.
+- `tier-runprof` parity leg: three passes (record forced with flush, again, then `on` with `lb,sd`
+  without the drain, because the drain's "no unit tiered up" exit check fails unforced runs). All
+  programs of the leg share one cache directory, so only 32 profiles survive clean-up: pass 3
+  exercises a profile for at most 32 programs. The runner cannot check per-program predictions.
+
+### Decision record (2026-12-21; machine Intel Xeon 6521P, 24 CPUs, 15 GiB, Docker; rows in the results file)
+
+The development benchmark is the JIT self-compile (U18, as the coordinator applied it to this plan);
+Hello is the start-up row; Bench jit-core ran once because bars 1 and 2 name it. One run per arm;
+the self and Hello rows were taken before the shared measurement lock existed (another agent may have
+shared the machine); the Bench pass ran under the lock.
+
+- **Bar 1 (LB): met on the self-compile only.** Warm -2.9 % against T = 1.8 % (plan 01's recorded
+  spread 0.9 %, confirmed by three off rows at 0.66 %); contra (Hello's profile) +0.6 %; RSS lower.
+  Hello +1.6 % and Bench -0.48 % are inside their T (5 % and 1 %). By the plan's own text (Hello or
+  Bench) it is not met.
+- **Bar 2 (SD): met on the self-compile only.** -3.3 %, not worse on Hello (0.0 %) or Bench (+0.01 %).
+- **LB and SD together: -1.4 %** on the self-compile, inside T and worse than either alone, which
+  argues that one run per arm cannot separate these techniques from noise and from each other.
+- **Bar 3** holds; **bar 4** holds (recording costs nothing visible); **bar 5**: PT not built.
+- **Bar 6 / OD2:** the rule would switch `on` on by default; not applied. Nothing is switched on and
+  nothing is removed: the user rules whether LB and/or SD are kept (`kRunProfileKeptUse`), whether
+  `ECO_RUN_KEEP_PROFILE` gets a default other than `off`, whether OD10's early facts stay, and whether
+  PT is built. A repeat of the self-compile rows under the lock would make the ruling safer.
+
+### Verification state (2026-12-21)
+
+Green: `run-eco-run-cache-test` (66/0, second run after a test race fixed in the test),
+`JitRunProf` 6/6, `UnitScheduler` 51/51, `JitTier` 66/66, `JitCount` 21/21, `JitProfile` 36/36,
+`JitSwap` 18/18, `JitSpec` 22/22, `check-run-cache-env.py`; quick `tier-runprof` parity leg 153/5
+(the 5: "no current JIT-suite MLIR", environmental); `run-eco-run-tests` 167 passed, 2 failed
+(`crash-parked-listed`, `crash-parked-listed-tier`: gdb cannot call into the inferior, "Couldn't
+write extended state status", failing the same way in every plan-01 run). The legs `-tiered` (167/2), `-tier` (118/1) and `-tier-drain` (118/1)
+fail only the same gdb case(s), run under the measurement lock. Outputs identical in every
+measured row. **Closed in the verification round of 2026-12-21** (all under the measurement lock; results file,
+"Verification round"):
+
+- **Acceptance 2 holds on both workloads.** Across off, record and on (`lb,sd`), every tier-0,
+  tier-1 and data object compared at the same run is byte-identical (self-compile 18,006 / 2,434 /
+  data; Bench 5,582 / 388 / 52), every cache entry present in two modes' directories is identical
+  (20,480 and 3,063), no object made under record or on has bytes off never made for that object,
+  and loop entries keyed by (unit, loop) are identical where off made them too (22 and 55). Which
+  loops get an entry depends on timing (off itself differs between its runs); those made only under
+  record or on are not compared.
+- **TSan:** `jit-scheduler-tsan` and `jit-tier-tsan` green on the final sources, with new run-profile
+  cases (the join and low-bar requests in tier rounds; `count-lowbar`).
+- **Suites re-run on the final binary:** `run-eco-run-cache-test` 66/0, `test --filter Jit` 261/261
+  (JitRunProf included), `UnitScheduler` 51/51.
+- **JIT E2E corpus** (`aot-e2e-runner --engine=eco-run --mlir-from=jit`, test host): off, then on
+  cold, then on warm on one cache directory: 1,693 passed and the same 9 failed in each pass, all
+  "no current JIT-suite MLIR". Only 32 programs could have read a profile in the warm pass (clean-up
+  keeps 32 per directory).
+
+**Not run:** the whole-corpus `tier-runprof` leg with walk check and tiny nursery, `stress`, `eco run`
+through the launcher, the edited-compiler and 4-CPU rows, a repeat of the self-compile timings under
+the lock, and `full` / `bootstrap` (the user's go). The JIT-suite MLIR of the 9 programs is written by
+the JIT E2E cases of the unit test binary `build/test/test` (target `check`, or
+`build/test/test --filter <stem>` per program); that is not the full gate, and it was not run.
 
 ## Implementation steps (tests first)
 
@@ -1042,11 +1232,45 @@ lands each part:
     plan a later step that keys both. *Recommendation:* the rule now; a combined design only if both
     plans' techniques are kept.
 
+    **User ruling (2026-12-21):** "Keep the rule for now, and re-measure LB on/off with P4 to base the
+    decision on measurements."
+
+    **OD11 measurements (2026-12-21; machine Intel Xeon 6521P, 24 CPUs, 15 GiB, Docker; rows in
+    `benchmarks/jit-runtime-opt-02/results.md`, section "OD11 measurements (2026-12-21)").** A test-host
+    override was added for the measurement, `ECO_RUN_TIER_TEST_RUNPROF_LB_WITH_PROFILE=1`
+    (`LoadOptions::runProfileLbWithTierProfile`, test `JitRunProf/lbWithTierProfileOverride`); the
+    product rule (`kTierProfileTurnsLowBarOff = true`) is unchanged. One run per arm, self-compile warm
+    unless named:
+    - LB added under P4 (B vs A, `lb,sd` with the override against the rule's SD-only): **-4.6 %**
+      against the mean of A and its noise run (-6.2 % / -3.0 % against each); LB alone under P4 (B-lb vs
+      E) -1.1 %; Hello B vs A +1.8 %.
+    - Without P4: LB alone -3.7 % (D-lb vs C), LB added to SD -2.0 %. SD shows nothing (+0.2 % with P4,
+      -0.8 % without).
+    - **The session's noise run of A differs by 3.4 %** (plan 02's recorded spread 0.66 to 0.9 %), so
+      T(self) = 6.8 % and every LB delta is **inconclusive by R-H**; Hello is inside its T (5 %).
+    - Cost of LB with P4: low-bar units read their feedback at a sixteenth of the counts, so 9 fewer
+      units get feedback (303 against 312) and about 21 feedback digests differ from the fill run's,
+      missing the cache and being lowered again (tier-1 hits 2286 against 2305, tier lowering 1.37 s
+      against 0.76 s, on the tier threads). Outputs identical in every row.
+    - Known module-load wait: present in every warm row (4 waits, 12 to 14 s of tier-thread waiting); LB
+      rows wait about 1 s more. On Hello, A tiered nothing (the U20 head-of-line block) while B tiered 34
+      units; one row each, wall time equal within T.
+
+    **Recommendation: keep the rule.** LB with P4 is not shown to pay: every LB pair points the same way
+    (-1.1 % to -4.6 % on the self-compile) but none clears this session's noise, Hello does not move,
+    and LB costs P4 feedback quality and tier-1 cache hits (the key divergence Design 13 was written
+    for). Not "drop LB": its direction is consistent with and without P4, and it is off by default
+    anyway. Not "let both run": that would make low-bar feedback the product's and needs either a
+    clear win or the combined keyed design (feedback stable at the low bar). A repeat with three runs
+    per arm under the lock (B vs A, plus Bench jit-core) would settle the direction if the user wants
+    the question reopened. Nothing changed in the product.
+
 ## UNVERIFIED (facts this plan could not check)
 
-- Step 12's manifest path filling `HeldCacheEntry::key`, its `hot` lines, cached tier facts, `program`
-  record line and settle switch: planned in 12, not built.
-- Whether `eco run` gives eco-run a stable input path per program (Design 3's profile id).
+- ~~Step 12's manifest path filling `HeldCacheEntry::key` ...~~ Checked 2026-12-21: built, and the
+  manifest fills the key (Notes).
+- ~~Whether `eco run` gives eco-run a stable input path per program (Design 3's profile id).~~ Checked
+  2026-12-21: it does not (Notes); the profile id falls back to the record's.
 - Profile size, decode time and snapshot build time (estimates; timed in 02.1 and 02.3).
 - What fraction of unit keys survives a one-function edit of the compiler.
 - Any gain of LB, SD or PT, and whether LB brings a tier-queue backup like 09's lower global bars.
@@ -1125,3 +1349,74 @@ An independent review raised 26 findings. Each was checked in the code or the pl
 
 New open questions for the user from this review: Open decisions 3 (do U11 and U14 apply to this plan),
 10 (decision record 7.4: early facts) and 11 (plan 01 together with LB and PT).
+
+
+### OD11 follow-up result (2026-12-21)
+
+Three quiet runs per arm (`benchmarks/jit-runtime-opt-02/results.md`, "OD11 follow-up"; Intel Xeon 6521P,
+24 CPUs, 15 GiB, Docker), after U21:
+
+- **B (LB + SD, rule bypassed) against A (rule on, SD only): −3.2 % warm self-compile**, spreads 1.45 % and
+  0.93 %. That is decided, and bar 1 is met.
+- The U21 feedback fallback served every unit whose feedback key LB changed (32-36 hits per run).
+
+**Recommendation to the user:** retire Design 13's LB half (`kTierProfileTurnsLowBarOff = false`), so that LB
+runs with P4. PT is not built, so its half is moot. This changes nothing in default runs while
+`ECO_RUN_KEEP_PROFILE` stays off (OD2). Whether to turn the run profile on by default is a separate ruling,
+best decided with 3 quiet runs of E (the product default, no run profile) against B.
+
+### OD11 ruled (2026-12-21)
+
+**The ruling.** The user, on "Retire the rule, so LB runs together with P4?": "Yes." Design 13's LB half
+is retired.
+
+**Code removed:**
+- `kTierProfileTurnsLowBarOff` (`EcoTiering.h`) and its check in `LazyEngine` construction, together
+  with the "lb off: tier profile on" drop reason;
+- the measurement override `ECO_RUN_TIER_TEST_RUNPROF_LB_WITH_PROFILE`
+  (`LoadOptions`/`EngineOptions::runProfileLbWithTierProfile`, `EcoTierTesting.h`).
+
+**Tests.** `JitRunProf/lbOffUnderTierProfile` and `lbWithTierProfileOverride` are replaced by
+`JitRunProf/lbRunsUnderTierProfile`: 25 of 25 predicted units take the low bar with the tier-0 profile
+on. `--filter Jit` passes 252/252.
+
+**Invariants.** JITC_007 is amended to "the low bar runs beside the tier-0 profile". The rewrite also
+removes a stray `;` from the row, which had split it into 8 fields; it now has 6, as JITC_006 does.
+
+**Not changed:**
+- PT is still not built.
+- LB still needs `ECO_RUN_KEEP_PROFILE=on`, and the product's `kRunProfileKeptUse` is 0. So no shipped
+  run uses LB until OD2 is decided.
+
+### Shipped techniques ruled (2026-12-21)
+
+**The ruling.** The user: "Ship LB only, leave SD out". So `kRunProfileKeptUse = kRunProfileLB`
+(`EcoRunProfile.h`), and `ECO_RUN_KEEP_PROFILE=on` in the product uses LB. This supersedes the "uses
+nothing" statements above (bar 6's row and the As built note).
+
+**SD.** SD stays built for test hosts (`ECO_RUN_TIER_TEST_RUNPROF=sd`). It showed no effect in any row.
+Removing its code is a separate ruling, not asked for.
+
+**The default.** It stays `off` until OD2 is ruled. OD2 is being measured now: 3 quiet runs of the product
+default against `on` with LB.
+
+**Check.** `--filter JitRunProf` passes 6/6 after the change.
+
+### SD shipped, run profile on by default (2026-12-21)
+
+**The rulings.** The user, after the quiet E/L/LS set (`benchmarks/jit-runtime-opt-02/results.md`,
+"OD2 and SD"): "1. Yes ship SD as well as LB 2. Turn the run profile on by default."
+
+**Code:**
+- `kRunProfileKeptUse = kRunProfileLB | kRunProfileSD`.
+- `kRunProfileDefaultMode = "on"`: an unset `ECO_RUN_KEEP_PROFILE` means `on`, both in the driver's
+  load options and in the cache config. `ECO_RUN_KEEP_PROFILE=off` turns it off.
+
+**Docs:** JITC_007, `docs/eco-run.md` and `docs/options.md` are updated. This supersedes the earlier "Ship
+LB only" note.
+
+**Checks:**
+- `--filter Jit` 252/252 and `run-eco-run-cache-test` 66/0.
+- The full gate, bootstrap and `run-jit-run-e2e-tier` follow on the user's go (2026-12-21).
+- Hello start-up with the profile on by default was not re-measured on the quiet machine: an earlier
+  single run showed recording at +2.3 %.

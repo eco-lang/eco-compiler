@@ -1,6 +1,6 @@
 ---
 status: partial
-updated: 2026-12-20
+updated: 2026-12-21
 remaining: "All steps 00 to 10 and phases 6.5 and 8.5 are built; step 10 switched eco-run --optimize to tiering (2026-12-20) and wrote plans/eco-run-tiering-decision-record.md. Open: (1) the user's decisions listed in that record, section 7 (detector; loop swapping (ruled by U9 and U13); facts-delay fix; debugger behaviour; threshold knob; keep-or-drop and dev mode were ruled by U8 on 2026-12-20: tiering is kept and dev mode tiers too, built the same day); (2) the end-of-series gates were run on 2026-12-20 (results: the record, section 8): full, the whole build/test/test (also with --tier=on), stress, bootstrap, run-eco-run-cli-tests, the tiering script legs, the signal storm and the TSan drivers passed; run-jit-run-e2e, run-jit-run-e2e-gc and run-jit-run-e2e-tier failed. Investigated 2026-12-20 (the record, section 8): LiveHttpUpgradeGoneTest's hang is a race in eco/system older than the series (HoldProtocol installed after the end of input was read; not fixed, so tier-gc and tier-gc-caf0 stay red on it); TestRunThunkStackOverflowTest is level-dependent by nature and now carries -- PARITY: level, which the tier legs skip; the M6 audit of the atexit calls of steps 04 and 06 is recorded and the TLA+ canary passes. Older than the series: nine parity failures from unmasked run-dependent output, seven tiny-nursery failures the native executable shares, the malformed census/process/controls steps of run-jit-run-e2e and run-jit-run-e2e-quick, and run-eco-run-process-tests (probe elm.json). Still not run: the static musl Docker image, macOS and Windows; (3) each sub-plan's own held gates and tests not written. Step 11 (lazy loop entries, U9) is built and measured worth it; user ruling U13 shipped it on in every tiered run (ECO_RUN_TIER_SWAP=off|lazy, eager only through ECO_RUN_TIER_TEST_SWAP), built as step 11b on 2026-12-20. Step 12 (lazy and cached start-up, U10-U12, U14, U15) is built and done 2026-12-20: Hello time to main 16.43 to 8.68 s cold and 16.32 to 0.60 s warm, warm self-compile 91.2 to 72.6 s; its gates pass (the plan, As built); fill-run peak RSS misses its target (+6.7 % against +5 %). Planned as steps 13 and 14 on 2026-12-20 and moved the same day (user ruling U17) to their own series, `plans/jit-runtime-opt.md`: its plan 01 (branch hints, guarded inlining and lambda-set dispatch, U16) and plan 02 (run profiles kept between runs, U15 confirmed). They build on this series and follow its contract (Part 3)."
 ---
 
@@ -284,6 +284,8 @@ meanings are fixed here.
 | signal stress | target `run-signal-storm`; test hook `ECO_TEST_SIGNAL_STORM_HZ` / `ECO_TEST_SIGNAL_STORM_REPORT` (only in `ECO_TEST_HOOKS` builds, run-only in `EcoRunCacheEnv.def`); the storm is armed in **every** `runOnThisThread` (it recognises its own handler; in-process hosts run many programs per process) and appends one line per run naming the program, which the leg matches against the programs it ran (as built by 04: the line is `<pid> sent=<s> handled=<h> argv=<command line>` or `<pid> skipped argv=...`, since `runProgram` is given no program name; legs are the `eco-system/`, `elm-http/`, `elm-time/` and `eco-kernel/` families of `build/test/test`, `run-eco-run-tests`, and with `--with-eco-run-e2e` the filtered `run-jit-run-e2e`; the hook and 05's sampler exclude each other per run, see 04 "As built") | top-level `CMakeLists.txt`, `test/scripts/run-signal-storm.sh` | 04 |
 | parity Hot count | `aot-e2e-runner --require-hot` / `ECO_RUN_E2E_REQUIRE_HOT=1` (reads the `tier-check` row (3.5) of a per-child `ECO_RUN_UNIT_LOG`: under sync `entries >= 1` and `first_calls_tier0 == 0`, under drain `published >= 1`; a `tier` row with outcome `hot` is not evidence that tier-1 code ran; a program whose `events.csv` first line says `tier_eligible=0` is exempt and listed); target `run-jit-run-e2e-tier` | `test/aot_e2e_main.cpp` | 10 |
 | `eco run` request | `EcoRunRequest::optimize`; level code `-2` ("optimize") from `Terminal/Make.elm` `runLevel` through the kernel's one integer; `ecoRunRequestLevel` | `EcoRunLaunch.hpp`, `Make.elm` | 10 |
+| tier-0 profile (added 2026-12-21 by `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md`; sites only and on by default in `eco-run` since user ruling U20, 2026-12-21) | `eco::UnitProfiling { None, Targets }` (`Branches` and `All` removed by U20), `unitProfilingName`, `kUnitProfilePrefix` = `"__eco_prof."` (the unit's block symbol `__eco_prof.<head public name>`); `UnitRequest::{profiling, feedback}` (`feedback`: `std::shared_ptr<const UnitFeedback>`, tier 1 only); `LoweredUnit::{profile, profileApplied}`; `ProfileLayout`, `ProfileFunction`, `ProfileSite`, `UnitFeedback` (`ProfileEdge` removed by U20); `numberProfileSites`, `addProfileCounters`, `applyUnitFeedback`, `settleProfileLayout`; `ProfileArena`, `profileArenaBytes`, `snapshotProfile`, `quantiseProfile`, `DescriptorNames` (`solveProfileFlow` removed by U20); `LazyUnitNames::{profiling, profilePoints}`; `LoadOptions`/`LazyEngineOptions::{tierProfile, tierProfileMin}` (plain fields, default `None`; `EcoRunDriver` sets `Targets` from `ECO_RUN_TIER_PROFILE`, the test hosts override); `kDefaultTierProfileOn`, `resolveProductTierProfile`, `kTierProfileTurnsLowBarOff` (`EcoTiering.h`); `eco-native-lower-check --profile[=lower]` | `EcoObjectLowering.h`, `EcoUnitLowering.h`, `EcoProfileLayout.h`, `EcoProfile.h`, `runtime/src/jit/EcoUnitProfile.h`, `EcoBackend.h`, `EcoProgramLoader.h`, `EcoLazyEngine.h` | jit-runtime-opt 01 (CGEN_112) |
+| guarded direct calls (same plan; on by default in `eco-run` since user ruling U20, 2026-12-21; feedback source only, the static `_dispatch` source and its `__eco_sat_arms` marker were not built) | call-site attribute `eco-sat-arms` on `__eco_sat_begin` (`kSatArmsAttr`); `resolveFeedbackArms`, `armImportNames`, `buildUnitModuleFor(..., extraImports)` / `UnitModuleSpec::extraImports`; `inlineArmCalls`; environment `ECO_SAT_ARMS=0` (no arm; keyed, like every name outside `ECO_RUN_`) | `EcoObjectLowering.h`, `EcoUnitLowering.h`, `EcoSplit.h`, `EcoBackend.cpp` | jit-runtime-opt 01 (CGEN_113) |
 
 **Constants** (`EcoTiering.h`; values marked *provisional* are set by the step named)
 
@@ -306,6 +308,12 @@ meanings are fixed here.
 | `kTierMaxUnitOps` | 8192 (**frozen by 09**; step 00's 2048 lost by 3.0 to 3.6 % on Bench; ruled during the build, see step report) | units above it are never re-lowered (D7). No longer D7's maximum rule (R-F): the longest single tier lowering is 0.41 to 0.46 s on 12 CPUs, above Lmax = 0.25 s | 06 (00 sets, 09 tunes and freezes) |
 | `kTierJobBytes` | `kSpeculativeJobBytes` (32 MiB, measured at `-O2`) | memory admission per tier job, beside `kSpeculationMemoryFloor`; speculative and tier jobs are counted together (`backgroundRunning_`) by both admissions | 06 |
 | `kTierFactsBytes` | 160 MiB, from step 00's facts probe (RSS difference; frozen by 09, not tuned) | memory admission of the tier split-facts build (R-C), checked like a job before `prepare` starts | 06 (00 measures) |
+| `kTierProfileArenaBytes` | 64 MiB (the arena is `min(64 MiB, slab / 16)`; smaller than the sink plus a page: profiling off) | the profile arena's size bound (`runtime/src/jit/EcoUnitProfile.h`, as the other profile constants there) | jit-runtime-opt 01 |
+| `kTierProfileUnitWordsMax` | 8,192 (`EcoProfileLayout.h`) | most profile words of one unit; a unit above it records nothing | jit-runtime-opt 01 |
+| `kTierSiteSamplesMin` | 64 | the table total (four counts plus `other`) a site needs for arms (`kTierProfileMinSamples`, `kTierProfileLikelyPercent` and `kTierProfileSlack*` of the branch profile were removed by U20) | jit-runtime-opt 01 |
+| `kTierArmShareMin` | 5 % | a named target above this share of the site's table is an arm | jit-runtime-opt 01 |
+| `kTierArmsMax` | 2 | most arms per site | jit-runtime-opt 01 |
+| `kArmImportMaxOps`, `kProfileSiteWords` | 128 (`EcoSplit.h`), 11 (`EcoProfileLayout.h`) | the largest arm callee copied as `available_externally`; words per profiled site | jit-runtime-opt 01 |
 
 **Command line, environment, report**
 
@@ -319,6 +327,9 @@ meanings are fixed here.
 | `EcoRunCacheEnv.def` | nothing to add for `ECO_RUN_TIER` / `ECO_RUN_TIER_HOT_MS`: the `ECO_RUN_` prefix is already run-only (`EcoRunCacheEnv.def:28`); `check-run-cache-env` still runs. 04 adds the `ECO_TEST_SIGNAL_STORM_` names as run-only | 05, 04 |
 | `--verbose` | `eco-run: tier: on (to -O<l>, <k> threads, hot <theta> ms)`, or `eco-run: tier: off (<reason>)` with reason `default` (no `--tier`, no `ECO_RUN_TIER`, R-J), `debugger` (D16), `--tier=off`, `ECO_RUN_TIER=off`, `level` (base level >= `kTierUpLevel`), `eager`, `platform`, `one compile thread`, `membarrier`, `timer`, `census` (`ECO_CALL_CENSUS` set: every object has an initialiser); one line per abandoned tier-up `eco-run: tier: abandoned <head>: <reason>`; `eco-run: tier: stopped (tier split facts: <reason>)` when the tier facts cannot be built; `eco-run: tier: sampling off (timer)` when the sample timer fails in forced mode (tiering goes on); one line per unit whose tier-0 lowering is not `abiStable`, `eco-run: tier: not tiering <head>: tier-0 ABI changed: <names>` (no failure; the unit is never tiered, D19) | 05 (sampling form), 06 (final form) |
 | summary rows (prefixed `eco-run: `, out of the percentage base, M35m) | `tiering` (count = 1 when on), `tier samples` (time = sampled CPU, count = samples), `tier-up units` (time = tier lowering + link work summed over threads, count = published), `tier-up units abandoned` (count), `tier exit wait` (time) | 05 (`tiering`, `tier samples`), 06 (the rest) |
+| profile switches (3.8; product switch since U20) | product: `ECO_RUN_TIER_PROFILE=off\|on`, default `on` (user ruling U20, 2026-12-21; a bad value: `ECO_RUN_TIER_PROFILE: expected off or on, got '<v>'`, status 125), read by `EcoRunDriver` (`resolveProductTierProfile`), run-only (`ECO_RUN_` prefix; the request lines differ; plan 01 OQ3 as recommended). Test hosts: `ECO_RUN_TIER_TEST_PROFILE=off\|targets` (overrides the product switch; `branches` and `all` removed by U20) and `ECO_RUN_TIER_TEST_PROFILE_MIN=<n>` (0: every named target with a count is an arm); run-only | jit-runtime-opt 01 |
+| `--verbose` (profiling on: every default tiered `eco-run` since U20) | at exit `eco-run: tier: profile targets: N units profiled (V void), R read at tier-up: F functions, S sites (M with samples), K with arms, A arms; W units with feedback (H tier-1 cache hits), M functions matched, X mismatched, E arms emitted, I inlined` (the branch counts removed by U20); `profile off (<reason>)` when the arena does not fit the slab. The load's `tier: on (...)` line does not name the form | jit-runtime-opt 01 |
+| run profile (jit-runtime-opt 02, built 2026-12-21, default off) | `EcoRunProfile.{h,cpp}` (`encodeRunProfile`, `decodeRunProfile`, `mergeRunProfile`, `profileVote`, `profileKeepsBefore`, constants `kProfile*`: window 8, 4 sections, 16,384 records, head 1 KiB, file 4 MiB, 32 files, 30 days, first snapshot 1 s, then every 2 s, settle 4 s); `decodeLastRunRecord`, `profileIdFor`; `UnitObjectCache::{runProfile, noteProfile}`; `CountSource::{setLowBar, lowBarVerdict}`; `UnitScheduler::profileJoined(prepareEarly)` and `requestTierUp(unit, lowBar)`; `LoadOptions::{runProfile, runProfileUse, runProfileTrust}`; `kProfileLowBarDivisor` = 16 (`EcoTiering.h`); the product switch `ECO_RUN_KEEP_PROFILE=off\|record\|on` (run-only; `on` uses `kRunProfileKeptUse`, empty until a keep ruling); `--verbose` `eco-run: run profile: <mode> (...)` or `off (<reason>)`; summary rows `run profile`, `run profile predicted units`, `run profile low-bar tier-ups`, `run profile seeds`, `run profile snapshots`; `eco-run-cache-tool runprof <file>`. `TierOptions::prepareEarly` of the plan is the scheduler's `profileJoined(true)` instead | jit-runtime-opt 02 |
 
 Tier jobs record **no** backend rows into the shared `(sum over workers)` phases and **no cache
 rows** (`cacheLookup` with `recordStats = false`), and never count in `units lowered after main`,
@@ -350,6 +361,10 @@ reads it through `UnitScheduler` only).
    Queued --(tiering stopped for the run: tier split facts failed, or stopTiering
              after a CoreSync or timer failure)--> Abandoned                        (terminal)
    Queued --(finishForExit)--> stays Queued, never runs
+   Lowering --(U21: taken before the tier facts are prepared, a lookup-only job whose manifest
+               lookups miss)--> Queued, parked (holds no thread); once the facts are prepared,
+               back to the front of its class's queue in hot order; a stop: Abandoned; the exit:
+               stays Queued, never runs
    Lowering --(finishForExit: cancel)--> Cancelled                                (terminal)
    Linking --(finishForExit, not yet taken by thread 0)--> Cancelled               (terminal)
    Linking --(finishForExit, thread 0 linking it)--> finishes (Hot, Abandoned or 125)
@@ -367,7 +382,12 @@ through the tier queue and `markMainStarted` waits until each is terminal.
   ran once", and re-lowering it is harmless (calls through its stubs benefit; its head is never
   called again). 00 reports the hot time in both.
 - A cache hit (07) goes `Queued -> Lowering -> Linking` with no backend work (stage 1 and, once
-  per run, the tier split facts are still built: the key digests the tier-1 unit module).
+  per run, the tier split facts are still built: the key digests the tier-1 unit module). Since
+  tiering 12 a manifest hit builds no unit module, and since user ruling U21 (2026-12-21,
+  jit-runtime-opt 01 P6) a job taken before the facts are prepared only makes the manifest lookups
+  (this run's request, then JITC_001's fallback): a hit goes on to `Linking` with neither the
+  module nor the facts; a miss is parked as above. A parked unit was looked up, not lowered, so
+  "never lowered twice" still holds.
 - After a facts failure (3.3 rule 12), and after `stopTiering` (a `CoreSync` or timer failure),
   every `Queued` unit goes `Abandoned`, the `--verbose` line (`tier: stopped (tier split facts:
   <reason>)`, or `tier: off (<reason>)`) is printed once, no unit is queued again, and
@@ -456,6 +476,21 @@ note marked "As built".
     graph build does) and is part of the exit-wait bound (rule 8); a `std::bad_alloc` or an
     error there turns tiering off for the run. Step 00 measures it after main, serial and niced.
 
+    **Run profile (jit-runtime-opt 02, 2026-12-21, test hosts only until a keep ruling).** Rule 4
+    gains a second class: a unit the run profile predicts that reaches the low bar queues in a
+    low-bar queue, taken only when the full-bar queue is empty (FIFO within each class). Rule 12:
+    in a run whose profile predicts a unit, the facts are built from the profile's join on
+    (`profileJoined(true)`, `tierTurn` and `wantTierPrepare`) rather than when the queue first holds
+    a unit. The drain and exit drop both queues.
+
+    **U21 (2026-12-21, jit-runtime-opt 01 P6).** Rule 12: the facts are built only once the
+    program's module is there (`TierOptions::moduleReady`: on a warm start the module loads in the
+    background, CGEN_111, and the build would wait on its latch holding a tier thread); tier
+    threads with tier work and nothing to do look again every `kTierModulePollMs` (10 ms). Before
+    the facts are prepared a tier thread takes jobs that `TierOptions::lookup` serves (the manifest
+    lookups); a miss is parked (rule 3.2) and holds no thread. The drain waits for parked units;
+    the exit drops them (they stay `Queued`).
+
 ### 3.4 Failures
 
 - A tier job never ends the run for a recoverable failure: an `llvm::Error` (including
@@ -486,6 +521,12 @@ note marked "As built".
 | `code.csv` | appended column `tier` in every log, tiering off included (`0` for every row written today, `1` for `__eco_hot.` bodies); a tier-1 row repeats the function index; tier-1 rows are written by `publishHot` | 06 |
 | `objects.csv` | object kind `hot`, `unit` = the unit id; written by `publishHot` | 06 |
 | `hot.csv` (new file, written at the exit report) | a first `#` line of `key=value` pairs (period, totals, dropped samples, strays, overlaps, host and engine time, theta), then `unit,samples,cpu_s,state,over_s` for every unit with at least one sample; `state` is `cold` or `over` in 05 and the `tierStateName` values from 06 on; `over_s` is when the unit crossed theta (empty if never) | 05 (06 changes `state`'s values) |
+| `events.csv` first line (profiling on) | appended `tier_profile=targets`, only when not `off` (after `tier_swap=`; in every default tiered run since U20) | jit-runtime-opt 01 |
+| `events.csv` first line (run profile) | appended `runprof=<record\|on> runprof_use=<list\|none>`, only when the run profile is active (`record` or `on`, a cache directory, tiering on); and the file `runprof.csv` (written with `hot.csv`): first line `# eco-run run profile v1 runprof=... runprof_runs= runprof_records= runprof_predicted= runprof_seeded= runprof_snapshots= runprof_join_s=`, then `unit,predicted,verdict,class,first_s,hot_s,tier_state`. The tier outcome `prepared` of the plan is not built | jit-runtime-opt 02 |
+| `objects.csv` (profiling on) | object kind `profile`, unit `-7`: the profile arena | jit-runtime-opt 01 |
+| `profile.csv` (new file, written at exit, profiling on) | `unit,functions,matched,mismatch,sites,armed,arms,emitted,inlined,fallback,void,read` since U21 (`fallback`: `hit`, `miss` or `none`, JITC_001's lookup fallback; U20 removed the branch columns), one row per unit with a layout; `read` is `tier` or `exit` | jit-runtime-opt 01 |
+| `events.csv` `tier` rows (U21) | `<cache>` may also be `fallback`: the tier-1 object came through JITC_001's lookup fallback (the manifest's recorded feedback) | jit-runtime-opt 01 (P6) |
+| `feedback.txt` (new file, profiling on, diagnostic) | header `# eco-run feedback v2 min=<n>` (v2 since U20: sites only, no edge lines); one block per unit read: the counter word at the snapshot, verdict and snapshot times after main, the layout, the raw words, the canonical text and its digest | jit-runtime-opt 01 (P3.5) |
 
 `call:`, `main`, `start`, `eager`, `spec` and `exit` rows keep their meaning exactly; 14's reader
 (`benchmarks/eco-run-r14.py`) must keep working unchanged on tiering-off logs and skip `tier`
@@ -528,6 +569,12 @@ rows on tiering-on logs (its self-test gains that case in the first step that wr
 - From `plans/jit-runtime-opt-02-cached-profiles.md` on (U15), a tier job also runs for a unit the run profile predicts once it
   reaches the low bar, and (PT) a prepare job looks a hot entry up for a confident unit; the key rule
   is unchanged.
+- From `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md` on (built 2026-12-21, default off), `UnitRequest`
+  has nine fields: `profiling` (a tier-0 request's profiling form) and `feedback` (a tier-1 request's
+  quantised profile) are keyed by `profiling=<form>` and `feedback=<BLAKE3 of the canonical text>`
+  lines, each only when set, so unprofiled keys are unchanged; the tier-1 module digest covers the
+  arm import copies and declarations the feedback adds (CGEN_112, CGEN_113, JITC_001). The facts gain
+  the optional section `profile` (last; optional sections are read by name).
 
 ### 3.7 Invariant rows
 
@@ -550,9 +597,9 @@ rows on tiering-on logs (its self-test gains that case in the first step that wr
 | JITC_005 | `JitProgramCache` | the program key and the stored prepared set (full text: step 12) | 12 |
 | JITC_006 | `JitUnitManifest` | the manifest from (kind, unit, request digest) to unit-cache entry keys (full text: step 12) | 12 |
 | CGEN_111 | `JitPreparedModule` | reserved for the cached post-pipeline module (full text: step 12) | 12 |
-| CGEN_112 | `JitUnitProfile` | reserved: the tier-0 profile (branch and call-site points, CFG hash, keyed `profiling`/`feedback` request fields; full text: `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md`) | jit-runtime-opt 01 |
-| CGEN_113 | `GuardedDirectCalls` | reserved: guarded direct calls at generic closure sites, from the static lambda set (`_dispatch`) or tier-0 target feedback (full text: `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md`) | jit-runtime-opt 01 |
-| JITC_007 | `JitRunProfile` | reserved: the run profile kept between runs, which never supplies a key, an object or a fact (full text: `plans/jit-runtime-opt-02-cached-profiles.md`; U15 confirmed) | jit-runtime-opt 02 |
+| CGEN_112 | `JitUnitProfile` | **added 2026-12-21** (status `tested`, default off; **rewritten for U20, 2026-12-21**: call sites only, on by default in `eco-run` through `ECO_RUN_TIER_PROFILE`, the branch parts below removed): the tier-0 profile (branch and call-site points, CFG hash, spanning-tree counters, the arena, the snapshot at the verdict, keyed `profiling`/`feedback` request fields, tier-1 branch weights; full text: the row, and `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md`) | jit-runtime-opt 01 |
+| CGEN_113 | `GuardedDirectCalls` | **added 2026-12-21** (status `tested`, default off; **on by default since U20, 2026-12-21**): guarded direct calls at generic closure sites from tier-0 target feedback at JIT tier 1 (the static `_dispatch` source was not built, its P0 bar failed; full text: the row, and `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md`) | jit-runtime-opt 01 |
+| JITC_007 | `JitRunProfile` | the run profile kept between runs, which never supplies a key, an object or a fact; **added 2026-12-21** (built default off; full text in `design_docs/invariants.csv` and `plans/jit-runtime-opt-02-cached-profiles.md`; U15 confirmed) | jit-runtime-opt 02 |
 
 Existing rows each step amends (the sentences named must change, not only gain a clause):
 
@@ -575,6 +622,7 @@ Existing rows each step amends (the sentences named must change, not only gain a
 | SYS_010 `ExecHandOver` | 10 | "Of the lowering options eco run passes eco-run only -O<n>" becomes "... only `--optimize` or `-O<n>`" (D4 (a); level code `-2`) |
 | CGEN_106, CGEN_107, CGEN_109, HEAP_105, HEAP_106, HEAP_107, JITC_001, SYS_011 | 11 | as plan 11's section Invariants says |
 | CGEN_106, JITC_001, JITC_002, JITC_003, HEAP_106 | 12 | as plan 12 says |
+| CGEN_106, CGEN_107, CGEN_108, CGEN_109, CGEN_110, JITC_001 | jit-runtime-opt 01 (applied 2026-12-21) | as plan 01's "Invariants and documentation" says, where true of what was built: the profiling form and feedback in the object's inputs (106), the arm imports of a tier-1 module (107), tier-1 objects never record (108), swap sites are never profile points (109, 110), the two request lines and the arm imports in the digest (JITC_001) |
 
 ### 3.8 What is test-build only
 
@@ -591,6 +639,17 @@ Existing rows each step amends (the sentences named must change, not only gain a
   only, `ECO_RUN_TIER_TEST_TRACED=1` (plain field `tierIgnoreTracer`: D16's tracer check skipped,
   so a program started under gdb still tiers; DD1), and the exit tests' latch
   (`ECO_RUN_TIER_TEST_HOLD=lower|lower-no-finish`, plain field `tierHoldLower`, 06).
+- The profile switches of `plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md` (2026-12-21):
+  `ECO_RUN_TIER_TEST_PROFILE=off|targets` and `ECO_RUN_TIER_TEST_PROFILE_MIN`, read only by the macro hosts
+  (plain fields `tierProfile`, `tierProfileMin`); they override the product switch
+  `ECO_RUN_TIER_PROFILE`, on by default since user ruling U20 (2026-12-21).
+- The lookup fallback's switch (U21, 2026-12-21, jit-runtime-opt 01 P6, JITC_001):
+  `ECO_RUN_TIER_TEST_FALLBACK=off|on` (plain field `tierFeedbackFallback`, on by default; a bad
+  value: `ECO_RUN_TIER_TEST_FALLBACK: expected off or on, got '<v>'`).
+- The run-profile switches of `plans/jit-runtime-opt-02-cached-profiles.md` (2026-12-21):
+  `ECO_RUN_TIER_TEST_RUNPROF=<lb,sd>|none` (which techniques `on` uses), `_RUNPROF_FLUSH=1` (a
+  snapshot written before exit, awaited up to 2 s) and `_RUNPROF_TRUST=1` (votes without the
+  run-count rule); `_WAIT` of the plan is not built (PT is not built).
 - Script variables of the test targets: `ECO_RUN_TIERTEST=<path of eco-run-tiertest>` (the default
   `run-eco-run-tests` leg's `$RT` cases, 08; 07's `run_cache_test.py` takes the path as
   `--tier-eco-run`; the script's unset block names the tier

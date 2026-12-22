@@ -185,6 +185,17 @@ These apply to both modes; where a remedy says `--tier=off` gives `-O2`, that is
   in `-O0` code until the call returns. `ECO_RUN_TIER_SWAP=off` turns loop swapping off, for
   diagnosis: the `-O0` objects then carry no swap sites, so they have cache entries of their own.
   It changes no output.
+- **Closure calls the compiler could not resolve** get direct calls to their common targets in
+  the `-O2` code (on by default since user ruling U20 of 2026-12-21, CGEN_112, CGEN_113). The
+  `-O0` code records which closures each such call site meets; when the unit is compiled again at
+  `-O2`, up to two targets that took a clear share of the site's calls are called directly
+  (and may be inlined) after a check of the closure, and every other closure takes the usual path.
+  `ECO_RUN_TIER_PROFILE=off` turns the recording and the direct calls off, and `ECO_SAT_ARMS=0`
+  only the direct calls. Neither changes any output. The recording `-O0` objects have cache
+  entries of their own. A unit's `-O2` object is cached under the targets that built it; when a
+  later run picks other targets for the unit (the counts differ a little from run to run), it
+  still takes the cached object built from the targets recorded last time (user ruling U21 of
+  2026-12-21): the check before each direct call makes either object right in any run.
 - **Short runs** see little of it: nothing is compiled again before a unit has counted 102,400,
   and the preparation for `-O2` takes a second or so on a large program.
 
@@ -348,6 +359,29 @@ the preparation for `-O2` and its own `-O0` start; it saves the `-O2` compilatio
 with tiering on counts (see "Hot detection") and has entries apart from those of a run with
 tiering off.
 
+### Run profiles (on by default)
+
+With `ECO_RUN_KEEP_PROFILE=record` or `on` (default `on`) and a cache directory, `eco-run` also
+keeps a small profile per program beside the last-run record, `v1/last/<id>.prof`: for each unit
+that was hot in one of the program's last eight runs, which runs saw it and which found it hot.
+Each unit is named by its `-O0` cache key, so a unit you edit, another `eco-run` binary or other
+settings have no profile. A profile belongs to the program file's real path; under `eco run`, whose
+program file is new for every run, it belongs to the current directory and program name, like the
+last-run record. `record` writes the profile and uses nothing; `on` also reads it. The
+file is read in the background as the cache opens, nothing waits for it, and a damaged, foreign or
+missing file is simply no profile. Writes happen while the program runs, at most every two seconds,
+and are dropped at exit rather than awaited; a run that ends within a second of `main` writes
+nothing. At most 32 profiles are kept per cache directory, none older than 30 days.
+
+`on` uses the profile in two ways. Units that were hot in the last runs tier up at a sixteenth of
+the usual call count (the low bar). Speculative compilation starts with the units the last run
+needed first, in that order, so fewer of them make the program wait. `ECO_RUN_KEEP_PROFILE=off`
+turns both off and writes nothing.
+The profile never supplies code: every object a run links is the one it would have produced
+anyway, and which units are tiered is still decided by their counts in this run. `--verbose`
+prints `eco-run: run profile: <mode> (...)` with the records read, when the profile joined and
+what it did, or `eco-run: run profile: off (<reason>)`.
+
 ### The program cache
 
 The same directory also keeps, per input file, the **prepared program**: the module after
@@ -357,7 +391,11 @@ background after a run started its program, and they are only kept for the exact
 input and the same `eco-run` binary. A later run of the same input then skips parsing and
 optimising the module before `main`: it starts from the plan and the facts, reads the module in the
 background, and finds each unit's entry without rebuilding the unit first. On the compiler running
-a small build this brings the time to `main` from about 9 s to about 0.6 s.
+a small build this brings the time to `main` from about 9 s to about 0.6 s. While the module is
+still being read, units found hot are compiled again only from the cache: each one whose `-O2`
+object is cached is switched over at once, and the others wait, holding no compile thread, until
+the module is there (user ruling U21 of 2026-12-21). `--verbose` prints `eco-run: tier: before the
+facts: ...` with how many waited and for how long.
 
 A prepared program that is damaged or of another build is deleted and the program is prepared
 again; it never changes what the program does. At most four prepared programs are kept per cache
@@ -446,7 +484,9 @@ A `ulimit -v` below the slab size makes `eco-run` fail at start with
   `ECO_RUN_CACHE_MAX_SIZE`, `ECO_RUN_CACHE_REPORT`, `ECO_RUN_CODE_SLAB_MB`,
   `ECO_RUN_REPORT_LOWERING`, `ECO_RUN_SPECULATE`, `ECO_RUN_TIER`, `ECO_RUN_TIER_HOT_MS`,
   `ECO_RUN_UNIT_LOG`, `ECO_RUN_PERF_MAP`, `ECO_RUN_JITDUMP`, `ECO_RUN_DEBUGGER`,
-  `ECO_RUN_CRASH_REPORT`. One exception: `ECO_RUN_TIER_SWAP` (`off` or `lazy`, default `lazy`;
+  `ECO_RUN_CRASH_REPORT`, `ECO_RUN_KEEP_PROFILE` (run profiles, above), `ECO_RUN_TIER_PROFILE`
+  (`off` or `on`, default `on`; the recorded closure targets, above: its two values give the
+  `-O0` and `-O2` objects different keys already). One exception: `ECO_RUN_TIER_SWAP` (`off` or `lazy`, default `lazy`;
   loop swapping, above) changes the `-O0` objects and is part of the cache key.
 - `ECO_JIT_*`: settings that change the objects or how they are linked, and so are part of the
   cache key: `ECO_JIT_UNIT_MAX_OPS`, `ECO_JIT_LINKER` (`jitlink` or `rtdyld`; JITLink is the

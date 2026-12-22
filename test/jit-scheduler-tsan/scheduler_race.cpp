@@ -297,7 +297,15 @@ void speculativeRound(unsigned threads, unsigned budgetUnits, bool exitEarly, ui
 }
 
 // One tier round (HEAP_106).
-void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32_t seed) {
+// `profiled` (plans/jit-runtime-opt-02-cached-profiles.md, JitRunProfile): a joiner thread calls
+// `profileJoined(true)` (the run profile's join, early facts) at a random time while the monitor asks
+// for half its units at the low bar (the second queue class).
+// `parked` (U21, the warm-run tier stall): the module loads on a LoadLatch at a random time;
+// `moduleReady` asks the latch, `prepare` must find it ended (and waits on it), and until the facts
+// are prepared jobs run `lookup`, which finds half its units (an object, as `lower`'s) and defers the
+// others, which are parked and lowered once the facts are prepared.
+void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32_t seed, bool profiled = false,
+               bool parked = false) {
     using eco::jit::TierLowerResult;
     using eco::jit::TierState;
     constexpr uint32_t n = kUnits;
@@ -331,6 +339,40 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
         std::this_thread::sleep_for(std::chrono::microseconds(300));
         return true;
     };
+    eco::jit::LoadLatch *latch = nullptr;
+    if (parked) {
+        latch = new eco::jit::LoadLatch();
+        eco::jit::LoadLatch::Work work;
+        const auto loadSleep = std::chrono::microseconds(std::mt19937(seed * 13)() % 4000);
+        work.run = [loadSleep] {
+            std::this_thread::sleep_for(loadSleep);
+            return std::string();
+        };
+        latch->start(std::move(work));
+        tier.moduleReady = [latch] { return latch->done(); };
+        tier.prepare = [=](const std::atomic<bool> &) {
+            ++*prepares;
+            if (!latch->done()) fail("prepare before the module was there", 0);
+            std::string why;
+            if (!latch->wait(why)) fail("the module load failed", 0);
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+            return true;
+        };
+        tier.lookup = [=](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *cancel) {
+            if (afterExit->load()) fail("a tier lookup ran after finishForExit", u);
+            const int t = UnitScheduler::currentThreadNumber();
+            if (fallback ? (t < 1 || t > (int)S) : (t < (int)S + 1 || t > (int)(S + k)))
+                fail("a tier lookup ran on a thread without the tier role", u);
+            if (background->fetch_add(1) + 1 > kMemoryJobs) fail("memory admission was overcommitted (lookup)", u);
+            thread_local std::mt19937 rng(seed * 31337 + u);
+            std::this_thread::sleep_for(std::chrono::microseconds(rng() % 51));
+            background->fetch_sub(1);
+            if (cancel && cancel->load(std::memory_order_relaxed)) return TierLowerResult::Cancelled;
+            if (rng() % 2) return TierLowerResult::Deferred;
+            if (++(*tierLowered)[u] != 1) fail("a unit was tier-lowered twice (lookup)", u);
+            return TierLowerResult::Lowered;
+        };
+    }
     tier.lower = [=](uint32_t u, std::chrono::steady_clock::time_point, const std::atomic<bool> *cancel) {
         if (afterExit->load()) fail("a tier job ran after finishForExit", u);
         const int t = UnitScheduler::currentThreadNumber();
@@ -392,12 +434,17 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
         }
     });
     // The monitor: random units, published or not; most requests are refused.
-    std::thread monitor([s, stop, seed, forced] {
+    std::thread joiner([s, seed, profiled] {
+        if (!profiled) return;
+        std::this_thread::sleep_for(std::chrono::microseconds(std::mt19937(seed * 31)() % 5000));
+        s->profileJoined(true);
+    });
+    std::thread monitor([s, stop, seed, forced, profiled] {
         std::mt19937 rng(seed ^ 0x9e3779b9u);
         while (!stop->load()) {
             for (int i = 0; i < 64; ++i) {
                 const uint32_t u = rng() % n;
-                const bool queued = s->requestTierUp(u);
+                const bool queued = s->requestTierUp(u, profiled && (rng() & 1));
                 if (queued && forced && s->state(u) != UnitState::Published)
                     fail("a request queued an unpublished unit", u);
             }
@@ -413,6 +460,7 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     }
     stop->store(true);
     monitor.join();
+    joiner.join();
     if (!exitEarly) {
         // the monitor may have queued more after the wait: drain once more, with no requester left
         if (!s->waitTierIdle(std::chrono::seconds(120))) fail("waitTierIdle reached its limit", 1);
@@ -451,9 +499,15 @@ void tierRound(unsigned threads, unsigned S, bool forced, bool exitEarly, uint32
     if (prepares->load() > 1) fail("prepare ran twice", prepares->load());
     if (roles->load() > k) fail("more threads entered the tier role than k", roles->load());
     if (S == 0 && roles->load() != 0) fail("a tier thread entered the role without speculation", roles->load());
+    if (parked && !exitEarly && t.tierParked > 0 && t.tierParkedMaxNs == 0) fail("parked time not counted", 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));   // anything running now fails above
     s->finishForExit();   // idempotent
-    if (!exitEarly) delete s;
+    if (latch)
+        latch->stopForExit();
+    if (!exitEarly) {
+        delete s;
+        delete latch;   // joins its thread
+    }
 }
 
 // Entry rounds (plans/eco-run-tiering-11-lazy-loop-entries.md, HEAP_108): as a tier round, with
@@ -653,6 +707,22 @@ int main() {
             for (bool forced : {false, true})
                 for (bool early : {false, true})
                     tierRound(threads, S, forced, early, seed++);
+        }
+    // Run-profile tier rounds (jit-runtime-opt 02): the join and low-bar requests beside them.
+    for (unsigned threads : {2u, 4u, 8u})
+        for (unsigned S : {0u, 1u}) {
+            if (S >= threads) continue;
+            for (bool early : {false, true})
+                tierRound(threads, S, false, early, seed++, true);
+        }
+    // Parked tier rounds (U21): the module loads in the background; lookups before the facts.
+    for (unsigned threads : {2u, 4u, 8u})
+        for (unsigned S : {0u, 1u}) {
+            if (S >= threads) continue;
+            for (bool forced : {false, true})
+                for (bool early : {false, true})
+                    for (int k = 0; k < 2; ++k)
+                        tierRound(threads, S, forced, early, seed++, false, true);
         }
     // Parts rounds (tiering 12): the data unit's slices in parallel before main.
     for (unsigned threads : {1u, 2u, 8u})

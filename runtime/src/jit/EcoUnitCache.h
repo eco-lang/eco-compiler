@@ -22,6 +22,7 @@
 #define ECO_JIT_UNIT_CACHE_H
 
 #include "EcoJITTypes.h"   // LowerReason
+#include "EcoRunProfile.h" // the run profile's types (JITC_007)
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -103,6 +104,13 @@ public:
     // The heads of the last-run record's entries of `kind`, in first-link
     // order, if the record's engine key equals this run's; else empty.
     virtual std::vector<std::string> lastRunHeads(CachedKind kind) = 0;
+    // The run profile (JITC_007, plans/jit-runtime-opt-02-cached-profiles.md): the profile as
+    // read at the cache's opening, or null (none, refused, the switch `off`, or the reader not
+    // done yet: a caller asks again later). Never blocks.
+    virtual std::shared_ptr<const eco::run::cache::RunProfileRead> runProfile() { return nullptr; }
+    // A snapshot of this run's observations, merged with the profile read at opening and written
+    // by the cache's writer; replaces a snapshot not yet written. Returns at once.
+    virtual void noteProfile(eco::run::cache::ProfileSnapshot) {}
 };
 
 } // namespace eco::jit

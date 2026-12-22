@@ -105,6 +105,8 @@ struct HostState {
     bool tierRan = false;                    // finishRun: tiering was running at main
     bool skipFinish = false;                 // test host only: leave the engine running at exit
     bool cacheSettle = false;                // test host only: wait for the cache's stores at exit
+    bool runProfFlush = false;               // test host only: a last run-profile snapshot, written
+    bool runProfileGiven = false;            // ECO_RUN_KEEP_PROFILE was set (the verbose reason)
     jit::LazyTotals atMain{};                // the engine's totals when main was reached
     std::string error;                       // the reason a hook failed
 };
@@ -346,6 +348,12 @@ void finishRun() {
     // ECO_RUN_TIER_TEST_CACHE_SETTLE=1 (tiering 12): the program-item serialiser and the cache's
     // writer finish their stores before the exit stops them, so a later run of a test finds them.
     // Shipped hosts never wait for the cache (JITC_003).
+    // ECO_RUN_TIER_TEST_RUNPROF_FLUSH=1 (JitRunProfile, Design 5): a last snapshot (settle 0),
+    // written before the exit; at most 2 s.
+    if (h.runProfFlush && h.mainEntered.load() && h.program->cache) {
+        linked.engine->runProfileFlush();
+        (void)h.program->cache->flushProfileForTest(2000);
+    }
     if (h.cacheSettle) {
         if (linked.programStore)
             linked.programStore->settle();
@@ -422,6 +430,14 @@ void finishRun() {
         s.recordTotal("eco-run: tier-up units", ns(t.tierNs), t.tierPublished);
         s.recordTotal("eco-run: tier-up units abandoned", zero, t.tierAbandoned);
         s.recordTotal("eco-run: tier exit wait", ns(t.tierExitWaitNs), t.tierExitWaitNs ? 1 : 0);
+        // The run profile (JitRunProfile, Design 11): rows only when the run has one.
+        if (linked.engine->runProfileMode() != cache::RunProfileMode::Off) {
+            s.recordTotal("eco-run: run profile", ns(t.runProfJoinNs), t.runProfRecords);
+            s.recordTotal("eco-run: run profile predicted units", zero, t.runProfPredicted);
+            s.recordTotal("eco-run: run profile low-bar tier-ups", zero, t.tierLowBarQueued);
+            s.recordTotal("eco-run: run profile seeds", zero, t.runProfSeeded);
+            s.recordTotal("eco-run: run profile snapshots", zero, t.runProfSnapshots);
+        }
         if (unitCache)
             unitCache->recordInto(s);
         s.print(llvm::errs(), "eco-run lowering stats");
@@ -464,6 +480,11 @@ void finishRun() {
                          << jit::tierFactsSourceName(linked.engine->tierFactsSource()) << " in "
                          << llvm::format("%.3f", (double)linked.engine->tierFactsWorkNs() / 1e9) << " s), "
                          << t.tierEntries << " first calls into tier-1 code\n";
+            if (t.tierLookups || t.tierParked)   // U21: before the tier facts were prepared
+                llvm::errs() << "eco-run: tier: before the facts: " << t.tierLookups << " lookups, "
+                             << t.tierLookupHits << " found, " << t.tierParked << " parked ("
+                             << llvm::format("%.3f", (double)t.tierParkedMaxNs / 1e9) << " s longest, "
+                             << llvm::format("%.3f", (double)t.tierParkedNs / 1e9) << " s in all)\n";
             if (linked.engine->tierSwap() != jit::TierSwap::Off)   // CGEN_109, CGEN_110
                 llvm::errs() << "eco-run: tier: swap " << jit::tierSwapName(linked.engine->tierSwap())
                              << ": " << t.tierSwapSites << " sites in " << t.tierSwapUnits
@@ -477,6 +498,22 @@ void finishRun() {
                              << t.tierLoopFailed << " failed, " << t.tierLoopCancelled + t.tierLoopAbandoned
                              << " dropped, " << llvm::format("%.3f", (double)t.tierLoopNs / 1e9)
                              << " s lowering and linking, " << t.tierLoopTextBytes << " bytes of code\n";
+            if (linked.engine->profileArena()) {   // CGEN_112, CGEN_113: only with a profile
+                const jit::ProfileSummary ps = linked.engine->profileSummary();
+                llvm::errs() << "eco-run: tier: profile "
+                             << eco::unitProfilingName(linked.engine->tierProfile()) << ": "
+                             << ps.units << " units profiled (" << ps.voidUnits << " void), " << ps.read
+                             << " read at tier-up: " << ps.functions << " functions, " << ps.sites
+                             << " sites (" << ps.sitesFed << " with samples), " << ps.sitesArmed
+                             << " with arms, " << ps.arms << " arms; " << ps.withFeedback
+                             << " units with feedback (" << ps.tierHits << " tier-1 cache hits), "
+                             << ps.matched << " functions matched, " << ps.mismatch << " mismatched, "
+                             << ps.armsEmitted << " arms emitted, " << ps.armsInlined << " inlined\n";
+                // U21 (JITC_001): tier-1 objects found through the manifest's recorded feedback.
+                llvm::errs() << "eco-run: tier: feedback fallback "
+                             << (linked.engine->tierFeedbackFallback() ? "on" : "off") << ": "
+                             << ps.fallbackHits << " hits of " << ps.fallbackLookups << " lookups\n";
+            }
         }
         if (unitCache) {   // sub-plan 13, Design 11
             const cache::Counters c = unitCache->counters();
@@ -501,6 +538,34 @@ void finishRun() {
                 llvm::errs() << "eco-run: cache: program: " << linked.programItemsNotStored << " of "
                              << linked.programStore->wanted() << " items not stored at exit"
                              << (linked.programStore->parked() ? " (serialiser parked)" : "") << "\n";
+            // The run profile (JitRunProfile, Design 11).
+            {
+                const cache::RunProfileMode m = linked.engine->runProfileMode();
+                if (m == cache::RunProfileMode::Off) {
+                    std::string why = linked.engine->runProfileOffReason();
+                    if (why == "off")
+                        why = h.runProfileGiven ? "ECO_RUN_KEEP_PROFILE=off" : "default";
+                    llvm::errs() << "eco-run: run profile: off (" << why << ")\n";
+                } else {
+                    const cache::Counters c = unitCache->counters();
+                    llvm::errs() << "eco-run: run profile: " << cache::runProfileModeName(m) << " ("
+                                 << t.runProfRecords << " records of " << t.runProfRuns << " runs; ";
+                    if (t.runProfJoinNs)
+                        llvm::errs() << "joined at "
+                                     << llvm::format("%.0f", (double)(t.runProfJoinNs) / 1e6) << " ms; ";
+                    else
+                        llvm::errs() << "not joined; ";
+                    llvm::errs() << "use " << cache::runProfileUseName(linked.engine->runProfileUse());
+                    if (!linked.engine->runProfileUseDropped().empty())
+                        llvm::errs() << " (" << linked.engine->runProfileUseDropped() << ")";
+                    llvm::errs() << "; " << t.runProfPredicted << " predicted units published, "
+                                 << t.runProfLowBarVerdicts << " low-bar verdicts, " << t.tierLowBarQueued
+                                 << " queued at the low bar, " << t.runProfSeeded << " units seeded; "
+                                 << t.runProfUnits << " units keyed, " << t.runProfSnapshots
+                                 << " snapshots, " << c.profileWrites << " writes, " << c.profileDropped
+                                 << " dropped at exit)\n";
+                }
+            }
             const std::string changed = unitCache->changedSettings();
             if (!changed.empty())
                 llvm::errs() << "eco-run: cache: settings changed since the last run of this "
@@ -792,6 +857,23 @@ bool parseCommandLine(int argc, const char *const *argv, Options &o, Command &co
         if (!jit::resolveProductTierSwap(swap, error))
             return false;
     }
+    // The tier-0 target profile and its arms (user ruling U20): ECO_RUN_TIER_PROFILE=off|on,
+    // checked before any work.
+    {
+        bool profile;
+        if (!jit::resolveProductTierProfile(profile, error))
+            return false;
+    }
+    // The run profile (JitRunProfile): ECO_RUN_KEEP_PROFILE=off|record|on, default on; a bad
+    // value fails before any work.
+    if (const char *v = std::getenv("ECO_RUN_KEEP_PROFILE")) {
+        cache::RunProfileMode m;
+        if (!cache::parseRunProfileMode(v, m)) {
+            error = std::string("ECO_RUN_KEEP_PROFILE: expected off, record or on, got '") + v + "'";
+            return false;
+        }
+        o.runProfile = v;
+    }
     return true;
 }
 
@@ -847,6 +929,8 @@ std::string usageText() {
     s += "  ECO_RUN_TIER=<p>            off|on, when --tier is not given\n";
     s += "  ECO_RUN_TIER_SWAP=<m>       off|lazy: move running hot loops into tier-1 code (default\n";
     s += "                              lazy; off for diagnosis)\n";
+    s += "  ECO_RUN_TIER_PROFILE=<m>    off|on: record closure call targets in tier-0 code and call\n";
+    s += "                              the common ones directly in tier-1 code (default on)\n";
     s += "  ECO_RUN_TIER_HOT_MS=<n>     0 makes every unit hot from its first call (for tests);\n";
     s += "                              any other value is ignored\n";
     s += "  ECO_JIT_UNIT_MAX_OPS=<n>    unit size cap in ops; 0 = one function per unit\n";
@@ -858,6 +942,8 @@ std::string usageText() {
     s += "  ECO_RUN_CACHE=0             same as --no-cache\n";
     s += "  ECO_RUN_CACHE_MAX_SIZE=<n>  cache cap per directory, <n>[K|M|G], default 1G\n";
     s += "  ECO_RUN_CACHE_REPORT=<file> append one line per cache decision to <file>\n";
+    s += "  ECO_RUN_KEEP_PROFILE=<m>    off|record|on (default on): keep a profile of hot units between runs\n";
+    s += "                              in the cache directory (default off)\n";
     s += "  ECO_RUN_PERF_MAP=1          write /tmp/perf-<pid>.map for perf\n";
     s += "  ECO_RUN_JITDUMP=1           write a jitdump for perf inject --jit (JITLink only)\n";
     s += "  ECO_RUN_DEBUGGER=0|1        register JIT code with gdb (JITLink only; default: when\n";
@@ -883,6 +969,12 @@ namespace {
 std::unique_ptr<cache::Cache> openUnitCache(const Options &o, const jit::LoadOptions &lo) {
     cache::Config cfg = cache::resolveConfig(o.cacheDir, o.noCache);
     cfg.verbose = o.verbose;
+    // JitRunProfile: unset means the default mode (`on`, OD2).
+    (void)cache::parseRunProfileMode(o.runProfile.empty() ? cache::kRunProfileDefaultMode : o.runProfile,
+                                     cfg.profileMode);
+    // The profile id's input path (Design 3): not under `eco run`, whose input is a per-process
+    // file (eco-run-<Root>-<pid>.mlir, deleted once read): its id is the record's (02.0 Notes).
+    cfg.inputPath = o.deleteInput ? std::string() : o.inputPath;
     if (o.verbose) {
         const std::string &id = buildId();
         llvm::errs() << "eco-run: cache: build id " << (id.empty() ? std::string("none") : id)
@@ -1066,6 +1158,22 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         std::string error;
         (void)jit::resolveProductTierSwap(lo.tierSwap, error);
     }
+    // The tier-0 target profile and the guarded arms of tier 1 (user ruling U20, CGEN_112,
+    // CGEN_113): in every tiered run at base level 0 unless ECO_RUN_TIER_PROFILE=off (validated
+    // by the parser). It does nothing when the run does not tier or its base level is not 0. A
+    // test host's ECO_RUN_TIER_TEST_PROFILE overrides it below.
+    {
+        std::string error;
+        bool profile = false;
+        (void)jit::resolveProductTierProfile(profile, error);
+        lo.tierProfile = profile ? eco::UnitProfiling::Targets : eco::UnitProfiling::None;
+    }
+    // The run profile (JitRunProfile): the mode (unset: `on`, OD2), and the techniques the product
+    // keeps (LB and SD; a test host's ECO_RUN_TIER_TEST_RUNPROF chooses below).
+    (void)cache::parseRunProfileMode(o.runProfile.empty() ? cache::kRunProfileDefaultMode : o.runProfile,
+                                     lo.runProfile);   // checked by the parser
+    lo.runProfileUse = cache::kRunProfileKeptUse;
+    host().runProfileGiven = !o.runProfile.empty();
 #ifdef ECO_RUN_TIER_TESTING
     // This driver is the test host's (eco-run-tiertest): the test variables, and the check at
     // exit that no tier work is in flight, registered before the program is loaded.
@@ -1078,6 +1186,7 @@ std::unique_ptr<PreparedProgram> prepareProgram(const Options &o, LoweringStats 
         }
         host().skipFinish = env.skipFinish;
         host().cacheSettle = env.cacheSettle;
+        host().runProfFlush = env.runProfFlush;
         jit::installTierExitChecker("eco-run: ");
     }
 #endif

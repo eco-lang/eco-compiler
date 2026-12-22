@@ -6,6 +6,7 @@
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstring>
 #include <limits>
 
 namespace eco::jit {
@@ -95,6 +96,7 @@ const char *const kSections[kSectionCount] = {"bodies",     "stamped-defs",   "a
                                               "leaf-decls", "external-names", "diagnostics"};
 const char *const kSwapSection = "swap";   // optional, after the six (CGEN_109)
 const char *const kSwapSitesSection = "swap-sites";   // optional, after swap only (CGEN_110)
+const char *const kProfileSection = "profile";   // optional, last (CGEN_112)
 
 void appendSection(std::string &out, const char *name, const std::vector<std::string> &names) {
     out += name;
@@ -105,6 +107,103 @@ void appendSection(std::string &out, const char *name, const std::vector<std::st
         out += escapeName(n);
         out += '\n';
     }
+}
+
+// The profile layout as section lines (CGEN_112): `words <w> skipped <s>`, then per function
+// `f <member> <hash> <blocks> <lost>` and `e` followed by its sites, each `s<ordinal>:<n>` with
+// `@<first word>` unless lost and `!` when lost. (The `e` line held the branch edges of P3 too,
+// before user ruling U20 removed them; a token that is not a site is refused.)
+std::vector<std::string> profileLines(const eco::ProfileLayout &p) {
+    std::vector<std::string> out;
+    out.push_back("words " + std::to_string(p.words) + " skipped " + std::to_string(p.skipped));
+    for (const eco::ProfileFunction &f : p.functions) {
+        out.push_back("f " + std::to_string(f.member) + " " + f.hash + " " + std::to_string(f.blocks) +
+                      " " + (f.lost ? "1" : "0"));
+        std::string e = "e";
+        for (const eco::ProfileSite &site : f.sites) {
+            e += " s" + std::to_string(site.ordinal) + ":" + std::to_string(site.n);
+            if (site.word >= 0)
+                e += "@" + std::to_string(site.word);
+            if (site.lost)
+                e += "!";
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+bool parseNumber(llvm::StringRef t, uint64_t limit, uint64_t &v) {
+    if (t.empty() || t.size() > 10 || t.find_first_not_of("0123456789") != llvm::StringRef::npos ||
+        t.getAsInteger(10, v))
+        return false;
+    return v <= limit;
+}
+
+// Reverses `profileLines`; false on anything else (a site's words outside the block or used
+// twice, a token that is not a site, a function without a site).
+bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
+    if (lines.empty() || (lines.size() - 1) % 2 != 0)
+        return false;
+    llvm::SmallVector<llvm::StringRef, 4> h;
+    llvm::StringRef(lines[0]).split(h, ' ');
+    uint64_t words, skipped;
+    if (h.size() != 4 || h[0] != "words" || h[2] != "skipped" ||
+        !parseNumber(h[1], UINT32_MAX, words) || !parseNumber(h[3], UINT32_MAX, skipped))
+        return false;
+    p.words = (uint32_t)words;
+    p.skipped = (uint32_t)skipped;
+    std::vector<uint8_t> used(p.words, 0);
+    for (size_t k = 1; k < lines.size(); k += 2) {
+        llvm::SmallVector<llvm::StringRef, 6> f;
+        llvm::StringRef(lines[k]).split(f, ' ');
+        eco::ProfileFunction pf;
+        uint64_t member, blocks;
+        if (f.size() != 5 || f[0] != "f" || !parseNumber(f[1], UINT32_MAX, member) || f[2].size() != 16 ||
+            f[2].find_first_not_of("0123456789abcdef") != llvm::StringRef::npos ||
+            !parseNumber(f[3], UINT32_MAX - 1, blocks) || (f[4] != "0" && f[4] != "1"))
+            return false;
+        pf.member = (uint32_t)member;
+        pf.hash = f[2].str();
+        pf.blocks = (uint32_t)blocks;
+        pf.lost = f[4] == "1";
+        llvm::StringRef e = lines[k + 1];
+        if (!e.consume_front("e"))
+            return false;
+        llvm::SmallVector<llvm::StringRef, 64> tokens;
+        e.split(tokens, ' ', -1, /*KeepEmpty=*/true);
+        if (tokens.empty() || !tokens[0].empty())
+            return false;
+        for (size_t j = 1; j < tokens.size(); ++j) {
+            llvm::StringRef t = tokens[j];
+            if (!t.consume_front("s"))
+                return false;
+            eco::ProfileSite site;
+            site.lost = t.consume_back("!");
+            auto [head, word] = t.split('@');
+            auto [ord, n] = head.split(':');
+            uint64_t o, nn;
+            if (!parseNumber(ord, UINT32_MAX, o) || !parseNumber(n, UINT32_MAX, nn))
+                return false;
+            site.ordinal = (uint32_t)o;
+            site.n = (uint32_t)nn;
+            if (t.contains('@')) {
+                uint64_t w;
+                if (!parseNumber(word, (uint64_t)INT32_MAX, w) || w + eco::kProfileSiteWords > p.words)
+                    return false;
+                for (uint64_t k = w; k < w + eco::kProfileSiteWords; ++k) {
+                    if (used[k])
+                        return false;
+                    used[k] = 1;
+                }
+                site.word = (int32_t)w;
+            }
+            pf.sites.push_back(site);
+        }
+        if (pf.sites.empty())
+            return false;
+        p.functions.push_back(std::move(pf));
+    }
+    return true;
 }
 
 } // namespace
@@ -153,6 +252,9 @@ std::string encodeUnitFacts(const eco::LoweredUnit &lowered) {
         if (!lowered.swap.siteDigests.empty())
             appendSection(out, kSwapSitesSection, lowered.swap.siteDigests);
     }
+    // The profile layout (CGEN_112), last, only when there is one.
+    if (!lowered.profile.empty())
+        appendSection(out, kProfileSection, profileLines(lowered.profile));
     return out;
 }
 
@@ -193,14 +295,25 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             parsed[s].push_back(std::move(name));
         }
     }
-    // The optional swap section (CGEN_109).
+    // The optional sections, by name, in their one order: swap (CGEN_109), swap-sites (CGEN_110,
+    // only after swap) and profile (CGEN_112); no other order and no repeat.
     eco::LoopSwapFacts swap;
-    if (at < lines.size()) {
-        llvm::StringRef line = lines[at++];
+    eco::ProfileLayout profile;
+    auto header = [&](const char *name, uint64_t &n) {
+        llvm::StringRef line = lines[at];
+        return line.consume_front(name) && line.consume_front("=") && !line.empty() &&
+               line.size() <= 9 && line.find_first_not_of("0123456789") == llvm::StringRef::npos &&
+               !line.getAsInteger(10, n) && n <= lines.size() - at - 1;
+    };
+    auto isSection = [&](const char *name) {
+        return at < lines.size() && lines[at].starts_with(name) &&
+               lines[at].size() > strlen(name) && lines[at][strlen(name)] == '=';
+    };
+    if (isSection(kSwapSection)) {
         uint64_t n = 0;
-        if (!line.consume_front(kSwapSection) || !line.consume_front("=") || line.empty() ||
-            line.size() > 9 || line.getAsInteger(10, n) || n < 2 || n > lines.size() - at)
+        if (!header(kSwapSection, n) || n < 2)
             return bad("bad swap section");
+        ++at;
         for (uint64_t k = 0; k < n; ++k) {
             std::string name;
             if (!unescapeName(lines[at++], name) || name.empty())
@@ -211,13 +324,11 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
                 swap.entries.push_back(std::move(name));
         }
         // Then, optionally, one site digest per entry (CGEN_110).
-        if (at < lines.size() && lines[at].starts_with(kSwapSitesSection)) {
-            llvm::StringRef sl = lines[at++];
+        if (isSection(kSwapSitesSection)) {
             uint64_t m = 0;
-            if (!sl.consume_front(kSwapSitesSection) || !sl.consume_front("=") || sl.empty() ||
-                sl.size() > 9 || sl.getAsInteger(10, m) || m != swap.entries.size() ||
-                m > lines.size() - at)
+            if (!header(kSwapSitesSection, m) || m != swap.entries.size())
                 return bad("bad swap-sites section");
+            ++at;
             for (uint64_t k = 0; k < m; ++k) {
                 std::string digest;
                 if (!unescapeName(lines[at++], digest) || digest.empty())
@@ -225,6 +336,21 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
                 swap.siteDigests.push_back(std::move(digest));
             }
         }
+    }
+    if (isSection(kProfileSection)) {
+        uint64_t n = 0;
+        if (!header(kProfileSection, n))
+            return bad("bad profile section");
+        ++at;
+        std::vector<std::string> plines;
+        for (uint64_t k = 0; k < n; ++k) {
+            std::string text;
+            if (!unescapeName(lines[at++], text))
+                return bad("bad escape in profile");
+            plines.push_back(std::move(text));
+        }
+        if (!parseProfile(plines, profile))
+            return bad("bad profile section");
     }
     if (at != lines.size())
         return bad("trailing lines");
@@ -237,6 +363,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
     lowered.externalNames = std::move(parsed[4]);
     lowered.diagnostics = parsed[5].empty() ? std::string() : std::move(parsed[5][0]);
     lowered.swap = std::move(swap);
+    lowered.profile = std::move(profile);
     return llvm::Error::success();
 }
 

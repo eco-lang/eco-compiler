@@ -50,9 +50,9 @@ inline constexpr unsigned kProgramItemCount = 6;
 
 // The format version of each item, in `ProgramItem` order. Changing an item's layout raises its
 // version, which changes every program key (A1). Facts and tier facts 2: the local-global node
-// bit (tiering 12, A5).
+// bit (tiering 12, A5). Manifest 2: a tier-1 entry records its request's feedback (U21).
 using ProgramItemVersions = std::array<uint32_t, kProgramItemCount>;
-inline constexpr ProgramItemVersions kProgramItemVersions = {1, 1, 2, 2, 1, 1};
+inline constexpr ProgramItemVersions kProgramItemVersions = {1, 1, 2, 2, 1, 2};
 
 // At most this many program sets per cache directory, every build tree counted (A3).
 inline constexpr unsigned kProgramSetsMax = 4;

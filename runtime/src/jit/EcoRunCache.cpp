@@ -641,6 +641,49 @@ void reportOff(llvm::StringRef reason) {
 #endif
 }
 
+std::optional<LastRunRecord> decodeLastRunRecord(llvm::StringRef text) {
+    LastRunRecord out;
+    llvm::SmallVector<llvm::StringRef, 0> lines;
+    text.split(lines, '\n', -1, /*KeepEmpty=*/false);
+    size_t at = 0;
+    if (lines.size() < 3 || lines[0] != "eco-run-cache-last=1")
+        return std::nullopt;
+    llvm::StringRef e = lines[1];
+    if (!e.consume_front("engine="))
+        return std::nullopt;
+    out.engineHex = e.str();
+    llvm::StringRef n = lines[2];
+    unsigned count;
+    if (!n.consume_front("key-text-lines=") || n.getAsInteger(10, count) || count > lines.size() - 3)
+        return std::nullopt;
+    at = 3;
+    for (unsigned k = 0; k < count; ++k)
+        out.keyText.push_back(lines[at++].str());
+    for (; at < lines.size(); ++at) {
+        llvm::SmallVector<llvm::StringRef, 3> f;
+        lines[at].split(f, ' ', 2);
+        if (f.size() == 2 && f[0] == "program") {
+            Digest d;
+            if (!digestFromHex(f[1], d))
+                return std::nullopt;
+            out.program = f[1].str();
+            continue;
+        }
+        LastRunRecord::Line l;
+        if (f.size() != 3 || !kindFromName(f[0], l.kind))
+            return std::nullopt;
+        if (!digestFromHex(f[1], l.key))
+            return std::nullopt;
+        l.head = f[2].str();
+        out.entries.push_back(std::move(l));
+    }
+    return out;
+}
+
+std::string profileIdFor(llvm::StringRef cwd, llvm::StringRef programName, llvm::StringRef canonicalInput) {
+    return toHex(blake3((cwd + "\n" + programName + "\n" + canonicalInput).str()));
+}
+
 #if !defined(_WIN32)
 
 // ========== The writer's state ==========
@@ -727,6 +770,25 @@ struct WriterState {
     // Prefetch's comparison with the last run.
     std::mutex changedMu;
     std::string changed;
+
+    // The reader (jit-runtime-opt 02, Design 6): the record and the run profile as read at the
+    // cache's opening, published once (`readerDone`, under readerMu) and immutable after.
+    std::mutex readerMu;
+    std::condition_variable readerCv;
+    std::atomic<bool> readerDone{false};
+    std::shared_ptr<const LastRunRecord> lastRecord;      // guarded by readerMu; null: none
+    std::shared_ptr<const RunProfileRead> runProf;        // guarded by readerMu; null: mode off
+    // The run profile (Design 5). Fixed after open: the mode and the file's path under <D>.
+    RunProfileMode profileMode = RunProfileMode::Off;
+    std::string profilePath;
+    // The latest snapshot not yet written (guarded by mu; `noteProfile` replaces it).
+    std::optional<ProfileSnapshot> profilePending;
+    bool profileFlushNow = false;          // guarded by mu: the next write ignores the period
+    // Writer only: when the last profile write happened and its bytes (a write of equal bytes is
+    // skipped).
+    int64_t profileWrittenMs = -1;
+    std::string profileLastBytes;
+    std::atomic<uint64_t> profileWrites{0}, profileWriteFailed{0}, profileDropped{0};
 
 #ifdef ECO_RUN_CACHE_TESTING
     std::function<void()> hookBeforeUnlink, hookBeforeWrite;
@@ -1062,6 +1124,75 @@ void writeRecord(WriterState &s) {
     s.recordWrittenMs = steadyMillis();
 }
 
+// Writes the run profile (jit-runtime-opt 02, Design 4-5) when a snapshot is pending and the
+// period since the last write passed (or a test flush asked): merge(P_old, latest snapshot),
+// skipped when the bytes equal the last written, never after the keyed environment changed.
+void writeProfileIfDue(WriterState &s) {
+    std::optional<ProfileSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        if (!s.profilePending)
+            return;
+        if (s.environmentChanged.load()) {
+            s.profilePending.reset();   // no profile for the rest of the run
+            return;
+        }
+        const bool due = s.profileFlushNow || s.profileWrittenMs < 0 ||
+                         steadyMillis() - s.profileWrittenMs >= kProfileSnapshotPeriod.count();
+        if (!due)
+            return;
+        snap = std::move(s.profilePending);
+        s.profilePending.reset();
+        s.profileFlushNow = false;
+    }
+    std::shared_ptr<const RunProfileRead> read;
+    {
+        std::lock_guard<std::mutex> lock(s.readerMu);
+        read = s.runProf;
+    }
+    static const RunProfile kEmpty;
+    const RunProfile &base = read && read->profile ? *read->profile : kEmpty;
+    const auto t0 = std::chrono::steady_clock::now();
+    const RunProfile merged = mergeRunProfile(base, s.engineHex, *snap, nowSeconds());
+    std::string text = encodeRunProfile(merged, s.engineHex);
+    s.profileWrittenMs = steadyMillis();
+    if (text == s.profileLastBytes)
+        return;
+    const std::string tmp = s.tmpDir + "/" + std::to_string(s.pid) + "-" + randomHex16() + ".tmp";
+    int fd = ::openat(s.dirFd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                      0600);
+    bool ok = fd >= 0;
+    int err = ok ? 0 : errno;
+    if (ok) {
+        ok = writeAll(fd, text.data(), text.size());
+        if (!ok)
+            err = errno;
+        if (::close(fd) != 0 && ok) {
+            ok = false;
+            err = errno;
+        }
+        if (ok && ::renameat(s.dirFd, tmp.c_str(), s.dirFd, s.profilePath.c_str()) != 0) {
+            ok = false;
+            err = errno;
+        }
+        if (!ok)
+            ::unlinkat(s.dirFd, tmp.c_str(), 0);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok) {
+        s.profileWriteFailed.fetch_add(1);
+        s.report("runprof-write-failed", "-", nullptr, "", "-", std::strerror(err), ms);
+        return;
+    }
+    s.profileWrites.fetch_add(1);
+    const ProfileSection *own = merged.section(s.engineHex);
+    s.report("runprof-write", "-", nullptr, "", "-",
+             std::to_string(own ? own->records.size() : 0) + " records, " + std::to_string(text.size()) +
+                 " bytes",
+             ms);
+    s.profileLastBytes = std::move(text);
+}
+
 void cleanup(WriterState &s);
 void evictToCap(WriterState &s);
 void evictPrograms(WriterState &s);
@@ -1117,9 +1248,14 @@ void *writerMain(void *arg) {
             // until it is done, so "idle" means nothing of it is in flight.
             s.busy = true;
             lock.unlock();
-            if (s.recordDirty &&
-                (s.recordWrittenMs < 0 || steadyMillis() - s.recordWrittenMs >= 1000))
-                writeRecord(s);
+            // Neither the record nor the profile is written before the reader parsed both
+            // (jit-runtime-opt 02, Design 5): they stay pending, the next idle point tries again.
+            if (s.readerDone.load(std::memory_order_acquire)) {
+                if (s.recordDirty &&
+                    (s.recordWrittenMs < 0 || steadyMillis() - s.recordWrittenMs >= 1000))
+                    writeRecord(s);
+                writeProfileIfDue(s);
+            }
             if (!s.cleanedThisRun && !s.stopping()) {
                 s.cleanedThisRun = true;
                 cleanup(s);
@@ -1160,11 +1296,17 @@ void *writerMain(void *arg) {
     }
 }
 
-// Queues `job`; starts the writer on the first call.
-void enqueue(WriterState &s, Job job) {
+// Starts the writer on the first call; false when it could not start.
+bool ensureWriter(WriterState &s) {
     std::call_once(s.started, [&s] {
         s.startFailed = !startDetached(&writerMain, &s);
     });
+    return !s.startFailed;
+}
+
+// Queues `job`; starts the writer on the first call.
+void enqueue(WriterState &s, Job job) {
+    ensureWriter(s);
     if (s.startFailed) {
         if (job.kind == Job::Store) {
             s.storeFailed.fetch_add(1);
@@ -1249,6 +1391,36 @@ void cleanup(WriterState &s) {
         if (isKeyName(n, ".run") && lstatAt(s.dirFd, p, st) && S_ISREG(st.st_mode) &&
             now - mtimeSeconds(st) > kRecordMaxAgeSeconds && ::unlinkat(s.dirFd, p.c_str(), 0) == 0)
             s.report("evict", "-", nullptr, n, "-", "record", -1);
+    }
+    // Run profiles (jit-runtime-opt 02, Design 3): older than 30 days, then all but the
+    // kProfileFilesMax newest (this run's own file is never removed).
+    {
+        std::vector<std::pair<int64_t, std::string>> profs;   // (mtime, name)
+        const std::string own = llvm::StringRef(s.profilePath).rsplit('/').second.str();
+        for (const std::string &n : listDir(s.dirFd, s.lastDir)) {
+            if (s.stopping())
+                return;
+            const std::string p = s.lastDir + "/" + n;
+            if (!isKeyName(n, ".prof") || !lstatAt(s.dirFd, p, st) || !S_ISREG(st.st_mode))
+                continue;
+            if (n != own && now - mtimeSeconds(st) > kProfileMaxAgeSeconds) {
+                if (::unlinkat(s.dirFd, p.c_str(), 0) == 0)
+                    s.report("evict", "-", nullptr, n, "-", "runprof", -1);
+                continue;
+            }
+            profs.emplace_back(mtimeSeconds(st), n);
+        }
+        if (profs.size() > kProfileFilesMax) {
+            std::sort(profs.begin(), profs.end(), [](const auto &a, const auto &b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            for (size_t i = kProfileFilesMax; i < profs.size(); ++i) {
+                if (profs[i].second == own)
+                    continue;
+                if (::unlinkat(s.dirFd, (s.lastDir + "/" + profs[i].second).c_str(), 0) == 0)
+                    s.report("evict", "-", nullptr, profs[i].second, "-", "runprof", -1);
+            }
+        }
     }
     unsigned unlinks = 0;
     for (const std::string &id : listDir(s.dirFd, s.v1)) {
@@ -1463,71 +1635,50 @@ void evictPrograms(WriterState &s) {
 
 // ========== The last-run record and prefetch (Design 10) ==========
 
-/**
- * A parsed last-run record.
- */
-struct Record {
-    std::string engineHex;
-    std::vector<std::string> keyText;   // the engine key text, line by line
-    struct Line {
-        CachedKind kind;
-        Digest key;
-        std::string head;   // escaped
+using Record = LastRunRecord;
+
+// Reads the bytes of `rel` under `dfd` (a regular file, at most `maxBytes`) into `out`; false if
+// absent, not a regular file, too large or unreadable. With `privateOnly` the file must also be
+// owned by the effective user without group or other write (`privateOk`).
+bool readSmallFile(int dfd, const std::string &rel, uint64_t maxBytes, bool privateOnly,
+                   std::string &out, std::string *why = nullptr) {
+    int fd = openReadAt(dfd, rel);
+    if (fd < 0) {
+        if (why)
+            *why = errno == ENOENT ? "" : std::string("open: ") + std::strerror(errno);
+        return false;
+    }
+    struct stat st;
+    auto fail = [&](const char *w) {
+        ::close(fd);
+        if (why)
+            *why = w;
+        return false;
     };
-    std::vector<Line> entries;
-    std::string program;   // tiering 12, A4: the `program <key hex>` line, if any
-};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return fail("not a regular file");
+    if ((uint64_t)st.st_size > maxBytes)
+        return fail("too large");
+    if (privateOnly && !privateOk((unsigned)st.st_uid, (unsigned)st.st_mode, (unsigned)::geteuid()))
+        return fail("not private (owner or mode)");
+    out.assign((size_t)st.st_size, '\0');
+    const bool ok = out.empty() || preadAll(fd, out.data(), out.size(), 0);
+    ::close(fd);
+    if (!ok && why)
+        *why = "read failed";
+    return ok;
+}
 
 // Reads and parses the record `rel` under `dfd` (at most 64 MiB); false if
 // absent or malformed.
 bool readRecord(int dfd, const std::string &rel, Record &out) {
-    int fd = openReadAt(dfd, rel);
-    if (fd < 0)
+    std::string text;
+    if (!readSmallFile(dfd, rel, kRecordMaxBytes, /*privateOnly=*/false, text))
         return false;
-    struct stat st;
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > kRecordMaxBytes) {
-        ::close(fd);
+    std::optional<Record> r = decodeLastRunRecord(text);
+    if (!r)
         return false;
-    }
-    std::string text((size_t)st.st_size, '\0');
-    const bool ok = text.empty() || preadAll(fd, text.data(), text.size(), 0);
-    ::close(fd);
-    if (!ok)
-        return false;
-    llvm::SmallVector<llvm::StringRef, 0> lines;
-    llvm::StringRef(text).split(lines, '\n', -1, /*KeepEmpty=*/false);
-    size_t at = 0;
-    if (lines.size() < 3 || lines[0] != "eco-run-cache-last=1")
-        return false;
-    llvm::StringRef e = lines[1];
-    if (!e.consume_front("engine="))
-        return false;
-    out.engineHex = e.str();
-    llvm::StringRef n = lines[2];
-    unsigned count;
-    if (!n.consume_front("key-text-lines=") || n.getAsInteger(10, count) || count > lines.size() - 3)
-        return false;
-    at = 3;
-    for (unsigned k = 0; k < count; ++k)
-        out.keyText.push_back(lines[at++].str());
-    for (; at < lines.size(); ++at) {
-        llvm::SmallVector<llvm::StringRef, 3> f;
-        lines[at].split(f, ' ', 2);
-        if (f.size() == 2 && f[0] == "program") {
-            Digest d;
-            if (!digestFromHex(f[1], d))
-                return false;
-            out.program = f[1].str();
-            continue;
-        }
-        Record::Line l;
-        if (f.size() != 3 || !kindFromName(f[0], l.kind))
-            return false;
-        if (!digestFromHex(f[1], l.key))
-            return false;
-        l.head = f[2].str();
-        out.entries.push_back(std::move(l));
-    }
+    out = std::move(*r);
     return true;
 }
 
@@ -1563,12 +1714,71 @@ std::string changedNames(const std::vector<std::string> &old, llvm::StringRef no
     return out;
 }
 
-void *prefetchMain(void *arg) {
+#ifdef ECO_RUN_CACHE_TESTING
+std::mutex gReaderHoldMu;
+std::function<void()> gReaderHold;   // under gReaderHoldMu
+#endif
+
+// Reads the run profile (Design 6): absent, refused (`ignored` says why) or parsed.
+std::shared_ptr<const RunProfileRead> readRunProfile(WriterState &s) {
+    auto out = std::make_shared<RunProfileRead>();
+    out->engine = s.engineHex;
+    std::string bytes, why;
+    if (!readSmallFile(s.dirFd, s.profilePath, kProfileMaxBytes, /*privateOnly=*/true, bytes, &why)) {
+        out->ignored = why;
+    } else {
+        llvm::Expected<RunProfile> p = decodeRunProfile(bytes);
+        if (p)
+            out->profile = std::make_shared<const RunProfile>(std::move(*p));
+        else
+            out->ignored = llvm::toString(p.takeError());
+    }
+    if (out->profile) {
+        const ProfileSection *own = out->own();
+        s.report("runprof-read", "-", nullptr, "", "-",
+                 std::to_string(own ? own->records.size() : 0) + " records of " +
+                     std::to_string(own ? own->runs : 0) + " runs, " +
+                     std::to_string(out->profile->sections.size()) + " sections",
+                 -1);
+    } else if (!out->ignored.empty()) {
+        s.report("runprof-ignored", "-", nullptr, "", "-", out->ignored, -1);
+    }
+    return out;
+}
+
+// The cache's reader (Design 10; jit-runtime-opt 02, Design 6): the record, then the run
+// profile, published once; then prefetch in the record's order.
+void *readerMain(void *arg) {
     WriterState &s = *static_cast<WriterState *>(arg);
     lowerPriority();
-    Record r;
-    if (!readRecord(s.dirFd, s.recordPath, r))
+#ifdef ECO_RUN_CACHE_TESTING
+    {
+        std::function<void()> hold;
+        {
+            std::lock_guard<std::mutex> lock(gReaderHoldMu);
+            hold = gReaderHold;
+        }
+        if (hold)
+            hold();
+    }
+#endif
+    auto rec = std::make_shared<Record>();
+    const bool haveRecord = readRecord(s.dirFd, s.recordPath, *rec);
+    std::shared_ptr<const RunProfileRead> prof;
+    if (s.profileMode != RunProfileMode::Off)
+        prof = readRunProfile(s);
+    {
+        std::lock_guard<std::mutex> lock(s.readerMu);
+        if (haveRecord)
+            s.lastRecord = rec;
+        s.runProf = std::move(prof);
+        s.readerDone.store(true, std::memory_order_release);
+    }
+    s.readerCv.notify_all();
+    s.cv.notify_all();   // the writer may hold a record or profile write for the reader
+    if (!haveRecord)
         return nullptr;
+    const Record &r = *rec;
     if (r.engineHex != s.engineHex) {
         std::string names = changedNames(r.keyText, s.engineText);
         std::lock_guard<std::mutex> lock(s.changedMu);
@@ -1682,15 +1892,31 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     if (llvm::sys::fs::current_path(cwd))
         cwd = "?";
     s->recordPath = s->lastDir + "/" + toHex(blake3((cwd + "\n" + programName).str())) + ".run";
+    // The run profile's id (jit-runtime-opt 02, Design 3): with the input's canonical path, else
+    // (no input named, or it cannot be resolved) the record's id.
+    s->profileMode = cfg.profileMode;
+    {
+        llvm::SmallString<256> canon;
+        std::string id;
+        if (!cfg.inputPath.empty() && !llvm::sys::fs::real_path(cfg.inputPath, canon))
+            id = profileIdFor(cwd, programName, canon);
+        else
+            id = toHex(blake3((cwd + "\n" + programName).str()));
+        s->profilePath = s->lastDir + "/" + id + ".prof";
+    }
     s->reportFd = openReportFile();
     registerState(s);
     auto c = std::unique_ptr<Cache>(new Cache());
     c->state_ = s;
     c->engine_ = engine;
     c->programEnabled_ = cfg.programEnabled;
-    struct stat rs;
-    if (lstatAt(dirFd, s->recordPath, rs))
-        (void)startDetached(&prefetchMain, s);
+    // The reader starts whenever the cache opens (jit-runtime-opt 02, Design 6): it parses the
+    // record (if any) and the profile (mode not off), then prefetches. Without a thread the run
+    // goes on with neither.
+    if (!startDetached(&readerMain, s)) {
+        std::lock_guard<std::mutex> lock(s->readerMu);
+        s->readerDone.store(true, std::memory_order_release);
+    }
     return c;
 }
 
@@ -2233,37 +2459,49 @@ void Cache::loadFailed(const UnitCacheKey &key, llvm::StringRef reason) {
 }
 
 std::vector<std::string> Cache::lastRunHeads(CachedKind kind) {
-    Record r;
-    std::vector<std::string> heads;
-    if (!readRecord(state_->dirFd, state_->recordPath, r) || r.engineHex != state_->engineHex)
-        return heads;
-    for (const Record::Line &l : r.entries) {
-        if (l.kind != kind)
-            continue;
-        std::string head;
-        // Unescape (escapeKeyValue's rules).
-        llvm::StringRef t(l.head);
-        for (size_t i = 0; i < t.size(); ++i) {
-            if (t[i] != '\\' || i + 1 >= t.size()) {
-                head += t[i];
-            } else if (t[i + 1] == '\\') {
-                head += '\\';
-                ++i;
-            } else if (t[i + 1] == 'n') {
-                head += '\n';
-                ++i;
-            } else if (t[i + 1] == 'x' && i + 3 < t.size()) {
-                unsigned v = 0;
-                (void)t.substr(i + 2, 2).getAsInteger(16, v);
-                head += (char)v;
-                i += 3;
-            } else {
-                head += t[i];
-            }
-        }
-        heads.push_back(std::move(head));
+    // The record as the reader parsed it at the cache's opening (never this run's own lines).
+    WriterState &s = *state_;
+    std::shared_ptr<const Record> r;
+    {
+        std::unique_lock<std::mutex> lock(s.readerMu);
+        s.readerCv.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return s.readerDone.load(std::memory_order_acquire); });
+        r = s.lastRecord;
     }
+    std::vector<std::string> heads;
+    if (!r || r->engineHex != s.engineHex)
+        return heads;
+    for (const Record::Line &l : r->entries)
+        if (l.kind == kind)
+            heads.push_back(unescapeProfileHead(l.head));   // escapeKeyValue's rules
     return heads;
+}
+
+std::shared_ptr<const RunProfileRead> Cache::runProfile() {
+    WriterState &s = *state_;
+    if (s.profileMode == RunProfileMode::Off || !s.readerDone.load(std::memory_order_acquire))
+        return nullptr;
+    std::lock_guard<std::mutex> lock(s.readerMu);
+    return s.runProf;
+}
+
+void Cache::noteProfile(ProfileSnapshot snapshot) {
+    WriterState &s = *state_;
+    if (s.profileMode == RunProfileMode::Off || s.stopping() || s.environmentChanged.load())
+        return;
+    if (!ensureWriter(s))
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.profilePending = std::move(snapshot);
+    }
+    s.cv.notify_all();   // the writer, not only a waitIdleForTest waiter
+}
+
+std::string Cache::profilePath() const {
+    if (state_->profileMode == RunProfileMode::Off)
+        return "";
+    return state_->dir + "/" + state_->profilePath;
 }
 
 Counters Cache::counters() const {
@@ -2286,6 +2524,9 @@ Counters Cache::counters() const {
     c.programMisses = s.programMisses.load();
     c.programStored = s.programStored.load();
     c.programEvicted = s.programEvicted.load();
+    c.profileWrites = s.profileWrites.load();
+    c.profileWriteFailed = s.profileWriteFailed.load();
+    c.profileDropped = s.profileDropped.load();
     return c;
 }
 
@@ -2301,6 +2542,16 @@ uint64_t Cache::processExiting() {
         s->cv.notify_all();   // without the mutex: nothing here waits
         const uint64_t n = s->queuedJobs.load(std::memory_order_relaxed);
         pending += n;
+        {
+            // A snapshot not yet written is dropped (Design 5; JITC_003: nothing waits). The
+            // writer may hold the mutex for a job's bookkeeping only, never for I/O.
+            std::unique_lock<std::mutex> lock(s->mu, std::try_to_lock);
+            if (lock.owns_lock() && s->profilePending) {
+                s->profilePending.reset();
+                s->profileDropped.fetch_add(1);
+                s->report("runprof-dropped", "-", nullptr, "", "-", "exit", -1);
+            }
+        }
         s->report("exit", "-", nullptr, "", "-", "pending " + std::to_string(n), -1);
     }
     return pending;
@@ -2318,13 +2569,27 @@ void Cache::evictNowForTest() {
     evictToCap(*state_);
     evictPrograms(*state_);
 }
+void Cache::setTestReaderHold(std::function<void()> hold) {
+    std::lock_guard<std::mutex> lock(gReaderHoldMu);
+    gReaderHold = std::move(hold);
+}
 #endif
 #if defined(ECO_RUN_CACHE_TESTING) || defined(ECO_RUN_CACHE_SETTLE)
 bool Cache::waitIdleForTest(unsigned ms) {
     WriterState &s = *state_;
     std::unique_lock<std::mutex> lock(s.mu);
     return s.cv.wait_for(lock, std::chrono::milliseconds(ms),
-                         [&] { return s.queue.empty() && !s.busy; });
+                         [&] { return s.queue.empty() && !s.busy && !s.profilePending; });
+}
+bool Cache::flushProfileForTest(unsigned ms) {
+    WriterState &s = *state_;
+    if (s.profileMode == RunProfileMode::Off)
+        return true;
+    std::unique_lock<std::mutex> lock(s.mu);
+    s.profileFlushNow = true;
+    s.cv.notify_all();
+    return s.cv.wait_for(lock, std::chrono::milliseconds(ms),
+                         [&] { return !s.profilePending && !s.busy; });
 }
 #endif
 
@@ -2355,6 +2620,9 @@ std::optional<CachedUnit> Cache::lookup(const UnitCacheKey &) { return std::null
 void Cache::linked(const UnitCacheKey &, LowerReason, std::optional<CachedUnit>) {}
 void Cache::loadFailed(const UnitCacheKey &, llvm::StringRef) {}
 std::vector<std::string> Cache::lastRunHeads(CachedKind) { return {}; }
+std::shared_ptr<const RunProfileRead> Cache::runProfile() { return nullptr; }
+void Cache::noteProfile(ProfileSnapshot) {}
+std::string Cache::profilePath() const { return ""; }
 std::optional<LoadedProgramModule> Cache::loadModule(const ProgramKey &) { return std::nullopt; }
 std::unique_ptr<llvm::MemoryBuffer> Cache::load(const ProgramKey &, ProgramItem, const Digest &) {
     return nullptr;

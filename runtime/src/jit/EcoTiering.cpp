@@ -216,6 +216,21 @@ bool resolveProductTierSwap(TierSwap &out, std::string &error) {
     return false;
 }
 
+bool resolveProductTierProfile(bool &on, std::string &error) {
+    const char *v = std::getenv("ECO_RUN_TIER_PROFILE");
+    if (!v) {
+        on = kDefaultTierProfileOn;
+        return true;
+    }
+    const std::string text(v);
+    if (text == "off" || text == "on") {
+        on = text == "on";
+        return true;
+    }
+    error = "ECO_RUN_TIER_PROFILE: expected off or on, got '" + text + "'";
+    return false;
+}
+
 const char *tierDetectName(TierDetect d) {
     switch (d) {   // no default: a new enumerator must be named here
     case TierDetect::Sample: return "sample";

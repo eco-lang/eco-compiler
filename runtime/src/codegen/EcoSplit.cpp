@@ -1340,6 +1340,19 @@ unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
             if (g.nodes[i].isGlobal && g.nodes[i].isDef &&
                 role.try_emplace(i, 1).second)
                 held.push_back(i);
+    // The arms' symbols (CGEN_113): small defined functions copied, the rest
+    // declared (below, after the copies' closure).
+    std::vector<uint32_t> extraDecls;
+    for (uint32_t i : spec.extraImports) {
+        if (i >= F.n || role.count(i))
+            continue;
+        if (g.nodes[i].isFunc && g.nodes[i].isDef && F.cost[i] <= kArmImportMaxOps) {
+            role.try_emplace(i, 2);
+            held.push_back(i);
+        } else {
+            extraDecls.push_back(i);
+        }
+    }
     if (F.imports || F.leafMaxOps > 0) {
         std::vector<uint32_t> work(held.begin(), held.end());
         while (!work.empty()) {
@@ -1358,6 +1371,8 @@ unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
     for (uint32_t s : held)
         for (uint32_t e = g.outBegin[s]; e < g.outBegin[s + 1]; ++e)
             role.try_emplace(g.outTarget[e], 3);
+    for (uint32_t i : extraDecls)
+        role.try_emplace(i, 3);
     if (spec.withGlobals)
         for (uint32_t t : g.extraRoots)
             role.try_emplace(t, 3);
@@ -1396,6 +1411,23 @@ cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec
     for (uint32_t i : spec.owned)
         info.exports.push_back(g.nodes[i].name.getValue().str());
     return std::move(built.mod);
+}
+
+mlir::Operation *splitFactsOp(const SplitFacts &F, llvm::StringRef name) {
+    int i = F.g.lookup(StringAttr::get(F.ctx, name));
+    return i < 0 ? nullptr : F.g.nodes[(uint32_t)i].op;
+}
+
+std::vector<std::string> splitFactsCallees(const SplitFacts &F, llvm::StringRef name) {
+    std::vector<std::string> out;
+    int i = F.g.lookup(StringAttr::get(F.ctx, name));
+    if (i < 0)
+        return out;
+    const symgraph::Graph &g = F.g;
+    for (uint32_t e = g.outBegin[(uint32_t)i]; e < g.outBegin[(uint32_t)i + 1]; ++e)
+        if ((g.outKind[e] & symgraph::Call) && g.nodes[g.outTarget[e]].isFunc)
+            out.push_back(g.nodes[g.outTarget[e]].name.getValue().str());
+    return out;
 }
 
 uint64_t splitFactsGlobalDefinitions(const SplitFacts &F) {

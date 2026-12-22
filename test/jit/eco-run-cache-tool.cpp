@@ -9,6 +9,8 @@
 //   eco-run-cache-tool reseal <entry>   recomputes both digests over the bytes now in the file and
 //                                       writes them back (makes an entry that verifies but whose
 //                                       object or facts the test broke)
+//   eco-run-cache-tool runprof <file>   decodes a run profile (JitRunProfile): one line per section
+//                                       (engine prefix, runs, records, predicted), or the refusal
 //
 // Each prints a message and exits 1 on an error.
 //
@@ -84,7 +86,7 @@ std::string check(const std::string &path, const std::string &name) {
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        std::fprintf(stderr, "usage: eco-run-cache-tool info|verify|reseal <path>\n");
+        std::fprintf(stderr, "usage: eco-run-cache-tool info|verify|reseal|runprof <path>\n");
         return 1;
     }
     const std::string cmd = argv[1], path = argv[2];
@@ -160,6 +162,30 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::fclose(f);
+        return 0;
+    }
+    if (cmd == "runprof") {
+        std::vector<uint8_t> bytes;
+        if (!readFile(path, bytes)) {
+            std::fprintf(stderr, "cannot read %s\n", path.c_str());
+            return 1;
+        }
+        auto p = cache::decodeRunProfile(llvm::StringRef(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+        if (!p) {
+            std::printf("refused %s\n", llvm::toString(p.takeError()).c_str());
+            return 1;
+        }
+        for (const cache::ProfileSection &s : p->sections) {
+            unsigned predicted = 0, confident = 0;
+            for (const cache::ProfileRecord &r : s.records) {
+                const cache::ProfileVote v = cache::profileVote(r.seen, r.hot);
+                predicted += v.predicted;
+                confident += v.confident;
+            }
+            std::printf("section %s runs %u run_ms %llu records %zu predicted %u confident %u\n",
+                        s.engine.substr(0, 12).c_str(), s.runs, (unsigned long long)s.runMs,
+                        s.records.size(), predicted, confident);
+        }
         return 0;
     }
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());

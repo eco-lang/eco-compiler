@@ -80,6 +80,9 @@ public:
     llvm::Expected<mlir::ModuleOp> wait();
     // The module if the latch is open, else null; never waits.
     mlir::ModuleOp moduleIfReady() const;
+    // Whether `wait` would return at once (loaded, failed, parked or stopped); never waits. The
+    // tier scheduler asks it before it builds the tier facts (U21, HEAP_106).
+    bool ended() const;
     // Opens the test hold `UntilMain`.
     void mainStarted();
     // See the file comment. Idempotent.

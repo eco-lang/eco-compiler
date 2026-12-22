@@ -95,6 +95,11 @@ bool LoadLatch::ready() const {
     return state_ == State::Ready;
 }
 
+bool LoadLatch::done() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ended();
+}
+
 void LoadLatch::mainStarted() {
     {
         std::lock_guard<std::mutex> lock(mu_);

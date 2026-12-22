@@ -775,6 +775,7 @@ add_library(EcoNativeDriverStatic STATIC
     EcoUnitPlan.cpp  # plans/eco-run-jit-05-lazy-engine.md
     EcoUnitLowering.cpp  # plans/eco-run-jit-05-lazy-engine.md
     EcoLoopSwap.cpp  # plans/eco-run-tiering-08x5-loop-swapping.md
+    EcoProfile.cpp  # plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md (CGEN_112)
     EcoPipeline.cpp
     LoweringStats.cpp
     EcoBootConfig.cpp
@@ -843,6 +844,7 @@ add_library(EcoProgramLoader STATIC
     ../jit/EcoHotSampler.cpp
     ../jit/EcoUnitCounters.cpp
     ../jit/EcoLoopSwapPage.cpp
+    ../jit/EcoUnitProfile.cpp  # CGEN_112
     ../jit/EcoJIT.cpp
     ../jit/EcoJITLink.cpp
     ../jit/EcoJitTls.cpp

@@ -13,15 +13,19 @@
 #include "../ForkedChild.hpp"
 #include "../allocator/TestHelpers.hpp"
 #include "JitTestSupport.hpp"
+#include "JitMemoryProgramCache.hpp"
 #include "../../runtime/src/codegen/EcoUnitLowering.h"
 #include "../../runtime/src/codegen/LoweringStats.h"
 #include "../../runtime/src/jit/EcoJIT.h"
 #include "../../runtime/src/jit/EcoLazyEngine.h"
 #include "../../runtime/src/jit/EcoProgramLoader.h"
+#include "../../runtime/src/jit/EcoProgramModuleLoad.h"
 #include "../../runtime/src/jit/EcoTiering.h"
 #include "../../runtime/src/jit/EcoUnitCache.h"
 #include "../../runtime/src/jit/EcoUnitDigest.h"
 #include "../../runtime/src/jit/EcoUnitScheduler.h"
+#include "../../runtime/src/jit/EcoUnitProfile.h"
+#include "../../runtime/src/jit/EcoUnitLoweringKey.h"
 #include "../../runtime/src/jit/EcoProgramCache.h"
 #include "llvm/Support/BLAKE3.h"
 
@@ -41,6 +45,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -214,71 +219,6 @@ struct RecordingCache : eco::jit::UnitObjectCache {
         add({Failed, k.kind, k.head, k.why, -1, false, false, reason.str()});
     }
     std::vector<std::string> lastRunHeads(CachedKind) override { return {}; }
-};
-
-/**
- * A program cache in memory (tiering 12, A3/A4): item bytes by item; the set id is BLAKE3 of the
- * module's. Enough for the manifest's tests.
- */
-struct MemoryProgramCache : eco::jit::ProgramCache {
-    std::mutex m;
-    std::map<eco::jit::ProgramItem, std::string> items;
-    eco::jit::Digest setId{};
-    unsigned manifestStores = 0;
-
-    static eco::jit::Digest digestOf(llvm::StringRef b) {
-        return llvm::BLAKE3::hash(
-            llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(b.data()), b.size()));
-    }
-    std::optional<eco::jit::LoadedProgramModule> loadModule(const eco::jit::ProgramKey &) override {
-        std::lock_guard<std::mutex> lock(m);
-        auto it = items.find(eco::jit::ProgramItem::Module);
-        if (it == items.end())
-            return std::nullopt;
-        eco::jit::LoadedProgramModule out;
-        out.bytes = llvm::MemoryBuffer::getMemBufferCopy(it->second, "module");
-        out.setId = digestOf(it->second);
-        return out;
-    }
-    std::unique_ptr<llvm::MemoryBuffer> load(const eco::jit::ProgramKey &, eco::jit::ProgramItem item,
-                                             const eco::jit::Digest &set) override {
-        std::lock_guard<std::mutex> lock(m);
-        auto it = items.find(item);
-        if (it == items.end() || set != setId)
-            return nullptr;
-        return llvm::MemoryBuffer::getMemBufferCopy(it->second, "item");
-    }
-    void store(const eco::jit::ProgramKey &, eco::jit::ProgramItem item, const eco::jit::Digest &set,
-               std::string bytes) override {
-        std::lock_guard<std::mutex> lock(m);
-        if (set != setId)
-            return;
-        items[item] = std::move(bytes);
-        if (item == eco::jit::ProgramItem::Manifest)
-            ++manifestStores;
-    }
-    struct Sink : eco::jit::ProgramItemSink {
-        MemoryProgramCache &c;
-        std::string bytes;
-        explicit Sink(MemoryProgramCache &c) : c(c) {}
-        bool write(const char *d, size_t n) override {
-            bytes.append(d, n);
-            return true;
-        }
-        std::optional<eco::jit::Digest> commit() override {
-            std::lock_guard<std::mutex> lock(c.m);
-            c.setId = digestOf(bytes);
-            c.items[eco::jit::ProgramItem::Module] = bytes;
-            return c.setId;
-        }
-    };
-    std::unique_ptr<eco::jit::ProgramItemSink> streamModule(const eco::jit::ProgramKey &) override {
-        return std::make_unique<Sink>(*this);
-    }
-    void loadFailed(const eco::jit::ProgramKey &, eco::jit::ProgramItem item, llvm::StringRef) override {
-        std::lock_guard<std::mutex> lock(m);
-        items.erase(item);
-    }
 };
 
 // Base -O0, no speculation, one function per unit, the environment's tiering variables cleared;
@@ -560,6 +500,54 @@ void testManifestHotAfterMain() {
     });
 }
 
+// hitsWhileModuleHeld (U21, the warm-run tier stall): on a warm start the module loads in the
+// background, and here it is held until the exit (it never loads). The tier jobs still find every
+// tier-1 unit through the manifest and publish it while main runs: neither a hit nor the facts
+// build waits for the module holding a tier thread. Before U21 the facts build waited for the
+// module first, so nothing tiered before the exit.
+void testHitsWhileModuleHeld() {
+    inChild([] {
+        static RecordingCache cache;
+        static MemoryProgramCache prog;
+        eco::jit::ProgramKey key;
+        key.digest[0] = 2;
+        LoadOptions o = options(&cache);
+        o.programCache = &prog;
+        o.programKey = key;
+        Ran cold;
+        CHILD_CHECK(run(o, &cache, cold));
+        CHILD_CHECK(cold.totals.tierPublished >= 50);
+        cache.forget();
+        o.moduleLoadHold = eco::jit::ModuleLoadHold::UntilExit;
+        auto p = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(manyUnits(), "tier-cache"), o);
+        if (!p) {
+            std::fprintf(stderr, "load: %s\n", llvm::toString(p.takeError()).c_str());
+            return 1;
+        }
+        CHILD_CHECK(p->engine->moduleLoad() != nullptr);   // a warm start: loaded in the background
+        cache.mainStarted = true;
+        p->engine->markMainStarted();
+        CHILD_CHECK(p->entry() == kManyUnitsResult);
+        // Before the exit (which stops the held load): every tier-up published from the cache.
+        bool all = false;
+        for (int i = 0; i < 2000 && !all; ++i) {
+            all = p->lazyTotals().tierPublished >= cold.totals.tierPublished;
+            if (!all) std::this_thread::sleep_for(10ms);
+        }
+        const LazyTotals before = p->lazyTotals();
+        std::fprintf(stderr, "  published %u of %u before the exit, %u parked, %u lookups\n", before.tierPublished,
+                     cold.totals.tierPublished, before.tierParked, before.tierLookups);
+        CHILD_CHECK(all);
+        CHILD_CHECK(std::string(p->engine->moduleLoad()->stateName()) != "loaded");
+        p->finishForExit();
+        CHILD_CHECK(p->entry() == kManyUnitsResult);
+        const auto hits = cache.of(RecordingCache::Hit, CachedKind::HotUnit);
+        CHILD_CHECK(hits.size() == cold.totals.tierPublished);
+        CHILD_CHECK(cache.of(RecordingCache::Key, CachedKind::HotUnit).empty());
+        return 0;
+    });
+}
+
 // lookupsOnlyAfterHot: a tier key is computed only for a unit that tiers in this run, and only
 // after main: with a selection of one head, for that head alone.
 void testLookupsOnlyAfterHot() {
@@ -827,6 +815,58 @@ void testTierZeroAbiUnstableNotStored() {
     });
 }
 
+#if defined(__linux__) && defined(__x86_64__)   // the tier-0 profile is Linux x86-64 only
+// FeedbackKeysApart (CGEN_112, CGEN_113, plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md
+// P4): a tier-1 request carries its quantised target profile as `feedback=<digest>`. Two
+// different arm lists give two keys; two snapshots of different counts but the same arms give one
+// key; no feedback gives a third, without the line. (Until user ruling U20 this case quantised
+// branch classes, and FeedbackKeyStable checked them across two monitor-driven runs; both went
+// with the branch profile.)
+void testFeedbackKeysApart() {
+    // One function with one site at word 0: reached, generic, four (descriptor, count) pairs, other.
+    eco::ProfileLayout l;
+    eco::ProfileFunction f;
+    f.hash = "0123456789abcdef";
+    f.blocks = 1;
+    f.sites = {eco::ProfileSite{0, 1, 0, false}};
+    l.functions.push_back(f);
+    l.words = eco::kProfileSiteWords;
+    eco::jit::DescriptorNames names;
+    names.add(0x1000, "dB");
+    names.add(0x2000, "dA");
+    names.seal();
+    auto words = [](uint64_t b, uint64_t a) {
+        std::vector<uint64_t> w(eco::kProfileSiteWords, 0);
+        w[0] = a + b;
+        w[2] = 0x1000;
+        w[3] = b;
+        w[4] = 0x2000;
+        w[5] = a;
+        return w;
+    };
+    auto a = eco::jit::quantiseProfile(l, words(900, 100), 64, nullptr, &names);    // dB dA
+    auto a2 = eco::jit::quantiseProfile(l, words(940, 60), 64, nullptr, &names);    // the same arms
+    auto b = eco::jit::quantiseProfile(l, words(100, 900), 64, nullptr, &names);    // dA dB
+    TEST_ASSERT(a && a2 && b);
+    TEST_ASSERT(a->text == a2->text && a->digest == a2->digest && a->digest != b->digest);
+    eco::UnitRequest r;
+    r.moduleName = "eco-unit-f";
+    r.owned = {"f"};
+    r.bodyPrefix = eco::kHotBodyPrefix;
+    auto lines = [&](std::shared_ptr<const eco::UnitFeedback> fb) {
+        eco::UnitRequest q = r;
+        q.feedback = std::move(fb);
+        std::string out;
+        eco::jit::appendUnitRequestKey(q, out);
+        return out;
+    };
+    const std::string none = lines(nullptr), la = lines(a), la2 = lines(a2), lb = lines(b);
+    TEST_ASSERT(la == la2 && la != lb && la != none && lb != none);
+    TEST_ASSERT(none.find("feedback=") == std::string::npos);
+    TEST_ASSERT(la.find("feedback=" + a->digest) != std::string::npos);
+}
+#endif
+
 #endif   // !_WIN32
 
 }   // namespace
@@ -839,12 +879,16 @@ void registerJitTierCacheTests(Testing::TestSuite &suite) {
     suite.add(Testing::TestCase("JitTierCache/warmHits", testWarmHits));
     suite.add(Testing::TestCase("JitTierCache/lookupsOnlyAfterHot", testLookupsOnlyAfterHot));
     suite.add(Testing::TestCase("JitTierCache/manifestHotAfterMain", testManifestHotAfterMain));
+    suite.add(Testing::TestCase("JitTierCache/hitsWhileModuleHeld", testHitsWhileModuleHeld));
     suite.add(Testing::TestCase("JitTierCache/preLinkPrefixRefusesTier0", testPreLinkPrefixRefusesTier0));
     suite.add(Testing::TestCase("JitTierCache/hitRunsHotObjectRefusal", testHitRunsHotObjectRefusal));
     suite.add(Testing::TestCase("JitTierCache/linkFailureDeletesAndAbandons", testLinkFailureDeletesAndAbandons));
     suite.add(Testing::TestCase("JitTierCache/hitDiagnosticsSilent", testHitDiagnosticsSilent));
     suite.add(Testing::TestCase("JitTierCache/noStatsRows", testNoStatsRows));
     suite.add(Testing::TestCase("JitTierCache/tierZeroAbiUnstableNotStored", testTierZeroAbiUnstableNotStored));
+#if defined(__linux__) && defined(__x86_64__)
+    suite.add(Testing::TestCase("JitTierCache/FeedbackKeysApart", testFeedbackKeysApart));
+#endif
 #else
     (void)suite;
 #endif
