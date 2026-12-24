@@ -20,7 +20,7 @@ annotations, so two types are _layout-equal_ when they differ at most in
 those. How the pass chooses a specialization is stated in `AbiCloning`; these
 tests check its outcomes.
 
-Each test runs `AbiCloning.abiCloningPass True True` over a graph built by `run`.
+Each test runs `AbiCloning.abiCloningPass False True True` over a graph built by `run`.
 The two `True`s switch on the pass's census and its report tallies, extra
 diagnostic tallies that none of the counters asserted here depends on. The graph is one `MonoDefine` whose
 body is a list holding one call. The callee is the local variable `h`,
@@ -511,7 +511,7 @@ run memberOrigins registry exprs =
 -}
 runNodes : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 runNodes memberOrigins registry extra exprs =
-    AbiCloning.abiCloningPass True True
+    AbiCloning.abiCloningPass False True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

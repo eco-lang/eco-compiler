@@ -252,7 +252,7 @@ member is blocked through `lssBlockedMembers`.
 statsOf : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsOf exprs =
     Tuple.second
-        (AbiCloning.abiCloningPass True True
+        (AbiCloning.abiCloningPass False True True
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList

@@ -79,7 +79,6 @@ import Compiler.Type.State.IO as IO
 import Compiler.Type.Type as Type
 import Compiler.Type.Unify as Unify
 import Compiler.Type.UnionFind as UF
-import Data.BitSet as BitSet exposing (BitSet)
 import Dict
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
@@ -97,9 +96,7 @@ and extends. The load entries build one from `S` and write it back once.
 `memo` maps a type variable's `MVarId` key to its Point. `revMemo` is indexed by
 Point key and holds the first `MVarId` that minted each Point, which zonk uses
 to name a residual. An arrow is identified, in `arrowMemo` and `arrowOfSlot`, by
-the key of its `Arrow` id plus one. `isolatedVarPoints` is `Just` the item's
-`ItemAux.isolatedVarPoints` in an isolated load, which adds the key of every
-Point it mints for a type variable, and `Nothing` in a shared load.
+the key of its `Arrow` id plus one.
 
 -}
 type alias LoadCtx =
@@ -114,7 +111,6 @@ type alias LoadCtx =
     , arrowOfSlot : Dict.Dict Int Int -- set slot Point key -> arrow key, for the census
     , groundLoads : Kv Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
     , aliasMemo : Kv Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
-    , isolatedVarPoints : Maybe BitSet
     }
 
 
@@ -135,7 +131,6 @@ sharedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
-    , isolatedVarPoints = Nothing
     }
 
 
@@ -146,8 +141,7 @@ The arrow memo must start empty because every call site of an annotated function
 loads the same annotation, with the same arrow ids; sharing the item's arrow
 memo would give all those call sites one lambda set. The census map and the
 ground-alias memo are the item's, since neither can join two call sites'
-variables or set slots. The Points minted for type variables are added to the
-item's `isolatedVarPoints`.
+variables or set slots.
 
 -}
 isolatedLoadCtx : Engine.S -> LoadCtx
@@ -163,7 +157,6 @@ isolatedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
-    , isolatedVarPoints = Just s.itemAux.isolatedVarPoints
     }
 
 
@@ -192,37 +185,24 @@ writeBackShared c s =
     { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot } }
 
 
-{-| Writes an isolated load's context back into `S`: the store, the reverse memo,
-the ground-alias memo and the Points minted for type variables
-(`ItemAux.isolatedVarPoints`), and adds the slots it minted to
+{-| Writes an isolated load's context back into `S`: the store, the reverse memo
+and the ground-alias memo, and adds the slots it minted to
 `lssStats.slotsMinted`. Neither the variable memo nor the arrow memo is written
 back. The census map is written back when the census is on.
 -}
 writeBackIsolated : LoadCtx -> Engine.S -> Engine.S
 writeBackIsolated c s =
     let
-        s0 =
-            case c.isolatedVarPoints of
-                Just points ->
-                    let
-                        aux0 =
-                            s.itemAux
-                    in
-                    { s | itemAux = { aux0 | isolatedVarPoints = points } }
-
-                Nothing ->
-                    s
-
         s1 =
             if c.slotsMinted == 0 then
-                { s0 | store = c.store, revMemo = c.revMemo }
+                { s | store = c.store, revMemo = c.revMemo }
 
             else
                 let
                     stats =
-                        s0.lssStats
+                        s.lssStats
                 in
-                { s0 | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
+                { s | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
     in
     if c.censusOn then
         let
@@ -247,7 +227,7 @@ loadTypeS : Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
 loadTypeS canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (sharedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (sharedLoadCtx s)
     in
     ( v, writeBackShared c s )
 
@@ -274,7 +254,7 @@ loadTypeWithArrows : Can.Type TypeIds.MVarId -> Engine.S -> ( ( Vars.Variable, A
 loadTypeWithArrows canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (sharedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (sharedLoadCtx s)
     in
     ( ( v, Array.fromList (List.reverse c.arrowSlots) ), writeBackShared c s )
 
@@ -287,7 +267,7 @@ loadTypeIsolatedWithArrows : Can.Type TypeIds.MVarId -> Engine.S -> ( ( Vars.Var
 loadTypeIsolatedWithArrows canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (isolatedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (isolatedLoadCtx s)
     in
     ( ( v, Array.fromList (List.reverse c.arrowSlots) ), writeBackIsolated c s )
 
@@ -302,7 +282,7 @@ loadTypeIsolated : Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engin
 loadTypeIsolated canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (isolatedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (isolatedLoadCtx s)
     in
     ( v, writeBackIsolated c s )
 
@@ -591,8 +571,7 @@ loadVarC superStatic mvarId c =
 
 
 {-| Records `pt` as the memo's Point for `key`, and `mvarId` as the reverse
-memo's entry for `pt`, and in an isolated load adds `pt` to
-`isolatedVarPoints`. `pt` has just been minted by `freshVarC`, so it has no
+memo's entry for `pt`. `pt` has just been minted by `freshVarC`, so it has no
 entry yet.
 -}
 recordVarC : Int -> TypeIds.MVarId -> Vars.Variable -> LoadCtx -> LoadCtx
@@ -601,7 +580,6 @@ recordVarC key mvarId pt c =
         | memo = Dict.insert key pt c.memo
         , revMemo =
             revMemoAppend (Engine.pointKey pt) mvarId c.revMemo
-        , isolatedVarPoints = Maybe.map (BitSet.insertGrowing (Engine.pointKey pt)) c.isolatedVarPoints
     }
 
 
@@ -2249,7 +2227,7 @@ bumpCauseC f c =
 {-| Reads a store Point back as a `MonoType`.
 
 A type variable that is still unresolved reads back as `MVar id CNumber` when it
-is constrained to `number` or the run's super table marks its id as one, and as
+is constrained to `number` or the type checker's super table marks its id as one, and as
 `MVar id CEcoValue` otherwise; no default type is chosen. The id is the `MVarId`
 the reverse memo names for its Point, or a fresh one.
 
@@ -2280,7 +2258,7 @@ zonkToMono var s =
             else
                 Nothing
     in
-    case zonkToMonoC s.superTable s.revMemo var { store = s.store, next = s.nextMVarId, maxSetSize = s.env.lss.maxSetSize, lss = lssAcc, ecoReads = [], intern = s.intern, memberTable = s.lssMemberTable, nextMemberId = s.nextMemberId, arrowOf = s.itemAux.arrowOfSlot, varOf = Dict.empty, nextVar = 0 } of
+    case zonkToMonoC s.env.superStatic s.revMemo var { store = s.store, next = s.nextMVarId, maxSetSize = s.env.lss.maxSetSize, lss = lssAcc, ecoReads = [], intern = s.intern, memberTable = s.lssMemberTable, nextMemberId = s.nextMemberId, arrowOf = s.itemAux.arrowOfSlot, varOf = Dict.empty, nextVar = 0 } of
         ( mt, c ) ->
             let
                 s1 =
@@ -2344,7 +2322,7 @@ rezonkSettled s =
                                 -- The set-variable numbering is per readback,
                                 -- as in `zonkToMono`, and `ecoReads` is
                                 -- discarded with the context.
-                                case zonkToMonoC s.superTable s.revMemo v { c | varOf = Dict.empty, nextVar = 0, ecoReads = [] } of
+                                case zonkToMonoC s.env.superStatic s.revMemo v { c | varOf = Dict.empty, nextVar = 0, ecoReads = [] } of
                                     ( _, c1 ) ->
                                         c1
                             )
@@ -2525,7 +2503,7 @@ bumpCensusKey key n census =
 
 
 {-| Reads `var` back as a `MonoType`, as `zonkToMono` describes, threading a
-`ZonkCtx`. `superTable` is the run's super table and `revMemo` the item's
+`ZonkCtx`. `superTable` is the type checker's super table and `revMemo` the item's
 reverse memo.
 -}
 zonkToMonoC : Dict.Dict Int Vars.SuperType -> Array (Maybe TypeIds.MVarId) -> Vars.Variable -> ZonkCtx -> ( Mono.MonoType, ZonkCtx )
@@ -3227,7 +3205,7 @@ for its structure.
 
 Every arrow it builds is annotated ⊤ of kind `topKind`. A type variable that the
 item's memo has bound is zonked from the store, so lambda sets on arrows inside
-it survive. An unbound one becomes `MVar id CNumber` when the run's super table
+it survive. An unbound one becomes `MVar id CNumber` when the type checker's super table
 marks it a `number`, and `MVar id CEcoValue` otherwise, in which case its key is
 added to the item's `ecoResidualKeyReads`. A ground, arrow-free alias
 instantiation is classified once per run and its result cached in the run's
@@ -3599,12 +3577,12 @@ classifyRecordFields topKind s aliasSubst fields base =
 
 
 {-| Returns the residual for a type variable the item's memo has not bound, with
-the variable's own id: `MVar id CNumber` when the run's super table marks it a
+the variable's own id: `MVar id CNumber` when the type checker's super table marks it a
 `number`, and `MVar id CEcoValue` otherwise.
 -}
 residualForVar : TypeIds.MVarId -> Engine.S -> Mono.MonoType
 residualForVar mvarId s =
-    case Dict.get (Engine.mvarIdKey mvarId) s.superTable of
+    case Engine.classOf mvarId s.env of
         Just Vars.Number ->
             Mono.MVar mvarId Mono.CNumber
 

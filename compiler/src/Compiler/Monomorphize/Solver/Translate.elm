@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Solver.Translate exposing
     ( translate
-    , demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine
+    , demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine, recordPort
     )
 
 {-| The solver engine monomorphizes a program one specialization at a time, and
@@ -61,7 +61,7 @@ Much of the file is census code, gated on `lss.report`, that counts how
 members were written and read without changing what is generated.
 
 @docs translate
-@docs demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine
+@docs demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine, recordPort
 
 -}
 
@@ -82,7 +82,6 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
-import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.KernelAbi as KernelAbi
@@ -698,8 +697,8 @@ translateDispatch expr s0 =
                         case classifyAs Mono.tkClassLocal meta.tipe s1 of
                             ( resolvedType, s2 ) ->
                                 case Engine.recordLocalInstance name resolvedType s2 of
-                                    ( ( freshName, instType, _ ), s3 ) ->
-                                        ( Mono.MonoVarLocal freshName instType, s3 )
+                                    ( ( freshName, instType, ord ), s3 ) ->
+                                        ( Mono.MonoVarLocal freshName instType, publishLocalMultiUse name ord meta.tipe s3 )
 
                     else if isNM then
                         -- A let-bound number: record this use's type and name its binding (n, n$v1, ...).
@@ -713,12 +712,12 @@ translateDispatch expr s0 =
                         -- The type bound by the enclosing let, lambda or destructor can be more concrete than the meta.
                         case maybeBound of
                             Just boundType ->
-                                ( Mono.MonoVarLocal name boundType, s1 )
+                                ( Mono.MonoVarLocal name boundType, publishType meta.tipe boundType s1 )
 
                             Nothing ->
                                 case classifyAs Mono.tkClassLocal meta.tipe s1 of
                                     ( monoType, s2 ) ->
-                                        ( Mono.MonoVarLocal name monoType, s2 )
+                                        ( Mono.MonoVarLocal name monoType, publishSelfUse name meta.tipe s2 )
 
         TOpt.TrackedVarLocal _ name meta ->
             translate (TOpt.VarLocal name meta) s0
@@ -738,12 +737,12 @@ translateDispatch expr s0 =
         TOpt.VarKernel region kernelPrefix home name meta ->
             case deriveKernelAbiTypeRef ( kernelPrefix, home, name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType meta.tipe s1), s1 )
+                    ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType meta.tipe s1), publishRef expr meta.tipe s1 )
 
         TOpt.VarDebug region name _ _ meta ->
             case deriveKernelAbiTypeRef ( "Elm", "Debug", name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType meta.tipe s1), s1 )
+                    ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType meta.tipe s1), publishRef expr meta.tipe s1 )
 
         TOpt.List region exprs meta ->
             let
@@ -915,7 +914,9 @@ translateDispatch expr s0 =
                             ( Mono.MonoRecordCreate monoFieldsRev recType, s3 )
 
         TOpt.Access record _ fieldName meta ->
-            translateAccess record fieldName meta s0
+            case translateAccess record fieldName meta s0 of
+                ( access, s1 ) ->
+                    ( access, publishType meta.tipe (Mono.typeOf access) s1 )
 
         TOpt.Update _ record updates meta ->
             -- An update has exactly its record's type; unconnected, a let-polymorphic record's variables stay open.
@@ -967,24 +968,31 @@ translateDispatch expr s0 =
                                 Just eagerRootType ->
                                     case classifyAs Mono.tkClassDestr dmeta.tipe s1 of
                                         ( eagerLeaf, s2 ) ->
-                                            if (isScalarNumber eagerLeaf || mentionsNumberVar eagerLeaf) && refineRootInstance s1.env.globalTypeEnv eagerRootType path eagerLeaf /= Nothing then
-                                                specializeNumberDestruct dname path dmeta (pathRootName path) eagerRootType body s2
+                                            case
+                                                if isScalarNumber eagerLeaf || mentionsNumberVar eagerLeaf then
+                                                    refineRootInstance eagerRootType path eagerLeaf s2
 
-                                            else
-                                                case refinedSlotRoot s2.env.globalTypeEnv eagerRootType path eagerLeaf of
-                                                    Just refinedRootType ->
-                                                        -- A slot whose type is already concrete here, such as a list's tail at `List Float`
-                                                        -- in a `Float` copy, is read from the root's instance at that type.
-                                                        case Engine.recordNumberInstance (pathRootName path) refinedRootType s2 of
-                                                            ( ( freshRootName, _ ), s3 ) ->
-                                                                generalDestruct
-                                                                    (TOpt.Destructor dname (replacePathRoot freshRootName path) dmeta)
-                                                                    body
-                                                                    meta
-                                                                    (Engine.insertVar freshRootName refinedRootType s3)
+                                                else
+                                                    ( Nothing, s2 )
+                                            of
+                                                ( Just _, s3 ) ->
+                                                    specializeNumberDestruct dname path dmeta (pathRootName path) eagerRootType body s3
 
-                                                    Nothing ->
-                                                        generalDestruct destructor body meta s2
+                                                ( Nothing, s3 ) ->
+                                                    case refinedSlotRoot eagerRootType path eagerLeaf s3 of
+                                                        ( Just refinedRootType, s4 ) ->
+                                                            -- A slot whose type is already concrete here, such as a list's tail at `List Float`
+                                                            -- in a `Float` copy, is read from the root's instance at that type.
+                                                            case Engine.recordNumberInstance (pathRootName path) refinedRootType s4 of
+                                                                ( ( freshRootName, _ ), s5 ) ->
+                                                                    generalDestruct
+                                                                        (TOpt.Destructor dname (replacePathRoot freshRootName path) dmeta)
+                                                                        body
+                                                                        meta
+                                                                        (Engine.insertVar freshRootName refinedRootType s5)
+
+                                                        ( Nothing, s4 ) ->
+                                                            generalDestruct destructor body meta s4
 
                                 Nothing ->
                                     generalDestruct destructor body meta s1
@@ -1219,7 +1227,12 @@ specializePortBody incoming home name canType requestedMonoType paramType result
 already there.
 -}
 recordPort : Mono.PortRegistration -> Engine.S -> Engine.S
-recordPort reg s =
+recordPort reg s0 =
+    let
+        s : Engine.S
+        s =
+            Engine.recordWrite (Engine.WrotePort reg) s0
+    in
     if List.any (\p -> p.key == reg.key) s.ports then
         s
 
@@ -1432,7 +1445,7 @@ specializeLambda srcLam params body canType s0 =
                             params
                             s1
             in
-            case allocLambdaId s2 of
+            case allocLambdaId (connectLambdaResult (List.length params) canType body s2) of
                 ( lambdaId, s3 ) ->
                     case Engine.scoped (\sx -> translate body (insertVars monoParams sx)) s3 of
                         ( monoBody, s4 ) ->
@@ -1452,6 +1465,22 @@ specializeLambda srcLam params body canType s0 =
                                 monoType0
                             , s4
                             )
+
+
+{-| Connects, with LSS on, a lambda's body to the result of the lambda's type
+`canType`, which is what follows its first `n` arrows, so that the functions the
+body returns reach the sets of that type. The two usually have the same arrows,
+but not when the body is a name typed by an annotation.
+-}
+connectLambdaResult : Int -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Engine.S
+connectLambdaResult n canType body s0 =
+    if not (s0.env.lss.enabled && LssInfer.canTypeMentionsArrow (TOpt.typeOf body)) then
+        s0
+
+    else
+        case Store.loadTypeS canType s0 of
+            ( funcVar, s1 ) ->
+                unifyResultWithExpected funcVar n (TOpt.typeOf body) s1
 
 
 {-| Returns a lambda's type and, under LSS, the member id minted for it.
@@ -1544,7 +1573,23 @@ classifyLambdaHead arity srcLam canType s0 =
                             ( zonked, s3 ) ->
                                 case classifyAs Mono.tkClassLambda canType s3 of
                                     ( classified, s4 ) ->
-                                        ( ( Mono.overlayAnnotations classified zonked, maybeMid ), s4 )
+                                        let
+                                            headType : Mono.MonoType
+                                            headType =
+                                                Mono.overlayAnnotations classified zonked
+
+                                            ( typeOut, s5 ) =
+                                                Engine.consDeepS
+                                                    (if maybeRootVar == Nothing then
+                                                        -- Whoever is given the lambda may be translated after it (LSS_046).
+                                                        Engine.widenConsumed True headType
+
+                                                     else
+                                                        headType
+                                                    )
+                                                    s4
+                                        in
+                                        ( ( typeOut, maybeMid ), s5 )
 
     else
         case classifyAs Mono.tkClassLambda canType s0 of
@@ -1571,8 +1616,16 @@ the global at that type is enqueued (`enqueueSpecStamped`).
 translateVarRef : TOpt.Expr TypeIds.MVarId -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateVarRef refExpr region global canType s0 =
     case classifyRef refExpr canType s0 of
-        ( monoType, s1 ) ->
-            case enqueueSpecStamped global monoType s1 of
+        ( monoType0, s1 ) ->
+            let
+                ( monoType, s1c ) =
+                    if s1.env.lss.enabled then
+                        Engine.consDeepS (Engine.widenConsumed True monoType0) s1
+
+                    else
+                        ( monoType0, s1 )
+            in
+            case enqueueSpecStamped global monoType s1c of
                 ( specId, s2 ) ->
                     ( Mono.MonoVarGlobal region specId monoType, s2 )
 
@@ -1653,6 +1706,11 @@ translateCall region func args callCanType =
                         in
                         translateGlobalCall region funcRegion ref funcCanType args callCanType s1
 
+        TOpt.VarCycle funcRegion home name funcMeta ->
+            -- A recursive group's own member is called as any other global, so that its signature
+            -- says which functions the call returns.
+            translateCall region (TOpt.VarGlobal funcRegion (TOpt.Global home name) funcMeta) args callCanType
+
         TOpt.VarKernel funcRegion kernelPrefix home name funcMeta ->
             translateKernelCall region funcRegion kernelPrefix home name ( kernelPrefix, home, name ) funcMeta.tipe args callCanType
 
@@ -1711,7 +1769,7 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
                                                 ( funcMonoType, s5 ) ->
                                                     case callResultType argCount funcMonoType callCanType s5 of
                                                         ( resultMonoType, s6 ) ->
-                                                            case Engine.recordLocalInstance name funcMonoType s6 of
+                                                            case Engine.recordLocalInstance name funcMonoType s6 |> publishLocalMultiCall name funcVar of
                                                                 ( ( freshName, instType, _ ), s7 ) ->
                                                                     ( Mono.MonoCall region
                                                                         (Mono.MonoVarLocal freshName instType)
@@ -1846,7 +1904,7 @@ translateIndirectCallBody region func args callCanType s0 =
 
                                             else
                                                 -- `kernelDevirtShapeOk` passed only the registered arity, so this never splits.
-                                                kernelCallAtDeclaredArity region region kernelPrefix home name (TOpt.typeOf func) funcMonoType monoArgs resultMonoType (bumpDevirtKernel s5)
+                                                kernelCallAtDeclaredArity region region kernelPrefix home name (TOpt.typeOf func) funcMonoType monoArgs resultMonoType (Engine.noteRead (Engine.kernelFact ( kernelPrefix, home, name )) (bumpDevirtKernel s5))
 
                         ( Nothing, s3 ) ->
                             indirectCallFallback region monoFunc monoArgs (List.length args) callCanType s3
@@ -2084,7 +2142,12 @@ devirtDirectTarget func args monoFunc s0 =
                     ( Nothing, s1 ) ->
                         devirtKernelTarget m (List.length args) s1
 
-                    ( Just ctorGlobal, s1 ) ->
+                    ( Just ctorGlobal, s1raw ) ->
+                        let
+                            s1 : Engine.S
+                            s1 =
+                                Engine.noteRead (Engine.targetFact ctorGlobal) s1raw
+                        in
                         case LssInfer.kernelAliasOf ctorGlobal s1 of
                             Just _ ->
                                 -- Every member mint maps a kernel alias to its kernel's `k|` member, so this
@@ -2219,7 +2282,14 @@ fields (`Ctor` or `Box`). An enum is not.
 -}
 isCtorNode : TOpt.Global -> Engine.S -> Bool
 isCtorNode g s =
-    case Engine.nodeOf g s.env of
+    isCtor (Engine.ifaceNodeOf g s.env) s
+
+
+{-| Does what `isCtorNode` does for a global whose node is `node`.
+-}
+isCtor : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
+isCtor node s =
+    case node of
         Just (TOpt.Ctor _ _ _) ->
             True
 
@@ -2227,7 +2297,7 @@ isCtorNode g s =
             True
 
         Just (TOpt.Link target) ->
-            isCtorNode target s
+            isCtor (Engine.linkedNodeOf target s.env) s
 
         _ ->
             False
@@ -2238,7 +2308,14 @@ tracked definition, or a recursive group.
 -}
 isBodyNode : TOpt.Global -> Engine.S -> Bool
 isBodyNode g s =
-    case Engine.nodeOf g s.env of
+    isBody (Engine.ifaceNodeOf g s.env) s
+
+
+{-| Does what `isBodyNode` does for a global whose node is `node`.
+-}
+isBody : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
+isBody node s =
+    case node of
         Just (TOpt.Define _ _ _) ->
             True
 
@@ -2249,7 +2326,7 @@ isBodyNode g s =
             True
 
         Just (TOpt.Link target) ->
-            isBodyNode target s
+            isBody (Engine.linkedNodeOf target s.env) s
 
         _ ->
             False
@@ -2701,8 +2778,15 @@ callee's type, the result type and the spec id are stored. On a hit those are
 reused and only the arguments are translated. Ground types touch no type
 variable of the item, so a hit leaves the store as a miss would have, apart
 from the instantiation itself. The key's arrows all carry ⊤, which is enough
-because `lssFastOk` keeps calls whose types could carry lambda sets off this
-path.
+because `lssFastOk` keeps calls whose arguments' types could carry lambda sets
+off this path.
+
+A call's result type may still have an arrow, and what the store holds for that
+arrow comes from the rest of the item that missed. Kept as it is, the entry
+would depend on which item asked first (MONO\_039), so the callee's type is
+widened to ⊤ first. A hit writes nothing into the item's slots for that arrow,
+and neither does a miss: a callee that puts a function there has a signature
+that is not trivial (`LssInfer.sealProduced`), and its calls are not memoised.
 
 -}
 translateGlobalCallGroundMemo : A.Region -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -2719,7 +2803,15 @@ translateGlobalCallGroundMemo region funcRegion global funcCanType args callCanT
         ( Just ( funcMonoType, resultMonoType, specId ), s1 ) ->
             -- The spec was enqueued on the miss, so it is not enqueued again.
             case Engine.traverse translate args s1 of
-                ( monoArgs, s2 ) ->
+                ( monoArgs, s2a ) ->
+                    let
+                        s2 =
+                            if s2a.staleLog.on then
+                                Engine.recordDemand specId (Tuple.first (stampSelfSpine global funcMonoType s2a)) s2a
+
+                            else
+                                s2a
+                    in
                     ( Mono.MonoCall region
                         (Mono.MonoVarGlobal funcRegion specId funcMonoType)
                         monoArgs
@@ -2739,7 +2831,18 @@ translateGlobalCallGroundMemo region funcRegion global funcCanType args callCanT
                                 (unifyParamsWithArgExprs funcVar args s2)
                     in
                     case Store.zonkToMono funcVar s3 of
-                        ( funcMonoType, s4 ) ->
+                        ( funcRead, s4 ) ->
+                            let
+                                -- An arrow of the call's type has a slot in this item's store, so what is
+                                -- read back there is this item's; another item must not get it.
+                                funcMonoType : Mono.MonoType
+                                funcMonoType =
+                                    if s4.env.lss.enabled && canTypeHasArrow callCanType then
+                                        Mono.widenSets funcRead
+
+                                    else
+                                        funcRead
+                            in
                             case callResultType (List.length args) funcMonoType callCanType s4 of
                                 ( resultMonoType, s5 ) ->
                                     case translateArgsLambdasLast args s5 of
@@ -2786,7 +2889,15 @@ translateGlobalCallSlow region funcRegion global funcCanType args callCanType s0
                                     case censusArgs global args s3b of
                                         s4 ->
                                             case Store.zonkToMono funcVar s4 of
-                                                ( funcMonoType, s5 ) ->
+                                                ( funcRead, s5r ) ->
+                                                    let
+                                                        ( funcMonoType, s5 ) =
+                                                            if s5r.env.lss.enabled && not (isCtorNode global s5r) then
+                                                                Engine.consDeepS (widenLate argCount funcRead) s5r
+
+                                                            else
+                                                                ( funcRead, s5r )
+                                                    in
                                                     case callResultType argCount funcMonoType callCanType s5 of
                                                         ( resultMonoType, s6 ) ->
                                                             case enqueueSpecStamped global funcMonoType s6 of
@@ -2811,6 +2922,57 @@ translateGlobalCallSlow region funcRegion global funcCanType args callCanType s0
                                                                         Mono.defaultCallInfo
                                                                     , s7
                                                                     )
+
+
+{-| Returns the type of a global called with `n` arguments with ⊤ at every set the
+rest of the item can still add to, or that only the callee's signature vouches
+for (LSS\_046): what is passed to the functions the call returns, and what the
+callee passes to the functions it is given. The functions the call itself passes
+stay, since the arguments have been translated.
+-}
+widenLate : Int -> Mono.MonoType -> Mono.MonoType
+widenLate n monoType =
+    case monoType of
+        Mono.MFunction anno args ret ->
+            if n > 0 then
+                Mono.mFunction anno
+                    (List.map (\a -> widenGiven (Hash.value a)) args)
+                    (widenLate (n - List.length args) (Hash.value ret))
+
+            else
+                Engine.widenConsumed True monoType
+
+        _ ->
+            Engine.widenConsumed True monoType
+
+
+{-| Does what `widenLate` does for the type of an argument.
+-}
+widenGiven : Mono.MonoType -> Mono.MonoType
+widenGiven monoType =
+    let
+        go : Hash.Hashed Mono.MonoType -> Mono.MonoType
+        go t =
+            widenGiven (Hash.value t)
+    in
+    case monoType of
+        Mono.MFunction anno args ret ->
+            Mono.mFunction anno (List.map (\a -> Mono.widenSets (Hash.value a)) args) (go ret)
+
+        Mono.MList t ->
+            Mono.mList (go t)
+
+        Mono.MTuple ts ->
+            Mono.mTuple (Mono.tupleMap go ts)
+
+        Mono.MRecord fields ->
+            Mono.mRecord (Dict.map (\_ t -> go t) fields)
+
+        Mono.MCustom home name args ->
+            Mono.mCustom home name (List.map go args)
+
+        _ ->
+            monoType
 
 
 {-| Counts, under `lss.report`, the arguments of a call to `global` whose
@@ -3034,7 +3196,7 @@ translateKernelCall region funcRegion kernelPrefix home name kernelId funcCanTyp
                 ( monoArgs, s2 ) ->
                     case callResultType (List.length args) funcMonoType callCanType s2 of
                         ( resultMonoType, s3 ) ->
-                            kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType s3
+                            kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType (publishType callCanType resultMonoType s3)
 
 
 {-| Builds the call of a kernel to `monoArgs` under MONO_037, given the kernel's
@@ -3290,10 +3452,35 @@ deriveKernelAbiTypeCallStash kernelId canFuncType args maybeCallCanType =
                                         ( ( funcVar, stash ), unifyResultWithExpected funcVar (List.length args) callCanType s2 )
 
                                     else
-                                        ( ( funcVar, stash ), s2 )
+                                        ( ( funcVar, stash ), joinKernelResult funcVar (List.length args) callCanType s2 )
 
                                 Nothing ->
                                     ( ( funcVar, stash ), s2 )
+
+
+{-| Joins, with LSS on, the lambda sets of what remains of a kernel's type
+after `argCount` arrows with those of the call's type, so that functions the
+kernel takes from its arguments and returns, as `List.cons` does, reach the
+call's type (LSS_045). The types are not unified. Every set of the call's type
+becomes ⊤ where the kernel's type has no matching arrow, as when its result
+variable is in no argument.
+-}
+joinKernelResult : Vars.Variable -> Int -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+joinKernelResult funcVar argCount callCanType s0 =
+    if not (s0.env.lss.enabled && LssInfer.canTypeMentionsArrow callCanType) then
+        s0
+
+    else
+        case resultVarAfter funcVar argCount s0 of
+            ( maybeResultVar, s1 ) ->
+                case Store.loadTypeS callCanType s1 of
+                    ( callVar, s2 ) ->
+                        case maybeResultVar of
+                            Just resultVar ->
+                                LssInfer.joinArrowSets identity resultVar callVar s2
+
+                            Nothing ->
+                                Store.poisonArrowSets callVar s2
 
 
 {-| Tells whether an argument's stash is for a let-bound number.
@@ -3475,7 +3662,7 @@ translateArgsWith stash args s0 =
                                 case Engine.recordLocalInstance localName instType0 s1 of
                                     ( ( freshName, instType, ord ), s2 ) ->
                                         -- The callee is read back after all arguments, so its demand carries this member.
-                                        case injectLocalMultiUseMember localName ord v s2 of
+                                        case sealLocalMultiUse localName ord v s2 of
                                             s3 ->
                                                 ( Mono.MonoVarLocal freshName instType, s3 )
 
@@ -3891,8 +4078,9 @@ member on the head arrow and partial-application members (`p|`) on the deeper
 arrows of its spine; a global that is an alias of a kernel gets the kernel's
 `k|` member at the head instead, with the `p|` members keyed by the alias. A
 kernel reference gets its `k|` member at the head only, and an accessor its
-`a|` member at the head only. A local is handled by
-`injectRetranslatingSelf`. Anything else gets nothing here.
+`a|` member at the head only. The arrows below a kernel's head that the kernel
+produces are ⊤, as is a `Debug` function, which has no member. A local is
+handled by `injectRetranslatingSelf`. Anything else gets nothing here.
 
 -}
 injectArgLambdaMemberGo : TOpt.Expr TypeIds.MVarId -> Vars.Variable -> Engine.S -> Engine.S
@@ -3915,7 +4103,7 @@ injectArgLambdaMemberGo arg canVar s =
                         standaloneArgMember (Engine.KeyGlobal g) g canVar s
             of
                 s1 ->
-                    LssInfer.injectPapSuccessors g canVar s1
+                    LssInfer.connectRefSignature g (TOpt.typeOf arg) canVar (LssInfer.injectPapSuccessors g canVar s1)
 
         TOpt.VarEnum _ g _ _ ->
             LssInfer.injectPapSuccessors g
@@ -3931,6 +4119,7 @@ injectArgLambdaMemberGo arg canVar s =
             LssInfer.injectPapSuccessors (TOpt.Global home name)
                 canVar
                 (standaloneArgMember (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name) canVar s)
+                |> LssInfer.connectRefSignature (TOpt.Global home name) (TOpt.typeOf arg) canVar
 
         TOpt.Accessor _ field _ ->
             case Engine.memberIdFor (Engine.KeyAccessor field) (Engine.bumpArgFlowCensus "argArm|accessor" s) of
@@ -3945,9 +4134,137 @@ injectArgLambdaMemberGo arg canVar s =
 
         TOpt.VarKernel _ kernelPrefix home name _ ->
             standaloneArgKernelMember ( kernelPrefix, home, name ) canVar (Engine.bumpArgFlowCensus "argArm|kernel" s)
+                |> LssInfer.topProduced 1 canVar
+
+        TOpt.VarDebug _ _ _ _ _ ->
+            LssInfer.topProduced 0 canVar s
 
         _ ->
             s
+
+
+{-| Writes the lambda sets of `monoType`, the type an expression was translated
+at, into the store's slots of its canonical type, and makes ⊤ those that are
+unknown there (`LssInfer.publishValue`).
+
+The type of a definition's parameter and the types of its uses come from
+different occurrences of the annotation, and so have different slots. Without
+this, a use of a parameter beside another function, as in `[ p, dec ]`, would
+leave `p`'s functions out of the list's set.
+
+-}
+publishType : Can.Type TypeIds.MVarId -> Mono.MonoType -> Engine.S -> Engine.S
+publishType canType monoType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                case Store.monoTypeToVarS monoType s1 of
+                    ( ownVar, s2 ) ->
+                        LssInfer.publishValue ownVar useVar s2
+
+    else
+        s0
+
+
+{-| Writes a kernel reference's member into the slots of its type, as a call
+argument's is written (`injectArgLambdaMember`).
+-}
+publishRef : TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishRef refExpr canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                injectArgLambdaMember refExpr useVar s1
+
+    else
+        s0
+
+
+{-| Writes a use of instance `ord` of the let-bound function `name`, whose type
+is `canType`, into that type's slots (`sealLocalMultiUse`).
+-}
+publishLocalMultiUse : Name -> Int -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishLocalMultiUse name ord canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                sealLocalMultiUse name ord useVar s1
+
+    else
+        s0
+
+
+{-| Writes the member of instance `ord` of the let-bound function `name` into
+`v`, its loaded type (`injectLocalMultiUseMember`), and makes the other arrows
+the function produces ⊤. Its right-hand side is translated after its uses, so
+the functions it returns are not known here.
+-}
+sealLocalMultiUse : Name -> Int -> Vars.Variable -> Engine.S -> Engine.S
+sealLocalMultiUse name ord v s0 =
+    if s0.env.lss.enabled then
+        LssInfer.topProduced (localMultiArrows name s0) v (injectLocalMultiUseMember name ord v s0)
+
+    else
+        s0
+
+
+{-| Returns how many arrows of the result spine `injectLocalMultiUseMember`
+writes for the let-bound function `name`: the parameters of its lambda, one for
+a partial application, and none for any other right-hand side.
+-}
+localMultiArrows : Name -> Engine.S -> Int
+localMultiArrows name s =
+    case List.head (List.filter (\e -> e.defName == name) s.localMulti) of
+        Just entry ->
+            case ( entry.rhsLam, entry.rhsPap ) of
+                ( Just ( _, arity ), _ ) ->
+                    arity
+
+                ( Nothing, Just _ ) ->
+                    1
+
+                ( Nothing, Nothing ) ->
+                    0
+
+        Nothing ->
+            0
+
+
+{-| Does what `sealLocalMultiUse` does for the callee type `funcVar` of a call,
+given the instance just recorded.
+-}
+publishLocalMultiCall : Name -> Vars.Variable -> ( ( String, Mono.MonoType, Int ), Engine.S ) -> ( ( String, Mono.MonoType, Int ), Engine.S )
+publishLocalMultiCall name funcVar ( ( freshName, instType, ord ), s0 ) =
+    ( ( freshName, instType, ord ), sealLocalMultiUse name ord funcVar s0 )
+
+
+{-| Writes a use of a name with no type in the variable environment, which is a
+let-bound function inside its own right-hand side, into its type's slots: its
+own member (`injectRetranslatingSelf`), and ⊤ for the rest.
+-}
+publishSelfUse : Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishSelfUse name canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                let
+                    named : Int
+                    named =
+                        case s1.itemAux.retranslating of
+                            Just ( selfName, _, arity ) ->
+                                if selfName == name then
+                                    arity
+
+                                else
+                                    0
+
+                            Nothing ->
+                                0
+                in
+                LssInfer.topProduced named useVar (injectRetranslatingSelf name useVar s1)
+
+    else
+        s0
 
 
 {-| Writes the standalone member under `key` for global `g` into `canVar`'s
@@ -4073,7 +4390,7 @@ memberIdForDepth g d groundKey s0 =
                         ( Just mid, s1 )
 
             Nothing ->
-                case Engine.nodeOf g s0.env of
+                case Engine.ifaceNodeOf g s0.env of
                     Just (TOpt.Ctor _ _ _) ->
                         case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
@@ -4378,7 +4695,7 @@ deriveKernelAbiTypeKeeping kernelId canFuncType funcVarStep s0 =
                 ( funcVar, sB ) ->
                     case Store.zonkToMono funcVar sB of
                         ( monoAfterSubst, sC ) ->
-                            case currentMVarEnv sC of
+                            case currentMVarEnv canFuncType sC of
                                 ( mvarEnv, sD ) ->
                                     case KernelAbi.deriveKernelAbiMode abiKey canFuncType of
                                         KernelAbi.UseSubstitution ->
@@ -4625,14 +4942,15 @@ noteAppliedS =
     LssInfer.noteApplied
 
 
-{-| Returns a type-variable environment for the `KernelAbi` helpers, starting
+{-| Returns a type-variable environment for the `KernelAbi` helpers to convert
+`canType` in, starting
 at the engine's next variable id and holding only the static super-class
 table. `number` constraints recorded during specialization are left out, so
 another item's constraint cannot make a kernel's variable a `number`.
 -}
-currentMVarEnv : Step State.MVarEnv
-currentMVarEnv =
-    \s -> ( State.initMVarEnv s.nextMVarId s.env.superStatic, s )
+currentMVarEnv : Can.Type TypeIds.MVarId -> Step State.MVarEnv
+currentMVarEnv canType =
+    \s -> ( State.initMVarEnv s.nextMVarId (Engine.classesFor canType s.env), s )
 
 
 
@@ -5123,7 +5441,8 @@ tailDefBindingTypes maybeAnnVar typedArgs defCanType s0 =
                                 ( zonkedType, s3 ) ->
                                     let
                                         funcType =
-                                            Mono.overlayAnnotations classifiedType zonkedType
+                                            -- A use of the function may be translated after it (LSS_046).
+                                            Engine.widenConsumed True (Mono.overlayAnnotations classifiedType zonkedType)
 
                                         peeled =
                                             extractFieldTypes (List.length typedArgs) funcType
@@ -5297,7 +5616,7 @@ retranslateWithTag instTag retranslating defBody instType s0 =
 
 {-| Tells whether a `let` definition of type `defCanType` should be
 specialized per use type as a number: its type has a free variable constrained
-to `number` in the item's super table, and its classified type is a numeric
+to `number` in the type checker's super table, and its classified type is a numeric
 shape (`isNumericFixableShape`) that still holds an unresolved `number`
 variable. A classified type with none, such as `Dict Int String` in a
 specialization where the variable is already decided, has one type at every
@@ -5318,11 +5637,11 @@ isNumberMultiEligible defCanType s0 =
 
 
 {-| Tells whether any free type variable of a canonical type is constrained
-to `number` in the item's super table.
+to `number` in the type checker's super table.
 -}
 hasNumberVar : Can.Type TypeIds.MVarId -> Step Bool
 hasNumberVar defCanType s =
-    ( List.any (\id -> Dict.get (Id.toComparable id) s.superTable == Just Vars.Number) (KernelAbi.freeVarIds defCanType [])
+    ( List.any (\id -> Engine.classOf id s.env == Just Vars.Number) (KernelAbi.freeVarIds defCanType [])
     , s
     )
 
@@ -5419,14 +5738,14 @@ translateAccess record fieldName meta s0 =
                     case classifyAs Mono.tkClassMisc meta.tipe s1 of
                         ( demand, s2 ) ->
                             if demand == Mono.MFloat || demand == Mono.MInt then
-                                case refineRootInstance s2.env.globalTypeEnv eagerRootType (TOpt.Field fieldName (TOpt.Root rname)) demand of
-                                    Just refinedRootType ->
-                                        case Engine.recordNumberInstance rname refinedRootType s2 of
-                                            ( ( freshName, instType ), s3 ) ->
-                                                ( Mono.MonoRecordAccess (Mono.MonoVarLocal freshName instType) fieldName demand, s3 )
+                                case refineRootInstance eagerRootType (TOpt.Field fieldName (TOpt.Root rname)) demand s2 of
+                                    ( Just refinedRootType, s3 ) ->
+                                        case Engine.recordNumberInstance rname refinedRootType s3 of
+                                            ( ( freshName, instType ), s4 ) ->
+                                                ( Mono.MonoRecordAccess (Mono.MonoVarLocal freshName instType) fieldName demand, s4 )
 
-                                    Nothing ->
-                                        genericAccess record fieldName meta s2
+                                    ( Nothing, s3 ) ->
+                                        genericAccess record fieldName meta s3
 
                             else
                                 genericAccess record fieldName meta s2
@@ -5595,30 +5914,22 @@ Returns `Nothing` when the slot cannot be set (`refineRootInstance`).
 -}
 buildRefinedDestructor : Name -> Mono.MonoType -> TOpt.Path -> Engine.NumberInstance -> Step (Maybe Mono.MonoDestructor)
 buildRefinedDestructor rootName eagerRootType path inst s0 =
-    buildRefinedDestructorWith s0.env.globalTypeEnv rootName eagerRootType path inst s0
-
-
-{-| Does the work of `buildRefinedDestructor` with the global type
-environment given.
--}
-buildRefinedDestructorWith : TypeEnv.GlobalTypeEnv -> Name -> Mono.MonoType -> TOpt.Path -> Engine.NumberInstance -> Step (Maybe Mono.MonoDestructor)
-buildRefinedDestructorWith gte rootName eagerRootType path inst s0 =
-    case refineRootInstance gte eagerRootType path inst.monoType of
-        Just refinedRootType ->
-            case Engine.recordNumberInstance rootName refinedRootType s0 of
-                ( ( freshRootName, _ ), s1 ) ->
-                    case specializePath (replacePathRoot freshRootName path) (Engine.insertVar freshRootName refinedRootType s1) of
-                        ( monoPath, s2 ) ->
+    case refineRootInstance eagerRootType path inst.monoType s0 of
+        ( Just refinedRootType, s1 ) ->
+            case Engine.recordNumberInstance rootName refinedRootType s1 of
+                ( ( freshRootName, _ ), s2 ) ->
+                    case specializePath (replacePathRoot freshRootName path) (Engine.insertVar freshRootName refinedRootType s2) of
+                        ( monoPath, s3 ) ->
                             let
                                 dtype =
                                     Mono.getMonoPathType monoPath
                             in
                             ( Just (Mono.MonoDestructor inst.freshName monoPath dtype)
-                            , Engine.insertVar inst.freshName dtype s2
+                            , Engine.insertVar inst.freshName dtype s3
                             )
 
-        Nothing ->
-            ( Nothing, s0 )
+        ( Nothing, s1 ) ->
+            ( Nothing, s1 )
 
 
 {-| Returns `container` with the slot `path` selects (a tuple element, record
@@ -5629,37 +5940,51 @@ it mentions are rebound to the parts of `leaf` at the same positions
 (`replaceListSlot`). Returns `Nothing` for a path it cannot follow, or a `leaf`
 whose shape does not match the slot's type.
 -}
-refineRootInstance : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Maybe Mono.MonoType
-refineRootInstance gte container path leaf =
+refineRootInstance : Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+refineRootInstance container path leaf s0 =
     case path of
         TOpt.Root _ ->
-            Just leaf
+            ( Just leaf, s0 )
 
         TOpt.Index idx hint subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen
+            navigateType container subPath s0
+                |> andThenFound
                     (\subC ->
                         case hint of
                             TOpt.HintCustom ctorName ->
-                                replaceCustomSlot gte ctorName (Index.toMachine idx) subC leaf
+                                replaceCustomSlot ctorName (Index.toMachine idx) subC leaf
 
                             TOpt.HintList ->
-                                replaceListSlot subC (Index.toMachine idx) leaf
+                                Tuple.pair (replaceListSlot subC (Index.toMachine idx) leaf)
 
                             _ ->
-                                replaceIndexSlot subC (Index.toMachine idx) leaf
+                                Tuple.pair (replaceIndexSlot subC (Index.toMachine idx) leaf)
                     )
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+                |> andThenFound (refineRootInstance container subPath)
 
         TOpt.Field fieldName subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen (\subC -> replaceRecordSlot subC fieldName leaf)
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+            navigateType container subPath s0
+                |> andThenFound (\subC -> Tuple.pair (replaceRecordSlot subC fieldName leaf))
+                |> andThenFound (refineRootInstance container subPath)
 
         TOpt.Unbox subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen (\subC -> replaceUnboxSlot gte subC leaf)
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+            navigateType container subPath s0
+                |> andThenFound (\subC -> replaceUnboxSlot subC leaf)
+                |> andThenFound (refineRootInstance container subPath)
+
+
+{-| Goes on with `next` when the step before found something, keeping its state
+either way, so that a lookup that found nothing is still noted
+(`Engine.unionOf`).
+-}
+andThenFound : (a -> Step (Maybe b)) -> ( Maybe a, Engine.S ) -> ( Maybe b, Engine.S )
+andThenFound next ( found, s ) =
+    case found of
+        Just x ->
+            next x s
+
+        Nothing ->
+            ( Nothing, s )
 
 
 {-| Returns the type of a let-bound number root `eagerRootType` whose slot
@@ -5669,20 +5994,20 @@ scalar slot, a slot that still has a `number` variable (both handled by
 `specializeNumberDestruct`), one the root cannot be refined at, or one already
 of the eager type.
 -}
-refinedSlotRoot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Maybe Mono.MonoType
-refinedSlotRoot gte eagerRootType path leaf =
+refinedSlotRoot : Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+refinedSlotRoot eagerRootType path leaf s0 =
     if isScalarNumber leaf || mentionsNumberVar leaf || not (isNumericFixableShape leaf) then
-        Nothing
+        ( Nothing, s0 )
 
     else
-        refineRootInstance gte eagerRootType path leaf
-            |> Maybe.andThen
+        refineRootInstance eagerRootType path leaf s0
+            |> andThenFound
                 (\refined ->
                     if refined == eagerRootType then
-                        Nothing
+                        Tuple.pair Nothing
 
                     else
-                        Just refined
+                        Tuple.pair (Just refined)
                 )
 
 
@@ -5710,20 +6035,21 @@ constructor `ctorName`'s field `idx` mentions rebound so that the field's type
 becomes `leaf` (`rebindTypeArgs`); `Nothing` when the field is missing or
 `leaf` does not match the field's declared shape.
 -}
-replaceCustomSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
-replaceCustomSlot gte ctorName idx container leaf =
+replaceCustomSlot : Name -> Int -> Mono.MonoType -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+replaceCustomSlot ctorName idx container leaf s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    findCtorArg ctorName idx unionData.alts
-                        |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\(Can.Union unionData) ->
+                            findCtorArg ctorName idx unionData.alts
+                                |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns `MCustom home typeName` with each parameter that the declared field
@@ -5838,25 +6164,35 @@ constructor's single field mentions rebound so that the field's type becomes
 `leaf` (`rebindTypeArgs`); `Nothing` when the type is not such a wrapper or
 `leaf` does not match the field's declared shape.
 -}
-replaceUnboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
-replaceUnboxSlot gte container leaf =
+replaceUnboxSlot : Mono.MonoType -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+replaceUnboxSlot container leaf s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    case unionData.alts of
-                        [ Can.Ctor c ] ->
-                            case c.args of
-                                [ fieldCanType ] ->
-                                    rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\((Can.Union unionData) as union) ->
+                            onlyField union
+                                |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
+                        )
+                    )
 
-                                _ ->
-                                    Nothing
+        _ ->
+            ( Nothing, s0 )
 
-                        _ ->
-                            Nothing
 
-                Nothing ->
+{-| Returns the declared type of the single field of a custom type with one
+constructor of one field.
+-}
+onlyField : Can.Union -> Maybe (Can.Type Name)
+onlyField (Can.Union unionData) =
+    case unionData.alts of
+        [ Can.Ctor c ] ->
+            case c.args of
+                [ fieldCanType ] ->
+                    Just fieldCanType
+
+                _ ->
                     Nothing
 
         _ ->
@@ -5869,81 +6205,73 @@ declared type instantiated at `container`'s type arguments. A record field step
 never reaches it: record patterns bind names only, so a `Field` step is never
 under another step.
 -}
-navigateType : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Maybe Mono.MonoType
-navigateType gte container path =
+navigateType : Mono.MonoType -> TOpt.Path -> Step (Maybe Mono.MonoType)
+navigateType container path s0 =
     case path of
         TOpt.Root _ ->
-            Just container
+            ( Just container, s0 )
 
         TOpt.Index idx hint subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen
+            navigateType container subPath s0
+                |> andThenFound
                     (\c ->
                         case hint of
                             TOpt.HintCustom ctorName ->
-                                customSlot gte ctorName (Index.toMachine idx) c
+                                customSlot ctorName (Index.toMachine idx) c
 
                             TOpt.HintList ->
-                                Nothing
+                                Tuple.pair Nothing
 
                             _ ->
-                                tupleSlot c (Index.toMachine idx)
+                                Tuple.pair (tupleSlot c (Index.toMachine idx))
                     )
 
         TOpt.Unbox subPath ->
-            navigateType gte container subPath |> Maybe.andThen (unboxSlot gte)
+            navigateType container subPath s0 |> andThenFound unboxSlot
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of constructor `ctorName`'s field `idx` in the custom
 type `container`: its declared type instantiated at `container`'s type
 arguments (`Analysis.instantiateCtorField`).
 -}
-customSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Maybe Mono.MonoType
-customSlot gte ctorName idx container =
+customSlot : Name -> Int -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+customSlot ctorName idx container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    findCtorArg ctorName idx unionData.alts
-                        |> Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs))
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\(Can.Union unionData) ->
+                            findCtorArg ctorName idx unionData.alts
+                                |> Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs))
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of the single field of a custom type with one
 constructor of one field: its declared type instantiated at the type's
 arguments (`Analysis.instantiateCtorField`).
 -}
-unboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Maybe Mono.MonoType
-unboxSlot gte container =
+unboxSlot : Mono.MonoType -> Step (Maybe Mono.MonoType)
+unboxSlot container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    case unionData.alts of
-                        [ Can.Ctor c ] ->
-                            case c.args of
-                                [ fieldCanType ] ->
-                                    Just (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs) fieldCanType)
-
-                                _ ->
-                                    Nothing
-
-                        _ ->
-                            Nothing
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\((Can.Union unionData) as union) ->
+                            Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs)) (onlyField union)
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of tuple element `i`.
@@ -7496,17 +7824,17 @@ computeCustomFieldType : Name -> Int -> Mono.MonoType -> Step Mono.MonoType
 computeCustomFieldType ctorName index container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
-                Just (Can.Union unionData) ->
+            case Engine.unionOf home typeName s0 of
+                ( Just (Can.Union unionData), s1 ) ->
                     case findCtorArg ctorName index unionData.alts of
                         Just canArgType ->
-                            instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s0
+                            instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s1
 
                         Nothing ->
-                            ( Engine.crashFailure (EngineBug ("ctor field not found: " ++ ctorName ++ "@" ++ String.fromInt index)), s0 )
+                            ( Engine.crashFailure (EngineBug ("ctor field not found: " ++ ctorName ++ "@" ++ String.fromInt index)), s1 )
 
-                Nothing ->
-                    ( Engine.crashFailure (EngineBug ("union not found: " ++ typeName)), s0 )
+                ( Nothing, s1 ) ->
+                    ( Engine.crashFailure (EngineBug ("union not found: " ++ typeName)), s1 )
 
         _ ->
             ( Engine.crashFailure (EngineBug "custom field projection: container not Mono.mCustom"), s0 )
@@ -7520,13 +7848,13 @@ computeUnboxResultType : Mono.MonoType -> Step Mono.MonoType
 computeUnboxResultType container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
-                Just (Can.Union unionData) ->
+            case Engine.unionOf home typeName s0 of
+                ( Just (Can.Union unionData), s1 ) ->
                     case unionData.alts of
                         [ Can.Ctor c ] ->
                             case c.args of
                                 [ canArgType ] ->
-                                    instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s0
+                                    instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s1
 
                                 _ ->
                                     ( Engine.crashFailure (EngineBug "unbox: constructor is not single-arg"), s0 )
@@ -7534,8 +7862,8 @@ computeUnboxResultType container s0 =
                         _ ->
                             ( Engine.crashFailure (EngineBug "unbox: type is not single-constructor"), s0 )
 
-                Nothing ->
-                    ( Engine.crashFailure (EngineBug ("unbox: union not found: " ++ typeName)), s0 )
+                ( Nothing, s1 ) ->
+                    ( Engine.crashFailure (EngineBug ("unbox: union not found: " ++ typeName)), s1 )
 
         _ ->
             ( Engine.crashFailure (EngineBug "unbox: container not Mono.mCustom"), s0 )

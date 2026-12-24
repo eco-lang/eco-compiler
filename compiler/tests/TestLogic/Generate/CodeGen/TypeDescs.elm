@@ -59,7 +59,7 @@ typeDescsConfig =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
 {-| Returns an expectation that `srcModule` compiles both ways and passes the

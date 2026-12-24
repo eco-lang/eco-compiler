@@ -60,9 +60,8 @@ The cases, in the order they run, by label:
     `testValue : Int`, so it is specialized once at `List Int` and once at a
     list of an unconstrained variable that monomorphization erases. It once
     broke the specializations apart wrongly: the `List Int` spec's binding of
-    `count`'s annotation variable leaked into the solver's global super table
-    (a self-recursive function is a `Cycle` node, whose annotation variables
-    the harvest did not exclude), and the erased spec's element was closed to
+    `count`'s annotation variable leaked into a run-wide number table
+    (since removed: MONO\_028), and the erased spec's element was closed to
     `Int`.
 
 Among what is not tested:

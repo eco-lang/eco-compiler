@@ -700,6 +700,12 @@ inline std::string verifyPatterns(const std::string& output,
 //                    through Mlir.Pretty, not bytecode), as ECO_TEXT_MLIR=1 does for
 //                    every test, so that the text printer stays covered and checked
 //                    end to end. The other runners ignore it.
+//   -- CONFIG: <json>
+//                    the JIT harness compiles the test with this JSON as its
+//                    `--config` file, for a test of a compiler setting that is not
+//                    the default, such as `{ "mono": { "engine": "subst" } }`. The
+//                    other runners ignore it and compile with the defaults, so the
+//                    CHECK lines must hold there too.
 //   -- CHECK-MODE: optimized
 //                    the test's CHECK-MLIR lines describe optimized-mode codegen,
 //                    made by passes that dev mode turns off (fusion, eta-expansion,
@@ -899,6 +905,21 @@ inline bool textMlirDirective(const std::string& content) {
     bool found = false;
     detail::forEachDirectiveLine(content, "-- TEXT-MLIR:", [&](const std::string&) { found = true; });
     return found;
+}
+
+/// The JSON of the test's first `-- CONFIG:` line, or nullopt when it has none.
+/// Throws std::runtime_error on a line that does not hold an object.
+inline std::optional<std::string> configDirective(const std::string& content) {
+    std::optional<std::string> result;
+    detail::forEachDirectiveLine(content, "-- CONFIG:", [&](const std::string& rest) {
+        if (result) return;
+        std::string t = trimCheckPattern(rest);
+        const auto b = t.find_first_not_of(" \t");
+        if (b == std::string::npos || t[b] != '{')
+            throw std::runtime_error("-- CONFIG: needs a JSON object on the same line");
+        result = t;
+    });
+    return result;
 }
 
 /// Whether the test has `-- CHECK-MODE: optimized` (its CHECK-MLIR lines hold in

@@ -193,8 +193,11 @@ shuffled seed =
     let
         d =
             Pipeline.productionConfig
+
+        t =
+            d.test
     in
-    { d | test = { shuffle = seed, shuffleSolver = False } }
+    { d | test = { t | shuffle = seed } }
 
 
 {-| The fixture of the module comment.

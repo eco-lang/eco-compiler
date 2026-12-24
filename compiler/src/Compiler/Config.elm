@@ -5,7 +5,7 @@ module Compiler.Config exposing
     , ProfileSetting, jvmProfile, forJvm
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
-    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
     )
 
 {-| The compiler's tunable settings live here: their defaults, the decoder for
@@ -56,7 +56,7 @@ order swap their values and still compile.
 @docs ProfileSetting, jvmProfile, forJvm
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
-@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
 
 -}
 
@@ -211,15 +211,61 @@ so that an artifact built under one seed is never reused under another.
 `shuffleSolver`, with a `shuffle` seed, also makes the solver take its work
 items in an order drawn from the seed (step B4,
 `Solver.Monomorphize.monomorphizeShuffled`), so its member ids, discovery
-SpecIds and other internal orders change too. The solver's result still
-depends on that order (part 05 step M7), so this is a probe, not part of the
-gate. Token `shufs`. Both are set only by the file, as
-`{ "test": { "shuffle": <seed>, "shuffleSolver": true } }`.
+SpecIds and other internal orders change too. The output must not depend on
+that order either (MONO\_039), and the shuffle gate sets it. Seeds 1 to 50 draw
+among the first eight pending items, seeds above 50 among all of them, and
+1001, 1002 and 1003 are fixed adversarial orders. Token `shufs`. Both are set
+only by the file, as `{ "test": { "shuffle": <seed>, "shuffleSolver": true } }`.
+
+The rest are the checks and probes of
+plans/incremental-front-end-05-skip-global-phase.md step M-1, set only by the
+file. None has a token in `hash`: a run that sets one is for looking at, and
+must give the output of a run without it (`inject` excepted), so nothing may
+be stored under the stamp from a run that sets `inject`.
+
+  - `staleCheck` logs every demand the solver makes and reports, on the
+    `NAMES` line of `--stats` (`sd...`) and in `names.dump` rows, what a
+    superseded or discarded translation left behind
+    (`Solver.StaleCheck`).
+  - `pruneDead` drops from the member table, before the settle passes, every
+    member no live spec mentions.
+  - `inject`, with `staleCheck`, is the check's positive control, a bitmask of
+    faults: 1 logs every translation as superseded, 2 widens the lambda sets of
+    every demanded spec's stored type and translates it again, 4, with
+    `loopCheck`, logs no read of a fact that depends on the filing key.
+  - `freshVars` gives every boxed type variable of a demand its own fresh id.
+  - `permutePicks` is a bitmask of representative picks made the other way
+    round: 1 the last template to reach a `$hashed` worker, 2 the last type
+    seen of a type-table class, 4 AbiCloning's instances walked in reverse
+    SpecId order.
+  - `itemTimes`, with `--stats`, times every work item of the solver's loop and
+    prints the slowest globals and a histogram (step M0). Signature inference
+    is timed on its own by inferring every signature again.
+  - `loopCheck` is a bitmask of checks of the solver's loop
+    (`Solver.LoopCheck`), whose counts go to the `NAMES` line as `lc...`:
+    1 the demand edges against the reachable set (R1), 2 every spec translated
+    again alone from its key (R2), 4 the per-spec contributions against the
+    run-wide tables (R3), 8 the read set of every spec, as rows
+    (`Solver.ReadSet`), 16 every spec translated again as for 2, reading
+    nothing of the program that its read set does not name (S1), 32 the lambda
+    sets of the specs against the flows between them (`Solver.FlowCheck`).
+  - `loopSample`, when not 0, is how many specs the checks 2 and 4 take, spread
+    evenly over the live specs; 0 is all of them.
+  - `loopDump`, when not empty, is the file the rows of those checks go to.
 
 -}
 type alias TestConfig =
     { shuffle : Int
     , shuffleSolver : Bool
+    , staleCheck : Bool
+    , pruneDead : Bool
+    , inject : Int
+    , freshVars : Bool
+    , permutePicks : Int
+    , itemTimes : Bool
+    , loopCheck : Int
+    , loopSample : Int
+    , loopDump : String
     }
 
 
@@ -346,8 +392,25 @@ only by the file, `{ "names": { "bundle": false } }` turning it off.
 (plans/incremental-front-end-04-mlir-fragment-cache.md C3): per output unit its
 unit key, fragment hash and the hash of every top-level op, and per spec its
 slice hash and each slice component's hash. Slices are computed only when it is
-set. It changes nothing that is emitted, so it has no token in `hash`; set only
-by the file.
+set or the unit cache is on. It changes nothing that is emitted, so it has no
+token in `hash`; set only by the file.
+
+`unitCache` is the MLIR fragment cache (`UnitCache`,
+plans/incremental-front-end-04-mlir-fragment-cache.md C4), `CacheOff` in
+`default`. It changes nothing that is emitted, so it has no token in `hash`; set
+only by the file, `{ "names": { "unitCache": "on" } }`, and turned off by
+`--no-cache`. `Compiler.GenerateMlir.Backend` leaves it off where a key would
+not cover the output (`unitCacheMode`).
+
+`specState` is the state file of the solver's work loop
+(`Compiler.Monomorphize.Solver.SpecState`,
+plans/incremental-front-end-05-skip-global-phase.md S5 to S7), `CacheOff` in
+`default`: with `CacheOn` the loop takes every specialization whose record in
+the file still holds from it, and writes the file anew; with `CacheVerify` it
+translates everything, and fails when a record that holds is not what it made,
+or cannot be read back. Set and turned off as `unitCache` is, with no token in
+`hash` either; `SpecState.modeFor` leaves it off where a record would not cover
+what the loop reads.
 
 -}
 type alias NamesConfig =
@@ -360,7 +423,40 @@ type alias NamesConfig =
     , unitsDump : String
     , bundle : Bool
     , slicesDump : String
+    , unitCache : UnitCache
+    , specState : UnitCache
     }
+
+
+{-| What a build does with the MLIR fragment cache
+(`Compiler.GenerateMlir.Store`): nothing; with `CacheOn`, take every output unit
+the cache has from it, and generate and write the others; or, with
+`CacheVerify`, generate every output unit, write what the cache does not have,
+read it back, and fail when the cache has another fragment under a unit's key.
+-}
+type UnitCache
+    = CacheOff
+    | CacheOn
+    | CacheVerify
+
+
+{-| The `UnitCache` named by `off`, `on` or `verify`, or `Nothing` for any other
+string.
+-}
+unitCacheFromString : String -> Maybe UnitCache
+unitCacheFromString s =
+    case s of
+        "off" ->
+            Just CacheOff
+
+        "on" ->
+            Just CacheOn
+
+        "verify" ->
+            Just CacheVerify
+
+        _ ->
+            Nothing
 
 
 {-| Whether code generation emits type descriptors (CGEN\_109): `typeDescs`
@@ -950,8 +1046,8 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" }
-    , test = { shuffle = 0, shuffleSolver = False }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOff, specState = CacheOff }
+    , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
     }
 
 
@@ -1216,6 +1312,15 @@ testDecoder base =
     D.pure TestConfig
         |> D.apply (D.optionalField "shuffle" D.int base.shuffle)
         |> D.apply (D.optionalField "shuffleSolver" D.bool base.shuffleSolver)
+        |> D.apply (D.optionalField "staleCheck" D.bool base.staleCheck)
+        |> D.apply (D.optionalField "pruneDead" D.bool base.pruneDead)
+        |> D.apply (D.optionalField "inject" D.int base.inject)
+        |> D.apply (D.optionalField "freshVars" D.bool base.freshVars)
+        |> D.apply (D.optionalField "permutePicks" D.int base.permutePicks)
+        |> D.apply (D.optionalField "itemTimes" D.bool base.itemTimes)
+        |> D.apply (D.optionalField "loopCheck" D.int base.loopCheck)
+        |> D.apply (D.optionalField "loopSample" D.int base.loopSample)
+        |> D.apply (D.optionalField "loopDump" D.string base.loopDump)
 
 
 {-| A decoder for the `names` object, each key falling back to `base`.
@@ -1232,6 +1337,8 @@ namesDecoder base =
         |> D.apply (D.optionalField "unitsDump" D.string base.unitsDump)
         |> D.apply (D.optionalField "bundle" D.bool base.bundle)
         |> D.apply (D.optionalField "slicesDump" D.string base.slicesDump)
+        |> D.apply (D.map (Maybe.withDefault base.unitCache) (D.optionalField "unitCache" (D.map unitCacheFromString D.string) Nothing))
+        |> D.apply (D.map (Maybe.withDefault base.specState) (D.optionalField "specState" (D.map unitCacheFromString D.string) Nothing))
 
 
 {-| A decoder for the `native` object, each key falling back to `base`. A
@@ -1675,12 +1782,15 @@ parseInlineName entry =
 
 {-| Returns the cache key for `cfg`: a version token, then tokens for its
 artifact-affecting settings and for the three read-only censuses, joined
-by `|`.
+by `|`. The version token is raised when the compiler's output changes with the
+settings unchanged (`v2`: the order-free solver,
+plans/incremental-front-end-05-skip-global-phase.md M-1).
 
 The key depends on nothing else, so a file that spells out `default` gets the
 same key as no file at all. No token comes from any `report` setting,
 `cafMemo.census`, `constThunksReport`, `hashedCensus`, `mono.diffDump`, `mono.validate`,
-`mono.limits`, `gc`, any `borrow` setting, or any `native` setting.
+`mono.limits`, `gc`, any `borrow` setting, any `native` setting, or any `test`
+setting but the two shuffles.
 
 Many switches have a token only when on, and many limits only when they
 differ from `default`. Among the engines, `EngineSolver` and `EngineDiff` have
@@ -1691,7 +1801,7 @@ though `EngineSolver` is the only engine that reads `LssConfig`.
 hash : EcoConfig -> String
 hash cfg =
     String.join "|"
-        ([ "v1"
+        ([ "v3"
          , "preThr=" ++ String.fromInt cfg.inline.preMonoThreshold
          , "postThr=" ++ String.fromInt cfg.inline.postMonoThreshold
          , "etaThr=" ++ String.fromInt cfg.inline.etaThreshold

@@ -155,6 +155,8 @@ At the end of an item each slot is read back as an annotation on its function ty
 
 An unwritten slot never reads back as empty. An empty set claims the arrow is dead, and a set with a missing member becomes a false singleton. ⊤ and unknown are kept apart although consumers treat them alike, because they mean different things. ⊤ is deliberate widening, at a kernel, a cap or a join the walk could not see in full. Unknown is a flow that nothing recorded. Keeping them apart lets each be measured and fixed on its own. The paper has neither form, because it never commits a set early and never meets opaque code.
 
+A set is complete only if every producer wrote. An unwritten slot joined with a slot that has members leaves those members alone, and nothing in the store shows that a flow was missed. So a value that is produced, by a reference, a call, a kernel or a parameter, writes its member on the arrows it can name and ⊤ on every other arrow it produces. The arrows it consumes, its parameters' functions, are for its callers to write (LSS_045).
+
 When the item ends its store is discarded, and set information leaves it in only three ways. Signatures are memoized for the run. The annotations on the demands the item files become part of their keys, and the registry joins them. And after the demand list is empty, five settle passes write the sets that only the finished program shows, such as the members that reach constructor fields and the variables bound from those fields. Anything that must cross from one specialization to another has to travel by one of these three.
 
 ## Kernels are opaque unless licensed

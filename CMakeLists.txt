@@ -1965,6 +1965,8 @@ add_custom_target(check
     # Every config field code generation reads has a Config.hash token, or the fragment cache's
     # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
+    # Every E2E program has a row in the JVM manifest, or the JVM suites would never run it.
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
     ${_eco_run_cache_checks}
     # The static_assert translation units (test/static-asserts), compiled with the build tree's flags, and
@@ -2322,6 +2324,8 @@ add_custom_target(full
     # Every config field code generation reads has a Config.hash token, or the fragment cache's
     # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
+    # Every E2E program has a row in the JVM manifest, or the JVM suites would never run it.
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
     ${_full_casemap_check}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
@@ -2363,7 +2367,7 @@ endif() # ECO_NATIVE_BACKEND (gates)
 # The JVM backend's umbrella and gates (plans/jvm-source-layout-and-build.md, "Targets"), none in ALL,
 # configured whenever ECO_JVM_BACKEND is ON, with or without the native backend:
 #   eco-jvm        what a jar build needs from the JS-hosted front end: guida, eco-jvmc, jvm-runtime
-#   check-jvm      the fast JVM tests: the kernel binding table against the libraries and the jar
+#   check-jvm      the fast JVM tests: every test program in the JVM manifest, the kernel binding table against the libraries and the jar
 #                  (jvm-check-kernel-table.py), the kernel ABI census (jvm-check-kernel-abi.sh),
 #                  jvm-classfile-test, jvm-dialect-test, jvm-lowering-test, jvm-selftest, jvm-fixtures
 #   full-jvm       rebuild the front end (Stage 1), check-jvm, jvm-e2e-full, jvm-e2e-stress,
@@ -2377,6 +2381,7 @@ if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
 
     get_filename_component(_jdk_bin "${ECO_JAVAC}" DIRECTORY)
     set(_check_jvm
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target jvm-runtime
         COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/jvm-check-kernel-table.py ${ECO_JVM_RUNTIME_JAR}
         COMMAND ${CMAKE_COMMAND} -E env JAVAP=${_jdk_bin}/javap

@@ -1,5 +1,6 @@
 module Compiler.IR.Typed.BodyHash exposing
-    ( Result, hashNodes, hashNode, globalName
+    ( Result, hashNodes, hashNode, hashType, globalName
+    , Aliases, noAliases, Program, Definition, hashDefinition
     )
 
 {-| The normalised body hash of every definition the monomorphizer reads
@@ -50,7 +51,10 @@ plans/incremental-front-end-01-stable-names.md); the test
 `Compiler.GenerateMlir.PositionFreeMlirTest` fails if a position ever reaches
 MLIR. The `tvar` solver points of `Meta` and `TailDef` are left out too: they
 are points of the home module's type-checker store, absent from a decoded
-graph, and monomorphization does not read them.
+graph, and monomorphization does not read them. So is the dependency set of a
+definition or a cycle: a module read from its cache file has none
+(`TOpt.nodeDecoderS`), and monomorphization does not read it either. The same
+holds of the home and the optional name of a `VarDebug`.
 
 On request (`hashNodes True`, for the dump only) the same walk also folds every
 position it passes into a separate _position hash_, a diagnostic that tells an
@@ -58,16 +62,28 @@ edit that only moved a body from one that left it where it was.
 
 An alias is hashed as the hash of its head (home, name and arguments) and the
 hash of its expansion. The expansion is a function of the head in one run, as
-long as it carries no arrow identity and no type variable that its arguments
-do not: such an expansion's hash is memoized by its head's hash across the
-whole graph (the large record aliases recur in the type of nearly every node).
+long as it carries no arrow identity and no type variable: such an expansion's
+hash is memoized by its head's hash across the whole graph (the large record
+aliases recur in the type of nearly every node). An expansion can hold a type
+variable that its arguments do not, one the type checker left open, so having
+met no new variable in it is not enough: another definition may meet its first
+there.
 
 A `Cycle` is hashed as a whole. A `Link` is hashed as its target's name and
 the hash of its target's node, following links, so a link changes when its
 target does; a link chain longer than 8, or one that ends at no node, is
 written as such and counted as a fallback.
 
-@docs Result, hashNodes, hashNode, globalName
+@docs Result, hashNodes, hashNode, hashType, globalName
+
+
+# With the annotations a translation reads
+
+A body's own hash leaves two things out that a translation of the body reads:
+which ids the body shares with the annotations of the globals it names, and the
+super class of its type variables. `hashDefinition` has both.
+
+@docs Aliases, noAliases, Program, Definition, hashDefinition
 
 -}
 
@@ -82,10 +98,12 @@ import Compiler.IR.DecisionTree.Test as DTest
 import Compiler.IR.DecisionTree.TypedPath as DPath
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.TypeVars as Vars
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
 import Dict exposing (Dict)
+import Kv exposing (Kv)
 
 
 {-| The body hashes, by `globalName`; the position hashes of the nodes that are
@@ -133,7 +151,7 @@ hashNodes withPositions nodes =
                                     , aliases1
                                     )
                 )
-                ( ( Dict.empty, Dict.empty ), Dict.empty )
+                ( ( Dict.empty, Dict.empty ), noAliases )
                 nodes
                 |> Tuple.first
 
@@ -190,7 +208,9 @@ type Acc
 
 
 {-| The numberings, the alias memo, and the position hash: `positions` says
-whether it is kept, `pos` is the hash of the positions passed so far.
+whether it is kept, `pos` is the hash of the positions passed so far. `classes`,
+when given, is written at each type variable's first occurrence. `refs` and
+`kernels` are the globals and kernels the expressions passed so far name.
 -}
 type alias Ids =
     { positions : Bool
@@ -199,9 +219,38 @@ type alias Ids =
     , lambdas : Numbering
     , arrows : Numbering
     , roots : Numbering
-    , slots : Int
-    , aliases : Dict ( Int, Int ) ( Int, Int )
+    , slots : Int -- how many arrows with an identity were passed
+    , varsMet : Int -- how many occurrences of type variables were passed
+    , aliases : Aliases
+    , classes : Maybe (TypeIds.MVarId -> Maybe Vars.SuperType)
+    , refs : Dict String TOpt.Global
+    , kernels : Dict ( String, String, String ) ()
     }
+
+
+{-| What the definitions of one run share: the hashes of the alias expansions met
+so far, by the hash of the alias's head, and those of the strings and the module
+names, which are most of what a body is made of.
+-}
+type alias Aliases =
+    { expansions : Dict ( Int, Int ) ( Int, Int )
+    , strings : Kv String ( Int, Int )
+    , homes : Kv ModuleName.Canonical ( Int, Int )
+    }
+
+
+{-| Nothing met yet.
+-}
+noAliases : Aliases
+noAliases =
+    { expansions = Dict.empty, strings = Kv.empty, homes = Kv.empty }
+
+
+{-| No id numbered yet.
+-}
+freshIds : Bool -> Maybe (TypeIds.MVarId -> Maybe Vars.SuperType) -> Aliases -> Ids
+freshIds withPositions classes aliases =
+    { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, varsMet = 0, aliases = aliases, classes = classes, refs = Dict.empty, kernels = Dict.empty }
 
 
 {-| One numbering: the ordinals given so far, and the next one (kept apart
@@ -228,9 +277,25 @@ int n (Acc h ids) =
     Acc (SH.intW n h) ids
 
 
+{-| A string is written as its own finished hash, computed once per run.
+-}
 str : String -> Acc -> Acc
 str s (Acc h ids) =
-    Acc (SH.stringW s h) ids
+    case Kv.get s ids.aliases.strings of
+        Just k ->
+            Acc (SH.pairW k h) ids
+
+        Nothing ->
+            let
+                shared : Aliases
+                shared =
+                    ids.aliases
+
+                k : ( Int, Int )
+                k =
+                    SH.finishW (SH.stringW s SH.initW)
+            in
+            Acc (SH.pairW k h) { ids | aliases = { shared | strings = Kv.insert s k shared.strings } }
 
 
 bool : Bool -> Acc -> Acc
@@ -277,8 +342,39 @@ ordinal get set id (Acc h ids) =
 
 
 mvar : TypeIds.MVarId -> Acc -> Acc
-mvar id =
-    ordinal .mvars (\t ids -> { ids | mvars = t }) (Id.toComparable id)
+mvar id (Acc h0 ids0) =
+    let
+        numbered : Acc
+        numbered =
+            ordinal .mvars (\t ids -> { ids | mvars = t }) (Id.toComparable id) (Acc h0 { ids0 | varsMet = ids0.varsMet + 1 })
+    in
+    case ids0.classes of
+        Nothing ->
+            numbered
+
+        Just classOf ->
+            if Dict.member (Id.toComparable id) ids0.mvars.map then
+                numbered
+
+            else
+                word
+                    (case classOf id of
+                        Nothing ->
+                            0
+
+                        Just Vars.Number ->
+                            1
+
+                        Just Vars.Comparable ->
+                            2
+
+                        Just Vars.Appendable ->
+                            3
+
+                        Just Vars.CompAppend ->
+                            4
+                    )
+                    numbered
 
 
 srcLambda : Maybe TypeIds.SrcLambdaId -> Acc -> Acc
@@ -332,13 +428,43 @@ located f (A.At r x) acc =
 
 
 canonical : ModuleName.Canonical -> Acc -> Acc
-canonical (ModuleName.Canonical ( author, project ) moduleName) acc =
-    acc |> str author |> str project |> str moduleName
+canonical ((ModuleName.Canonical ( author, project ) moduleName) as home) (Acc h ids) =
+    case Kv.get home ids.aliases.homes of
+        Just k ->
+            Acc (SH.pairW k h) ids
+
+        Nothing ->
+            let
+                shared : Aliases
+                shared =
+                    ids.aliases
+
+                k : ( Int, Int )
+                k =
+                    SH.finishW (SH.initW |> SH.stringW author |> SH.stringW project |> SH.stringW moduleName)
+            in
+            Acc (SH.pairW k h) { ids | aliases = { shared | homes = Kv.insert home k shared.homes } }
 
 
 global : TOpt.Global -> Acc -> Acc
 global (TOpt.Global home name) acc =
     acc |> canonical home |> str name
+
+
+{-| A global an expression refers to: written like any other, and noted.
+-}
+reference : TOpt.Global -> Acc -> Acc
+reference g acc =
+    case global g acc of
+        Acc h ids ->
+            Acc h { ids | refs = Dict.insert (globalName g) g ids.refs }
+
+
+{-| Notes a kernel an expression refers to; its name is written by the caller.
+-}
+kernel : ( String, String, String ) -> Acc -> Acc
+kernel k (Acc h ids) =
+    Acc h { ids | kernels = Dict.insert k () ids.kernels }
 
 
 index : Index.ZeroBased -> Acc -> Acc
@@ -351,31 +477,166 @@ only (`hashNodes` adds the target's hash).
 -}
 hashNode : TOpt.Node TypeIds.MVarId -> ( Int, Int )
 hashNode node =
-    Tuple.first (Tuple.first (hashNodeWith False Dict.empty node))
+    Tuple.first (Tuple.first (hashNodeWith False noAliases node))
+
+
+{-| Returns the hash of a type alone, its type variables and arrows by the
+order of their first occurrence in it.
+-}
+hashType : Can.Type TypeIds.MVarId -> ( Int, Int )
+hashType t =
+    case tipe t (Acc SH.initW (freshIds False Nothing noAliases)) of
+        Acc h _ ->
+            SH.finishW h
 
 
 {-| Returns the body hash and the position hash (that of no position unless
 `withPositions`) of one node, and the alias memo grown by it.
 -}
-hashNodeWith : Bool -> Dict ( Int, Int ) ( Int, Int ) -> TOpt.Node TypeIds.MVarId -> ( ( ( Int, Int ), ( Int, Int ) ), Dict ( Int, Int ) ( Int, Int ) )
+hashNodeWith : Bool -> Aliases -> TOpt.Node TypeIds.MVarId -> ( ( ( Int, Int ), ( Int, Int ) ), Aliases )
 hashNodeWith withPositions aliases node =
     let
         acc0 =
-            Acc SH.initW { positions = withPositions, pos = SH.initW, mvars = emptyNumbering, lambdas = emptyNumbering, arrows = emptyNumbering, roots = emptyNumbering, slots = 0, aliases = aliases }
+            Acc SH.initW (freshIds withPositions Nothing aliases)
     in
     case nodeW node acc0 of
         Acc h ids ->
             ( ( SH.finishW h, SH.finishW ids.pos ), ids.aliases )
 
 
+
+
+-- ====== A DEFINITION WITH ITS ANNOTATIONS ======
+
+
+{-| What `hashDefinition` looks up: a global's node, its annotation, and the
+super class the type checker gave a type variable.
+-}
+type alias Program =
+    { node : TOpt.Global -> Maybe (TOpt.Node TypeIds.MVarId)
+    , annotation : TOpt.Global -> Maybe (Can.Annotation TypeIds.MVarId)
+    , classOf : TypeIds.MVarId -> Maybe Vars.SuperType
+    }
+
+
+{-| A definition as a translation reads it.
+
+`hash` covers its node, links followed; its annotation, or those of every
+member when it is a recursive group; the annotation of every global its body
+refers to, in the order of their names; and the super class of every type
+variable in them. All share one numbering of ids, so the hash also says which
+ids the body and the annotations share.
+
+`extras` holds, for each further global `hashDefinition` was given, the hash of
+its annotation in the same numbering. `refs` are the globals the body refers
+to and the definition itself, by name; `nodes` the names of the definition and
+of the nodes its links lead to; `kernels` the kernels the body refers to.
+`vars` and `lambdas` are the ids that occur in all of these.
+
+-}
+type alias Definition =
+    { hash : ( Int, Int )
+    , extras : List ( String, ( Int, Int ) )
+    , refs : Dict String TOpt.Global
+    , nodes : List String
+    , kernels : List ( String, String, String )
+    , vars : Dict Int Int
+    , lambdas : Dict Int Int
+    }
+
+
+{-| Returns the definition of `g` in a program, with the annotations of the
+globals `extras` hashed after it, and the alias memo grown by it. A global with
+no node gives the hash of its annotation alone.
+-}
+hashDefinition : Program -> List TOpt.Global -> TOpt.Global -> Aliases -> ( Definition, Aliases )
+hashDefinition program extras g aliases =
+    let
+        annotationW : TOpt.Global -> Acc -> Acc
+        annotationW of_ acc =
+            maybe (\(Can.Forall vars t) a -> a |> list str (Dict.keys vars) |> tipe t) (program.annotation of_) (global of_ acc)
+
+        nodeAt : Int -> TOpt.Global -> List String -> Acc -> ( List String, Acc )
+        nodeAt fuel ((TOpt.Global home _) as at) names acc =
+            let
+                names1 : List String
+                names1 =
+                    globalName at :: names
+            in
+            case program.node at of
+                Nothing ->
+                    ( names1, word 901 acc )
+
+                Just (TOpt.Link target) ->
+                    if fuel <= 0 then
+                        ( names1, acc |> word 902 |> global target )
+
+                    else
+                        nodeAt (fuel - 1) target names1 (acc |> word 900 |> global target)
+
+                Just ((TOpt.Cycle members values funcs _) as node) ->
+                    ( names1
+                    , (members ++ List.map Tuple.first values ++ List.map defName funcs)
+                        |> List.foldl (\n -> Dict.insert n ()) Dict.empty
+                        |> Dict.keys
+                        |> List.foldl (\n -> annotationW (TOpt.Global home n)) (nodeW node acc)
+                    )
+
+                Just node ->
+                    ( names1, nodeW node acc )
+
+        ( nodes, bodyAcc ) =
+            nodeAt 8 g [] (annotationW g (Acc SH.initW (freshIds False (Just program.classOf) aliases)))
+
+        refs : Dict String TOpt.Global
+        refs =
+            Dict.insert (globalName g) g (accIds bodyAcc).refs
+
+        (Acc h ids) =
+            Dict.foldl (\_ r acc -> annotationW r acc) bodyAcc refs
+
+        ( extraHashes, idsAll ) =
+            List.foldl
+                (\x ( done, is ) ->
+                    case annotationW x (Acc SH.initW is) of
+                        Acc xh is1 ->
+                            ( ( globalName x, SH.finishW xh ) :: done, is1 )
+                )
+                ( [], ids )
+                extras
+    in
+    ( { hash = SH.finishW h
+      , extras = List.reverse extraHashes
+      , refs = refs
+      , nodes = nodes
+      , kernels = Dict.keys ids.kernels
+      , vars = idsAll.mvars.map
+      , lambdas = idsAll.lambdas.map
+      }
+    , idsAll.aliases
+    )
+
+
+{-| The name a let-style definition binds.
+-}
+defName : TOpt.Def TypeIds.MVarId -> String
+defName d =
+    case d of
+        TOpt.Def _ n _ _ ->
+            n
+
+        TOpt.TailDef _ n _ _ _ _ ->
+            n
+
+
 nodeW : TOpt.Node TypeIds.MVarId -> Acc -> Acc
 nodeW node acc =
     case node of
-        TOpt.Define e deps m ->
-            acc |> word 1 |> expr e |> globalSet deps |> meta m
+        TOpt.Define e _ m ->
+            acc |> word 1 |> expr e |> meta m
 
-        TOpt.TrackedDefine r e deps m ->
-            acc |> word 2 |> region r |> expr e |> globalSet deps |> meta m
+        TOpt.TrackedDefine r e _ m ->
+            acc |> word 2 |> region r |> expr e |> meta m
 
         TOpt.Ctor i arity t ->
             acc |> word 3 |> index i |> int arity |> tipe t
@@ -389,13 +650,12 @@ nodeW node acc =
         TOpt.Link g ->
             acc |> word 6 |> global g
 
-        TOpt.Cycle names values funcs deps ->
+        TOpt.Cycle names values funcs _ ->
             acc
                 |> word 7
                 |> list str names
                 |> list (\( n, e ) a -> a |> str n |> expr e) values
                 |> list def funcs
-                |> globalSet deps
 
         TOpt.Manager ->
             word 8 acc
@@ -405,11 +665,6 @@ nodeW node acc =
 
         TOpt.PortOutgoing m ->
             acc |> word 10 |> meta m
-
-
-globalSet : EverySet.EverySet String TOpt.Global -> Acc -> Acc
-globalSet set =
-    list global (EverySet.toList set)
 
 
 meta : TOpt.Meta TypeIds.MVarId -> Acc -> Acc
@@ -442,22 +697,22 @@ expr e acc =
             acc |> word 7 |> region r |> str n |> meta m
 
         TOpt.VarGlobal r g m ->
-            acc |> word 8 |> region r |> global g |> meta m
+            acc |> word 8 |> region r |> reference g |> meta m
 
         TOpt.VarEnum r g i m ->
-            acc |> word 9 |> region r |> global g |> index i |> meta m
+            acc |> word 9 |> region r |> reference g |> index i |> meta m
 
         TOpt.VarBox r g m ->
-            acc |> word 10 |> region r |> global g |> meta m
+            acc |> word 10 |> region r |> reference g |> meta m
 
         TOpt.VarCycle r home n m ->
-            acc |> word 11 |> region r |> canonical home |> str n |> meta m
+            acc |> word 11 |> region r |> reference (TOpt.Global home n) |> meta m
 
-        TOpt.VarDebug r n home un m ->
-            acc |> word 12 |> region r |> str n |> canonical home |> maybe str un |> meta m
+        TOpt.VarDebug r n _ _ m ->
+            acc |> word 12 |> region r |> kernel ( "Elm", "Debug", n ) |> str n |> meta m
 
         TOpt.VarKernel r prefix home n m ->
-            acc |> word 13 |> region r |> str prefix |> str home |> str n |> meta m
+            acc |> word 13 |> region r |> kernel ( prefix, home, n ) |> str prefix |> str home |> str n |> meta m
 
         TOpt.List r es m ->
             acc |> word 14 |> region r |> list expr es |> meta m
@@ -712,7 +967,7 @@ tipe t acc =
                 h1 =
                     SH.pairW head (SH.wordW 7 (accHash acc))
             in
-            case Dict.get head ids1.aliases of
+            case Dict.get head ids1.aliases.expansions of
                 Just innerHash ->
                     Acc (SH.pairW innerHash h1) ids1
 
@@ -724,12 +979,22 @@ tipe t acc =
                                     SH.finishW innerH
 
                                 closed =
-                                    ids2.slots == ids1.slots && ids2.mvars.next == ids1.mvars.next
+                                    ids2.slots == ids1.slots && ids2.varsMet == ids1.varsMet
                             in
                             Acc (SH.pairW innerHash h1)
                                 (if closed then
-                                    { ids2 | aliases = Dict.insert head innerHash ids2.aliases }
+                                    withExpansion head innerHash ids2
 
                                  else
                                     ids2
                                 )
+
+
+withExpansion : ( Int, Int ) -> ( Int, Int ) -> Ids -> Ids
+withExpansion head innerHash ids =
+    let
+        shared : Aliases
+        shared =
+            ids.aliases
+    in
+    { ids | aliases = { shared | expansions = Dict.insert head innerHash shared.expansions } }

@@ -1,0 +1,199 @@
+{
+  "class": {
+    "why": "the class of a type variable that only the body mentions (gap 2 of the M3 design)",
+    "edit": [
+      [
+        "Lib.elm",
+        "xs : List number",
+        "xs : List b"
+      ]
+    ],
+    "facts": [
+      "body Lib.classy"
+    ],
+    "readers": [
+      "Lib.classy"
+    ]
+  },
+  "target": {
+    "why": "the annotation of a function that only a lambda set names (gap 3)",
+    "edit": [
+      [
+        "Main.elm",
+        "foo : Int -> Int -> Int",
+        "foo : Int -> c"
+      ]
+    ],
+    "facts": [
+      "body Main.foo",
+      "body Main.total",
+      "sig Main.foo",
+      "target Main.foo in Lib.apply"
+    ],
+    "readers": [
+      "Lib.apply"
+    ],
+    "dev": {
+      "facts": [
+        "body Main.foo",
+        "body Main.total"
+      ],
+      "readers": [
+        "Main.foo"
+      ]
+    }
+  },
+  "kernel-arity": {
+    "why": "the arity of a kernel that a body names and that a lambda set names (gap 1): its only alias becomes a function that calls it",
+    "edit": [
+      [
+        "elm/core:src/String.elm",
+        "trim =\n  Elm.Kernel.String.trim\n",
+        "trim string =\n  Elm.Kernel.String.trim string\n"
+      ]
+    ],
+    "facts": [
+      "karity Elm/String.trim"
+    ],
+    "readers": [
+      "Lib.trimDirect",
+      "Lib.applyKernel"
+    ],
+    "dev": {
+      "facts": [
+        "karity Elm/String.trim"
+      ],
+      "readers": [
+        "Lib.trimDirect"
+      ]
+    }
+  },
+  "union": {
+    "why": "the declaration of a type whose constructor is taken apart",
+    "edit": [
+      [
+        "Lib.elm",
+        "| Line Int",
+        "| Line Float"
+      ]
+    ],
+    "facts": [
+      "union Lib.Shape"
+    ],
+    "readers": [
+      "Lib.size"
+    ]
+  },
+  "signature": {
+    "why": "the signature of a function that a body names",
+    "edit": [
+      [
+        "Lib.elm",
+        "    else\n        onlyKey\n",
+        "    else\n        f\n"
+      ]
+    ],
+    "facts": [
+      "body Lib.choose",
+      "sig Lib.choose"
+    ],
+    "readers": [
+      "Lib.counted"
+    ],
+    "dev": {
+      "facts": [
+        "body Lib.choose"
+      ],
+      "readers": [
+        "Lib.choose"
+      ]
+    }
+  },
+  "interface": {
+    "why": "the declared arity of a function that a body names",
+    "edit": [
+      [
+        "Lib.elm",
+        "plus a b =\n    a + b\n",
+        "plus a =\n    if a == 1 then\n        \\b -> a + b\n\n    else\n        \\b -> b\n"
+      ]
+    ],
+    "facts": [
+      "body Lib.plus",
+      "iface Lib.plus",
+      "sig Lib.plus"
+    ],
+    "readers": [
+      "Lib.counted"
+    ],
+    "dev": {
+      "facts": [
+        "body Lib.plus",
+        "iface Lib.plus"
+      ],
+      "readers": [
+        "Lib.counted"
+      ]
+    }
+  },
+  "annotation": {
+    "why": "the annotation of a function that a body names",
+    "edit": [
+      [
+        "Lib.elm",
+        "identityLike : Int -> Int",
+        "identityLike : a -> a"
+      ]
+    ],
+    "facts": [
+      "body Lib.counted",
+      "body Lib.identityLike",
+      "target Lib.identityLike in Lib.choose"
+    ],
+    "readers": [
+      "Lib.counted",
+      "Lib.identityLike"
+    ],
+    "dev": {
+      "facts": [
+        "body Lib.counted",
+        "body Lib.identityLike"
+      ],
+      "readers": [
+        "Lib.counted",
+        "Lib.identityLike"
+      ]
+    }
+  },
+  "body": {
+    "why": "a body alone",
+    "edit": [
+      [
+        "Lib.elm",
+        "n * 2",
+        "n * 3"
+      ]
+    ],
+    "facts": [
+      "body Lib.onlyKey"
+    ],
+    "readers": [
+      "Lib.onlyKey"
+    ]
+  },
+  "entry": {
+    "why": "the entry module, a fact of the whole program",
+    "edit": [
+      [
+        "new:Other.elm",
+        "",
+        "module Other exposing (main)\n\nimport Main\n\n\nmain : Program () Int ()\nmain =\n    Main.main\n"
+      ]
+    ],
+    "facts": [
+      "entry"
+    ],
+    "readers": [],
+    "main": "Other.elm"
+  }
+}

@@ -113,8 +113,10 @@ is in, and `inlinedByCallee` splits that count by callee, keyed by its qualified
 name (`Module.name`), or `spec:<id>` when the registry gives none.
 `inlineSourceSites` counts inlines by source call site, keyed
 `<callee>|<row:col-row:col>`, so that the specializations of one source call
-share a key; partial inlines are not counted there. Both maps are filled
-only with `report` on; `inlineCount` is counted either way.
+share a key; partial inlines are not counted there. `copies` holds each pair of
+a specialization and one whose body was copied into it, loopified copies
+included. The three maps are filled only with `report` on; `inlineCount` is
+counted either way.
 
 `betaReductions` counts closure literals applied to at least one argument,
 those applied by forwarding included, and `betaForwards` counts the let-bound
@@ -160,6 +162,7 @@ type alias Metrics =
     , arityRaiseSkipped : Int
     , inlinedByCallee : Dict String Int
     , inlineSourceSites : Dict String Int
+    , copies : Dict ( Int, Int ) ()
     , declinedPreserveSets : Int
     , declinedArityCap : Int
     , clearedMembers : Dict String Int
@@ -1016,7 +1019,7 @@ optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsTyp
                         Just node ->
                             let
                                 ( optimizedNode, newCtx ) =
-                                    optimizeNode accCtx node
+                                    optimizeNode { accCtx | currentSpec = specId } node
                             in
                             ( Just optimizedNode :: accList, newCtx, specId + 1 )
                 )
@@ -1682,6 +1685,7 @@ type alias RewriteCtx =
     , maxInlinesPerFunction : Int
     , maxIterations : Int
     , inlineCountThisFunction : Int
+    , currentSpec : Int -- the spec whose node is being rewritten, for `copies`
     , varCounter : Int
     , lambdaCounter : Int
     , metrics : InternalMetrics
@@ -1711,6 +1715,7 @@ type alias InternalMetrics =
     , declinedArityCap : Int
     , clearedMembers : Dict String Int
     , inlineSourceSites : Dict String Int
+    , copies : Dict ( Int, Int ) ()
     }
 
 
@@ -1771,6 +1776,7 @@ emptyMetrics =
     , declinedArityCap = 0
     , clearedMembers = Dict.empty
     , inlineSourceSites = Dict.empty
+    , copies = Dict.empty
     }
 
 
@@ -1990,9 +1996,26 @@ recordInline specId ctx =
                         Dict.insert calleeKey
                             (1 + Maybe.withDefault 0 (Dict.get calleeKey m.inlinedByCallee))
                             m.inlinedByCallee
+                    , copies = Dict.insert ( ctx.currentSpec, specId ) () m.copies
                 }
         , inlineCountThisFunction = ctx.inlineCountThisFunction + 1
     }
+
+
+{-| Returns `ctx` with the body of `specId` recorded in `Metrics.copies` as copied
+into the current node, when `report` is on.
+-}
+recordCopy : SpecId -> RewriteCtx -> RewriteCtx
+recordCopy specId ctx =
+    if ctx.reportOn then
+        let
+            m =
+                ctx.metrics
+        in
+        { ctx | metrics = { m | copies = Dict.insert ( ctx.currentSpec, specId ) () m.copies } }
+
+    else
+        ctx
 
 
 {-| Returns the report key of the callee `specId`: its qualified name
@@ -2358,7 +2381,7 @@ tryLoopify ctx region specId args resultType =
                         Nothing
 
                     else
-                        Just (loopifyCall ctx region info qualifying args resultType)
+                        Just (loopifyCall (recordCopy specId ctx) region info qualifying args resultType)
 
 
 {-| A closure literal that loopification moves into the loop: the argument
@@ -2875,6 +2898,7 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
     , maxInlinesPerFunction = inlineConfig.maxPerFunction
     , maxIterations = inlineConfig.postMonoFixpointIterations
     , inlineCountThisFunction = 0
+    , currentSpec = -1
     , varCounter = 0
     , lambdaCounter = nextLambdaIndex
     , metrics =
@@ -2899,6 +2923,7 @@ initRewriteCtx inlineConfig rootPackage nodes registry callGraph nextLambdaIndex
         , declinedArityCap = 0
         , clearedMembers = Dict.empty
         , inlineSourceSites = Dict.empty
+        , copies = Dict.empty
         }
     }
 

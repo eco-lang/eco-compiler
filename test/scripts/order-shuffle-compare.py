@@ -4,8 +4,9 @@
 
     order-shuffle-compare.py [--allow C1,C2,...] [--list FILE] [--show N] BASE.mlir OTHER.mlir...
 
-Each file is `eco make --text-mlir` output of one program, BASE built with `test.shuffle` 0 and each
-OTHER with another seed. Each module is split into top-level ops (lines beginning with two spaces and a
+Each file is `eco make --text-mlir` output of one program, BASE built with the default configuration and
+each OTHER under another variant (a shuffle seed, the probes). Files with the same bytes are equal. For
+the others, each module is split into top-level ops (lines beginning with two spaces and a
 quote), keyed by `sym_name` (or op name and a hash of the text when it has none), and the ops with
 one key are compared. Every op that is missing on one side or differs is reported in one or more
 classes, each named after the plan step meant to remove it:
@@ -19,15 +20,14 @@ classes, each named after the plan step meant to remove it:
     B4:cb-fwd     a list/array template's callback spec (the kernel forwarder, smallest SpecId)
     B4:fwd        any other reference to a spec that names another spec of the same global (a
                   kernel forwarder picked by smallest SpecId for a call through a local)
-    M7:ctor-row   a constructor's function (its body one `eco.construct.custom`) on one side only,
+    ctor-row      a constructor's function (its body one `eco.construct.custom`) on one side only,
                   with a twin on the other side that differs only in the hash of its symbol: the
-                  stored type of a constructor row comes from a join over the rows in SpecId order
-                  that is not commutative (`settleCtorRows`), which the solver part of the switch
-                  reaches (plans/incremental-front-end-05-skip-global-phase.md, M7)
+                  stored types of constructor rows were joined in SpecId order
+                  (`settleCtorRows`; plans/incremental-front-end-05-skip-global-phase.md, step M-1)
     C1:order      the ops both modules have are in a different order (one row per pair). Since part 04
                   step C1 (plans/incremental-front-end-04-mlir-fragment-cache.md) the module is emitted in
                   a canonical unit order, so the order may no longer differ
-    other         anything else, including an op on one side only
+    other         anything else, including an op on one side only and a difference outside any op
 
 Prints one summary line per pair and the class counts. Exit 0 iff every difference is in an
 allowed class (`--allow`, default none).
@@ -129,7 +129,12 @@ def first_diff(a, b):
 
 
 def compare(base, other):
-    """(missing-or-extra keys, {key: classes}) between two modules."""
+    """(ops in base, ops in other, [(key, classes, detail)]) between two modules."""
+    with open(base, 'rb') as f, open(other, 'rb') as g:
+        same = f.read() == g.read()
+    if same:
+        n = len(split_ops(base))
+        return n, n, []
     A, B = split_ops(base), split_ops(other)
     rows = []
 
@@ -145,7 +150,7 @@ def compare(base, other):
         if k not in A or k not in B:
             text, theirs = (A[k], only_b) if k in A else (B[k], only_a)
             twin = ctor_twin_key(text)
-            cls = 'M7:ctor-row' if twin is not None and theirs[twin] > 0 else 'other'
+            cls = 'ctor-row' if twin is not None and theirs[twin] > 0 else 'other'
             rows.append((k, [cls], 'only in ' + ('base' if k in A else 'other')))
         elif A[k] != B[k]:
             rows.append((k, classify(A[k], B[k]), first_diff(norm_ssa(A[k]), norm_ssa(B[k]))))
@@ -154,6 +159,8 @@ def compare(base, other):
     if order_a != order_b:
         i = next(i for i, (x, y) in enumerate(zip(order_a, order_b)) if x != y)
         rows.append(('<order>', ['C1:order'], '    first difference at op %d: %s / %s' % (i, order_a[i], order_b[i])))
+    if not rows:
+        rows.append(('<module>', ['other'], '    the bytes differ outside every top-level op'))
     return len(A), len(B), rows
 
 

@@ -560,10 +560,23 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     std::string textMlirFlag = getTextMlirFlag();
     if (textMlirFlag.empty() && eco_test::textMlirDirective(readFile(elmPath))) textMlirFlag = " --text-mlir";
 
+    // `-- CONFIG:` (CheckPatterns.hpp): this test is compiled with a config file of its own.
+    std::string configFlag;
+    try {
+        if (auto json = eco_test::configDirective(readFile(elmPath))) {
+            const std::string configPath = result.mlirPath + ".config.json";
+            std::ofstream(configPath, std::ios::binary) << *json << "\n";
+            configFlag = " --config=\"" + configPath + "\"";
+        }
+    } catch (const std::exception& e) {
+        result.errorMessage = std::string("bad test directive: ") + e.what();
+        return result;
+    }
+
     // Big stack (NodeBigStack.hpp): the Stage-1 JS compiler recurses deeply on very wide
     // programs and otherwise overflows, writing a truncated .mlir while still exiting 0.
     std::string compileCmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + guidaPath +
-                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + e2eModeFlags() + textMlirFlag;
+                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + e2eModeFlags() + textMlirFlag + configFlag;
     if (!buildDir.empty()) {
         compileCmd += " --builddir=\"" + buildDir + "\"";
     }

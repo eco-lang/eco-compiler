@@ -3,11 +3,12 @@ module Utils.Main exposing
     , fpSplitFileName, fpSplitDirectories, fpJoinPath, fpMakeRelative, fpAddTrailingPathSeparator
     , fpPathSeparator, fpIsRelative, fpTakeFileName, fpTakeExtension, fpTakeDirectory
     , dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirListDirectory
-    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirGetFileSize, dirCanonicalizePath, dirTouch
+    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
     , appDataDirFor
     , envLookupEnv, envGetProgName, envGetArgs
     , lockWithFileLock
+    , readBytesIfPossible, writeBytesAtomicUnsynced
     , binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
     , ThreadId, forkIO
     , newMVar, newEmptyMVar, readMVar, takeMVar, putMVar, dropMVar
@@ -78,8 +79,8 @@ here are defined in `System.IO`.
 # Directory Operations
 
 @docs dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-@docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirListDirectory
-@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirGetFileSize, dirCanonicalizePath, dirTouch
+@docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirGetFileSize, dirCanonicalizePath, dirTouch
 @docs appDataDirFor
 
 
@@ -95,6 +96,7 @@ here are defined in `System.IO`.
 
 # Binary Serialization
 
+@docs readBytesIfPossible, writeBytesAtomicUnsynced
 @docs binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
 
 
@@ -1111,6 +1113,17 @@ dirGetModificationTime filename =
         |> IO.crashOnError
 
 
+{-| Returns whether `filename` was last modified before the time `millis`, in
+milliseconds since the epoch, following symbolic links. Anything whose time
+cannot be read, such as nothing at all, was not.
+-}
+dirModifiedBefore : Int -> FilePath -> Task Never Bool
+dirModifiedBefore millis filename =
+    onPath filename (FileSystem.metadata { resolveLink = True })
+        |> Task.map (\meta -> Time.posixToMillis meta.lastModified < millis)
+        |> Task.onError (\_ -> Task.succeed False)
+
+
 {-| Sets the access and modification times of the file at `path` to now,
 creating an empty file there first if there is none. Crashes the program if
 that fails.
@@ -1148,6 +1161,92 @@ dirRemoveFile path =
     onPath path (FileSystem.remove { recursive = False })
         |> Task.map (\_ -> ())
         |> IO.crashOnError
+
+
+{-| Creates the directory `path` and its missing parents, and returns whether it
+is there afterwards. It never crashes the program.
+-}
+dirCreateIfPossible : FilePath -> Task Never Bool
+dirCreateIfPossible path =
+    onPath path (FileSystem.makeDirectory { recursive = True })
+        |> Task.map (\_ -> True)
+        |> Task.onError (\_ -> dirDoesDirectoryExist path)
+
+
+{-| Removes the file at `path` if that can be done. It never crashes the program.
+-}
+dirRemoveFileIfPossible : FilePath -> Task Never ()
+dirRemoveFileIfPossible path =
+    onPath path (FileSystem.remove { recursive = False })
+        |> Task.map (\_ -> ())
+        |> Task.onError (\_ -> Task.succeed ())
+
+
+{-| Makes the directory `path` with the contents `fill` gives it so that another
+process sees either no directory there or the whole one, never part of it, and
+never loses one it is reading.
+
+`fill` is given a new directory next to `path`, `<path>.tmp-<n>`, which no other
+process has, and that is then renamed to `path`. If there is a directory at
+`path` by then, made by another process, it is kept and the new one is removed.
+Any other failure crashes the program.
+
+-}
+dirPublishDirectory : FilePath -> (FilePath -> Task Never ()) -> Task Never ()
+dirPublishDirectory path fill =
+    let
+        makeStaging : Int -> Int -> Task IOError FilePath
+        makeStaging n triesLeft =
+            let
+                staging : FilePath
+                staging =
+                    path ++ ".tmp-" ++ String.fromInt n
+            in
+            onPath staging (FileSystem.makeDirectory { recursive = False })
+                |> Task.map (\_ -> staging)
+                |> Task.onError
+                    (\err ->
+                        case err of
+                            IOErr.AlreadyExists _ ->
+                                if triesLeft > 1 then
+                                    makeStaging (n + 1) (triesLeft - 1)
+
+                                else
+                                    Task.fail err
+
+                            _ ->
+                                Task.fail err
+                    )
+
+        publish : FilePath -> Task IOError ()
+        publish staging =
+            onPath path (\target -> FileSystem.move target (OsPath.toPath staging))
+                |> Task.map (\_ -> ())
+                |> Task.onError
+                    (\err ->
+                        neverFails (dirDoesDirectoryExist path)
+                            |> Task.andThen
+                                (\taken ->
+                                    neverFails (dirRemoveDirectoryRecursiveIfExists staging)
+                                        |> Task.andThen
+                                            (\_ ->
+                                                if taken then
+                                                    Task.succeed ()
+
+                                                else
+                                                    Task.fail err
+                                            )
+                                )
+                    )
+
+        neverFails : Task Never a -> Task IOError a
+        neverFails =
+            Task.mapError never
+    in
+    dirCreateDirectoryIfMissing True (fpDropFileName path)
+        |> Task.andThen (\_ -> Time.now)
+        |> Task.andThen (\now -> IO.crashOnError (makeStaging (Time.posixToMillis now) 1000))
+        |> Task.andThen (\staging -> fill staging |> Task.andThen (\_ -> IO.crashOnError (publish staging)))
 
 
 {-| Removes the directory at `path` together with everything in it, if there is
@@ -1611,6 +1710,25 @@ binaryEncodeFile toEncoder path value =
         |> IO.crashOnError
 
 
+{-| Reads the file at `path`, giving `Nothing` when there is none or it cannot be
+read.
+-}
+readBytesIfPossible : FilePath -> Task Never (Maybe Bytes)
+readBytesIfPossible path =
+    onPath path FileSystem.readFile
+        |> Task.map Just
+        |> Task.onError (\_ -> Task.succeed Nothing)
+
+
+{-| Writes `bytes` to the file at `path` as `writeBytesAtomic` does, without
+flushing them to the storage device: for a cache whose reader checks what it
+reads. After a power failure the file can hold anything.
+-}
+writeBytesAtomicUnsynced : FilePath -> Bytes -> Task IOError ()
+writeBytesAtomicUnsynced path bytes =
+    writeBytesAtomicWith False path bytes
+
+
 {-| Writes `bytes` to the file at `path` so that a reader sees either the old file
 or the whole new one, never part of it.
 
@@ -1623,13 +1741,21 @@ temporary file is removed.
 -}
 writeBytesAtomic : FilePath -> Bytes -> Task IOError ()
 writeBytesAtomic path bytes =
+    writeBytesAtomicWith True path bytes
+
+
+{-| `writeBytesAtomic`, flushing the bytes to the storage device when `sync`.
+-}
+writeBytesAtomicWith : Bool -> FilePath -> Bytes -> Task IOError ()
+writeBytesAtomicWith sync path bytes =
     IO.environment
         |> Task.andThen
             (\env ->
                 Time.now
                     |> Task.andThen
                         (\now ->
-                            writeBytesAtomicFrom path
+                            writeBytesAtomicFrom sync
+                                path
                                 bytes
                                 (Time.posixToMillis env.startTime * 1000 + modBy 1000 (Time.posixToMillis now))
                                 100
@@ -1640,14 +1766,14 @@ writeBytesAtomic path bytes =
 {-| Tries `writeBytesAtomic` with the temporary name number `n`, and up to
 `triesLeft - 1` higher numbers while the name is taken.
 -}
-writeBytesAtomicFrom : FilePath -> Bytes -> Int -> Int -> Task IOError ()
-writeBytesAtomicFrom path bytes n triesLeft =
+writeBytesAtomicFrom : Bool -> FilePath -> Bytes -> Int -> Int -> Task IOError ()
+writeBytesAtomicFrom sync path bytes n triesLeft =
     let
         tmp : FilePath
         tmp =
             path ++ ".tmp-" ++ String.fromInt n
     in
-    onPath tmp (FileSystem.writeFileWith { createNew = True, sync = True } bytes)
+    onPath tmp (FileSystem.writeFileWith { createNew = True, sync = sync } bytes)
         |> Task.andThen
             (\_ ->
                 onPath path (\target -> FileSystem.move target (OsPath.toPath tmp))
@@ -1664,7 +1790,7 @@ writeBytesAtomicFrom path bytes n triesLeft =
                 case err of
                     IOErr.AlreadyExists _ ->
                         if triesLeft > 1 then
-                            writeBytesAtomicFrom path bytes (n + 1) (triesLeft - 1)
+                            writeBytesAtomicFrom sync path bytes (n + 1) (triesLeft - 1)
 
                         else
                             Task.fail err

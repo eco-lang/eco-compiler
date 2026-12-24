@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Solver.MonoKeys exposing
-    ( init, endItem, finish
-    , memberKey, specKey, keyTypeHash
+    ( init, endItem, drainLogs, finish
+    , memberKey, specKey, familyNumberKey, keyTypeHash, monoGlobalName
     , KeyTree(..), memberTree, renderTree
     , hasPart, showKey
     )
@@ -145,6 +145,23 @@ record and stores it under `specId`, replacing an earlier one.
 -}
 endItem : Mono.SpecId -> Mono.MonoNode -> S -> S
 endItem specId node s =
+    let
+        s1 : S
+        s1 =
+            drainLogs s
+    in
+    if s1.monoKeys.enabled && hasPart 4 s1.monoKeys.parts then
+        { s1 | monoKeys = recordItem s1.registry specId node s1.monoKeys }
+
+    else
+        s1
+
+
+{-| Moves the member table's logs into the inversions and, with part 2, keys
+every member interned since the last call.
+-}
+drainLogs : S -> S
+drainLogs s =
     if not s.monoKeys.enabled then
         s
 
@@ -175,24 +192,17 @@ endItem specId node s =
 
                 else
                     mk1
-
-            mk3 =
-                if hasPart 4 mk2.parts then
-                    recordItem reg specId node mk2
-
-                else
-                    mk2
         in
         { s
             | lssMemberTable = { table | internLog = [], familyLog = [] }
-            , monoKeys = mk3
+            , monoKeys = mk2
         }
 
 
 {-| The census entries for the `NAMES` line, and, when `dump` says so, the
 dump: one line per definition (name, body hash, and the position hash that
 `init` computed in the same walk, `-` for a link), one per spec record
-(global, filing key, record hash, number of references) and one per keyed
+(global, filing key, record hash, number of references, their filing keys) and one per keyed
 member (key, and the key as a tree three levels deep, `memberTree`), each group
 sorted.
 -}
@@ -228,7 +238,7 @@ finish dump reg mk =
                 specLines =
                     Dict.foldl
                         (\_ r acc ->
-                            ("spec\t" ++ r.global ++ "\t" ++ showKey r.key ++ "\t" ++ showKey r.hash ++ "\t" ++ String.fromInt (List.length r.refs)) :: acc
+                            ("spec\t" ++ r.global ++ "\t" ++ showKey r.key ++ "\t" ++ showKey r.hash ++ "\t" ++ String.fromInt (List.length r.refs) ++ "\t" ++ String.join "," (List.map showKey r.refs)) :: acc
                         )
                         []
                         mk.records
@@ -342,6 +352,8 @@ monoGlobalW g acc =
             acc |> kword 2 |> kstr field
 
 
+{-| A global's name as the keys write it.
+-}
 monoGlobalName : Mono.Global -> String
 monoGlobalName g =
     case g of

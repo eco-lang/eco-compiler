@@ -139,6 +139,7 @@ import Result.Extra
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar)
 import Task exposing (Task)
+import Time
 import Utils.Bytes.Decode as BD
 import Utils.Bytes.Encode as BE
 import Utils.Main as Utils
@@ -1246,21 +1247,19 @@ directory, and the package is built there like any other cached dependency, so
 cache, not in the seed. A seed with no `src/` directory is reported as a local
 package that was not found.
 
-The copy is kept in step with the seed through a fingerprint (see
-`Builder.File.fingerprintPackageSource`) stored in `eco-local-fingerprint` in
-the cache directory. When the seed's fingerprint differs from the stored one
-(or none is stored), the cache directory is replaced, under the registry lock:
+The cache directory's name carries the seed's fingerprint
+(`Builder.Stuff.package`), so a changed seed gets a new directory and nothing is
+ever replaced under a build that is reading it. Concurrent builds are not locked
+out (`Utils.Main.lockWithFileLock` takes no lock), so the copy is made in a
+directory of its own and renamed into place when it is complete
+(`Utils.Main.dirPublishDirectory`); when two builds make the same copy, the
+first one to finish is kept.
 
-1.  the whole cache directory is removed, which also deletes stale `src/` files,
-    `artifacts.dat`, `typed-artifacts.dat`, `docs.json` and the old fingerprint;
-2.  the seed is copied in afresh;
-3.  the fingerprint is written **last**.
-
-The copy is not staged in a temporary directory and renamed into place, since
-no directory-rename operation is available. Writing the fingerprint last gives
-the same protection: an interrupted refresh leaves no fingerprint, so the next
-build sees a mismatch and refreshes again. The fingerprint is checked again
-inside the lock so that concurrent refreshes do not repeat the copy.
+`eco-local-fingerprint` in the copy holds the seed's fingerprint taken again
+after the copy. It differs from the one in the name when the seed was edited
+meanwhile; the copy then serves this build and the next one replaces it. Making
+a copy also removes the package's other copies that were made more than 30 days
+before it (`removeOldLocalCopies`).
 
 -}
 seedLocalPackage : VerifyDepContext -> Task Never Dep
@@ -1271,8 +1270,7 @@ seedLocalPackage ctx =
                 |> Task.andThen
                     (\sourceExists ->
                         if sourceExists then
-                            File.fingerprintPackageSource source
-                                |> Task.andThen (refreshLocalPackageIfStale ctx source)
+                            fillLocalPackageIfMissing ctx source
                                 |> Task.andThen (\_ -> handleCachedDep ctx)
 
                         else
@@ -1283,22 +1281,25 @@ seedLocalPackage ctx =
             Task.succeed (Err (Just (Exit.BD_LocalPackageNotFound ctx.pkg)))
 
 
-{-| Replaces the cache copy of a local package with a fresh copy of `source`,
-unless the cache already holds a copy with fingerprint `fingerprint` (see
-`seedLocalPackage`).
+{-| Copies `source` into the cache directory of a local package, unless a
+complete copy is there (see `seedLocalPackage`).
 -}
-refreshLocalPackageIfStale : VerifyDepContext -> FilePath -> String -> Task Never ()
-refreshLocalPackageIfStale ctx source fingerprint =
+fillLocalPackageIfMissing : VerifyDepContext -> FilePath -> Task Never ()
+fillLocalPackageIfMissing ctx source =
     let
         cacheDir : FilePath
         cacheDir =
             Stuff.package ctx.cache ctx.pkg ctx.vsn
 
-        refresh : Task Never ()
-        refresh =
-            Utils.dirRemoveDirectoryRecursiveIfExists cacheDir
-                |> Task.andThen (\_ -> File.copyPackageSource source cacheDir)
-                |> Task.andThen (\_ -> File.writeUtf8 (localFingerprintPath cacheDir) fingerprint)
+        fingerprint : String
+        fingerprint =
+            Maybe.withDefault "" (Stuff.localPackageFingerprint ctx.cache ctx.pkg)
+
+        fill : FilePath -> Task Never ()
+        fill copy =
+            File.copyPackageSource source copy
+                |> Task.andThen (\_ -> File.fingerprintPackageSource source)
+                |> Task.andThen (File.writeUtf8 (localFingerprintPath copy))
     in
     isLocalCopyFresh cacheDir fingerprint
         |> Task.andThen
@@ -1307,17 +1308,79 @@ refreshLocalPackageIfStale ctx source fingerprint =
                     Task.succeed ()
 
                 else
-                    Stuff.withRegistryLock ctx.cache
-                        (isLocalCopyFresh cacheDir fingerprint
-                            |> Task.andThen
-                                (\freshInLock ->
-                                    if freshInLock then
-                                        Task.succeed ()
+                    removeStaleLocalCopy cacheDir fingerprint
+                        |> Task.andThen (\_ -> Utils.dirPublishDirectory cacheDir fill)
+                        |> Task.andThen (\_ -> removeOldLocalCopies (Stuff.packageVersionsDir ctx.cache ctx.pkg) cacheDir)
+            )
 
-                                    else
-                                        refresh
-                                )
-                        )
+
+{-| Removes the copy at `cacheDir` if there is one with another fingerprint than
+`fingerprint`, which happens only when the seed was edited while it was copied.
+No copy, or one another build has just finished, is left alone.
+-}
+removeStaleLocalCopy : FilePath -> String -> Task Never ()
+removeStaleLocalCopy cacheDir fingerprint =
+    File.exists (localFingerprintPath cacheDir)
+        |> Task.andThen
+            (\isCopy ->
+                if isCopy then
+                    File.readUtf8 (localFingerprintPath cacheDir)
+                        |> Task.andThen
+                            (\stored ->
+                                if String.trim stored == fingerprint then
+                                    Task.succeed ()
+
+                                else
+                                    Utils.dirRemoveDirectoryRecursiveIfExists cacheDir
+                            )
+
+                else
+                    Task.succeed ()
+            )
+
+
+{-| Removes the copies of a local package under `versionsDir` that were made more
+than 30 days before the one at `cacheDir`, so that editing a linked package does
+not fill the disk. A copy is a directory holding an `eco-local-fingerprint`
+file, which a downloaded package's has not, and that file's modification time
+says when it was made; a directory an interrupted build left half made is one
+with `.tmp-` in its name. A build still reading a copy that old would fail, and
+succeed when run again.
+-}
+removeOldLocalCopies : FilePath -> FilePath -> Task Never ()
+removeOldLocalCopies versionsDir cacheDir =
+    let
+        maxAge : Int
+        maxAge =
+            30 * 24 * 60 * 60 * 1000
+
+        removeIfOld : Int -> FilePath -> Task Never ()
+        removeIfOld now copy =
+            let
+                dated : FilePath
+                dated =
+                    if String.contains ".tmp-" copy then
+                        copy
+
+                    else
+                        localFingerprintPath copy
+            in
+            Utils.dirModifiedBefore (now - maxAge) dated
+                |> Task.andThen
+                    (\old ->
+                        if old then
+                            Utils.dirRemoveDirectoryRecursiveIfExists copy
+
+                        else
+                            Task.succeed ()
+                    )
+    in
+    Task.map2 Tuple.pair
+        (Utils.dirGetModificationTime (localFingerprintPath cacheDir))
+        (Utils.dirListDirectory versionsDir)
+        |> Task.andThen
+            (\( now, names ) ->
+                Utils.mapM_ (\name -> removeIfOld (Time.posixToMillis now) (Utils.fpCombine versionsDir name)) names
             )
 
 

@@ -38,6 +38,7 @@ direct calls.
 -}
 
 import Array exposing (Array)
+import Bitwise
 import Compiler.Config as Config
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.GenerateMlir.Types as Types
@@ -336,6 +337,7 @@ calls, before the use rule.
 type alias Promotion =
     { promoted : Kv Int Template
     , demanded : Int
+    , conflicts : ( Int, Int ) -- (a later template differs from the kept one, ... beyond regions)
     }
 
 
@@ -449,7 +451,7 @@ Nothing is promoted while `hashIntrinsic` or `hashedSpine` is off.
 promote : Config.EcoConfig -> Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> (Int -> Bool) -> Promotion
 promote config nodes ctorBySpec excluded =
     if not (config.hashIntrinsic && config.hashedSpine) then
-        { promoted = Kv.empty, demanded = 0 }
+        { promoted = Kv.empty, demanded = 0, conflicts = ( 0, 0 ) }
 
     else
         let
@@ -466,36 +468,72 @@ promote config nodes ctorBySpec excluded =
                     )
                     (hashedCalls nodes)
 
-            demand : List ( Mono.SpecId, Template ) -> Kv Int ( Template, List Mono.MonoExpr ) -> Kv Int ( Template, List Mono.MonoExpr )
-            demand work acc =
+            -- A spec keeps the first template that reaches it. Which one cannot reach the
+            -- output: `retarget` gives the template the spec's own result type, and every
+            -- reader (`generateHashedWorker`, `push`, the kernel signature, the constant
+            -- `CallInfo`) ignores what else two templates differ in, their source region.
+            -- The probe test.permutePicks bit 1 takes the last one instead, and the
+            -- conflicts are counted.
+            lastWins =
+                Bitwise.and config.test.permutePicks 1 /= 0
+
+            demand : List ( Mono.SpecId, Template ) -> ( Kv Int ( Template, List Mono.MonoExpr ), ( Int, Int ) ) -> ( Kv Int ( Template, List Mono.MonoExpr ), ( Int, Int ) )
+            demand work ( acc, ( nAny, nBeyond ) ) =
                 case work of
                     [] ->
-                        acc
+                        ( acc, ( nAny, nBeyond ) )
 
                     ( specId, template ) :: rest ->
-                        if Kv.member specId acc then
-                            demand rest acc
+                        case Kv.get specId acc of
+                            Just ( prior, priorLeaves ) ->
+                                if not (lastWins || config.hashedCensus) then
+                                    demand rest ( acc, ( nAny, nBeyond ) )
 
-                        else
-                            case eligibleBody nodes excluded specId of
-                                Just ( body, resultType ) ->
-                                    let
-                                        own =
-                                            retarget resultType template
+                                else
+                                    case eligibleBody nodes excluded specId of
+                                        Just ( _, resultType ) ->
+                                            let
+                                                other =
+                                                    retarget resultType template
 
-                                        leaves =
-                                            spineLeaves body []
+                                                differs =
+                                                    other /= prior
 
-                                        next =
-                                            List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, own )) (directCallee leaf)) leaves
-                                    in
-                                    demand (next ++ rest) (Kv.insert specId ( own, leaves ) acc)
+                                                beyond =
+                                                    differs && not (sameButRegions other prior)
 
-                                Nothing ->
-                                    demand rest acc
+                                                counts =
+                                                    ( if differs then nAny + 1 else nAny, if beyond then nBeyond + 1 else nBeyond )
+                                            in
+                                            if lastWins then
+                                                demand rest ( Kv.insert specId ( other, priorLeaves ) acc, counts )
 
-            demanded =
-                demand seeds Kv.empty
+                                            else
+                                                demand rest ( acc, counts )
+
+                                        Nothing ->
+                                            demand rest ( acc, ( nAny, nBeyond ) )
+
+                            Nothing ->
+                                case eligibleBody nodes excluded specId of
+                                    Just ( body, resultType ) ->
+                                        let
+                                            own =
+                                                retarget resultType template
+
+                                            leaves =
+                                                spineLeaves body []
+
+                                            next =
+                                                List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, own )) (directCallee leaf)) leaves
+                                        in
+                                        demand (next ++ rest) ( Kv.insert specId ( own, leaves ) acc, ( nAny, nBeyond ) )
+
+                                    Nothing ->
+                                        demand rest ( acc, ( nAny, nBeyond ) )
+
+            ( demanded, conflicts ) =
+                demand seeds ( Kv.empty, ( 0, 0 ) )
 
             useful : Kv Int () -> ( Template, List Mono.MonoExpr ) -> Bool
             useful soFar ( _, leaves ) =
@@ -537,7 +575,29 @@ promote config nodes ctorBySpec excluded =
                 Kv.empty
                 demanded
         , demanded = Kv.size demanded
+        , conflicts = conflicts
         }
+
+
+{-| Whether two templates are equal once their source regions are ignored
+(`Promotion.conflicts`).
+-}
+sameButRegions : Template -> Template -> Bool
+sameButRegions a b =
+    let
+        strip t =
+            { t
+                | region = b.region
+                , func =
+                    case t.func of
+                        Mono.MonoVarKernel _ prefix home name ty ->
+                            Mono.MonoVarKernel b.region prefix home name ty
+
+                        other ->
+                            other
+            }
+    in
+    strip a == strip b
 
 
 
@@ -582,5 +642,6 @@ census nodes ctorBySpec promotion =
         (List.map line (Dict.toList counts)
             ++ [ "hashed-census: specs demanded " ++ String.fromInt promotion.demanded
                , "hashed-census: specs promoted " ++ String.fromInt (Kv.size promotion.promoted)
+               , "hashed-census: template conflicts " ++ String.fromInt (Tuple.first promotion.conflicts) ++ " beyond-region " ++ String.fromInt (Tuple.second promotion.conflicts)
                ]
         )

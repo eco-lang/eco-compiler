@@ -456,7 +456,7 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats paths noCache
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir (withoutCaches noCache ecoConfig) stats paths noCache
     in
     case paths of
         [] ->
@@ -467,6 +467,24 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
         p :: ps ->
             FEStats.withPhase stats FEStats.PhaseLocal (buildPaths noCache style root maybeBuildDir maybeKernelPackage details (shouldUseTypedOpt maybeOutput) stats (NE.Nonempty p ps))
                 |> Task.andThen (handleArtifacts ctx)
+
+
+{-| The configuration with the MLIR fragment cache and the state file of the
+monomorphizer off when `noCache`, which has no
+part in `Config.hash`.
+-}
+withoutCaches : Bool -> Config.EcoConfig -> Config.EcoConfig
+withoutCaches noCache ecoConfig =
+    let
+        names : Config.NamesConfig
+        names =
+            ecoConfig.names
+    in
+    if noCache then
+        { ecoConfig | names = { names | unitCache = Config.CacheOff, specState = Config.CacheOff } }
+
+    else
+        ecoConfig
 
 
 {-| Tells whether the build takes the typed path, which it does for MLIR, jar

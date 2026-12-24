@@ -532,7 +532,7 @@ the other tables are empty.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry specNodes exprs =
-    AbiCloning.abiCloningPass True True
+    AbiCloning.abiCloningPass False True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

@@ -72,6 +72,7 @@ import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Runtime.CtorTag as CtorTag
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.LocalOpt.Typed.DecisionTree as DT
@@ -3160,11 +3161,14 @@ specializeExpr expr subst state =
 
         TOpt.Let def body meta ->
             let
+                substDef =
+                    bindEnclosingVars def subst state
+
                 canType =
                     meta.tipe
 
                 ( monoType0, stateL ) =
-                    applySubstFV state subst canType
+                    applySubstFV state substDef canType
 
                 defName =
                     getDefName def
@@ -3191,7 +3195,7 @@ specializeExpr expr subst state =
                             }
 
                         ( monoBody, stateAfterBody ) =
-                            specializeExpr body subst stateForBody
+                            specializeExpr body substDef stateForBody
                     in
                     case stateAfterBody.ctx.localMulti of
                         topEntry :: restOfStack ->
@@ -3199,7 +3203,7 @@ specializeExpr expr subst state =
                                 let
                                     ( monoDef, state1 ) =
                                         specializeDef def
-                                            subst
+                                            substDef
                                             { stateAfterBody
                                                 | ctx =
                                                     let
@@ -3209,7 +3213,7 @@ specializeExpr expr subst state =
                                                     { cab | localMulti = restOfStack }
                                             }
                                 in
-                                finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                                finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                             else
                                 let
@@ -3221,7 +3225,7 @@ specializeExpr expr subst state =
                                             (\info ( defsAcc, stAcc ) ->
                                                 let
                                                     ( mergedSubst, mergedEnv ) =
-                                                        TypeSubst.unifyExtend stAcc.ctx.mvarEnv defCanType info.monoType subst
+                                                        TypeSubst.unifyExtend stAcc.ctx.mvarEnv defCanType info.monoType substDef
 
                                                     ( monoDef0, st1 ) =
                                                         specializeDef def mergedSubst (setMVarEnv mergedEnv stAcc)
@@ -3272,9 +3276,9 @@ specializeExpr expr subst state =
                         [] ->
                             let
                                 ( monoDef, state1 ) =
-                                    specializeDef def subst stateAfterBody
+                                    specializeDef def substDef stateAfterBody
                             in
-                            finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                            finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                 _ ->
                     if shouldUseValueMulti stateL.ctx.mvarEnv defCanType then
@@ -3289,7 +3293,7 @@ specializeExpr expr subst state =
                             -- A destructuring let is a let followed by destructs whose root
                             -- is defName, and they look the root up in the environment.
                             ( prelimDefMonoType, stateI ) =
-                                applySubstFV stateL subst defCanType
+                                applySubstFV stateL substDef defCanType
 
                             stateForBody =
                                 { stateI
@@ -3305,7 +3309,7 @@ specializeExpr expr subst state =
                                 }
 
                             ( monoBody, stateAfterBody ) =
-                                specializeExpr body subst stateForBody
+                                specializeExpr body substDef stateForBody
                         in
                         case stateAfterBody.ctx.valueMulti of
                             topEntry :: restOfStack ->
@@ -3313,7 +3317,7 @@ specializeExpr expr subst state =
                                     let
                                         ( monoDef, state1 ) =
                                             specializeDef def
-                                                subst
+                                                substDef
                                                 { stateAfterBody
                                                     | ctx =
                                                         let
@@ -3323,7 +3327,7 @@ specializeExpr expr subst state =
                                                         { cvmf | valueMulti = restOfStack }
                                                 }
                                     in
-                                    finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                                    finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                                 else
                                     -- `info.monoType` is only the instance key; `info.subst` has
@@ -3400,7 +3404,7 @@ specializeExpr expr subst state =
                             [] ->
                                 System.Crash.crash "Specialize: valueMulti stack underflow in Let"
 
-                    else if hasUnresolvedNumberVar stateL.ctx.mvarEnv defCanType && isNumericFixableShape (Tuple.first (applySubstFV stateL subst defCanType)) then
+                    else if hasUnresolvedNumberVar stateL.ctx.mvarEnv defCanType && isNumericFixableShape (Tuple.first (applySubstFV stateL substDef defCanType)) then
                         -- The definition is specialized before the body, not deferred:
                         -- specializing it after the body would scramble the instance
                         -- recording of any let-bound function it calls. The eager copy
@@ -3408,10 +3412,10 @@ specializeExpr expr subst state =
                         -- each other numeric demand in the body adds a copy.
                         let
                             ( eagerMonoType0, stateI ) =
-                                applySubstFV stateL subst defCanType
+                                applySubstFV stateL substDef defCanType
 
                             ( eagerDef, stateEager ) =
-                                specializeDef def subst stateI
+                                specializeDef def substDef stateI
 
                             eagerExprMonoType =
                                 monoDefExprType eagerDef
@@ -3434,7 +3438,7 @@ specializeExpr expr subst state =
                                     Mono.specMapSingleton intKey
                                         { freshName = defName
                                         , monoType = eagerMonoType
-                                        , subst = subst
+                                        , subst = substDef
                                         , derivedDestructorNames = Set.empty
                                         }
                                 }
@@ -3453,7 +3457,7 @@ specializeExpr expr subst state =
                                 }
 
                             ( monoBody, stateAfterBody ) =
-                                specializeExpr body subst stateForBody
+                                specializeExpr body substDef stateForBody
                         in
                         case stateAfterBody.ctx.valueMulti of
                             topEntry :: restOfStack ->
@@ -3536,9 +3540,9 @@ specializeExpr expr subst state =
                     else
                         let
                             ( monoDef, state1 ) =
-                                specializeDef def subst stateL
+                                specializeDef def substDef stateL
                         in
-                        finishEagerLet stateL body Nothing defName defCanType monoType0 subst monoDef state1
+                        finishEagerLet stateL body Nothing defName defCanType monoType0 substDef monoDef state1
 
         TOpt.Destruct destructor body meta ->
             let
@@ -4471,6 +4475,83 @@ getDefCanonicalType def =
 
 
 -- ========== DEFINITION SPECIALIZATION HELPERS ==========
+
+
+{-| Returns `subst` with the variables of `def` that belong to an enclosing
+definition bound to the types they have there.
+
+`Compiler.PreMono.AssignMVarIds` gives each local definition a scope of its own,
+so a variable of an enclosing local function that is not one of the global's own
+has another id inside `def`. In
+
+    go rs =
+        let
+            keyed =
+                List.map swap rs
+        in
+        keyed
+
+the element type of `rs` is one variable in `go`'s type and another in
+`keyed`'s, and only the first is bound by the copy of `go` being made. Left
+unbound, the second is typed as a boxed value, and `keyed` reads the unboxed
+`Int`s of `rs` as pointers.
+
+A variable of `def` that is not generalized by it occurs in the type of a local
+`def` uses from outside, so those locals' types in scope bind them all. A local
+still being copied per use has no single type and is skipped, and so is a
+variable whose type there is itself still open.
+
+-}
+bindEnclosingVars : TOpt.Def MVarId -> Substitution -> MonoState -> Substitution
+bindEnclosingVars def subst state =
+    let
+        ( bodyExpr, bound ) =
+            case def of
+                TOpt.Def _ name expr _ ->
+                    ( expr, [ name ] )
+
+                TOpt.TailDef _ name args expr _ _ ->
+                    ( expr, name :: List.map (\( locName, _ ) -> A.toValue locName) args )
+
+        free =
+            List.foldl Dict.remove (FreeLocals.freeLocals bodyExpr) bound
+
+        bindUse : Name -> Can.Type MVarId -> Substitution -> Substitution
+        bindUse name canType acc =
+            if not (Dict.member name free) || isLocalMultiTarget name state || isValueMultiTarget name state then
+                acc
+
+            else
+                case State.lookupVar name state.ctx.varEnv of
+                    Just monoType ->
+                        TypeSubst.unify state.ctx.mvarEnv canType monoType
+                            |> Tuple.first
+                            |> Dict.filter (\_ t -> not (Mono.containsAnyMVar t))
+                            |> Dict.union acc
+
+                    Nothing ->
+                        acc
+
+        go : TOpt.Expr MVarId -> Substitution -> Substitution
+        go expr acc =
+            List.foldl go
+                (case expr of
+                    TOpt.VarLocal name meta ->
+                        bindUse name meta.tipe acc
+
+                    TOpt.TrackedVarLocal _ name meta ->
+                        bindUse name meta.tipe acc
+
+                    _ ->
+                        acc
+                )
+                (FreeLocals.children expr)
+    in
+    if Dict.isEmpty free then
+        subst
+
+    else
+        go bodyExpr subst
 
 
 {-| Returns the local definition `def` specialized under `subst`, keeping its

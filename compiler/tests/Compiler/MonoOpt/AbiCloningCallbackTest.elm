@@ -220,6 +220,7 @@ run exprs =
     AbiCloning.abiCloningPass
         False
         False
+        False
         (Mono.MonoGraph
             { nodes =
                 Array.fromList

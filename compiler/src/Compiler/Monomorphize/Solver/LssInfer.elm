@@ -1,5 +1,6 @@
 module Compiler.Monomorphize.Solver.LssInfer exposing
     ( signatureFor, signatureForRef, instantiateWithSignature
+    , sealProduced, topProduced, publishValue, connectRefSignature, joinArrowSets
     , injectLambdaMemberQualified, injectLambdaMemberQualifiedId, injectSpineMemberId
     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
     , noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
@@ -79,6 +80,11 @@ arrows and the arity queries.
 @docs injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
 
 
+# Honest slots
+
+@docs sealProduced, topProduced, publishValue, connectRefSignature, joinArrowSets
+
+
 # Flow and queries
 
 @docs noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
@@ -106,7 +112,7 @@ import Data.BitSet as BitSet
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Dict as CoreDict exposing (Dict)
-import Kv
+import Kv exposing (Kv)
 import Maybe.Extra as Maybe
 import System.Crash
 
@@ -149,6 +155,10 @@ signatureForRef ref s0 =
         Nothing ->
             if not s0.env.lss.enabled then
                 ( Engine.trivialSignature, s0 )
+
+            else if s0.env.guard /= Nothing then
+                -- The signature is one fact, whatever its inference reads.
+                Tuple.mapSecond (Engine.withGuard s0.env.guard) (signatureForRef ref (Engine.withGuard Nothing s0))
 
             else if BitSet.member ref.id s0.lssInProgress then
                 Engine.crashFailure (EngineBug ("LssInfer.signatureFor re-entry on in-flight unit member: " ++ TOpt.toComparableGlobal ref.g))
@@ -391,6 +401,368 @@ installSources ordinals slots dst s0 =
                     |> Maybe.map (\srcSlot -> Store.addSlotSource srcSlot dst s0)
                     |> Maybe.withDefault s0
                 )
+
+
+
+-- ====== HONEST SLOTS ======
+
+
+{-| Makes ⊤ every unwritten set slot of `v`, the type of a function value or of
+a value holding functions, at an arrow the value _produces_ (LSS_045).
+
+A slot that no one wrote and a slot whose functions are unknown look the same
+in the store, and a join of either with a slot that has members keeps just
+those members, which then read back as a complete set. So whoever puts a value
+into the store writes its members, and calls this for the arrows it knows
+nothing about.
+
+An arrow is produced when the functions on it come from the value: the value
+itself, what it returns, and what it passes to a function it is given. The
+other arrows are _consumed_: the functions on them come from the value's
+callers, who write them. The first `skip` arrows of the result spine are left
+as they are; they hold the value and its partial applications, which the caller
+of this function names itself.
+
+A slot with deferred edges is left alone, because reading it already gives ⊤
+when it has members and one of its sources is unwritten.
+
+A written slot is left alone too, so `v` must be a type only this value has
+written. The type of a use can share its slots with other values' types, and
+then what is written there says nothing about this one: use `topProduced`.
+
+`loadedFrom` is the canonical type `v` was loaded from, when the caller has it
+(`arrowPolarities`).
+
+-}
+sealProduced : Int -> Maybe (Can.Type TypeIds.MVarId) -> Vars.Variable -> Engine.S -> Engine.S
+sealProduced skip loadedFrom v s0 =
+    foldProduced sealSlot skip loadedFrom v s0
+
+
+{-| Makes ⊤ every arrow `v` produces past the first `skip` of its result spine
+(`sealProduced`), whatever its slot holds: the value's functions there are
+unknown, and members already in the slot are other values'.
+-}
+topProduced : Int -> Vars.Variable -> Engine.S -> Engine.S
+topProduced skip v s0 =
+    foldProduced (Store.unifySlotWithSet (Just Mono.tkPoison) []) skip Nothing v s0
+
+
+{-| Applies `step` to the set slot of every arrow `v` produces past the first
+`skip` of its result spine.
+-}
+foldProduced : (Vars.Variable -> Engine.S -> Engine.S) -> Int -> Maybe (Can.Type TypeIds.MVarId) -> Vars.Variable -> Engine.S -> Engine.S
+foldProduced step skip loadedFrom v s0 =
+    List.foldl
+        (\( slot, produced ) acc ->
+            if produced then
+                step slot acc
+
+            else
+                acc
+        )
+        s0
+        (arrowPolarities skip loadedFrom v s0)
+
+
+{-| Makes a set slot ⊤ when it is unwritten.
+-}
+sealSlot : Vars.Variable -> Engine.S -> Engine.S
+sealSlot slot s0 =
+    case (Tuple.second (UF.get slot s0.store)).content of
+        Vars.FlexVar _ ->
+            Store.unifySlotWithSet (Just Mono.tkPoison) [] slot s0
+
+        _ ->
+            s0
+
+
+{-| Returns the set slot of every arrow under `v` with whether the arrow is
+produced, as `sealProduced` defines it; the first `skip` arrows of the result
+spine count as not produced. A part of a record, tuple or custom type has the
+polarity of the whole. An arrow is visited at most once at each polarity.
+
+`loadedFrom` is the canonical type `v` was loaded from, when the caller has it.
+It changes nothing but the cost: an alias that `Store.groundNoArrowWith` knows to
+hold no arrow, such as a large record of settings, is not walked.
+
+-}
+arrowPolarities : Int -> Maybe (Can.Type TypeIds.MVarId) -> Vars.Variable -> Engine.S -> List ( Vars.Variable, Bool )
+arrowPolarities skip loadedFrom v s =
+    arrowPolaritiesGo s.monoMemo.aliasMemo
+        s.store
+        [ { point = v, produced = True, skip = skip, loadedFrom = loadedFrom } ]
+        CoreDict.empty
+        []
+
+
+{-| A Point `arrowPolaritiesGo` has still to visit: its polarity, the arrows of
+its result spine still to skip, and the canonical type it was loaded from, if known.
+-}
+type alias PendingPoint =
+    { point : Vars.Variable
+    , produced : Bool
+    , skip : Int
+    , loadedFrom : Maybe (Can.Type TypeIds.MVarId)
+    }
+
+
+{-| Does what `arrowPolarities` does for the Points in `pending`. `seen` holds
+the structures already walked, by Point and polarity; a Point with no parts is
+not worth recording.
+-}
+arrowPolaritiesGo : Kv Engine.AliasKey Engine.AliasVerdict -> IO.State -> List PendingPoint -> Dict Int () -> List ( Vars.Variable, Bool ) -> List ( Vars.Variable, Bool )
+arrowPolaritiesGo aliasMemo store pending seen acc =
+    case pending of
+        [] ->
+            acc
+
+        p :: rest ->
+            case aliasBody aliasMemo p.loadedFrom of
+                NoArrows ->
+                    arrowPolaritiesGo aliasMemo store rest seen acc
+
+                Body canType ->
+                    case (Tuple.second (UF.get p.point store)).content of
+                        Vars.Structure flat ->
+                            case flatParts flat of
+                                [] ->
+                                    arrowPolaritiesGo aliasMemo store rest seen acc
+
+                                parts ->
+                                    let
+                                        key : Int
+                                        key =
+                                            2
+                                                * Engine.pointKey (Tuple.second (UF.repr p.point store))
+                                                + (if p.produced then
+                                                    1
+
+                                                   else
+                                                    0
+                                                  )
+                                    in
+                                    if CoreDict.member key seen then
+                                        arrowPolaritiesGo aliasMemo store rest seen acc
+
+                                    else
+                                        case flat of
+                                            Vars.FunL a r slot ->
+                                                let
+                                                    ( argFrom, resFrom ) =
+                                                        case canType of
+                                                            Just (Can.TLambda _ from to) ->
+                                                                ( Just from, Just to )
+
+                                                            _ ->
+                                                                ( Nothing, Nothing )
+                                                in
+                                                arrowPolaritiesGo aliasMemo
+                                                    store
+                                                    ({ point = a, produced = not p.produced, skip = 0, loadedFrom = argFrom }
+                                                        :: { point = r, produced = p.produced, skip = p.skip - 1, loadedFrom = resFrom }
+                                                        :: rest
+                                                    )
+                                                    (CoreDict.insert key () seen)
+                                                    (( slot, p.produced && p.skip <= 0 ) :: acc)
+
+                                            _ ->
+                                                arrowPolaritiesGo aliasMemo
+                                                    store
+                                                    (pendParts p.produced (canParts canType) parts rest)
+                                                    (CoreDict.insert key () seen)
+                                                    acc
+
+                        _ ->
+                            arrowPolaritiesGo aliasMemo store rest seen acc
+
+
+{-| What `aliasBody` finds: the type holds no arrow, or the type to go on with.
+-}
+type AliasBody
+    = NoArrows
+    | Body (Maybe (Can.Type TypeIds.MVarId))
+
+
+{-| Looks through aliases to the type an alias stands for, stopping when one is
+known to hold no arrow. A `Holey` alias's body has parameters in the place of
+its arguments, so it is not followed.
+-}
+aliasBody : Kv Engine.AliasKey Engine.AliasVerdict -> Maybe (Can.Type TypeIds.MVarId) -> AliasBody
+aliasBody aliasMemo maybeType =
+    case maybeType of
+        Just ((Can.TAlias _ _ _ aliasType) as canType) ->
+            if Store.groundNoArrowWith aliasMemo canType then
+                NoArrows
+
+            else
+                case aliasType of
+                    Can.Filled real ->
+                        aliasBody aliasMemo (Just real)
+
+                    Can.Holey _ ->
+                        Body Nothing
+
+        _ ->
+            Body maybeType
+
+
+{-| The child Points of a structure, in the order `arrowPolaritiesGo` visits
+them; an arrow's are its argument and result.
+-}
+flatParts : Vars.FlatType -> List Vars.Variable
+flatParts flat =
+    case flat of
+        Vars.FunL a r _ ->
+            [ a, r ]
+
+        Vars.App1 _ _ args ->
+            args
+
+        Vars.Tuple1 a b more ->
+            a :: b :: Maybe.toList more
+
+        Vars.Record1 fields ext ->
+            ext :: CoreDict.values fields
+
+        _ ->
+            []
+
+
+{-| The canonical types of a structure's parts, in the order of `flatParts`.
+It is empty for an unknown type.
+-}
+canParts : Maybe (Can.Type TypeIds.MVarId) -> List (Can.Type TypeIds.MVarId)
+canParts maybeType =
+    case maybeType of
+        Just (Can.TType _ _ args) ->
+            args
+
+        Just (Can.TTuple a b more) ->
+            a :: b :: Maybe.toList more
+
+        Just (Can.TRecord fields Nothing) ->
+            -- `TUnit` stands for the extension of a closed record.
+            Can.TUnit :: List.map (\(Can.FieldType _ t) -> t) (CoreDict.values fields)
+
+        _ ->
+            []
+
+
+{-| Puts the parts of one structure in front of `rest`, pairing them with their
+canonical types; when the numbers differ, no part is given one.
+-}
+pendParts : Bool -> List (Can.Type TypeIds.MVarId) -> List Vars.Variable -> List PendingPoint -> List PendingPoint
+pendParts produced types parts rest =
+    let
+        pend : Maybe (Can.Type TypeIds.MVarId) -> Vars.Variable -> PendingPoint
+        pend loadedFrom point =
+            { point = point, produced = produced, skip = 0, loadedFrom = loadedFrom }
+    in
+    if List.length types == List.length parts then
+        List.map2 (\t point -> pend (Just t) point) types parts ++ rest
+
+    else
+        List.map (pend Nothing) parts ++ rest
+
+
+{-| Writes into `useVar`, the loaded type of a use of a value, the sets of the
+value's own type `ownVar`, after sealing the arrows that type produces
+(`sealProduced`). `ownVar` is sealed and not `useVar`, whose slots may already
+hold another value's members. Only set slots are connected; the types are not
+unified.
+-}
+publishValue : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
+publishValue ownVar useVar s0 =
+    joinArrowSets identity ownVar useVar (sealProduced 0 Nothing ownVar s0)
+
+
+{-| Gives a reference to the global `g`, whose loaded type is `useVar`, the sets
+`g`'s signature has for the arrows that are not `g` itself or a partial
+application of it: those inside its parameters, and those past its declared
+arity, which hold the functions its body returns.
+
+A call gets these from the signature it instantiates. A reference has to be
+given them too, or the functions `g` returns would be missing from a set that
+other values reach (LSS_045). Nothing is done for the common type whose only
+arrows are those of the spine up to the declared arity.
+
+`fallbackType` is the reference's type, used where `g` has no annotation.
+
+-}
+connectRefSignature : TOpt.Global -> Can.Type TypeIds.MVarId -> Vars.Variable -> Engine.S -> Engine.S
+connectRefSignature g fallbackType useVar s0 =
+    let
+        arity =
+            declaredArityOf g s0
+    in
+    if not (arrowBeyondSpine arity fallbackType) then
+        s0
+
+    else if isInProgress g s0 then
+        case Store.loadTypeS (sigSourceTypeFor g fallbackType s0) s0 of
+            ( ownVar, s1 ) ->
+                connectPastSpine (joinArrowSets identity) arity ownVar useVar s1
+
+    else
+        case instantiateWithSignature g (sigSourceTypeFor g fallbackType s0) s0 of
+            ( ownVar, s1 ) ->
+                sealProduced arity (Just fallbackType) useVar (connectPastSpine unifyOrPoison arity ownVar useVar s1)
+
+
+{-| Connects with `connect` the parameters of two function types for the first
+`n` arrows, and then what the two return, leaving the sets of those `n` arrows
+themselves unconnected.
+-}
+connectPastSpine : (Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S) -> Int -> Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
+connectPastSpine connect n own use s0 =
+    if n <= 0 then
+        connect own use s0
+
+    else
+        case
+            ( Store.arrowParts (Tuple.second (UF.get own s0.store)).content
+            , Store.arrowParts (Tuple.second (UF.get use s0.store)).content
+            )
+        of
+            ( Just ( ownArg, ownRes ), Just ( useArg, useRes ) ) ->
+                connectPastSpine connect (n - 1) ownRes useRes (connect ownArg useArg s0)
+
+            _ ->
+                -- The type variable that is the callee's result stands for the rest of the use's type.
+                connect own use s0
+
+
+{-| Unifies two types, or makes every arrow under both ⊤ when they do not unify.
+-}
+unifyOrPoison : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
+unifyOrPoison a b s0 =
+    case Store.unifyStep a b s0 of
+        ( True, s1 ) ->
+            s1
+
+        ( False, s1 ) ->
+            poisonBoth identity a b { s1 | store = s0.store }
+
+
+{-| Tells whether a function type has an arrow other than the first `arity`
+arrows of its result spine.
+-}
+arrowBeyondSpine : Int -> Can.Type TypeIds.MVarId -> Bool
+arrowBeyondSpine arity t =
+    if arity <= 0 then
+        canTypeMentionsArrow t
+
+    else
+        case t of
+            Can.TLambda _ from to ->
+                canTypeMentionsArrow from || arrowBeyondSpine (arity - 1) to
+
+            Can.TAlias _ _ _ (Can.Filled real) ->
+                arrowBeyondSpine arity real
+
+            _ ->
+                canTypeMentionsArrow t
 
 
 
@@ -664,6 +1036,7 @@ inferUnitInScratch members s0 =
                             )
                             []
                             s2
+                            |> Tuple.mapFirst (List.map3 (\m ( _, root, slots ) ( gkey, sig ) -> ( gkey, sealSignature (declaredArityOf gkey s2) m.sigType root slots s2 sig )) members loaded)
                     of
                         ( sigs, s3 ) ->
                             -- Counted here, while the scratch store still
@@ -678,6 +1051,67 @@ inferUnitInScratch members s0 =
                                     s4.itemAux
                             in
                             ( sigs, { s4 | itemAux = { aux4 | qLog = [] } } )
+
+
+{-| Makes ⊤ every fact of a member's signature that is empty at an arrow the
+member produces (`sealProduced`) past its declared `arity`: a function reaches
+the arrow and the walk did not see which. A caller that meets an empty fact
+writes nothing, and other values it joins there would read as the whole set.
+
+A fact stays empty when its slot is unified with one the callers write or with
+the member itself. `root` and `slots` are the member's type `sigType` as loaded and its
+arrow slots, in ordinal order, in the store the signature was read from.
+
+-}
+sealSignature : Int -> Can.Type TypeIds.MVarId -> Vars.Variable -> Array Vars.Variable -> Engine.S -> Engine.LssSignature -> Engine.LssSignature
+sealSignature arity sigType root slots s sig =
+    let
+        reprKey : Vars.Variable -> Int
+        reprKey v =
+            Engine.pointKey (Tuple.second (UF.repr v s.store))
+
+        ( produced, other ) =
+            List.foldl
+                (\( slot, isProduced ) ( ps, os ) ->
+                    if isProduced then
+                        ( CoreDict.insert (reprKey slot) () ps, os )
+
+                    else
+                        ( ps, CoreDict.insert (reprKey slot) () os )
+                )
+                ( CoreDict.empty, CoreDict.empty )
+                (arrowPolarities arity (Just sigType) root s)
+
+        needsTop : Int -> Engine.ArrowFact -> Bool
+        needsTop i fact =
+            not fact.top
+                && List.isEmpty fact.members
+                && List.isEmpty fact.sources
+                && (case Array.get i slots of
+                        Just slot ->
+                            CoreDict.member (reprKey slot) produced && not (CoreDict.member (reprKey slot) other)
+
+                        Nothing ->
+                            False
+                   )
+
+        arrows : Array Engine.ArrowFact
+        arrows =
+            Array.indexedMap
+                (\i fact ->
+                    if needsTop i fact then
+                        { fact | top = True, topKind = Mono.tkPoison }
+
+                    else
+                        fact
+                )
+                sig.arrows
+    in
+    if CoreDict.isEmpty produced then
+        sig
+
+    else
+        { sig | arrows = arrows, trivial = sig.trivial && not (List.any .top (Array.toList arrows)) }
 
 
 {-| Loads each member's signature type through the shared memo, returning, in
@@ -745,6 +1179,9 @@ walkMembers pairs s0 =
                                     case joinArrowSetsSig target p s2 of
                                         s3 ->
                                             walkMembers rest s3
+
+                                ( Just target, Nothing ) ->
+                                    walkMembers rest (flowUntracked body wp target s2)
 
                                 _ ->
                                     walkMembers rest s2
@@ -1283,13 +1720,12 @@ walkExpr letEnv expr s0 =
                         s0
 
                 Nothing ->
-                    case
-                        withPapSuccessors g
+                    withRefSignature g
+                        meta
+                        (withPapSuccessors g
                             (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyGlobal g) g) meta)
-                            s0
-                    of
-                        ( wp, sW ) ->
-                            ( wp, sW )
+                        )
+                        s0
 
         TOpt.VarEnum _ g _ meta ->
             withPapSuccessors g
@@ -1304,8 +1740,11 @@ walkExpr letEnv expr s0 =
         TOpt.VarCycle _ home name meta ->
             -- The `g|` member goes on the head arrow only; the arrows below
             -- hold partial applications, which have `p|` members.
-            withPapSuccessors (TOpt.Global home name)
-                (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name)) meta)
+            withRefSignature (TOpt.Global home name)
+                meta
+                (withPapSuccessors (TOpt.Global home name)
+                    (standaloneMemberWith (Engine.standaloneMemberIdFor (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name)) meta)
+                )
                 s0
 
         TOpt.VarKernel _ kernelPrefix home name meta ->
@@ -1327,7 +1766,13 @@ walkExpr letEnv expr s0 =
                         ( rhsWp, s1 ) ->
                             case Store.loadTypeS defType s1 of
                                 ( rhsVar, s2 ) ->
-                                    case sigFlowJoinInto rhsVar (wpPoint rhsWp) s2 of
+                                    case
+                                        if untracked rhs rhsWp then
+                                            topProduced 0 rhsVar s2
+
+                                        else
+                                            sigFlowJoinInto rhsVar (wpPoint rhsWp) s2
+                                    of
                                         s3 ->
                                             walkExpr (CoreDict.insert name rhsVar letEnv) body s3
 
@@ -1359,6 +1804,9 @@ walkExpr letEnv expr s0 =
 
         TOpt.Destruct _ body _ ->
             walkExpr letEnv body s0
+
+        TOpt.Access record _ fieldName meta ->
+            walkAccess letEnv record fieldName meta s0
 
         TOpt.If branches finally meta ->
             case walkIfPairs letEnv branches [] s0 of
@@ -1400,6 +1848,57 @@ walkExpr letEnv expr s0 =
                     ( WpNone, s1 )
 
 
+{-| Walks a field access: the record's field and the access hold the same
+functions, so their sets are joined. The access is as honest as the record, and
+`WpNone` when the record's walk gave no Point.
+-}
+walkAccess : LetEnv -> TOpt.Expr TypeIds.MVarId -> Name -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( WalkPoint, Engine.S )
+walkAccess letEnv record fieldName meta s0 =
+    case walkExpr letEnv record s0 of
+        ( recordWp, s1 ) ->
+            case ( canTypeMentionsArrow meta.tipe, wpPoint recordWp ) of
+                ( True, Just recordVar ) ->
+                    case (Tuple.second (UF.get recordVar s1.store)).content of
+                        Vars.Structure (Vars.Record1 fields _) ->
+                            case CoreDict.get fieldName fields of
+                                Just fieldVar ->
+                                    case Store.loadTypeS meta.tipe s1 of
+                                        ( useVar, s2 ) ->
+                                            ( if isHonest recordWp then
+                                                WpHonest useVar
+
+                                              else
+                                                WpOpaque useVar
+                                            , joinArrowSetsSig fieldVar useVar s2
+                                            )
+
+                                Nothing ->
+                                    ( WpNone, s1 )
+
+                        _ ->
+                            ( WpNone, s1 )
+
+                _ ->
+                    ( WpNone, s1 )
+
+
+{-| Tells whether an expression's functions, if it can hold any, are unknown to
+its parent: its walk gave no Point although its type mentions an arrow. A tail
+call and an enum constructor, which holds no function, are not.
+-}
+untracked : TOpt.Expr TypeIds.MVarId -> WalkPoint -> Bool
+untracked expr wp =
+    case ( wp, expr ) of
+        ( WpNone, TOpt.VarEnum _ _ _ _ ) ->
+            False
+
+        ( WpNone, _ ) ->
+            canTypeMentionsArrow (TOpt.typeOf expr)
+
+        _ ->
+            False
+
+
 {-| Walks a lambda literal: loads its type, writes its raw member id along the
 first arrows of that type (one per parameter), binds the parameters to those
 arrows' argument types, walks the body, and joins the body's value into the
@@ -1423,8 +1922,27 @@ walkFunction paramNames srcLam body meta letEnv s0 =
                                         s5 ->
                                             ( WpHonest funcVar, s5 )
 
+                                ( Just resVar, Nothing ) ->
+                                    ( WpHonest funcVar, flowUntracked body wp resVar s4 )
+
                                 _ ->
                                     ( WpHonest funcVar, s4 )
+
+
+{-| Makes the functions of an untracked expression (`untracked`) flow into `dst`
+through a deferred edge from the slots of the expression's own type. When no one
+writes those slots, `dst` reads back as ⊤ if it has members and as empty if it
+has none, and `sealSignature` makes an empty arrow of a signature ⊤.
+-}
+flowUntracked : TOpt.Expr TypeIds.MVarId -> WalkPoint -> Vars.Variable -> Engine.S -> Engine.S
+flowUntracked expr wp dst s0 =
+    if untracked expr wp then
+        case Store.loadTypeS (TOpt.typeOf expr) s0 of
+            ( src, s1 ) ->
+                flowArrowSetsSig src dst s1
+
+    else
+        s0
 
 
 {-| Walks a record, tuple, list or record update (`form` names which), whose
@@ -1448,7 +1966,7 @@ walkLiteral letEnv form elems maybeBase meta s0 =
                         ( litVar, s3 ) ->
                             case joinLiteralBase litVar baseWp s3 of
                                 s4 ->
-                                    case joinLiteralElems form litVar wps s4 of
+                                    case joinLiteralElems form litVar (List.map2 (\( _, e ) ( k, wp ) -> ( k, ( untracked e wp, wp ) )) elems wps) s4 of
                                         s5 ->
                                             let
                                                 elemHonest ( ( _, e ), wp ) =
@@ -1530,7 +2048,7 @@ into the list's element type. A type of any other shape is left alone and,
 under `lss.report`, counted. (The mono store holds no alias content: its
 loaders expand aliases.)
 -}
-joinLiteralElems : String -> Vars.Variable -> List ( String, WalkPoint ) -> Engine.S -> Engine.S
+joinLiteralElems : String -> Vars.Variable -> List ( String, ( Bool, WalkPoint ) ) -> Engine.S -> Engine.S
 joinLiteralElems form litVar wps s0 =
     case Engine.liftIO (UF.get litVar) s0 of
         ( desc, s1 ) ->
@@ -1582,21 +2100,33 @@ censusLitShapeMiss form s =
         Engine.bumpArgFlowCensus ("litFacts|shapeMiss|" ++ form) s
 
 
-{-| Joins each walk point's Point into its paired slot, skipping pairs where
-either is missing.
+{-| Joins each walk point's Point into its paired slot. The flag tells that the
+part is untracked (`untracked`), and then the slot's arrows are made ⊤, since
+the other parts' members would otherwise read as complete. An opaque part's
+sets may be incomplete, so they flow in through a deferred edge, which reads
+back as ⊤ where the part's own slot is unwritten. A pair with no slot or no
+Point is skipped.
 -}
-joinKeyedSlots : List ( Maybe Vars.Variable, WalkPoint ) -> Engine.S -> Engine.S
+joinKeyedSlots : List ( Maybe Vars.Variable, ( Bool, WalkPoint ) ) -> Engine.S -> Engine.S
 joinKeyedSlots pairs s0 =
     case pairs of
         [] ->
             s0
 
-        ( maybeSlot, wp ) :: rest ->
-            case ( maybeSlot, wpPoint wp ) of
-                ( Just slot, Just p ) ->
-                    case joinArrowSetsSig slot p s0 of
-                        s1 ->
-                            joinKeyedSlots rest s1
+        ( maybeSlot, ( isUntracked, wp ) ) :: rest ->
+            case ( maybeSlot, wp ) of
+                ( Just slot, WpHonest p ) ->
+                    joinKeyedSlots rest (joinArrowSetsSig slot p s0)
+
+                ( Just slot, WpOpaque p ) ->
+                    joinKeyedSlots rest (flowArrowSetsSig p slot s0)
+
+                ( Just slot, WpNone ) ->
+                    if isUntracked then
+                        joinKeyedSlots rest (Store.poisonArrowSets slot s0)
+
+                    else
+                        joinKeyedSlots rest s0
 
                 _ ->
                     joinKeyedSlots rest s0
@@ -2044,7 +2574,7 @@ definition with no parameters and an unknown global, gives 1.
 -}
 declaredArityOf : TOpt.Global -> Engine.S -> Int
 declaredArityOf ((TOpt.Global _ name) as g) s =
-    declaredArityOfNode name (Engine.nodeOf g s.env) s
+    declaredArityOfNode name (Engine.ifaceNodeOf g s.env) s
 
 
 {-| Does what `declaredArityOf` does for a global whose id is already in hand.
@@ -2053,7 +2583,7 @@ declaredArityOfRef : Engine.GlobalRef -> Engine.S -> Int
 declaredArityOfRef ref s =
     case ref.g of
         TOpt.Global _ name ->
-            declaredArityOfNode name (Engine.nodeOfId ref.id s.env) s
+            declaredArityOfNode name (Engine.ifaceNodeOfId ref.id s.env) s
 
 
 {-| Returns the declared arity of the global `name` whose node is `maybeNode`,
@@ -2064,7 +2594,7 @@ declaredArityOfNode name maybeNode s =
     case maybeNode of
         Just (TOpt.Link target) ->
             -- A cycle member links to its group's node, where its own definition is found by `name`.
-            nodeArity name (Engine.nodeOf target s.env)
+            nodeArity name (Engine.linkedNodeOf target s.env)
 
         node ->
             nodeArity name node
@@ -2194,7 +2724,14 @@ a reference to the kernel value.
 -}
 kernelAliasOf : TOpt.Global -> Engine.S -> Maybe ( Name, Name, Name )
 kernelAliasOf g s =
-    case Engine.nodeOf g s.env of
+    kernelAliasOfNode (Engine.ifaceNodeOf g s.env) s
+
+
+{-| Does what `kernelAliasOf` does for a global whose node is `node`.
+-}
+kernelAliasOfNode : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Maybe ( Name, Name, Name )
+kernelAliasOfNode node s =
+    case node of
         Just (TOpt.Define (TOpt.VarKernel _ kernelPrefix home name _) _ _) ->
             Just ( kernelPrefix, home, name )
 
@@ -2202,7 +2739,7 @@ kernelAliasOf g s =
             Just ( kernelPrefix, home, name )
 
         Just (TOpt.Link target) ->
-            kernelAliasOf target s
+            kernelAliasOfNode (Engine.linkedNodeOf target s.env) s
 
         _ ->
             Nothing
@@ -2251,7 +2788,7 @@ kernelDeclaredArity (( kernelPrefix, home, name ) as kernelId) s =
         KernelAbiTable.debugArity name
 
     else
-        case CoreDict.get kernelId s.env.kernelAliasArities of
+        case Engine.kernelAliasesOf kernelId s.env of
             Nothing ->
                 Nothing
 
@@ -2316,6 +2853,19 @@ withPapSuccessors g step s0 =
 
                 _ ->
                     ( wp, s1 )
+
+
+{-| Runs `step`, a reference's walk, and when it returns a `WpHonest` type gives
+that type the sets of `g`'s signature (`connectRefSignature`).
+-}
+withRefSignature : TOpt.Global -> TOpt.Meta TypeIds.MVarId -> (Engine.S -> ( WalkPoint, Engine.S )) -> Engine.S -> ( WalkPoint, Engine.S )
+withRefSignature g meta step s0 =
+    case step s0 of
+        ( WpHonest funcVar, s1 ) ->
+            ( WpHonest funcVar, connectRefSignature g meta.tipe funcVar s1 )
+
+        other ->
+            other
 
 
 {-| Returns the member key `p|<global>|<supplied>` of a partial application of

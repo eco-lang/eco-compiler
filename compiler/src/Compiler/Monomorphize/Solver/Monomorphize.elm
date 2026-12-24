@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned, monomorphizeWithKeys, monomorphizeShuffled, Dumps)
+module Compiler.Monomorphize.Solver.Monomorphize exposing (monomorphizeWithReportAssigned, monomorphizeWithKeys, monomorphizeShuffled, monomorphizeStaged, Staged(..), Outcome, runStaged, mapStaged, Dumps)
 
 {-| The driver of the solver-based monomorphizer: it turns a typed optimized
 program graph into a monomorphized one, in which every function is used at one
@@ -61,6 +61,8 @@ changes neither.
 -}
 
 import Array exposing (Array)
+import Bitwise
+import Bytes exposing (Bytes)
 import Compiler.Config as Config
 import Compiler.Core.Id as Id
 import Compiler.Core.Name as Name exposing (Name)
@@ -76,16 +78,21 @@ import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
-import Compiler.Monomorphize.KernelAbi as KernelAbi
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Shuffle as Shuffle
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), S, WorkItem(..))
+import Compiler.Monomorphize.Solver.FlowCheck as FlowCheck
 import Compiler.Monomorphize.Solver.GlobalIds as GlobalIds
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
+import Compiler.Monomorphize.Solver.SettleInputs as SettleInputs
+import Compiler.Monomorphize.Solver.LoopCheck as LoopCheck
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
+import Compiler.Monomorphize.Solver.ReadSet as ReadSet
+import Compiler.Monomorphize.Solver.SpecState as SpecState
+import Compiler.Monomorphize.Solver.StaleCheck as StaleCheck
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Translate as Translate
 import Compiler.Monomorphize.Solver.Zonk as Zonk
@@ -97,7 +104,6 @@ import Compiler.Type.UnionFind as UF
 import Data.BitSet as BitSet
 import Data.Map as DMap
 import Data.NonEmptyList as NE
-import Data.Set as EverySet
 import Dict
 import Hash
 import Kv exposing (Kv)
@@ -122,7 +128,7 @@ drain fails as the module docstring describes.
 -}
 monomorphizeWithReportAssigned : Bool -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String )
 monomorphizeWithReportAssigned stableNames lssConfig limits entryPointName globalTypeEnv assigned =
-    monomorphizeWithKeys { stable = stableNames, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 0, dump = "", unitsDump = "", bundle = True, slicesDump = "" } lssConfig limits entryPointName globalTypeEnv assigned
+    monomorphizeWithKeys { stable = stableNames, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 0, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } lssConfig limits entryPointName globalTypeEnv assigned
         |> Result.map (\( graph, report, _ ) -> ( graph, report ))
 
 
@@ -137,21 +143,104 @@ also holds the monomorphization part of the names dump
 -}
 monomorphizeWithKeys : Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Dumps )
 monomorphizeWithKeys =
-    monomorphizeShuffled 0
+    monomorphizeShuffled Config.default.test
 
 
-{-| `monomorphizeWithKeys` under the order-shuffle switch: a `seed` other than
-0 takes work items in a drawn order (`pickShuffled`) and puts each flush
-round's dirty specs back in a drawn order, so the solver's internal orders
-(member ids, the `$ka` counter, the μ-tie, which spec of a converged class is
-kept) differ from seed 0's. Test only (`test.shuffle` with `test.shuffleSolver`).
+{-| `monomorphizeWithKeys` under the test settings (`Config.TestConfig`). With
+`shuffleSolver`, a `shuffle` seed other than 0 takes work items in another
+order (`pickWork`), so the solver's internal orders (member ids, SpecIds, which
+demand creates a spec) differ from seed 0's; the output must not (MONO\_039).
+The checks and probes of `Compiler.Monomorphize.Solver.StaleCheck` are set here
+too. Test only.
 -}
-monomorphizeShuffled : Int -> Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Dumps )
-monomorphizeShuffled seed names lssConfig limits entryPointName globalTypeEnv assigned =
-    let
-        stableNames =
-            names.stable
+monomorphizeShuffled : Config.TestConfig -> Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, Dumps )
+monomorphizeShuffled test names lssConfig limits entryPointName globalTypeEnv assigned =
+    runStaged (monomorphizeStaged SpecState.noInput test names lssConfig limits entryPointName globalTypeEnv assigned)
 
+
+{-| What the monomorphizer returns: the graph, the LSS census and the dumps, or
+a failure.
+-}
+type alias Outcome =
+    Result String ( Mono.MonoGraph, Maybe String, Dumps )
+
+
+{-| The monomorphizer cut into stages, so that a caller that can read a clock
+(`Builder.Generate`, under `--stats`) can time each one. A `Stage` is a label
+and the work of that stage, which returns the next one.
+-}
+type Staged
+    = Stage String (() -> Staged)
+    | Finished Outcome
+
+
+{-| Runs every stage in turn.
+-}
+runStaged : Staged -> Outcome
+runStaged staged =
+    case staged of
+        Stage _ work ->
+            runStaged (work ())
+
+        Finished outcome ->
+            outcome
+
+
+{-| The stages with `f` applied to the outcome, in a stage of its own.
+-}
+mapStaged : (Outcome -> Outcome) -> Staged -> Staged
+mapStaged f staged =
+    case staged of
+        Stage label work ->
+            Stage label (\() -> mapStaged f (work ()))
+
+        Finished outcome ->
+            Stage "test.shuffle" (\() -> Finished (f outcome))
+
+
+{-| `monomorphizeShuffled` as stages: the setup, the work loop, the reachable
+set, the settle passes, the merge, assembly, prune and naming. Under
+`test.itemTimes` each work item is a stage of its own, labelled `item` and the
+item's global. `state` is the state file of the last build and what to do with
+it (`SpecState`); what to write is in `Dumps.state`.
+-}
+monomorphizeStaged : SpecState.Input -> Config.TestConfig -> Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Staged
+monomorphizeStaged state test names lssConfig limits entryPointName globalTypeEnv assigned =
+    let
+        -- The checks of the loop compare things in the stable form of the monomorphization keys.
+        names1 : Config.NamesConfig
+        names1 =
+            if test.loopCheck /= 0 then
+                { names | monoKeys = True, monoKeysParts = 7 }
+
+            else
+                names
+    in
+    Stage "setup" (\() -> stageSetup state test names1 lssConfig limits entryPointName globalTypeEnv assigned)
+
+
+{-| What the stages after the setup need beside the solver state.
+-}
+type alias StageCtx =
+    { test : Config.TestConfig
+    , names : Config.NamesConfig
+    , lssConfig : Config.LssConfig
+    , flags : EntryPrep.Flags
+    , mainMonoType : Mono.MonoType
+    , mainSpecId : Mono.SpecId
+    , maybeFlagsSpecId : Maybe Mono.SpecId
+    , roots : List Mono.SpecId
+    , initial : S -- the state before the seeds, for the checks of the loop
+    , loop : LoopCheck.Results -- what the checks of the loop found (`test.loopCheck`)
+    , state : SpecState.Input -- the state file of the last build (`names.specState`)
+    , warm : Maybe SpecState.Warm -- that file, when the loop takes specs from it
+    , stateOut : SpecState.Output -- the state file of this build
+    }
+
+
+stageSetup : SpecState.Input -> Config.TestConfig -> Config.NamesConfig -> Config.LssConfig -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Staged
+stageSetup state test names lssConfig limits entryPointName globalTypeEnv assigned =
+    let
         (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
             assigned.graph
 
@@ -163,7 +252,7 @@ monomorphizeShuffled seed names lssConfig limits entryPointName globalTypeEnv as
     in
     case EntryPrep.findEntryPointId assigned.entryHome entryPointName nodesWithIds of
         Nothing ->
-            Err ("No " ++ entryPointName ++ " function found")
+            Finished (Err ("No " ++ entryPointName ++ " function found"))
 
         Just ( mainGlobal, mainType ) ->
             let
@@ -175,7 +264,10 @@ monomorphizeShuffled seed names lssConfig limits entryPointName globalTypeEnv as
 
                 s0 : S
                 s0 =
-                    if names.monoKeys then
+                    if state.mode /= Config.CacheOff then
+                        SpecState.keepFacts s0plain
+
+                    else if names.monoKeys then
                         { s0plain | monoKeys = MonoKeys.init names nodesWithIds }
 
                     else
@@ -189,7 +281,19 @@ monomorphizeShuffled seed names lssConfig limits entryPointName globalTypeEnv as
                                 env0 =
                                     sInit.env
                             in
-                            { sInit | env = { env0 | shuffleSeed = seed } }
+                            { sInit
+                                | env =
+                                    { env0
+                                        | shuffleSeed =
+                                            if test.shuffleSolver then
+                                                test.shuffle
+
+                                            else
+                                                0
+                                        , test = test
+                                    }
+                                , staleLog = Engine.emptyStaleLog (test.staleCheck || test.loopCheck /= 0)
+                            }
 
                 mainMonoType : Mono.MonoType
                 mainMonoType =
@@ -203,93 +307,642 @@ monomorphizeShuffled seed names lssConfig limits entryPointName globalTypeEnv as
 
                 ( maybeFlagsSpecId, s2 ) =
                     seedFlagsInit flags s1
+
+                roots =
+                    case maybeFlagsSpecId of
+                        Just flagsSpecId ->
+                            [ mainSpecId, flagsSpecId ]
+
+                        Nothing ->
+                            [ mainSpecId ]
             in
-            case drain s2 of
-                Err failure ->
-                    Err (Engine.renderFailure failure)
+            stageSignatures
+                { test = test
+                , names = names
+                , lssConfig = lssConfig
+                , flags = flags
+                , mainMonoType = mainMonoType
+                , mainSpecId = mainSpecId
+                , maybeFlagsSpecId = maybeFlagsSpecId
+                , roots = roots
+                , initial = s0
+                , loop = LoopCheck.emptyResults
+                , state = state
+                , warm = Nothing
+                , stateOut = SpecState.noOutput
+                }
+                s2
+
+
+{-| With a state file, every signature is inferred before the loop, which would
+otherwise infer each when it first needs it: the facts of the records name
+signatures, and an inference reads the program, which is not a read of the item
+that happens to need it first.
+-}
+stageSignatures : StageCtx -> S -> Staged
+stageSignatures ctx s =
+    if ctx.state.mode == Config.CacheOff then
+        stageLoop ctx s
+
+    else
+        Stage "signature inference" (\() -> stageLoad ctx (MonoKeys.drainLogs (inferAllSignatures s)))
+
+
+{-| Reads the state file of the last build, with `names.specState` on.
+-}
+stageLoad : StageCtx -> S -> Staged
+stageLoad ctx s =
+    case ( ctx.state.mode, ctx.state.bytes ) of
+        ( Config.CacheOn, Just bytes ) ->
+            Stage "state file: load"
+                (\() ->
+                    case SpecState.parse bytes |> Maybe.andThen (\file -> SpecState.load file s) of
+                        Just ( warm, sLoaded ) ->
+                            stageWarmLoop ctx s warm sLoaded
+
+                        Nothing ->
+                            stageLoop ctx s
+                )
+
+        _ ->
+            stageLoop ctx s
+
+
+{-| The work loop with the records of the state file. When one of them cannot be
+read, or the loop fails, the build goes on from `sCold`, the state before the
+file was read, and translates everything, so that a file can neither fail a
+build nor change its message.
+-}
+stageWarmLoop : StageCtx -> S -> SpecState.Warm -> S -> Staged
+stageWarmLoop ctx sCold warm sLoaded =
+    Stage "work loop"
+        (\() ->
+            case drain (Just warm) sLoaded of
+                Err _ ->
+                    stageLoop ctx sCold
 
                 Ok sDrained ->
-                    let
-                        -- The order of the settle passes matters; see the module docstring.
-                        sSettled =
-                            settleVarSuccessors
-                                (settleVarLambda
-                                    (settleVarSuccessors (settleCtorRows (settleVarCtorRows sDrained)))
-                                )
+                    stageReachable { ctx | warm = Just warm } sDrained
+        )
 
-                        ( ( finalMainSpecId, finalFlagsSpecId ), sFinal ) =
-                            mergeConvergedSpecs mainSpecId maybeFlagsSpecId sSettled
 
-                        rawGraph =
-                            assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsType
+stageLoop : StageCtx -> S -> Staged
+stageLoop ctx s =
+    if ctx.test.itemTimes then
+        case s.worklist of
+            [] ->
+                Stage "work loop: flush" (\() -> stageLoopNext ctx (drainStep Nothing s))
 
-                        holders =
-                            if names.monoKeys then
-                                sFinal.monoKeys.holders
+            (SpecializeGlobal specId) :: _ ->
+                Stage (itemLabel specId s) (\() -> stageLoopNext ctx (drainStep Nothing s))
 
-                            else
-                                FreeLocals.lambdaHolders nodesWithIds
+    else
+        Stage "work loop"
+            (\() ->
+                case drain Nothing s of
+                    Err failure ->
+                        Finished (Err (Engine.renderFailure failure))
 
-                        graph =
-                            withMergeCensus sFinal.lssStats
-                                (if stableNames then
-                                    MemberNames.nameSpecs holders sFinal.lssMemberTable rawGraph (pruneGraph sFinal rawGraph)
+                    Ok sDrained ->
+                        stageReachable ctx sDrained
+            )
 
-                                 else
-                                    pruneGraph sFinal rawGraph
-                                )
 
-                        namesRows =
-                            if stableNames && names.dump /= "" then
-                                MemberNames.dumpRows holders sFinal.lssMemberTable rawGraph graph
+stageLoopNext : StageCtx -> DrainStep -> Staged
+stageLoopNext ctx step =
+    case step of
+        DrainMore s ->
+            stageLoop ctx s
 
-                            else
-                                []
+        DrainDone sDrained ->
+            stageReachable ctx sDrained
 
-                        flagsType =
-                            case flags of
-                                EntryPrep.FlagsFromHost ->
-                                    Mono.programFlagsType mainMonoType
+        DrainFailed failure ->
+            Finished (Err (Engine.renderFailure failure))
 
-                                _ ->
-                                    Nothing
 
-                        report =
-                            if lssConfig.report then
-                                Just (renderLssReport sFinal graph)
+{-| The label of a work item under `test.itemTimes`. Under `test.shuffleSolver`
+another item than the first may be taken, so the label is exact only without it.
+-}
+itemLabel : Mono.SpecId -> S -> String
+itemLabel specId s =
+    case Registry.lookupSpecKey specId s.registry of
+        Just ( Mono.Global (ModuleName.Canonical _ moduleName) name, _ ) ->
+            "item " ++ moduleName ++ "." ++ name
 
-                            else
-                                Nothing
-                    in
-                    if names.monoKeys then
-                        case MonoKeys.finish (names.monoKeysDump /= "") sDrained.registry sDrained.monoKeys of
-                            ( entries, dump ) ->
-                                case ( graph, Maybe.withDefault 0 (Dict.get "mkMemberCycles" entries) ) of
-                                    ( Mono.MonoGraph gr, 0 ) ->
-                                        Ok ( Mono.MonoGraph { gr | nameCensus = Dict.union entries gr.nameCensus }, report, { keys = dump, names = namesRows } )
+        Just ( Mono.Accessor field, _ ) ->
+            "item ." ++ field
 
-                                    ( _, cycles ) ->
-                                        -- A cycle marker depends on where the cycle was entered
-                                        -- (plans/incremental-front-end-03-order-free-output.md B6).
-                                        Err ("names.monoKeys: " ++ String.fromInt cycles ++ " member-key cycle markers (mkMemberCycles; order-dependent, expected 0)")
+        Nothing ->
+            "item ?"
+
+
+stageReachable : StageCtx -> S -> Staged
+stageReachable ctx sDrained =
+    Stage "reachable specs"
+        (\() ->
+            let
+                live =
+                    reachableSpecs ctx.roots sDrained
+
+                -- The specs no root reaches are dropped before the settle passes, so that
+                -- a spec only a discarded translation demanded (`specializeNodeSaturating`,
+                -- kernel devirtualization) feeds no settle and no merge.
+                sLive =
+                    if ctx.test.pruneDead then
+                        StaleCheck.pruneDeadMembers live (dropUnreachable live sDrained)
 
                     else
-                        Ok ( graph, report, { keys = Nothing, names = namesRows } )
+                        dropUnreachable live sDrained
+            in
+            if ctx.test.itemTimes then
+                -- The loop infers a signature when it first needs it, inside a work item.
+                Stage "signature inference (again, from nothing)"
+                    (\() ->
+                        -- The test is always false; it keeps the inference from being dropped as unused.
+                        if (inferAllSignatures ctx.initial).nextMemberId < 0 then
+                            Finished (Err "signature inference: negative member id")
+
+                        else
+                            stageLoopChecks ctx live sDrained sLive
+                    )
+
+            else
+                stageState ctx live sDrained sLive
+        )
+
+
+{-| Makes the state file of this build, from the drained state, before the settle
+passes change it.
+-}
+stageState : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageState ctx live sDrained sLive =
+    if ctx.state.mode == Config.CacheOff then
+        stageLoopChecks ctx live sDrained sLive
+
+    else
+        Stage "state file: write"
+            (\() ->
+                let
+                    s : S
+                    s =
+                        MonoKeys.drainLogs sDrained
+
+                    liveIds : List Mono.SpecId
+                    liveIds =
+                        List.filter (\sid -> BitSet.member sid live) (List.range 0 (Array.length s.nodes - 1))
+                in
+                if ctx.state.mode == Config.CacheVerify then
+                    stageStateVerify ctx live liveIds s sDrained sLive
+
+                else
+                    let
+                        loaded : List ( String, Int )
+                        loaded =
+                            case ctx.warm of
+                                Just warm ->
+                                    [ ( "records", warm.counts.bodies )
+                                    , ( "badStatic", warm.counts.badStatic )
+                                    , ( "badLogged", warm.counts.badLogged )
+                                    , ( "badNames", warm.counts.badNames )
+                                    ]
+
+                                Nothing ->
+                                    [ ( "records", 0 ) ]
+
+                        same : Bool
+                        same =
+                            case ctx.warm of
+                                Just warm ->
+                                    SpecState.unchanged warm liveIds
+
+                                Nothing ->
+                                    False
+                    in
+                    if same then
+                        stageLoopChecks { ctx | stateOut = { bytes = Nothing, counts = loaded ++ [ ( "live", List.length liveIds ), ( "taken", List.length liveIds ) ] } } live sDrained sLive
+
+                    else
+                        let
+                            written : SpecState.Written
+                            written =
+                                SpecState.write ctx.warm liveIds s
+
+                            bytes : Bytes
+                            bytes =
+                                SpecState.encode written.file
+                        in
+                        stageLoopChecks
+                            { ctx
+                                | stateOut =
+                                    { bytes = Just bytes
+                                    , counts = loaded ++ [ ( "live", List.length liveIds ), ( "taken", written.taken ) ] ++ fileCounts written bytes
+                                    }
+                            }
+                            live
+                            sDrained
+                            sLive
+            )
+
+
+fileCounts : SpecState.Written -> Bytes -> List ( String, Int )
+fileCounts written bytes =
+    [ ( "specs", List.length written.file.specs )
+    , ( "rows", List.length written.file.rows )
+    , ( "strings", List.length written.file.strings )
+    , ( "bytes", Bytes.width bytes )
+    ]
+
+
+{-| Under `names.specState = verify`, where the loop translated everything:
+compares the last build's file with what the loop made, and reads this build's
+file back (`SpecState.verify`, `SpecState.readBack`). A difference fails the
+build.
+-}
+stageStateVerify : StageCtx -> BitSet.BitSet -> List Mono.SpecId -> S -> S -> S -> Staged
+stageStateVerify ctx live liveIds s sDrained sLive =
+    let
+        written : SpecState.Written
+        written =
+            SpecState.write Nothing liveIds s
+
+        bytes : Bytes
+        bytes =
+            SpecState.encode written.file
+
+        old : Maybe SpecState.Verdict
+        old =
+            ctx.state.bytes
+                |> Maybe.andThen SpecState.parse
+                |> Maybe.andThen (\file -> SpecState.load file s)
+                |> Maybe.map (\( warm, _ ) -> SpecState.verify warm written)
+    in
+    Stage "state file: read back"
+        (\() ->
+            let
+                back : Maybe SpecState.ReadBack
+                back =
+                    SpecState.parse bytes |> Maybe.map (\file -> SpecState.readBack written file s)
+
+                wrong : List String
+                wrong =
+                    Maybe.withDefault [] (Maybe.map .examples old)
+                        ++ Maybe.withDefault [ "the file cannot be parsed" ] (Maybe.map .examples back)
+
+                oldCounts : List ( String, Int )
+                oldCounts =
+                    case old of
+                        Just v ->
+                            [ ( "kept", v.kept ), ( "wrong", v.wrong ), ( "changed", v.changed ), ( "idle", v.idle ), ( "fresh", v.fresh ), ( "gone", v.gone ) ]
+
+                        Nothing ->
+                            []
+
+                backCounts : List ( String, Int )
+                backCounts =
+                    case back of
+                        Just r ->
+                            [ ( "exact", r.exact ), ( "withVars", r.withVars ), ( "differ", r.differ ), ( "unread", r.unread ), ( "nodeBytes", r.nodeBytes ) ]
+
+                        Nothing ->
+                            []
+            in
+            if List.isEmpty wrong then
+                stageLoopChecks
+                    { ctx | stateOut = { bytes = Just bytes, counts = [ ( "live", List.length liveIds ) ] ++ oldCounts ++ backCounts ++ fileCounts written bytes } }
+                    live
+                    sDrained
+                    sLive
+
+            else
+                Finished (Err ("names.specState verify: records that differ from what was translated (MONO_043):\n" ++ String.join "\n" wrong))
+        )
+
+
+{-| The checks of the loop (`test.loopCheck`), then the settle passes.
+-}
+stageLoopChecks : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageLoopChecks ctx live sDrained sLive =
+    if LoopCheck.bit 1 ctx.test.loopCheck then
+        Stage "loop check: edges"
+            (\() ->
+                stageAlone { ctx | loop = LoopCheck.edges ctx.roots live sDrained ctx.loop } live sDrained sLive
+            )
+
+    else
+        stageAlone ctx live sDrained sLive
+
+
+{-| Every spec, or a sample, translated on its own (`LoopCheck.alone`).
+-}
+stageAlone : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageAlone ctx live sDrained sLive =
+    if LoopCheck.bit 18 ctx.test.loopCheck then
+        Stage "loop check: translated alone"
+            (\() ->
+                stageContributions { ctx | loop = LoopCheck.alone (translator ctx sDrained) (freshState ctx) sDrained ctx.loop }
+                    live
+                    sDrained
+                    sLive
+            )
+
+    else
+        stageContributions ctx live sDrained sLive
+
+
+{-| What `LoopCheck.alone` needs; with bit 16 its translations may read only what
+the records name.
+-}
+translator : StageCtx -> S -> LoopCheck.Translator
+translator ctx sDrained =
+    { seed = seedSpec
+    , process = processItem
+    , sample = ctx.test.loopSample
+    , guard =
+        if LoopCheck.bit 16 ctx.test.loopCheck then
+            Just (ReadSet.guardFor (Id.toComparable ctx.initial.nextMVarId) sDrained)
+
+        else
+            Nothing
+    }
+
+
+{-| The tables the steps after the loop read, rebuilt from each spec's part
+(`LoopCheck.contributions`).
+-}
+stageContributions : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageContributions ctx live sDrained sLive =
+    if LoopCheck.bit 4 ctx.test.loopCheck then
+        Stage "loop check: contributions"
+            (\() ->
+                stageReadSets { ctx | loop = LoopCheck.contributions ctx.test.loopSample live (freshState ctx) sDrained sLive ctx.loop }
+                    live
+                    sDrained
+                    sLive
+            )
+
+    else
+        stageReadSets ctx live sDrained sLive
+
+
+{-| The state of a run that has translated nothing: before the seeds, with every
+signature inferred.
+-}
+freshState : StageCtx -> S
+freshState ctx =
+    MonoKeys.drainLogs (inferAllSignatures ctx.initial)
+
+
+stageReadSets : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageReadSets ctx live sDrained sLive =
+    if LoopCheck.bit 8 ctx.test.loopCheck then
+        Stage "loop check: read sets"
+            (\() ->
+                stageFlows
+                    { ctx | loop = LoopCheck.addRows (ReadSet.rows (MonoKeys.drainLogs (inferAllSignatures (Engine.resetItem sDrained)))) ctx.loop }
+                    live
+                    sDrained
+                    sLive
+            )
+
+    else
+        stageFlows ctx live sDrained sLive
+
+
+{-| The lambda sets of the live specs against the flows between them
+(`FlowCheck.check`).
+-}
+stageFlows : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageFlows ctx live sDrained sLive =
+    if LoopCheck.bit 32 ctx.test.loopCheck then
+        Stage "loop check: flows"
+            (\() ->
+                let
+                    found : FlowCheck.Counts
+                    found =
+                        FlowCheck.check sLive
+                in
+                stageSettle
+                    { ctx
+                        | loop =
+                            ctx.loop
+                                |> LoopCheck.addCounts
+                                    [ ( "lcFlows", found.flows ), ( "lcFlowBad", found.bad ), ( "lcFlowUnknown", found.unknown ), ( "lcFlowSkipped", found.skipped ) ]
+                                |> LoopCheck.addRows found.rows
+                    }
+                    live
+                    sDrained
+                    sLive
+            )
+
+    else
+        stageSettle ctx live sDrained sLive
+
+
+{-| The state with the signature of every global that has a node inferred.
+-}
+inferAllSignatures : S -> S
+inferAllSignatures s =
+    if s.env.lss.enabled then
+        List.foldl (\g acc -> Tuple.second (LssInfer.signatureFor g acc)) s (Engine.nodeGlobals s.env)
+
+    else
+        s
+
+
+{-| The settle passes. Their order matters; see the module docstring.
+
+They are a list, not calls of a local function that takes the next stage: a
+partial application of such a function passed to itself gets the wrong lambda
+set (plans/incremental-front-end-05-skip-global-phase.md, "M0 as measured").
+
+-}
+stageSettle : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageSettle ctx live sDrained sLive =
+    stageSettleGo ctx
+        live
+        sDrained
+        [ ( "settle: set variables in constructor rows", SettleVarCtorRows )
+        , ( "settle: constructor rows", SettleCtorRows )
+        , ( "settle: successors, first", SettleVarSuccessors )
+        , ( "settle: closure results", SettleVarLambda )
+        , ( "settle: successors, second", SettleVarSuccessors )
+        ]
+        sLive
+
+
+type SettlePass
+    = SettleVarCtorRows
+    | SettleCtorRows
+    | SettleVarSuccessors
+    | SettleVarLambda
+
+
+stageSettleGo : StageCtx -> BitSet.BitSet -> S -> List ( String, SettlePass ) -> S -> Staged
+stageSettleGo ctx live sDrained passes s =
+    case passes of
+        [] ->
+            stageMerge ctx live sDrained s
+
+        ( label, pass ) :: rest ->
+            Stage label (\() -> stageSettleGo ctx live sDrained rest (runSettle sDrained.env.lambdaHolders pass s))
+
+
+runSettle : Dict.Dict Int String -> SettlePass -> S -> S
+runSettle holders pass s =
+    case pass of
+        SettleVarCtorRows ->
+            settleVarCtorRows s
+
+        SettleCtorRows ->
+            settleCtorRows holders s
+
+        SettleVarSuccessors ->
+            settleVarSuccessors s
+
+        SettleVarLambda ->
+            settleVarLambda s
+
+
+stageMerge : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageMerge ctx live sDrained sSettled =
+    if LoopCheck.bit 4 ctx.test.loopCheck then
+        Stage "loop check: merge inputs"
+            (\() ->
+                let
+                    ( remap, _ ) =
+                        canonicalMergeRemap sDrained.env.lambdaHolders sSettled
+                in
+                stageMergeNow { ctx | loop = LoopCheck.mergeInputs sDrained.env.lambdaHolders remap sSettled ctx.loop } live sDrained sSettled
+            )
+
+    else
+        stageMergeNow ctx live sDrained sSettled
+
+
+stageMergeNow : StageCtx -> BitSet.BitSet -> S -> S -> Staged
+stageMergeNow ctx live sDrained sSettled =
+    Stage "merge"
+        (\() ->
+            let
+                ( finalRoots, sFinal ) =
+                    mergeConvergedSpecs sDrained.env.lambdaHolders ctx.mainSpecId ctx.maybeFlagsSpecId sSettled
+            in
+            stageAssemble ctx live sDrained finalRoots sFinal
+        )
+
+
+stageAssemble : StageCtx -> BitSet.BitSet -> S -> ( Mono.SpecId, Maybe Mono.SpecId ) -> S -> Staged
+stageAssemble ctx live sDrained ( finalMainSpecId, finalFlagsSpecId ) sFinal =
+    Stage "assemble"
+        (\() ->
+            let
+                flagsType =
+                    case ctx.flags of
+                        EntryPrep.FlagsFromHost ->
+                            Mono.programFlagsType ctx.mainMonoType
+
+                        _ ->
+                            Nothing
+
+                rawGraph =
+                    assembleRawGraph sFinal finalMainSpecId finalFlagsSpecId flagsType
+            in
+            Stage "prune" (\() -> stageNames ctx live sDrained sFinal rawGraph (pruneGraph sFinal rawGraph))
+        )
+
+
+stageNames : StageCtx -> BitSet.BitSet -> S -> S -> Mono.MonoGraph -> Mono.MonoGraph -> Staged
+stageNames ctx live sDrained sFinal rawGraph pruned =
+    let
+        holders =
+            sDrained.env.lambdaHolders
+    in
+    Stage "naming"
+        (\() ->
+            let
+                named =
+                    if ctx.names.stable then
+                        MemberNames.nameSpecs holders sFinal.lssMemberTable rawGraph pruned
+
+                    else
+                        pruned
+            in
+            Stage "census and dumps" (\() -> Finished (stageFinish ctx live sDrained sFinal rawGraph named))
+        )
+
+
+stageFinish : StageCtx -> BitSet.BitSet -> S -> S -> Mono.MonoGraph -> Mono.MonoGraph -> Outcome
+stageFinish ctx live sDrained sFinal rawGraph named =
+    let
+        names =
+            ctx.names
+
+        ( staleCensus, staleRows ) =
+            if ctx.test.staleCheck then
+                StaleCheck.report ctx.roots live sDrained
+
+            else
+                ( Dict.empty, [] )
+
+        graph =
+            withSolverCensus (Dict.union ctx.loop.counts staleCensus) sFinal.lssStats named
+
+        namesRows =
+            if names.stable && names.dump /= "" then
+                MemberNames.dumpRows sDrained.env.lambdaHolders sFinal.lssMemberTable rawGraph graph
+                    ++ staleRows
+
+            else
+                []
+
+        loopDump : Maybe String
+        loopDump =
+            if ctx.test.loopDump /= "" then
+                Just (String.join "\n" (List.reverse ctx.loop.rows) ++ "\n")
+
+            else
+                Nothing
+
+        report =
+            if ctx.lssConfig.report then
+                Just (renderLssReport sFinal graph)
+
+            else
+                Nothing
+    in
+    if names.monoKeys then
+        case MonoKeys.finish (names.monoKeysDump /= "") sDrained.registry sDrained.monoKeys of
+            ( entries, dump ) ->
+                case ( graph, Maybe.withDefault 0 (Dict.get "mkMemberCycles" entries) ) of
+                    ( Mono.MonoGraph gr, 0 ) ->
+                        Ok ( Mono.MonoGraph { gr | nameCensus = Dict.union entries gr.nameCensus }, report, { keys = dump, names = namesRows, loop = loopDump, state = ctx.stateOut } )
+
+                    ( _, cycles ) ->
+                        -- A cycle marker depends on where the cycle was entered
+                        -- (plans/incremental-front-end-03-order-free-output.md B6).
+                        Err ("names.monoKeys: " ++ String.fromInt cycles ++ " member-key cycle markers (mkMemberCycles; order-dependent, expected 0)")
+
+    else
+        Ok ( graph, report, { keys = Nothing, names = namesRows, loop = loopDump, state = ctx.stateOut } )
 
 
 {-| What `monomorphizeWithKeys` dumps on request: the monomorphization keys
 (`names.monoKeysDump`) and the monomorphization part of the names dump
-(`names.dump`, `MemberNames.dumpRows`, empty when off).
+(`names.dump`, `MemberNames.dumpRows`, empty when off); `loop` is the rows of
+the loop checks (`test.loopDump`), and `state` the state file to write
+(`names.specState`).
 -}
 type alias Dumps =
     { keys : Maybe String
     , names : List String
+    , loop : Maybe String
+    , state : SpecState.Output
     }
 
 
-{-| Merges every spec whose registry entry has become the same specialization
-as that of a lower SpecId into that lower spec, so that one (global, type) key
-has one SpecId (MONO\_005). Returns the main and flags-init SpecIds, either
+{-| Merges the specs whose registry entries have become the same specialization
+into one of them, so that one (global, type) key has one SpecId (MONO\_005). Returns the main and flags-init SpecIds, either
 of which may have been merged, and the state.
 
 With LSS on, a spec is filed under the type of the demand that created it, and
@@ -303,7 +956,8 @@ member, and both specs end with the stored type that the stamp gives.
 
 Specs are equal when they have the same global and types that `Mono.eqKeySpec`
 counts as one key, the equality the registry files keys under. Within each
-class the smallest SpecId is kept. The node and registry entry of every other
+class the spec that `canonicalMergeRemap` picks is kept, whatever the SpecIds
+(MONO\_039). The node and registry entry of every other
 spec become `Nothing`, as for a spec that was never created, and every
 `MonoVarGlobal` naming one, `main` and the flags init are pointed at the kept
 spec. The bodies of the specs of one class were
@@ -311,26 +965,11 @@ translated from the same definition and have the same type, so either one
 stands for the other. Merging changes no type, so one sweep finds every class.
 
 -}
-mergeConvergedSpecs : Mono.SpecId -> Maybe Mono.SpecId -> S -> ( ( Mono.SpecId, Maybe Mono.SpecId ), S )
-mergeConvergedSpecs mainSpecId maybeFlagsSpecId s =
+mergeConvergedSpecs : Dict.Dict Int String -> Mono.SpecId -> Maybe Mono.SpecId -> S -> ( ( Mono.SpecId, Maybe Mono.SpecId ), S )
+mergeConvergedSpecs holders mainSpecId maybeFlagsSpecId s =
     let
-        remap =
-            Registry.foldlLive
-                (\idx global monoType ( seen, acc ) ->
-                    let
-                        key =
-                            Mono.SpecKey global monoType
-                    in
-                    case Mono.specKeyMapGet key seen of
-                        Just keptId ->
-                            ( seen, Dict.insert idx keptId acc )
-
-                        Nothing ->
-                            ( Mono.specKeyMapInsert key idx seen, acc )
-                )
-                ( Mono.specKeyMapEmpty, Dict.empty )
-                s.registry
-                |> Tuple.second
+        ( remap, ties ) =
+            canonicalMergeRemap holders s
     in
     if Dict.isEmpty remap then
         ( ( mainSpecId, maybeFlagsSpecId ), s )
@@ -380,9 +1019,9 @@ mergeConvergedSpecs mainSpecId maybeFlagsSpecId s =
                     )
                     s.nodes
 
-            -- plans/incremental-front-end-03-order-free-output.md B6: the kept body is
-            -- the smallest SpecId's, so count the merged bodies that differ from it once
-            -- references are merged and closures numbered in order of appearance.
+            -- plans/incremental-front-end-03-order-free-output.md B6: count the merged
+            -- bodies that differ from the kept one once references are merged and
+            -- closures numbered in order of appearance.
             differ =
                 Dict.foldl
                     (\victim kept n ->
@@ -421,22 +1060,211 @@ mergeConvergedSpecs mainSpecId maybeFlagsSpecId s =
         , { s
             | nodes = nodes1
             , registry = { registry0 | reverseMapping = reverseMapping1 }
-            , lssStats = { stats0 | mergedSpecs = Dict.size remap, mergeBodiesDiffer = differ }
+            , lssStats = { stats0 | mergedSpecs = Dict.size remap, mergeBodiesDiffer = differ, mergeTies = ties }
           }
         )
 
-
-{-| Adds `mergedSpecs` and `mergeBodiesDiffer` (`Engine.LssStats`) to the
-graph's `nameCensus`, the `NAMES` line of `--stats`.
+{-| The specs `roots` reach through the drained nodes' references.
 -}
-withMergeCensus : Engine.LssStats -> Mono.MonoGraph -> Mono.MonoGraph
-withMergeCensus stats (Mono.MonoGraph g) =
+reachableSpecs : List Mono.SpecId -> S -> BitSet.BitSet
+reachableSpecs roots s =
+    let
+        visit stack seen =
+            case stack of
+                [] ->
+                    seen
+
+                sid :: rest ->
+                    if BitSet.member sid seen then
+                        visit rest seen
+
+                    else
+                        let
+                            edges =
+                                case Array.get sid s.nodes of
+                                    Just (Just node) ->
+                                        Tuple.first (collectEdgesAndEffectsFromNode node)
+
+                                    _ ->
+                                        []
+                        in
+                        visit (edges ++ rest) (BitSet.insertGrowing sid seen)
+    in
+    visit roots BitSet.empty
+
+
+{-| The state with the node and registry entry of every spec outside `live`
+(`reachableSpecs`) set to `Nothing`, as `Prune` would, but before the settle
+passes and the merge, which read the registry: a spec that only a discarded
+translation demanded must not take part in them (MONO\_039).
+
+`nodes` gets one entry for each registry entry. The loop leaves it shorter when
+the specs filed last were never scheduled (MONO\_041), and a pass that adds
+specs numbers them from `nextId` and appends their nodes (`CafHoist`).
+
+-}
+dropUnreachable : BitSet.BitSet -> S -> S
+dropUnreachable live s =
+    let
+        registry0 =
+            s.registry
+
+        nodeOf : Int -> Maybe Mono.MonoNode
+        nodeOf sid =
+            if BitSet.member sid live then
+                Maybe.andThen identity (Array.get sid s.nodes)
+
+            else
+                Nothing
+    in
+    { s
+        | nodes = Array.initialize registry0.nextId nodeOf
+        , registry =
+            { registry0
+                | reverseMapping =
+                    Array.indexedMap
+                        (\sid e ->
+                            if BitSet.member sid live then
+                                e
+
+                            else
+                                Nothing
+                        )
+                        registry0.reverseMapping
+            }
+    }
+
+
+{-| The merge map of `mergeConvergedSpecs`, merged spec to kept spec, and how
+often the choice below had to look at SpecIds.
+
+Each class keeps the spec whose filing key, the registry key it was created
+under, renders least by `MemberNames.canonType`. The render does not follow
+SpecIds or member ids, so the choice is a function of the set of specs. Two
+specs of one global have different filing keys, and `canonType` writes
+everything a key distinguishes, with a member as its token, so two renders are
+equal only if two different members have one token. `mergeTies` counts the
+classes where the two least renders are equal, which SpecIds then decide; it is
+0 on every program tried, and the order-shuffle gate fails when it is not.
+-}
+canonicalMergeRemap : Dict.Dict Int String -> S -> ( Dict.Dict Int Int, Int )
+canonicalMergeRemap holders s =
+    let
+        classes =
+            Registry.foldlLive
+                (\idx global monoType acc ->
+                    let
+                        key =
+                            Mono.SpecKey global monoType
+                    in
+                    Mono.specKeyMapInsert key (idx :: Maybe.withDefault [] (Mono.specKeyMapGet key acc)) acc
+                )
+                Mono.specKeyMapEmpty
+                s.registry
+                |> Mono.specKeyMapToList
+                |> List.filterMap
+                    (\( _, ids ) ->
+                        case ids of
+                            _ :: _ :: _ ->
+                                Just ids
+
+                            _ ->
+                                Nothing
+                    )
+    in
+    if List.isEmpty classes then
+        ( Dict.empty, 0 )
+
+    else
+        let
+            filing =
+                List.foldl
+                    (\( Mono.SpecKey _ t, idx ) acc -> Dict.update idx (\v -> Just (t :: Maybe.withDefault [] v)) acc)
+                    Dict.empty
+                    (Mono.specKeyMapToList s.registry.mapping)
+
+            rank idx canon =
+                List.foldl
+                    (\t ( best, c ) ->
+                        let
+                            ( str, c1 ) =
+                                MemberNames.canonType (Mono.specKeyType t) c
+                        in
+                        ( case best of
+                            Just b ->
+                                Just (min b str)
+
+                            Nothing ->
+                                Just str
+                        , c1
+                        )
+                    )
+                    ( Nothing, canon )
+                    (Maybe.withDefault [] (Dict.get idx filing))
+                    |> Tuple.mapFirst (\b -> ( Maybe.withDefault "" b, idx ))
+        in
+        List.foldl
+            (\ids ( ( acc, ties ), canon ) ->
+                let
+                    ( ranked, canon1 ) =
+                        List.foldl (\idx ( rs, c ) -> rank idx c |> Tuple.mapFirst (\r -> r :: rs)) ( [], canon ) ids
+
+                    ( kept, tie ) =
+                        case List.sort ranked of
+                            ( first, idx ) :: ( second, _ ) :: _ ->
+                                ( idx
+                                , if first == second then
+                                    1
+
+                                  else
+                                    0
+                                )
+
+                            ( _, idx ) :: [] ->
+                                ( idx, 0 )
+
+                            [] ->
+                                ( 0, 0 )
+                in
+                ( ( List.foldl
+                    (\idx a ->
+                        if idx == kept then
+                            a
+
+                        else
+                            Dict.insert idx kept a
+                    )
+                    acc
+                    ids
+                  , ties + tie
+                  )
+                , canon1
+                )
+            )
+            ( ( Dict.empty, 0 ), MemberNames.canonInit holders s.lssMemberTable s.registry )
+            classes
+            |> Tuple.first
+
+
+{-| Adds the solver's counts to the graph's `nameCensus`, the `NAMES` line of
+`--stats`: `mergedSpecs`, `mergeBodiesDiffer` and `mergeTies`
+(`Engine.LssStats`), `joinRounds` and `retranslations`, which are 0 without a
+spec budget (MONO\_040), `tieChoice` and `tieEqual` (`Engine.LayoutQualStats`), and the
+entries of `staleCensus` (`test.staleCheck`).
+-}
+withSolverCensus : Dict.Dict String Int -> Engine.LssStats -> Mono.MonoGraph -> Mono.MonoGraph
+withSolverCensus staleCensus stats (Mono.MonoGraph g) =
     Mono.MonoGraph
         { g
             | nameCensus =
-                g.nameCensus
+                Dict.union staleCensus g.nameCensus
                     |> Dict.insert "mergedSpecs" stats.mergedSpecs
                     |> Dict.insert "mergeBodiesDiffer" stats.mergeBodiesDiffer
+                    |> Dict.insert "mergeTies" stats.mergeTies
+                    |> Dict.insert "joinRounds" stats.joinRounds
+                    |> Dict.insert "retranslations" stats.retranslations
+                    |> Dict.insert "tieChoice" stats.layoutQual.tieChoice
+                    |> Dict.insert "tieEqual" stats.layoutQual.tieEqual
         }
 
 
@@ -602,31 +1430,45 @@ union's members to `LPartial` and set annotations, a set becoming an `LPartial`
 where the union is one, and leaves every `LVar` alone; set variables are `settleVarCtorRows`'s concern. One sweep is
 enough, because every union is computed before any row is rewritten.
 
+The fold is not commutative, so each constructor's rows are folded in the order
+of their `MemberNames.canonType` renders, not of their SpecIds (MONO\_039). Rows
+that render alike differ in nothing the union keeps but a boxed variable's id
+or a ⊤'s provenance code.
+
 -}
-settleCtorRows : S -> S
-settleCtorRows s =
+settleCtorRows : Dict.Dict Int String -> S -> S
+settleCtorRows holders s =
     if not s.env.lss.enabled then
         s
 
     else
         let
-            -- Each constructor's rows, in ascending SpecId order, keyed by its comparable global.
+            -- The annotation is needed: without it the row id generalizes to `comparable`, and the subst
+            -- engine (bootstrap Stage 5) compiles the one generic copy reading an unboxed Int as a pointer.
+            canonSort : Dict.Dict String (List ( Mono.SpecId, Mono.MonoType )) -> Dict.Dict String (List ( Mono.SpecId, Mono.MonoType ))
+            canonSort rowsDict =
+                Dict.foldl
+                    (\k rows ( acc, c ) ->
+                        let
+                            ( keyed, c1 ) =
+                                List.foldl
+                                    (\( idx, t ) ( ks, cc ) ->
+                                        MemberNames.canonType t cc |> Tuple.mapFirst (\str -> ( ( str, idx ), ( idx, t ) ) :: ks)
+                                    )
+                                    ( [], c )
+                                    rows
+                        in
+                        ( Dict.insert k (List.map Tuple.second (List.sortBy Tuple.first keyed)) acc, c1 )
+                    )
+                    ( Dict.empty, MemberNames.canonInit holders s.lssMemberTable s.registry )
+                    rowsDict
+                    |> Tuple.first
+
+            -- Each constructor's rows, in canonical order, keyed by its comparable global.
             rowsByCtor : Dict.Dict String (List ( Mono.SpecId, Mono.MonoType ))
             rowsByCtor =
-                Registry.foldlLive
-                    (\idx key monoType acc ->
-                        case ctorRowGlobal s key of
-                            Just ( home, name ) ->
-                                Dict.update (Mono.toComparableGlobal (Mono.Global home name))
-                                    (\v -> Just (( idx, monoType ) :: Maybe.withDefault [] v))
-                                    acc
-
-                            Nothing ->
-                                acc
-                    )
-                    Dict.empty
-                    s.registry
-                    |> Dict.map (\_ rows -> List.reverse rows)
+                SettleInputs.ctorRows s
+                    |> canonSort
 
             enrichRows rows reg =
                 case rows of
@@ -660,27 +1502,6 @@ settleCtorRows s =
         { s | registry = Dict.foldl (\_ rows reg -> enrichRows rows reg) s.registry rowsByCtor }
 
 
-{-| Returns the home and name of a registry key that is a constructor row, a
-`Ctor` or `Box` node, or `Nothing` for any other key.
--}
-ctorRowGlobal : S -> Mono.Global -> Maybe ( ModuleName.Canonical, Name )
-ctorRowGlobal s key =
-    case key of
-        Mono.Global home name ->
-            case Engine.nodeOfMono key s.env of
-                Just (TOpt.Ctor _ _ _) ->
-                    Just ( home, name )
-
-                Just (TOpt.Box _) ->
-                    Just ( home, name )
-
-                _ ->
-                    Nothing
-
-        _ ->
-            Nothing
-
-
 {-| Returns the state with set variables in the constructor rows of the
 registry replaced by the union of the sets the constructor's rows hold at the
 same position, where those rows show the union is complete. Does nothing with
@@ -710,78 +1531,9 @@ settleVarCtorRows s =
 
     else
         let
-            emptyCell =
-                { top = False, flexVar = False, sets = Nothing }
-
-            collectCell marked anno cell =
-                case anno of
-                    Mono.LTop _ ->
-                        { cell | top = True }
-
-                    Mono.LSet ms ->
-                        { cell | sets = Just (Mono.unionSortedInts ms (Maybe.withDefault [] cell.sets)) }
-
-                    -- A lower bound: the value may hold members it does not list.
-                    Mono.LPartial _ ->
-                        { cell | flexVar = True }
-
-                    Mono.LVar _ ->
-                        if marked then
-                            { cell | flexVar = True }
-
-                        else
-                            cell
-
-            collectWalk marked gname path t acc =
-                case t of
-                    Mono.MFunction anno args result ->
-                        let
-                            acc1 =
-                                Dict.update (gname ++ "|" ++ path)
-                                    (\v -> Just (collectCell marked anno (Maybe.withDefault emptyCell v)))
-                                    acc
-
-                            accR =
-                                collectWalk marked gname (path ++ "/r") (Hash.value result) acc1
-                        in
-                        List.foldl
-                            (\( i, a ) accA -> collectWalk marked gname (path ++ "/a" ++ String.fromInt i) (Hash.value a) accA)
-                            accR
-                            (List.indexedMap Tuple.pair args)
-
-                    Mono.MList inner ->
-                        collectWalk marked gname (path ++ "/l") (Hash.value inner) acc
-
-                    Mono.MTuple elems ->
-                        List.foldl
-                            (\( i, e ) accE -> collectWalk marked gname (path ++ "/t" ++ String.fromInt i) (Hash.value e) accE)
-                            acc
-                            (List.indexedMap Tuple.pair (Mono.tupleToList elems))
-
-                    Mono.MRecord fields ->
-                        Dict.foldl (\fname ft a -> collectWalk marked gname (path ++ "/f:" ++ fname) (Hash.value ft) a) acc fields
-
-                    Mono.MCustom _ _ args ->
-                        List.foldl
-                            (\( i, a ) accA -> collectWalk marked gname (path ++ "/c" ++ String.fromInt i) (Hash.value a) accA)
-                            acc
-                            (List.indexedMap Tuple.pair args)
-
-                    _ ->
-                        acc
-
+            cells : Dict.Dict String SettleInputs.CtorCell
             cells =
-                Registry.foldlLive
-                    (\idx key monoType acc ->
-                        case ctorRowGlobal s key of
-                            Just ( _, name ) ->
-                                collectWalk (Dict.member idx s.lssStats.flexCtorSpecs) name "" monoType acc
-
-                            Nothing ->
-                                acc
-                    )
-                    Dict.empty
-                    s.registry
+                SettleInputs.ctorCells s
 
             rewriteWalk gname path t st =
                 case t of
@@ -806,9 +1558,9 @@ settleVarCtorRows s =
                                 case anno of
                                     Mono.LVar _ ->
                                         let
-                                            -- `collectWalk` made a cell at every arrow of these rows, so the get always hits.
+                                            -- `SettleInputs.ctorCells` made a cell at every arrow of these rows, so the get always hits.
                                             cell =
-                                                Maybe.withDefault emptyCell (Dict.get (gname ++ "|" ++ path) cells)
+                                                Maybe.withDefault SettleInputs.emptyCtorCell (Dict.get (gname ++ "|" ++ path) cells)
                                         in
                                         if cell.top then
                                             ( anno, { st2 | skipTop = st2.skipTop + 1 } )
@@ -886,7 +1638,7 @@ settleVarCtorRows s =
             ( registry1, totals ) =
                 Registry.foldlLive
                     (\idx key monoType ( reg, tAcc ) ->
-                        case ctorRowGlobal s key of
+                        case SettleInputs.ctorRowGlobal s key of
                             Just ( ModuleName.Canonical _ moduleName, name ) ->
                                 let
                                     ( rewritten, stEnd ) =
@@ -942,7 +1694,7 @@ off.
 A closure's result set is held in one place: the type of its body, inside the
 node that contains the closure. Registry rows hold the types of specs, not of
 values inside their bodies, so this pass reads the closures, through
-`lambdaHomesOf`.
+`SettleInputs.ofNodes`.
 
 In each row, an arrow whose annotation is an `LSet` opens a context when every
 member of the set is a closure member recorded with as many parameters as the
@@ -962,7 +1714,7 @@ settleVarLambda s =
     else
         let
             homes =
-                lambdaHomesOf s.nodes
+                SettleInputs.ofNodes s.nodes
 
             -- Nothing unless every member has a closure entry of arity `nargs`.
             openCtx ms nargs =
@@ -976,7 +1728,7 @@ settleVarLambda s =
                                 case Dict.get m homes of
                                     Just home ->
                                         if home.arity == Just nargs then
-                                            Just (varMapMerge cm home.cells)
+                                            Just (SettleInputs.mergeCells cm home.cells)
 
                                         else
                                             Nothing
@@ -1127,264 +1879,6 @@ settleVarLambda s =
             |> bumpN "varlam|wrote" totals.wrote
             |> bumpN "varlam|blocked" totals.blocked
             |> bumpN "varlam|mids" (Dict.size homes)
-
-
-{-| Returns, by member id, every closure with an LSS member in the translated
-nodes, except closures inside a closure's captures: its parameter count and
-the cells of its body's type, keyed by position path relative to the closure's
-own arrow, so that `/r` is the body's type.
-
-Closures with the same member have their cells merged. Where they disagree on
-the parameter count the count is `Nothing`, since a path would then name
-different parts of their types.
-
--}
-lambdaHomesOf : Array (Maybe Mono.MonoNode) -> Dict.Dict Int { arity : Maybe Int, cells : Dict.Dict String VarCell }
-lambdaHomesOf nodes =
-    Array.foldl
-        (\entry acc ->
-            case entry of
-                Just (Mono.MonoDefine expr _) ->
-                    lambdaHomesExpr expr acc
-
-                Just (Mono.MonoTailFunc _ expr _) ->
-                    lambdaHomesExpr expr acc
-
-                Just (Mono.MonoPortIncoming expr _) ->
-                    lambdaHomesExpr expr acc
-
-                Just (Mono.MonoPortOutgoing expr _) ->
-                    lambdaHomesExpr expr acc
-
-                _ ->
-                    acc
-        )
-        Dict.empty
-        nodes
-
-
-{-| Returns `acc` with every closure in `e` recorded by `recordLambdaHome`,
-closures nested in other closures included, though not closures in a closure's
-captures.
--}
-lambdaHomesExpr : Mono.MonoExpr -> Dict.Dict Int { arity : Maybe Int, cells : Dict.Dict String VarCell } -> Dict.Dict Int { arity : Maybe Int, cells : Dict.Dict String VarCell }
-lambdaHomesExpr e acc =
-    case e of
-        Mono.MonoClosure info body _ ->
-            lambdaHomesExpr body (recordLambdaHome info body acc)
-
-        Mono.MonoList _ items _ ->
-            List.foldl lambdaHomesExpr acc items
-
-        Mono.MonoCall _ f args _ _ ->
-            List.foldl lambdaHomesExpr (lambdaHomesExpr f acc) args
-
-        Mono.MonoTailCall _ entries _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) acc entries
-
-        Mono.MonoIf branches final _ ->
-            lambdaHomesExpr final
-                (List.foldl (\( c, th ) aa -> lambdaHomesExpr th (lambdaHomesExpr c aa)) acc branches)
-
-        Mono.MonoLet def body _ ->
-            lambdaHomesExpr body
-                (case def of
-                    Mono.MonoDef _ bound ->
-                        lambdaHomesExpr bound acc
-
-                    Mono.MonoTailDef _ _ bound ->
-                        lambdaHomesExpr bound acc
-                )
-
-        Mono.MonoDestruct _ inner _ ->
-            lambdaHomesExpr inner acc
-
-        Mono.MonoCase _ _ decider branches _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa)
-                (List.foldl lambdaHomesExpr acc (lambdaHomeDeciderExprs decider []))
-                branches
-
-        Mono.MonoRecordCreate fields _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) acc fields
-
-        Mono.MonoRecordAccess inner _ _ ->
-            lambdaHomesExpr inner acc
-
-        Mono.MonoRecordUpdate inner updates _ ->
-            List.foldl (\( _, x ) aa -> lambdaHomesExpr x aa) (lambdaHomesExpr inner acc) updates
-
-        Mono.MonoTupleCreate _ items _ ->
-            List.foldl lambdaHomesExpr acc (Mono.tupleToList items)
-
-        _ ->
-            acc
-
-
-{-| Returns the expressions at the `Inline` leaves of a decision tree, consed
-onto `acc`.
--}
-lambdaHomeDeciderExprs : Mono.Decider Mono.MonoChoice -> List Mono.MonoExpr -> List Mono.MonoExpr
-lambdaHomeDeciderExprs d acc =
-    case d of
-        Mono.Leaf (Mono.Inline e) ->
-            e :: acc
-
-        Mono.Leaf (Mono.Jump _) ->
-            acc
-
-        Mono.Chain _ success failure ->
-            lambdaHomeDeciderExprs failure (lambdaHomeDeciderExprs success acc)
-
-        Mono.FanOut _ tests fallback ->
-            lambdaHomeDeciderExprs fallback
-                (List.foldl (\( _, dd ) aa -> lambdaHomeDeciderExprs dd aa) acc (NE.toList tests))
-
-
-{-| Returns `acc` with the closure described by `info` and `body` recorded under
-its LSS member, as `lambdaHomesOf` describes. A closure without a member leaves
-`acc` unchanged.
--}
-recordLambdaHome : Mono.ClosureInfo -> Mono.MonoExpr -> Dict.Dict Int { arity : Maybe Int, cells : Dict.Dict String VarCell } -> Dict.Dict Int { arity : Maybe Int, cells : Dict.Dict String VarCell }
-recordLambdaHome info body acc =
-    case info.lssMember of
-        Just mid ->
-            let
-                bodyType =
-                    Mono.typeOf body
-
-                thisArity =
-                    List.length info.params
-
-                cells =
-                    varCellWalk "/r" bodyType Dict.empty
-            in
-            Dict.update mid
-                (\v ->
-                    Just
-                        (case v of
-                            Just cur ->
-                                { arity =
-                                    if cur.arity == Just thisArity then
-                                        cur.arity
-
-                                    else
-                                        Nothing
-                                , cells = varMapMerge cur.cells cells
-                                }
-
-                            Nothing ->
-                                { arity = Just thisArity, cells = cells }
-                        )
-                )
-                acc
-
-        Nothing ->
-            acc
-
-
-{-| What the arrows at one position path hold, gathered over several types:
-whether any carries ⊤, whether any carries an `LVar` or `LPartial` (`var`), and
-the union of the members of every `LSet` there, `Nothing` when there is none.
--}
-type alias VarCell =
-    { top : Bool, var : Bool, sets : Maybe (List Int) }
-
-
-{-| The cell of a position at which nothing has been seen.
--}
-varCellEmpty : VarCell
-varCellEmpty =
-    { top = False, var = False, sets = Nothing }
-
-
-{-| Returns the cell holding what both cells hold.
--}
-varCellMerge : VarCell -> VarCell -> VarCell
-varCellMerge ca cb =
-    { top = ca.top || cb.top
-    , var = ca.var || cb.var
-    , sets =
-        case ( ca.sets, cb.sets ) of
-            ( Just xs, Just ys ) ->
-                Just (Mono.unionSortedInts xs ys)
-
-            ( Just xs, Nothing ) ->
-                Just xs
-
-            ( Nothing, sb ) ->
-                sb
-    }
-
-
-{-| Returns the two cell maps combined, with the cells at a path both have
-merged.
--}
-varMapMerge : Dict.Dict String VarCell -> Dict.Dict String VarCell -> Dict.Dict String VarCell
-varMapMerge a b =
-    Dict.foldl
-        (\k cell d -> Dict.update k (\v -> Just (varCellMerge (Maybe.withDefault varCellEmpty v) cell)) d)
-        a
-        b
-
-
-{-| Returns `acc` with the annotation of every arrow in `t` added to the cell of
-its position path, `t` itself being at `path`.
--}
-varCellWalk : String -> Mono.MonoType -> Dict.Dict String VarCell -> Dict.Dict String VarCell
-varCellWalk path t acc =
-    case t of
-        Mono.MFunction anno args result ->
-            let
-                acc1 =
-                    Dict.update path
-                        (\v ->
-                            let
-                                c =
-                                    Maybe.withDefault varCellEmpty v
-                            in
-                            Just
-                                (case anno of
-                                    Mono.LTop _ ->
-                                        { c | top = True }
-
-                                    Mono.LVar _ ->
-                                        { c | var = True }
-
-                                    -- A lower bound counts as unresolved.
-                                    Mono.LPartial _ ->
-                                        { c | var = True }
-
-                                    Mono.LSet ms ->
-                                        { c | sets = Just (Mono.unionSortedInts ms (Maybe.withDefault [] c.sets)) }
-                                )
-                        )
-                        acc
-
-                accR =
-                    varCellWalk (path ++ "/r") (Hash.value result) acc1
-            in
-            List.foldl (\( i, a ) aa -> varCellWalk (path ++ "/a" ++ String.fromInt i) (Hash.value a) aa)
-                accR
-                (List.indexedMap Tuple.pair args)
-
-        Mono.MList inner ->
-            varCellWalk (path ++ "/l") (Hash.value inner) acc
-
-        Mono.MTuple elems ->
-            List.foldl (\( i, e ) aa -> varCellWalk (path ++ "/t" ++ String.fromInt i) (Hash.value e) aa)
-                acc
-                (List.indexedMap Tuple.pair (Mono.tupleToList elems))
-
-        Mono.MRecord fields ->
-            Dict.foldl (\fn ft aa -> varCellWalk (path ++ "/f:" ++ fn) (Hash.value ft) aa) acc fields
-
-        Mono.MCustom _ _ args ->
-            List.foldl (\( i, a ) aa -> varCellWalk (path ++ "/c" ++ String.fromInt i) (Hash.value a) aa)
-                acc
-                (List.indexedMap Tuple.pair args)
-
-        _ ->
-            acc
 
 
 {-| Returns the state with set variables below sets of partially applicable
@@ -2626,7 +3120,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                     in
                     ( built, Dict.insert ck built cache0 )
 
-        -- Closure body cells by member, as `lambdaHomesOf` builds them, with pass-through marked.
+        -- Closure body cells by member, as `SettleInputs.ofNodes` builds them, with pass-through marked.
         vf3RecordLambda info body t acc =
             case info.lssMember of
                 Just mid ->
@@ -2722,7 +3216,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                 _ ->
                     acc
 
-        vf3LambdaHomes =
+        vf3SettleInputs =
             Array.foldl
                 (\entry acc ->
                     case entry of
@@ -2810,7 +3304,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                                             ( Err "otherHead", c )
 
                                                 "l" :: _ ->
-                                                    case Dict.get m vf3LambdaHomes of
+                                                    case Dict.get m vf3SettleInputs of
                                                         Just lcells ->
                                                             ( Ok ( vf3MergeMaps cm lcells, vf3TagJoin mtag "l" ), c )
 
@@ -2922,7 +3416,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
 
         -- Singleton `l|` arrows whose result is still an `LVar`, by the closure's parameter count.
         m2Homes =
-            lambdaHomesOf g.nodes
+            SettleInputs.ofNodes g.nodes
 
         m2StageWalk t acc =
             case t of
@@ -3042,7 +3536,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                 ++ "\nvarfix3g: "
                 ++ gLine
                 ++ "\nvarlam: midsRecorded="
-                ++ String.fromInt (Dict.size vf3LambdaHomes)
+                ++ String.fromInt (Dict.size vf3SettleInputs)
                 ++ " withArrowResult="
                 ++ String.fromInt
                     (Dict.foldl
@@ -3054,7 +3548,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                 n
                         )
                         0
-                        vf3LambdaHomes
+                        vf3SettleInputs
                     )
                 ++ " cleanResult="
                 ++ String.fromInt
@@ -3072,7 +3566,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                     n
                         )
                         0
-                        vf3LambdaHomes
+                        vf3SettleInputs
                     )
                 ++ " contamResult="
                 ++ String.fromInt
@@ -3090,7 +3584,7 @@ renderLssReport sFinal (Mono.MonoGraph g) =
                                     n
                         )
                         0
-                        vf3LambdaHomes
+                        vf3SettleInputs
                     )
 
         -- Each remaining `LVar` position against its global's signature: trivial, or fewer arrows.
@@ -3802,7 +4296,7 @@ argFlowCensusBlock census =
 {-| Returns the engine state before any spec exists, for an entry point in
 `currentModule`. The type-variable supply continues from the assignment's next
 id and the member-id supply from its next source-lambda id, so no member id
-equals a source lambda's id. The super table starts as the assignment's.
+equals a source lambda's id. `Env.superStatic` is the assignment's super table.
 -}
 initState : Config.LssConfig -> Config.SpecLimits -> ModuleName.Canonical -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> AssignMVarIds.GlobalMVarState -> S
 initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarState =
@@ -3817,7 +4311,6 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , ports = []
     , lambdaCounter = 0
     , kernelArgCounter = 0
-    , superTable = mvarState.superVars
     , nextMVarId = mvarState.nextId
     , globalIds = seeded.globalIds
     , lssSignatures = Array.empty
@@ -3826,7 +4319,6 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , nextMemberId = Id.toComparable mvarState.nextLam
     , lssStats = Engine.emptyLssStats
     , monoMemo = Engine.emptyMonoMemo
-    , nodeResolution = Array.empty
     , intern = Intern.empty
     , env =
         { globalIds = seeded.globalIds
@@ -3861,9 +4353,13 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
                 Array.empty
         , kernelAliasArities = LssInfer.kernelAliasArities (DMap.toList nodes)
         , shuffleSeed = 0
+        , test = Config.default.test
+        , lambdaHolders = FreeLocals.lambdaHolders nodes
+        , guard = Nothing
         }
     , currentGlobal = Nothing
     , monoKeys = Engine.disabledMonoKeys
+    , staleLog = Engine.emptyStaleLog False
     , store = Engine.freshStore
     , memo = Dict.empty
     , revMemo = Array.empty
@@ -3875,6 +4371,7 @@ initState lssConfig limits currentModule nodes annotations globalTypeEnv mvarSta
     , dirtySpecs = BitSet.empty
     , dirtyList = []
     , specCountByGlobal = Array.empty
+    , scheduledByGlobal = Kv.empty
     , specParent = Array.empty
     , itemAux = Engine.emptyItemAux
     }
@@ -3943,11 +4440,13 @@ seedSpec global monoType s =
                 Engine.recordFilingType specId monoType s
     in
     ( specId
-    , { s1
-        | registry = reg1
-        , worklist = SpecializeGlobal specId :: s1.worklist
-        , scheduled = BitSet.insertGrowing specId s1.scheduled
-      }
+    , Engine.recordDemand specId
+        monoType
+        { s1
+            | registry = reg1
+            , worklist = SpecializeGlobal specId :: s1.worklist
+            , scheduled = BitSet.insertGrowing specId s1.scheduled
+        }
     )
 
 
@@ -3986,20 +4485,50 @@ Items are taken from the head of the worklist, so the spec scheduled last is
 translated first. After each item, a watchdog failure the item recorded ends the
 drain. When the worklist is empty and some specs are dirty, a flush round puts
 all of them back on the worklist; starting a round once `maxJoinRounds` have run
-is an `EngineBug`, which names up to five of the dirty specs.
+is an `EngineBug`, which names up to five of the dirty specs. Without a spec
+budget no spec is ever dirty (MONO\_040, `Engine.enqueueSpecKeyed`), so the
+flush round is reached only when `lss.maxSpecsPerGlobal` is set (or under the
+fault injection `test.inject`).
+
+With `warm`, the state file of the last build, a spec whose record holds is
+taken from it (`finishItem`).
 
 -}
-drain : S -> Result Failure S
-drain s =
+drain : Maybe SpecState.Warm -> S -> Result Failure S
+drain warm s =
+    case drainStep warm s of
+        DrainMore s1 ->
+            drain warm s1
+
+        DrainDone s1 ->
+            Ok s1
+
+        DrainFailed failure ->
+            Err failure
+
+
+{-| What one step of the drain leaves: more work, the drained state or a
+failure.
+-}
+type DrainStep
+    = DrainMore S
+    | DrainDone S
+    | DrainFailed Failure
+
+
+{-| One step of `drain`: one work item, or the start of a flush round.
+-}
+drainStep : Maybe SpecState.Warm -> S -> DrainStep
+drainStep warm s =
     case s.worklist of
         [] ->
             case s.dirtyList of
                 [] ->
-                    Ok s
+                    DrainDone s
 
                 dirty ->
                     if s.lssStats.joinRounds >= maxJoinRounds then
-                        Err
+                        DrainFailed
                             (EngineBug
                                 ("LSS_010 join flush exceeded "
                                     ++ String.fromInt maxJoinRounds
@@ -4027,9 +4556,14 @@ drain s =
                             stats0 =
                                 s.lssStats
                         in
-                        drain
+                        DrainMore
                             { s
-                                | worklist = List.map SpecializeGlobal (Shuffle.permuteList (s.env.shuffleSeed * 101 + stats0.joinRounds) dirty)
+                                | worklist =
+                                    if s.env.shuffleSeed >= 1001 then
+                                        List.map SpecializeGlobal dirty
+
+                                    else
+                                        List.map SpecializeGlobal (Shuffle.permuteList (s.env.shuffleSeed * 101 + stats0.joinRounds) dirty)
                                 , dirtyList = []
                                 , lssStats = { stats0 | joinRounds = stats0.joinRounds + 1 }
                             }
@@ -4041,52 +4575,143 @@ drain s =
                         ( first, others )
 
                     else
-                        pickShuffled s.env.shuffleSeed s.worklist
+                        pickWork first others s
             in
-            case processItem specId { s | worklist = rest } of
+            case finishItem warm specId { s | worklist = rest } of
                 Err e ->
-                    Err e
+                    DrainFailed e
 
                 Ok s1 ->
                     case s1.itemAux.pendingFailure of
                         Just f ->
-                            Err f
+                            DrainFailed f
 
                         Nothing ->
-                            drain s1
+                            DrainMore s1
 
 
-{-| Takes a work item out of a non-empty worklist under the order-shuffle switch
-(`test.shuffleSolver`, plans/incremental-front-end-03-order-free-output.md B4): one of
-the first eight, drawn from `seed` and their SpecIds, instead of the head. The
-worklist is a set of pending specs, so every order is one the algorithm allows.
-The result still depends on it: under this switch E2E programs get other
-specializations, representations and folds than under seed 0 (part 05 step M7
-owns that). Test only.
+{-| Finishes a work item: installs the spec's record in `warm` when there is one
+that holds (`SpecState.install`), and translates the spec otherwise.
 -}
-pickShuffled : Int -> List WorkItem -> ( WorkItem, List WorkItem )
-pickShuffled seed work =
+finishItem : Maybe SpecState.Warm -> Mono.SpecId -> S -> Result Failure S
+finishItem maybeWarm specId s =
+    case maybeWarm of
+        Nothing ->
+            processItem specId s
+
+        Just warm ->
+            if nodeAlreadyDone specId s then
+                Ok s
+
+            else
+                case SpecState.install warm specId s of
+                    Nothing ->
+                        processItem specId s
+
+                    Just (Ok s1) ->
+                        Ok s1
+
+                    Just (Err message) ->
+                        Err (EngineBug message)
+
+
+{-| Takes the next work item of the worklist `first :: others` under
+`test.shuffleSolver`, in the order the seed names: 1001 and 1002
+`pickAdversarial`, 1003 the oldest pending spec (breadth first), and any other
+seed `pickShuffled`. The worklist is a set of pending specs, so every order is
+one the algorithm allows, and the output is the same under all of them
+(MONO\_039). Test only.
+-}
+pickWork : WorkItem -> List WorkItem -> S -> ( WorkItem, List WorkItem )
+pickWork first others s =
+    if s.env.shuffleSeed == 1001 || s.env.shuffleSeed == 1002 then
+        pickAdversarial (s.env.shuffleSeed == 1001) first others s
+
+    else if s.env.shuffleSeed == 1003 then
+        takeOldest first others
+
+    else
+        pickShuffled s.env.shuffleSeed first others
+
+
+{-| Two orders that keep apart the specs whose stored type mentions a lambda
+set, a set variable or a type variable and those whose type does not. With
+`mentionsFirst` (seed 1001) the newest pending spec that mentions one is taken
+first; otherwise (seed 1002) those specs wait until nothing else is pending,
+oldest first. What the solver keeps from the first demand it meets (a boxed
+variable's id, a member's first mint) is met in opposite orders under the two.
+-}
+pickAdversarial : Bool -> WorkItem -> List WorkItem -> S -> ( WorkItem, List WorkItem )
+pickAdversarial mentionsFirst first others s =
     let
+        wanted (SpecializeGlobal sid) =
+            case Registry.lookupSpecKey sid s.registry of
+                Just ( _, t ) ->
+                    StaleCheck.mentionsOpen t == mentionsFirst
+
+                Nothing ->
+                    False
+
+        go before rest =
+            case rest of
+                [] ->
+                    if mentionsFirst then
+                        ( first, others )
+
+                    else
+                        takeOldest first others
+
+                w :: more ->
+                    if wanted w then
+                        ( w, List.reverse before ++ more )
+
+                    else
+                        go (w :: before) more
+    in
+    go [] (first :: others)
+
+
+{-| Takes the last item of `first :: others`.
+-}
+takeOldest : WorkItem -> List WorkItem -> ( WorkItem, List WorkItem )
+takeOldest first others =
+    case List.reverse others of
+        [] ->
+            ( first, [] )
+
+        w :: restRev ->
+            ( w, first :: List.reverse restRev )
+
+
+{-| Takes the item of `first :: others` drawn from `seed` and the SpecIds of the
+items it draws among: the first eight for a seed up to 50, all of them above
+(plans/incremental-front-end-03-order-free-output.md B4).
+-}
+pickShuffled : Int -> WorkItem -> List WorkItem -> ( WorkItem, List WorkItem )
+pickShuffled seed first others =
+    let
+        work =
+            first :: others
+
         front =
-            List.take 8 work
+            if seed > 50 then
+                work
+
+            else
+                List.take 8 work
 
         mix =
             List.foldl (\(SpecializeGlobal sid) h -> modBy 2147483647 ((h + sid + 1) * 48271)) (modBy 2147483647 (abs seed * 7919 + 1)) front
 
         i =
-            modBy (max 1 (List.length front)) mix
+            modBy (List.length front) mix
     in
-    case List.drop i front of
-        w :: _ ->
-            ( w, List.take i work ++ List.drop (i + 1) work )
+    case List.drop i work of
+        w :: after ->
+            ( w, List.take i work ++ after )
 
         [] ->
-            case work of
-                w :: rest ->
-                    ( w, rest )
-
-                [] ->
-                    ( SpecializeGlobal 0, [] )
+            ( first, others )
 
 
 {-| The number of flush rounds a drain may run; needing another is an
@@ -4106,10 +4731,10 @@ translated again with its stored type, except one whose node has no body (see
 one-parameter function reading the field from its record argument. A global
 with no node in the graph becomes a `MonoExtern`.
 
-After translation, the item's `number` constraints are added to the super table
-as `Engine.harvestSuperTableExcept` describes, leaving out the global's own
-annotation variables, and accessor values in the node are resolved
-(`ResolveAccessorValues.rewriteNode`). For a node with a body the registry type
+After translation, accessor values in the node are resolved
+(`ResolveAccessorValues.rewriteNode`). A `number` constraint the item's store
+learnt is a fact of this spec alone and is dropped with the store: no other
+item reads it (MONO\_028). For a node with a body the registry type
 becomes the node's type, or with LSS on the join of the node's type with the
 stored type, so that no member a demand brought is dropped; at a licensed
 kernel alias (`licensedKernelAliasNode`) a ⊤ the join produced where the stored
@@ -4155,13 +4780,14 @@ processItem specId s =
                     auxR =
                         sItemR.itemAux
 
-                    ( ( demandQ, tieChoices ), sItemK ) =
-                        demandQualifiedFor monoType sItemR
+                    ( demandQ, tieChoices, tieEqual ) =
+                        demandQualifiedFor global monoType sItemR
 
                     -- Set after `resetItem`, which rebuilds `itemAux`.
                     sItem =
-                        { sItemK
-                            | itemAux =
+                        { sItemR
+                            | staleLog = StaleCheck.startItem specId monoType sItemR.staleLog
+                            , itemAux =
                                 { auxR
                                     | currentSpecId = Just specId
                                     , demandQualified = demandQ
@@ -4175,7 +4801,7 @@ processItem specId s =
                                         lq =
                                             st.layoutQual
                                     in
-                                    { st | layoutQual = { lq | tieChoice = lq.tieChoice + 1 } }
+                                    { st | layoutQual = { lq | tieChoice = lq.tieChoice + 1, tieEqual = lq.tieEqual + tieEqual } }
 
                                 else
                                     sItemR.lssStats
@@ -4209,12 +4835,12 @@ processItem specId s =
 
                     Mono.Global home name ->
                         let
-                            ( resolution, sItem2 ) =
-                                resolveGlobalNode home name sItem
+                            maybeNode =
+                                Engine.nodeOfMono global sItem.env
                         in
-                        case resolution.node of
+                        case maybeNode of
                             Nothing ->
-                                Ok (finishNode specId (Mono.MonoExtern monoType) sItem2)
+                                Ok (finishNode specId (Mono.MonoExtern monoType) sItem)
 
                             Just node ->
                                 if nodeAlreadyDone specId s && not (nodeSupportsRetranslation node) then
@@ -4222,31 +4848,28 @@ processItem specId s =
                                     Ok
                                         (let
                                             aux2 =
-                                                sItem2.itemAux
+                                                sItem.itemAux
                                          in
-                                         { sItem2
+                                         { sItem
                                             | currentGlobal = Nothing
                                             , itemAux = { aux2 | currentSpecId = Nothing }
                                          }
                                         )
 
                                 else
-                                    case specializeNodeSaturating 1 name name home node monoType sItem2 of
+                                    case specializeNodeSaturating 1 name name home node monoType sItem of
                                         Err e ->
                                             Err e
 
-                                        Ok ( monoNode0, s1raw ) ->
+                                        Ok ( monoNode0, s1 ) ->
                                             let
-                                                -- The global's own annotation variables are left out: each spec binds them differently.
-                                                s1 =
-                                                    Engine.harvestSuperTableExcept resolution.annIds s1raw
-
                                                 ( monoNode, newLambdaCounter ) =
                                                     ResolveAccessorValues.rewriteNode home s1.lambdaCounter monoNode0
 
                                                 actualType =
                                                     Mono.nodeType monoNode
 
+                                                completionJoin : Maybe CompletionJoin
                                                 completionJoin =
                                                     if s1.env.lss.enabled && nodeSupportsRetranslation node then
                                                         case Registry.lookupSpecKey specId s1.registry of
@@ -4275,16 +4898,18 @@ processItem specId s =
                                                                             ( joined0, 0 )
 
                                                                     -- The global's own spine, stamped again on the joined type; `changedJ` stays as it was.
-                                                                    joined1 =
-                                                                        Tuple.first (Translate.stampSelfSpine (TOpt.Global home name) joinedR s1)
+                                                                    -- The state is kept: the stamp can mint the global's own member, which the demand
+                                                                    -- that filed the spec has minted in the loop but not in a spec translated alone.
+                                                                    ( joined1, sStamped ) =
+                                                                        Translate.stampSelfSpine (TOpt.Global home name) joinedR s1
 
                                                                     censusCells1 =
                                                                         List.repeat recoveredN "rsTop|recovered" ++ censusCells
                                                                 in
-                                                                Just ( changedJ, joined1, censusCells1 )
+                                                                Just { changed = changedJ, joined = joined1, cells = censusCells1, members = sStamped.lssMemberTable, nextMemberId = sStamped.nextMemberId }
 
                                                             Nothing ->
-                                                                Just ( False, actualType, [] )
+                                                                Just { changed = False, joined = actualType, cells = [], members = s1.lssMemberTable, nextMemberId = s1.nextMemberId }
 
                                                     else
                                                         Nothing
@@ -4292,8 +4917,8 @@ processItem specId s =
                                                 registry2 =
                                                     if nodeSupportsRetranslation node then
                                                         case completionJoin of
-                                                            Just ( _, joined, _ ) ->
-                                                                Registry.updateRegistryType specId joined s1.registry
+                                                            Just join ->
+                                                                Registry.updateRegistryType specId join.joined s1.registry
 
                                                             Nothing ->
                                                                 Registry.updateRegistryType specId actualType s1.registry
@@ -4305,23 +4930,26 @@ processItem specId s =
                                                     { s1
                                                         | registry = registry2
                                                         , lambdaCounter = newLambdaCounter
+                                                        , lssMemberTable = Maybe.withDefault s1.lssMemberTable (Maybe.map .members completionJoin)
+                                                        , nextMemberId = Maybe.withDefault s1.nextMemberId (Maybe.map .nextMemberId completionJoin)
                                                     }
 
                                                 s3 =
                                                     case completionJoin of
-                                                        Just ( True, _, _ ) ->
-                                                            Engine.bumpCompletionJoin s2
+                                                        Just join ->
+                                                            if join.changed then
+                                                                Engine.bumpCompletionJoin s2
 
-                                                        Just ( False, _, _ ) ->
-                                                            Engine.bumpCompletionJoinNoop s2
+                                                            else
+                                                                Engine.bumpCompletionJoinNoop s2
 
                                                         Nothing ->
                                                             s2
 
                                                 s4 =
                                                     case completionJoin of
-                                                        Just ( _, _, cells ) ->
-                                                            List.foldl Engine.bumpArgFlowCensus s3 cells
+                                                        Just join ->
+                                                            List.foldl Engine.bumpArgFlowCensus s3 join.cells
 
                                                         Nothing ->
                                                             s3
@@ -4329,33 +4957,67 @@ processItem specId s =
                                             Ok (finishNode specId monoNode s4)
 
 
+{-| The join of a finished spec's result into its stored type: whether it
+changed the stored type, the joined type, the census rows, and the member table
+after the stamp of the global's own spine.
+-}
+type alias CompletionJoin =
+    { changed : Bool
+    , joined : Mono.MonoType
+    , cells : List String
+    , members : Engine.LssMemberTable
+    , nextMemberId : Int
+    }
+
+
 {-| Returns, for each lambda key, the member id that the sets in `monoType`
 carry for a qualified instance of that lambda, according to the member table's
 `lambdaQualified`; empty with LSS off. It becomes `ItemAux.demandQualified`,
 which the μ-tie in `Engine.lambdaInstanceMemberId` consults. Also returns how
-many lambda keys the type carries two or more ids for (`LayoutQualStats.tieChoice`),
-and the state, whose `monoKeys` memo may have grown.
+many lambda keys the type carries two or more ids for
+(`LayoutQualStats.tieChoice`), and for how many of them the least token belongs
+to two ids (`tieEqual`, which must be 0).
+
+A ground member of `current` itself is the member its root lambda takes, and it
+goes under `Engine.rootTieKey` instead of the root lambda's key: it is known
+from the demand alone, where `lambdaQualified` knows it only once some spec of
+`current` has minted it, which depends on the work order (LSS\_018).
 
 When the type carries several ids for one lambda, the one taken is the one
-with the least stable member key (K4, `MonoKeys.memberKey`) under
-`names.monoKeys`, and otherwise the smallest id. Member ids are handed out in
-the order the solver meets the members, so only the first choice is
-independent of that order (plans/incremental-front-end-03-order-free-output.md
-B4). The census `tieChoice` counts the items where the choice is made at all.
+with the least stable token (`MemberNames.canonMember`), not the smallest id,
+because member ids are handed out in the order the solver meets the members.
+The root lambda of another global counts here only once some spec has minted it,
+so `tieChoice` can differ between work orders; the entry it makes is never
+looked up, since only that global's own items mint that lambda.
 -}
-demandQualifiedFor : Mono.MonoType -> S -> ( ( Dict.Dict Int Int, Int ), S )
-demandQualifiedFor monoType s =
+demandQualifiedFor : Mono.Global -> Mono.MonoType -> S -> ( Dict.Dict Int Int, Int, Int )
+demandQualifiedFor current monoType s =
     if not s.env.lss.enabled then
-        ( ( Dict.empty, 0 ), s )
+        ( Dict.empty, 0, 0 )
 
     else
         let
+            qualifiedAs mid =
+                if isOwnGround mid then
+                    Just Engine.rootTieKey
+
+                else
+                    Maybe.map Tuple.first (Kv.get mid s.lssMemberTable.lambdaQualified)
+
+            isOwnGround mid =
+                case ( Kv.get mid s.lssMemberTable.sources, current ) of
+                    ( Just (Engine.SourceGlobal (TOpt.Global h n)), Mono.Global ch cn ) ->
+                        n == cn && h == ch && not (Kv.member mid s.lssMemberTable.provisionalStandalone)
+
+                    _ ->
+                        False
+
             idsByRaw : Dict.Dict Int (List Int)
             idsByRaw =
                 List.foldl
                     (\mid acc ->
-                        case Kv.get mid s.lssMemberTable.lambdaQualified of
-                            Just ( raw, _ ) ->
+                        case qualifiedAs mid of
+                            Just raw ->
                                 Dict.update raw
                                     (\cur ->
                                         case cur of
@@ -4377,48 +5039,50 @@ demandQualifiedFor monoType s =
                     Dict.empty
                     (Mono.collectAnnoMembers monoType)
 
-            pick ids mk =
+            pick ids =
                 case ids of
                     [ only ] ->
-                        ( only, mk )
+                        ( only, False )
 
                     _ ->
-                        if mk.enabled then
-                            List.foldl
-                                (\mid ( acc, m ) ->
-                                    let
-                                        ( key, m1 ) =
-                                            MonoKeys.memberKey s.registry mid m
-                                    in
-                                    ( ( key, mid ) :: acc, m1 )
-                                )
-                                ( [], mk )
-                                ids
-                                |> Tuple.mapFirst (\keyed -> List.minimum keyed |> Maybe.map Tuple.second |> Maybe.withDefault 0)
+                        List.foldl
+                            (\mid ( acc, c ) ->
+                                MemberNames.canonMember mid c |> Tuple.mapFirst (\tok -> ( tok, mid ) :: acc)
+                            )
+                            ( [], MemberNames.canonInit s.env.lambdaHolders s.lssMemberTable s.registry )
+                            ids
+                            |> Tuple.first
+                            |> List.sort
+                            |> least
 
-                        else
-                            ( List.minimum ids |> Maybe.withDefault 0, mk )
+            least : List ( String, Int ) -> ( Int, Bool )
+            least sorted =
+                case sorted of
+                    ( tok, mid ) :: ( tok2, _ ) :: _ ->
+                        ( mid, tok == tok2 )
 
-            ( chosen, ties, mkFinal ) =
-                Dict.foldl
-                    (\raw ids ( acc, n, mk ) ->
-                        let
-                            ( mid, mk1 ) =
-                                pick ids mk
-                        in
-                        ( Dict.insert raw mid acc
-                        , if List.length ids > 1 then
-                            n + 1
+                    ( _, mid ) :: [] ->
+                        ( mid, False )
 
-                          else
-                            n
-                        , mk1
-                        )
-                    )
-                    ( Dict.empty, 0, s.monoKeys )
-                    idsByRaw
+                    [] ->
+                        ( 0, False )
+
+            picked =
+                Dict.map (\_ ids -> pick ids) idsByRaw
         in
-        ( ( chosen, ties ), { s | monoKeys = mkFinal } )
+        ( Dict.map (\_ ( mid, _ ) -> mid) picked
+        , Dict.foldl
+            (\_ ids n ->
+                if List.length ids > 1 then
+                    n + 1
+
+                else
+                    n
+            )
+            0
+            idsByRaw
+        , Dict.size (Dict.filter (\_ ( _, equal ) -> equal) picked)
+        )
 
 
 {-| Returns how many lambda families hold two or more member ids
@@ -4440,12 +5104,21 @@ The store only gains bindings during an item, so the next pass reads them. It
 has to happen here, with the store in hand, because a later flush round would
 start from a fresh store and repeat the same read. When pass `attempt` reaches
 `maxSaturationPasses` with a stale read left, the result is an `EngineBug`.
-Specs enqueued by an earlier pass remain, and pruning drops any that nothing
-references.
+A spec that only an earlier pass demanded keeps its registry entry and is never
+translated.
 
 -}
 specializeNodeSaturating : Int -> Name -> Name -> ModuleName.Canonical -> TOpt.Node TypeIds.MVarId -> Mono.MonoType -> S -> Result Failure ( Mono.MonoNode, S )
-specializeNodeSaturating attempt reqName name home node monoType s =
+specializeNodeSaturating attempt reqName name home node monoType sIn =
+    let
+        -- Stale-demand check: demands of an earlier, discarded pass of this item are never final.
+        s =
+            if attempt > 1 && sIn.staleLog.on then
+                { sIn | staleLog = StaleCheck.discardPass sIn.itemAux.currentSpecId sIn.staleLog }
+
+            else
+                sIn
+    in
     case specializeNode reqName name home node monoType s of
         ( monoNode, s1 ) ->
             if not (staleResidualRead s1) then
@@ -4552,101 +5225,6 @@ portNode incoming home name canType monoType s =
             )
 
 
-{-| Returns the node of the global `name` of `home` and its annotation variable
-ids (`nodeAnnotationIds`), memoized per global id in `nodeResolution`, which
-`resetItem` keeps, so every spec of a global after the first reuses them. A
-global that `env.globalIds` does not number has no node, so its resolution is
-empty and is not memoized.
--}
-resolveGlobalNode : ModuleName.Canonical -> Name -> S -> ( Engine.NodeResolution, S )
-resolveGlobalNode home name s =
-    case GlobalIds.idOf (Mono.Global home name) s.env.globalIds of
-        Nothing ->
-            ( { node = Nothing, annIds = EverySet.empty }, s )
-
-        Just gid ->
-            case Array.get gid s.nodeResolution of
-                Just (Just resolution) ->
-                    ( resolution, s )
-
-                _ ->
-                    let
-                        node =
-                            Engine.nodeOfId gid s.env
-
-                        annIds =
-                            case node of
-                                Just n ->
-                                    nodeAnnotationIds s.env 8 n
-
-                                Nothing ->
-                                    EverySet.empty
-
-                        resolution =
-                            { node = node, annIds = annIds }
-                    in
-                    ( resolution, { s | nodeResolution = arraySetGrowing gid (Just resolution) s.nodeResolution } )
-
-
-{-| Returns the ids of the type variables in the types of `node`: its
-annotation, the types of every member of a cycle, and those of a link's target,
-following at most `depth` links. A kernel or effect manager has none.
--}
-nodeAnnotationIds : Engine.Env -> Int -> TOpt.Node TypeIds.MVarId -> EverySet.EverySet Int Int
-nodeAnnotationIds env depth node =
-    let
-        fromCans ts =
-            EverySet.fromList identity (List.map Id.toComparable (List.foldl (\t acc -> KernelAbi.freeVarIds t acc) [] ts))
-
-        defType def =
-            case def of
-                TOpt.Def _ _ _ t ->
-                    t
-
-                TOpt.TailDef _ _ _ _ t _ ->
-                    t
-    in
-    case node of
-        TOpt.Define _ _ meta ->
-            fromCans [ meta.tipe ]
-
-        TOpt.TrackedDefine _ _ _ meta ->
-            fromCans [ meta.tipe ]
-
-        TOpt.Cycle _ valueDefs funcDefs _ ->
-            fromCans (List.map (\( _, vexpr ) -> TOpt.typeOf vexpr) valueDefs ++ List.map defType funcDefs)
-
-        TOpt.PortIncoming meta ->
-            fromCans [ meta.tipe ]
-
-        TOpt.PortOutgoing meta ->
-            fromCans [ meta.tipe ]
-
-        TOpt.Ctor _ _ canType ->
-            fromCans [ canType ]
-
-        TOpt.Enum _ canType ->
-            fromCans [ canType ]
-
-        TOpt.Box canType ->
-            fromCans [ canType ]
-
-        TOpt.Link target ->
-            if depth <= 0 then
-                EverySet.empty
-
-            else
-                case Engine.nodeOf target env of
-                    Just targetNode ->
-                        nodeAnnotationIds env (depth - 1) targetNode
-
-                    Nothing ->
-                        EverySet.empty
-
-        _ ->
-            EverySet.empty
-
-
 {-| Returns a `MonoDefine` of `expr` at `demand`. The definition's annotation is
 unified with `demand` first (`Translate.demandUnifyRoot`), so the body is read
 at that instantiation, and the node's type is the translated body's type.
@@ -4735,9 +5313,9 @@ licensedKernelAliasNode nd s =
             False
 
 
-{-| Returns the state with `monoNode` stored as the node of `specId` and the
-item closed: no global or spec is current,
-and `qLog` is empty; with `names.monoKeys` on the item's record is taken
+{-| Returns the state with `monoNode` stored as the node of `specId`, the specs it
+references scheduled (`Engine.scheduleReferenced`) and the item closed: no global
+or spec is current, and `qLog` is empty; with `names.monoKeys` on the item's record is taken
 (`MonoKeys.endItem`). First the item's read-backs are replayed
 (`Store.rezonkSettled`) and its constraints checked against the store
 (`Store.qShadowCensus`); both only add to the census, and both must run now,
@@ -4751,16 +5329,21 @@ finishNode specId monoNode s =
             Store.rezonkSettled s
 
         sQ =
-            Store.qShadowCensus sSettled
+            StaleCheck.inject specId (Store.qShadowCensus sSettled)
+
+        -- Before the item is closed: the item is the parent of the specs it leads to.
+        sScheduled =
+            Engine.scheduleReferenced (Tuple.first (collectEdgesAndEffectsFromNode monoNode)) sQ
 
         aux =
-            sQ.itemAux
+            sScheduled.itemAux
     in
     -- With names.monoKeys on, the item's stable record is taken here (NAME_002).
     MonoKeys.endItem specId
         monoNode
-        { sQ
-            | nodes = arraySetGrowing specId (Just monoNode) sQ.nodes
+        { sScheduled
+            | nodes = arraySetGrowing specId (Just monoNode) sScheduled.nodes
+            , staleLog = StaleCheck.commit specId monoNode sScheduled
             , currentGlobal = Nothing
 
             -- So a member minted between items is not qualified by this spec.
@@ -5064,12 +5647,12 @@ ctorBackedGlobal env fuel g =
 
 
 {-| Returns `rawGraph` pruned and closed by `Prune.pruneUnreachableSpecs`, given
-the drained state's type-variable supply and super table.
+the drained state's type-variable supply and the type checker's super table.
 -}
 pruneGraph : S -> Mono.MonoGraph -> Mono.MonoGraph
 pruneGraph s rawGraph =
     Prune.pruneUnreachableSpecs
-        (State.initMVarEnv s.nextMVarId s.superTable)
+        (State.initMVarEnv s.nextMVarId s.env.superStatic)
         s.env.globalTypeEnv
         rawGraph
 

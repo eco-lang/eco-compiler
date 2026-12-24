@@ -1038,16 +1038,22 @@ generateListTemplateBody ctx funcName info params monoType =
         kinds ks =
             ArrayAttr (Just I64) (List.map (IntAttr Nothing) ks)
 
-        -- One op over `operands` (with the captures after them for a callback op), giving `resTy`.
         emit : String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Bool -> List MlirRegion -> Maybe ( List MlirOp, Ctx.Context )
-        emit opName operands resTy attrs withCallback regions =
+        emit =
+            emitFrom ctx0
+
+        -- One op over `operands` (with the captures after them for a callback op), giving `resTy`.
+        -- `ctxStart` is the context the op's regions left: they are inside the function, so the names
+        -- they use are taken.
+        emitFrom : Ctx.Context -> String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Bool -> List MlirRegion -> Maybe ( List MlirOp, Ctx.Context )
+        emitFrom ctxStart opName operands resTy attrs withCallback regions =
             let
                 ( projOps, captureVars, ctxP ) =
                     if withCallback then
-                        projectCaptures ctx0
+                        projectCaptures ctxStart
 
                     else
-                        ( [], [], ctx0 )
+                        ( [], [], ctxStart )
 
                 allOperands =
                     operands ++ captureVars
@@ -1113,8 +1119,8 @@ generateListTemplateBody ctx funcName info params monoType =
 
         ( ListTemplate.TFilterMap, [ f, xs ] ) ->
             case filterMapRegions ctx0 params info.resultKind of
-                Just regions ->
-                    emit "eco.list.filter_map" [ f, xs ] Types.ecoValue callbackAttrs True regions
+                Just ( regions, ctxRegions ) ->
+                    emitFrom { ctxRegions | varMappings = ctx0.varMappings } "eco.list.filter_map" [ f, xs ] Types.ecoValue callbackAttrs True regions
 
                 Nothing ->
                     Nothing
@@ -1155,9 +1161,9 @@ generateListTemplateBody ctx funcName info params monoType =
 
 {-| The `is_just` and `payload` regions of `filterMap`'s op: each takes the callback's result, a `Maybe`,
 and yields whether it is a `Just` (as the pattern code tests the `Nothing` constructor) and its field, of
-slot kind `payloadKind`. A nullable `Maybe` (MONO_033) is its field itself, and `Nothing` its null word.
+slot kind `payloadKind`. The context returned has the names the regions use taken. A nullable `Maybe` (MONO_033) is its field itself, and `Nothing` its null word.
 -}
-filterMapRegions : Ctx.Context -> List ( Name.Name, Mono.MonoType ) -> Int -> Maybe (List MlirRegion)
+filterMapRegions : Ctx.Context -> List ( Name.Name, Mono.MonoType ) -> Int -> Maybe ( List MlirRegion, Ctx.Context )
 filterMapRegions ctx params payloadKind =
     case params of
         ( _, Mono.MFunction _ _ maybeTyH ) :: _ ->
@@ -1229,13 +1235,15 @@ filterMapRegions ctx params payloadKind =
                                     ( coerceOps, pv, c8 ) =
                                         Expr.coerceResultToType c7 rootVar Types.ecoValue pMlir
 
-                                    ( _, y2 ) =
+                                    ( c9, y2 ) =
                                         yieldOf c8 pv pMlir
                                 in
                                 Just
-                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] [ isWordOp, trueOp, xorOp ] y1
-                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] coerceOps y2
-                                    ]
+                                    ( [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] [ isWordOp, trueOp, xorOp ] y1
+                                      , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] coerceOps y2
+                                      ]
+                                    , c9
+                                    )
 
                             Nothing ->
                                 let
@@ -1265,13 +1273,15 @@ filterMapRegions ctx params payloadKind =
                                             (Mono.MonoIndex 0 (Mono.CustomContainer "Just") pTy (Mono.MonoRoot rootName maybeTy))
                                             pMlir
 
-                                    ( _, y2 ) =
+                                    ( c8, y2 ) =
                                         yieldOf c7 pv pMlir
                                 in
                                 Just
-                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] (testOps ++ [ trueOp, xorOp ]) y1
-                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] pathOps y2
-                                    ]
+                                    ( [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] (testOps ++ [ trueOp, xorOp ]) y1
+                                      , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] pathOps y2
+                                      ]
+                                    , c8
+                                    )
 
         _ ->
             Nothing

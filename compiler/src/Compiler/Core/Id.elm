@@ -1,4 +1,4 @@
-module Compiler.Core.Id exposing (Id, toComparable, first, succ)
+module Compiler.Core.Id exposing (Id, toComparable, fromComparable, first, succ)
 
 {-| An integer identity is easily mistaken for an identity of another kind,
 because both are plain numbers. This module gives each kind of identity a type
@@ -15,12 +15,13 @@ supplies of the same kind produce the same ids, and applying `succ` twice to
 one id gives the same id twice. Keeping the ids of a kind unique is up to
 whoever holds the supply.
 
-@docs Id, toComparable, first, succ
+@docs Id, toComparable, fromComparable, first, succ
 
 -}
 
 
-{-| An identity of kind `a`, made only by `first` and `succ`.
+{-| An identity of kind `a`, made by `first` and `succ`, or by `fromComparable`
+from the number of one that was.
 
 Every id is therefore some number of `succ` steps from `first`, and two ids of
 the same kind are `==` exactly when they are the same number of steps from it.
@@ -42,6 +43,15 @@ The kind is lost: ids of different kinds at the same position give the same
 toComparable : Id a -> Int
 toComparable (Id n) =
     n
+
+
+{-| Returns the id that is `n` `succ` steps from `first`: the inverse of
+`toComparable`, for a reader of a table keyed by its result. A number that no id
+of the kind gave makes an id that names nothing.
+-}
+fromComparable : Int -> Id a
+fromComparable n =
+    Id n
 
 
 {-| The id at the start of every supply, of whatever kind is needed. Its

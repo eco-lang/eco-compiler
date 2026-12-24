@@ -1,6 +1,7 @@
 ---
-status: not-started
-updated: 2026-12-22
+status: partial
+updated: 2026-12-24
+remaining: "steps M-1, M0, R1 to R3, the correctness fixes, the parameter-set fix (LSS_046) and S0 to S7 are done (S4, fragment reuse, and S5 to S7, the state file and the warm loop, are off by default); S8 to S16 are not started; older faults on record, with expected-failure tests: generic local functions given a boxed Int (two tests), a wrong lambda set and an unbound variable in mutually recursive local functions; the subst engine still skips a variable whose outer type is open"
 ---
 
 # Part 05: skipping the global phase for unchanged code
@@ -234,7 +235,8 @@ current tree (after part 04 C3 and the rebase onto master) as
 `/tmp/stable-ids/m1-research/rebase/order-free-3.patch`; follow-up research of 2026-12-22 is under
 "Follow-up research" below and raises the recommended value to 478 (222 plus the new bit 256), and
 then, after a counterexample was built ("Stale demands: the counterexample and two fixes"), to
-**328158** (478 plus the new bits 65536 and 262144).
+**1376734** (478 plus the new bits 65536, 262144 and 1048576; see also "Stale demands, part
+two" and "Proof obligations").
 
 The probe is valid: it picks among pending specs and permutes the dirty lists, both free choices
 of a correct solver. It was strengthened to draw from the whole work list (seeds above 50).
@@ -247,6 +249,7 @@ of a correct solver. It was strengthened to draw from the whole work list (seeds
 | **Stored type of a spec**: a key treats an open number and `Int` as equal, and the first demand's type was kept. | one call decision in 1 program | **The stored type is the join over all demands, with open number joined with `Int` giving `Int` (64).** The join is monotone and of finite height; a late `Int` demand marks the spec dirty and it is translated again by the existing path for grown stored types. `Float` is always a separate key, and member keys already map an open number to `Int`. Members can still go stale when a key moves on re-translation (see "Follow-up research", stale demands and dead members); they do not reach output. |
 | **Stale `Int` demands**: a superseded translation's demand at `Int` stays joined into its callee, so the callee's stored type, and through it its lambda set and symbol, depends on which translations happened to be superseded. Built as programs Cx14, Cx16 and Cx17; names only, no wrong result. | symbol names in 3 hand-written programs; nothing on the corpus or the self-compile | **An open number is closed to `Int` when a spec is enqueued, before keying and storing (65536).** The key already treats the two as equal and prune closes them anyway, so the ABI is unchanged; a number join can then never mark a spec dirty. Prototype only. |
 | **Recursion tie of a root lambda's member**: `demandQualifiedFor` recognises the member only after some spec has minted it, so the tie depends on order even with no re-translation. Latent at 478; exposed by bit 65536. | 6 end-to-end programs with bit 65536 alone | **The spec's own ground members are recognised directly (262144).** Prototype only; its effect on LSS_018's termination rests on test runs. |
+| **Re-translation from a completed type**: completion rewrites a spec's stored type (`stampSelfSpine` drops foreign members from its own arrows; the body can add top), so a later demand at the same key looks like growth and the spec is translated again from a type that depends on order. Built as programs Ls15, Ls20, Ls21 and Ls22: direct calls become unknown calls by seed; printed results equal. | code in 4 hand-written programs; one harmless re-translation (`List.cons`) on the self-compile; nothing on the corpus | **A demand that hits an existing key is neither joined nor marked dirty (1048576), with no spec budget.** With bit 65536, equal keys mean equal demanded types, so each spec is translated exactly once, from its key. Prototype only. |
 | **Constructor-row settle**: a fold in SpecId order that is not commutative. | names of 3 specs on the self-compile | Sort the rows canonically (2). |
 | **Merge of converged specs** kept the smallest SpecId. | names | Keep the least canonical type (4). |
 | **Stale specs** left by superseded translations entered the settles and the merge. | nothing measured | Drop unreachable nodes before the settles (16). |
@@ -276,8 +279,8 @@ of a correct solver. It was strengthened to draw from the whole work list (seeds
 
 ### Follow-up research (2026-12-22, on the rebased prototype)
 
-Scratch: `/tmp/stable-ids/m1-research/{rebase,stale,picks}/` (patches, scripts, logs). Nothing
-is in the tree yet.
+Scratch: `/tmp/stable-ids/m1-research/{rebase,stale,picks}/` (patches, scripts, logs). It
+landed as step M-1.
 
 **Rebase and gates.** `order-free-2.patch` applied to the current tree without conflicts
 (`order-free-3.patch`).
@@ -387,6 +390,75 @@ programs in `cx/src/`, rows in `runs/{fp-e2e,f3-D-e2e,f4-e2e}/rows.tsv`, self-co
   carry weight are byte equality across seeds (1001 to 1003 included) and the re-translation
   count. Not run: the Elm tests, the JVM path, bootstrap, timing.
 
+**Stale demands, part two: lambda sets (2026-12-22, late).** With both fixes on, four more
+hand-written programs (`cx/src/Ls15`, `Ls20`, `Ls21`, `Ls22`) still give two outputs by seed.
+The cause is not a stale demand: a re-translation starts from the spec's own *completed* type.
+
+- **Mechanism.** With bit 65536, equal keys mean equal lambda sets, so a demand adds nothing
+  beyond the key. Completion then rewrites the stored type (`stampSelfSpine` drops foreign
+  members from the spec's own arrows; the body can add top). A later demand at the same key
+  looks like growth, and the spec is translated again from (completed type joined with the key).
+  In Ls15 a parameter's set goes from `{inc}` to top and direct calls to `g` become
+  `segmentation_unknown`.
+- **The `List.cons` re-translation** on the self-compile is this, harmlessly: completion dropped
+  member 56377 from `List.cons#28741`, a demand at the same key from `Utils.Main.filterM#53307`
+  put it back, both translations had the same input and result, and a kernel alias demands
+  nothing. Member 56377 is `Basics.identity` (settled in step M-1 from the demand and the source):
+  `filterM` returns `(::) x` or `identity` from an `if`, so the second arrow of its `List.cons`
+  carries {`List.cons` applied to one argument, `identity`}, and `stampSelfSpine` keeps only the
+  spec's own partial application there.
+- **Fix 3 (bit 1048576, in `enqueueSpecKeyed`):** with no spec budget, a hit at an existing key is
+  never joined or marked dirty. Each spec is translated once, from its key. At 478 + 65536 +
+  262144 + 1048576 (+ 4096 for the checker = 1380830): the four programs give one output each
+  (Ls15 over 14 seeds, the others over 34); the corpus has 0 programs with more than one output
+  under seeds 0, 1, 7, 1001 and 1003, and seed 0 is byte-identical to the two-fix output; the
+  self-compile is unchanged (seeds 0, 1001, 1003) with 0 re-translations.
+- **Other attempts, one output each** (seeds 0 to 30 and 1001 to 1003): Ls1 to Ls14, Ls16 to
+  Ls19, Lv1, Lv2 (constructor data, partial application, recursion, mutual recursion). Endless
+  mutual dirtying looks possible from the code before fix 3; it could not be triggered.
+- **Checker.** `sdSccCand` compared numbers only. Added: `sdSetCand` (a stale set member in a
+  reachable stored type) and five more counters; positive control bit 524288 (253 injected, 211
+  counted; Ls15 fires it without injection). Corpus at the two-fix value, seven seeds: 0
+  re-translations, 0 `sdSetCand`, 0 programs with more than one output. **The corpus lacks this
+  shape**, so Ls15 and Ls20 to Ls22 join it.
+- **With a spec budget** (`maxSpecsPerGlobal` above 0) demands with different sets share a key and
+  real set joins return; fix 3 does not cover that. Caching stays off with a budget.
+- Patch: `stale/lambda-set-check.patch` (on `fixpoint-check.patch`); compiler `rb/eco-fp6`; logs
+  `logs/{f5,f6}-{e2e,self}.txt`, `logs/f6-V-e2e.txt`.
+
+**Six programs whose text MLIR does not parse** ("redefinition of SSA value"):
+`SeqDictCollisionTest`, `KernelBuiltFieldsTest`, `TestFuzzSmokeTest`,
+`TestHtmlEventMapPrimitiveHandlerTest`, `TestHtmlEventMixedMsgTest`,
+`TestHtmlEventPrimitiveMsgTest`. The current compiler fails the same way with the flag off;
+bytecode lowers for all six and five run (the sixth is a documented XFAIL). Likely cause, from
+reading only: `filterMapRegions` in `GenerateMlir/Functions.elm` discards its final context, so
+the `eco.list.filter_map` result reuses `%4` from its own region. Fixed
+2026-12-23 ("Correctness fixes as landed"); the cause was as written here.
+
+### Proof obligations
+
+Order independence follows from the chaotic-iteration theorem if (i) the values form a lattice
+of finite height, (ii) translation is monotone, (iii) every pending item is processed, and in
+addition (iv) the result is the least fixpoint and (v) the steps after the loop are functions of
+sets. State of the landed code (re-checked row by row after the correctness fixes of 2026-12-23), with no spec budget. **Any change to the solver is checked
+against this table.**
+
+| Condition | Finding | Status |
+|---|---|---|
+| (i) Lattice | With fix 3 the state is the set of filed keys, ordered by inclusion. (Unchanged by LSS_045 and LSS_046: ⊤ is an element of the lattice already, and writing more of it adds no key kind.) (Before it, stored types were not a clean semilattice: completion lowers them, and top codes and boxed-variable ids are first-seen.) **Finite height:** a key is a global and a type with its lambda sets, without top codes or variable ids. If the layouts demanded per global are finite, so are the keys: a member is named by a global, constructor, kernel, accessor or partial application (`KeyGlobal`, `KeyCtor`, `KeyKernel`, `KeyAccessor`, `KeyPap`: finite), by a global or source lambda with an annotation-**widened** type and an instance tag capped by `maxInstances` (`KeyGround`, `FamilyKey`: finite), and a lambda also by its capture signature, whose lambda members are written by family and never by their own signature (`memberTokens`), so signatures do not nest; `QualSpecId` qualifies only specs filed with no widened key, the seeds. Sets are subsets of a finite set, and set variables are at most the arrows of the type. Layouts are infinite only under polymorphic recursion, which the watchdogs turn into an error. | By argument, given finite layouts; a program without them is an error in every order (below) |
+| (ii) Number joins | Non-monotone (a key can move); gone: `enqueueSpec` closes a demand's numbers before keying | By argument |
+| (ii) Lambda-set joins | Non-monotone through completion (Ls15); fix 3 stratifies: one translation per key. **Widening to ⊤ (LSS_045) cannot move a filed key:** every ⊤ is written into the item's store, or by `widenConsumed` and the ground-call memo into a type, before that type is read back and filed (`enqueueSpecStamped`); a later hit on the key never changes the stored type, and nothing widens the key of a spec already filed. So one translation per key stands, and `retranslations` is 0 in the order-shuffle gate. LSS_046 widens a type after it is read back and before it is filed or bound (`recordLocalInstance`, `widenLate`), so it cannot move a filed key either; no item is translated again for it | By argument, and the gate's counter |
+| (ii) Top codes | Not in keys or names | Tests only |
+| (ii) Boxed-variable ids and sharing | First-seen; differ in 40 corpus specs and 6 self-compile specs. Since S7 a type variable of a stored item gets a fresh id in each item installed, and `Analysis` gives a union's parameters ids that no type variable has (before, an argument could be replaced inside itself) | Tests only: fresh ids per demand (`test.freshVars`, part of the gate's `probes` variant) change no output |
+| (ii) Translation depends only on the key | **A gate since step R2** (`loop-check`, check 2): every live spec translated alone in a fresh state from its key's canonical type gives the same node, demands and writes, on the self-compile and the end-to-end corpus. The one exception, the callee type `callMemo` keeps for a ground call whose result has an arrow, is gone: that type is widened to ⊤ before it is kept, in every build (2026-12-23). `rootLamOf` and `firstMint` are per item since R2. The argument for the other tables: it also reads tables that grow during the run, each read where the answer cannot differ. `lambdaQualified`: `mintLayoutQualified` writes a lambda member's entry with its id, so a member met in a demand has its entry already; a **ground** member can be interned first and get an entry when its global's root lambda is minted, which is why the current global's own are read from the demand and their source (`rootTieKey`), while an entry for another global's root lambda is never looked up, since only that global's items mint it. `rootLamOf`: written by the item that mints the root lambda, before the mint, with a value fixed by the lambda. `firstMint`: keyed by spec, and a spec has one item. Signatures (`lssSignatures`): inferred per definition cycle in a scratch store from the bodies and the callees' signatures only, whoever asks first. The hash-consing and read-back memos return what they would compute. LSS_046 reads nothing new: its widening is a function of the type read back, so it adds no table, edge or read-set entry. | **Gate, default build** |
+| **Each record's read set is complete** (not a condition of order independence, but of reuse: a wrong hit is a silent miscompile) | Every read of the program goes through an accessor of `Engine`, and under the guard a read that the spec's record does not name stops the compiler (`loop-check`, `test.loopCheck` bit 16). What run-wide mutable state is read is covered by the row above: the alone translation starts from a state that has translated nothing. The gate `read-set` changes one fact of each kind and requires exactly its readers' hashes to change, and refuses a new raw read of the tables. Since S7 verify mode checks the same from the other side: after every edit of the corpus no record that holds may differ from its translation (`wrong=0`, MONO_043). **What neither sees:** that a hash leaves out part of what it stands for, except where an edit was written for it (class, shared ids, arity, declaration, annotation, body). | **Gate, default build and development mode** (MONO_042), step S1; the hashes' contents by reading and one edit per kind |
+| (iii) Fairness | The worklist and the dirty list are drained. The 5-pass and 100-round limits fail the compile; they never return a non-fixpoint. | By argument |
+| (iii) The same failure in every order | *Whether* it fails: `specBreadth` counts the specs scheduled for a global and `specTypeNodes` reads one key, both functions of the closure; since step S2 a demand that no finished node keeps is not counted (MONO_041), and a spec's first creator (`specParent`) always references it. `polymorphicRecursionFailure` follows first creators (`specParent`), so *when* it fires depends on order, but it fires only on a chain of calls that made the type strictly larger twice, which by its own argument (its doc comment) never closes: another order that misses that chain ends at another chain or at the breadth limit. *Which* message: a program with two such faults reports the first met. | Failing at all: by argument, as strong as the check's own. The text of the message: **open**, and accepted: a failed compile stores nothing |
+| (iv) Least | **Least is relative to the inclusions generated, so it does not imply sound: see the next row.** This is reachability from the roots (since step R1 a gate: `loop-check`, check 1, marks along the edges and compares; since step S2 a spec is translated only when a finished node references it, so the translated specs are the reached ones and nothing is filtered, MONO_041). A spec taken from the state file has its references scheduled in the same way (S7), so the warm loop marks from the roots too. `dropUnreachable` has only registry entries left to drop. The recursion tie reads only the demand. | By argument, given "translation depends only on the key" |
+| (iv) Sound: every needed inclusion is generated | The least fixpoint of too few inclusions is a false complete set, and the program calls the wrong function. That was the fault behind the wrong direct call: a producer wrote nothing, and its slot was joined with a known member. LSS_045 is now the rule, with a list of the producers and where each writes its member or ⊤. The list was made by reading every case of `Translate` and `LssInfer`; nothing in the compiler checks it. **Consumed slots: by rule since LSS_046.** Inside an item they are ⊤; at a global's root they come from the key, which the caller filed after its arguments were translated. The generated programs compare the result with stock Elm. | **Produced slots: by reading, and tests** (about 1,900 generated programs against stock Elm). **Consumed slots: by argument, and tests** (5,214 generated lines against stock Elm; the three faults left there are older and of other causes, "Parameter-set fix as landed") |
+| (v) Settles, prune | Functions of sets, or sorted by `MemberNames.canonType`; they run after `dropUnreachable`. Source positions are part of no set and of no hash, and a spec from the state file has none, so no later pass may let one decide output; `CafHoist` did, fixed in S7 | Tests only |
+| (v) Merge, naming | `canonicalMergeRemap` keeps the least canonical type. Two specs of one class have different keys, and `canonType` writes everything a key distinguishes, so equal renders need two members with one token: counted (`mergeTies`, and `tieEqual` for the recursion tie), 0 required by the gate. Naming: two specs with one symbol fail the compile (NAME_001). The 13 merged bodies that differ stay a choice, now an order-free one. The three latent ties of the picks end at a layout key (c). | By argument, with the counters as the check on the token's uniqueness |
+
 **Representative picks.** None of the three changes output.
 
 | Pick | Where | Result |
@@ -425,7 +497,7 @@ injection of extra dead members was not tried; the JVM path was assumed to read 
 
 | Item | When | Handling |
 |---|---|---|
-| **Stale demands.** A translation that is superseded has already joined its demands into its callees' stored types and may have created specs and lambda members only it wanted. Which translations get superseded varies with order (14 to 23 re-translations on the self-compile and 107 to 333 over the corpus, by seed and tree). | every build | **The stored type is defined as the join of the demands of the final translations of reachable specs.** Two end-of-run gates, required in M-1 (step f): no stale contribution to any reachable spec's stored type, and no reachable spec demanded only by superseded translations. At 478 this fails on three hand-written programs (a stale `Int` changes a lambda set and so a symbol; see "Stale demands: the counterexample and two fixes"), though not on the corpus or the self-compile. **Fixed in the prototype by bits 65536 and 262144**, which remove number-driven re-translation altogether; lambda-set joins can still re-translate (once on the self-compile), and no proof covers those. The gates of step f stay: byte equality across work orders including the adversarial ones, the re-translation count, and the cycle-excluding candidate count. The stricter per-re-translation coverage check does not hold and is not a gate. With a spec budget the gates would fail, and caching is off then. Dead lambda members do not reach output (see "Follow-up research"). |
+| **Stale demands.** A translation that is superseded has already joined its demands into its callees' stored types and may have created specs and lambda members only it wanted. Which translations get superseded varies with order (14 to 23 re-translations on the self-compile and 107 to 333 over the corpus, by seed and tree). | every build | **The stored type is defined as the join of the demands of the final translations of reachable specs.** Two end-of-run gates, required in M-1 (step f): no stale contribution to any reachable spec's stored type, and no reachable spec demanded only by superseded translations. At 478 this fails on three hand-written programs (a stale `Int` changes a lambda set and so a symbol; see "Stale demands: the counterexample and two fixes"), though not on the corpus or the self-compile. **Fixed in the prototype by bits 65536, 262144 and 1048576**: with all three, and no spec budget, no spec is ever translated twice, so nothing is superseded and there are no stale demands. What is left is listed under "Proof obligations". The gates of step f stay: byte equality across work orders including the adversarial ones, the re-translation count, (which must be 0), and the candidate counts. The stricter per-re-translation coverage check does not hold and is not a gate. With a spec budget the gates would fail, and caching is off then. Dead lambda members do not reach output (see "Follow-up research"). |
 | Widened keys past the spec budget | only when a budget is set; the default is unlimited | caching is off when a budget is set |
 | Representative picks: the hashed-spine first template, and the type-table and closure-kind representatives | settled: two cannot reach output, the third is fixed by bit 256 | see "Follow-up research"; three latent ties remain, to be given a stable fallback in M-1 (step c) |
 
@@ -486,15 +558,119 @@ survive. So:
 
 ### Step M-1: land the order-free solver (before M0)
 
-| # | Work | Check |
+| # | Work | Check | State |
+|---|---|---|---|
+| a | Start from `order-free-3.patch` (already rebased; no conflicts) plus `picks-rebased.patch`, plus the two fixes of `fixpoint-check.patch` (`stale/`), and make the behaviour the default: bits 2, 4, 8, 16, 64, 128, 256, 65536, 262144, 1048576 (value 1376734; the last three are in `fixpoint-check.patch` and `lambda-set-check.patch`). With 65536 and 1048576 on and no budget, bit 64's join and the grown-stored-type re-translation path are unreachable: keep them only for the spec-budget case, and say so in the code. Delete what it makes dead: the harvest functions and the harvested table, the taint-sharer and dirty-reader tables of bit 1, the prototype's logging and dump bits (1024, 2048), and the annotation-id exclusion if nothing else uses it. The member tie-break uses one order whether or not `names.monoKeys` is on, so turning that on later renames nothing. Clean output changes, so bump the cache stamp token.  The test bits (4096 stale counters, 8192 dead-member pruning, 16384, 131072 and 524288 fault injection, 2097152 fresh boxed-variable ids, the pick probes; the rejected reset fix 32768 is dropped) move to `test.*` flags and stay out of the cache stamp. `check-config-hash-coverage.py` does not see flags read in Monomorphize, MonoOpt or the pipeline (bit 256 is read there), so coverage of these flags is checked by hand until step M6 extends the script. | Self-compile and end-to-end output equal the prototype's. | **Done 2026-12-23** |
+| b | Invariants: amend LSS_010 (the stored type is the join over demands, open number joined with `Int` is `Int`), LSS_018 (the canonical member is the least stable token), MONO_028 (in the solver engine taint is per spec and nothing reads harvested taint; the substitution engine is unchanged), MONO_021 (a variable that only another spec's harvest would have marked as a number stays a boxed variable; this must be worded so it does not contradict MONO_002's ban on leftover number variables in output); add one for "the global phase's output does not depend on work order". Update the theory documents that describe taint harvest (`monomorphization.md`), part 03's header and the master plan, which still hand this to M7. | Review against the code. | **Done 2026-12-23** |
+| c | The three representative picks are settled by research (two by argument, one by bit 256). Remaining: give the three latent ties a stable fallback (`ownerSymbol` without symbol or mapping, equal owner symbols, equal group sort keys), check the picks on the JVM back end, and write the two arguments into the code as comments at the pick sites. | The permutation probes kept as test bits; end-to-end corpus and self-compile identical with each. | **Done 2026-12-23** |
+| d | Gate: `order-shuffle` shuffles the solver by default, seeds 1, 2 and 51, nothing tolerated, byte equality including operation order (part 04 C1 has landed), self-compile included (about 8 GB per seed, one at a time). The gate gives each run its own `ECO_HOME`, or the package-cache race is fixed first (see "Follow-up research"). The unit test `MonoJoinNumbersTest` joins the Elm tests. The seeds gain the adversarial orders 1001, 1002 and 1003. | The gate passes at 1376734 (prototype evidence: 1,938 programs under seeds 0, 1, 7, 1001 and 1003, and the self-compile under 0, 1001 and 1003). | **Done 2026-12-23** |
+| e | Gates: Elm tests, full end-to-end, JVM, descriptor equality, names locality, bootstrap. One cold and one warm self-compile on a quiet machine. | All pass; time within noise of before. | **Done 2026-12-23**: all pass, table below. Cold time unchanged; warm is about 1.6 s (4 %) slower, outside the noise |
+| f | The stale-demand gates (see "What stays order-dependent"): two end-of-run counters from `stale-check.patch`, reported in the stats: stale contribution to reachable stored types, and reachable specs demanded only by superseded translations. The check is fixed in research (`fixpoint-check.patch`): discarded saturation passes count as superseded, a cycle-excluding candidate count is added, and positive controls fire each counter. The counterexample was built, so the two solver fixes of step a are required, not only a gate. Then: counters and candidates zero on the self-compile and every end-to-end program, unshuffled and under every shuffle seed, at value 1376734, and **the re-translation count is 0** with no spec budget (a new stats row and a gate); Cx6, Cx14 to Cx17, Ls15, Ls20 to Ls22 and the six Combinator programs kept as tests, each with one output across seeds. Still to do here: the open rows of "Proof obligations" (finite height, the same failure in every order, merge and naming ties); re-check LSS_018's termination argument with bit 262144; find what member 56377 is. The gates also run in replay builds from M1 on, because replay's hits and misses supersede a different set of translations. If either is not zero, stop and design retraction before M0. Keep the dead-member pruning bit (8192) as a test probe in the gate: output with and without pruning must be identical. | The counters; pruning on equals pruning off. | **Done 2026-12-23** |
+| g | Fix the package-cache race in `refreshLocalPackageIfStale` (fingerprint-keyed directory, or stage and rename). Independent of the solver; can land separately. | The alternating-copies reproduction: 0 crashes. | **Done 2026-12-23** |
+
+**M-1 as built (2026-12-23).** The code is the prototype at 1376734 with the switch gone; its
+output is byte-identical to `rb/eco-fp6` at 1376734 on every end-to-end program that compiles
+(1,947) and on the self-compile. Deviations from the rows, and decisions:
+
+- **a.** There is no `orderFree` value. The checks and probes are fields of `Config.TestConfig`
+  (`staleCheck`, `pruneDead`, `inject`, `freshVars`, `permutePicks`), none in `Config.hash`, whose
+  version token went from `v1` to `v2`. Consequence for part 04 C4 and this part: **a build with
+  `test.inject` set must bypass the cache** (the other four must give the output of a build
+  without them, and the gate checks that).
+- The checker is a module of its own, `Solver/StaleCheck.elm`.
+- With no budget a demand is filed by `Registry.getOrCreateSpecIdExact`, which never touches the
+  stored type; the join (`getOrCreateSpecIdKeyed`) is reached only under `maxSpecsPerGlobal`. So
+  `joinNoop` in the lambda-set report is now 0 with no budget; those hits count as identical.
+- The prototype's injected fault "widen a demanded `Int`" is dropped: demands are closed, so it
+  could not fire. `inject` keeps two faults: every translation logged as superseded, and widened
+  lambda sets.
+- The reserved root key of the recursion tie applies to the root lambda of the item's **own**
+  global only (`isOwnRootLambda`); the prototype used it for any root lambda.
+- `ownerSymbol` gives no name to a spec without one, instead of its padded SpecId, and layouts
+  break the tie.
+- Seeds 1001 and 1002 were re-defined (`StaleCheck.mentionsOpen`): they chose items by "the stored
+  type holds an open number", which no longer happens, so they had become the default order.
+- `NAMES` gains `retranslations`, `joinRounds`, `mergeTies`, `tieChoice` and `tieEqual`.
+- **c.** The arguments are comments at `HashedSpine.promote`,
+  `Context.getOrCreateTypeIdForMonoType` and `AbiCloning.sortGroups`. JVM back end: the picks are
+  made in the front end before the profile splits, the JVM profile compiles from the same MLIR
+  text and has no pick of its own on SpecIds that was found by reading; its gates pass on the new
+  output. The gate itself was not run under the JVM profile.
+- **d.** The gate compares bytes first and only classifies a difference with the compare script. Every
+  variant also runs the checker, and `order-shuffle-counters.py` requires its counters to be 0, so
+  row f is part of the same gate. A `probes` variant sets `pruneDead`, `freshVars` and every bit of
+  `permutePicks`. Programs added: `test/eco-elm/src/OrderFree*Test.elm` (Cx6, Cx14 to Cx17, Ls15,
+  Ls20 to Ls22), expected output recorded with stock Elm 0.19.1.
+- **f.** LSS_018's termination: the tie never mints an id; it replaces a mint by an id the demand
+  already carries. The ground-member tie fires where the old one did (some spec had minted the
+  member) and also where none had yet, so it mints no more than before, and the closing argument of
+  LSS_018 and LSS_042 stands. Member 56377 is `Basics.identity` (see "Follow-up research").
+- **g.** The race was worse than described. `lockWithFileLock` takes no lock, so two builds that fill
+  the cache at once also removed each other's copy, and one could leave a copy without `elm.json`
+  marked fresh, after which **every** later build with that `ECO_HOME` failed (75 of 75 in one run
+  of the old compiler). Now the directory is named `<version>-<fingerprint>`, filled in a private
+  directory beside it and renamed into place (`Utils.dirPublishDirectory`); copies older than 30
+  days are removed when a new one is made. Reproduction with alternating copies: 0 of 160 builds
+  failed (old compiler: 2 of 160); 120 builds in 12 rounds of 10 starting on an empty cache: 0.
+  Known limit: a build whose linked package is edited while it runs can report a missing artifact;
+  the next build succeeds.
+
+Output change against the compiler before this step: 78 end-to-end programs (43 in names only)
+besides the new ones, from the bits that were in the prototype before the last three fixes (11
+programs) and the two fixes counted earlier (72), which overlap; the self-compile keeps its 74,405
+operations and changes the `List.foldl` and `List.indexedMap` specs, their two callers, and the
+names of two `Maybe.Nothing` specs and five constructor rows. No expectation file had to be regenerated (none under `test/` holds a generated name, and `full` passes).
+
+**The first bootstrap crashed, and why.** Stage 7a's compiler, which Stage 5 builds with the
+`subst` engine, died with a segmentation fault in a minor collection on every cold self-compile.
+The new local `canonSort` in `settleCtorRows` had no type annotation, so its row id generalized to
+`comparable`. For such a local the `subst` engine makes one generic copy that takes the id as a
+pointer, while the rows it is given hold unboxed Ints; a collection during the call then followed
+an id as an address. The fault in the `subst` engine is older than this step: the compiler from
+before it miscompiles a 40-line program of the same shape, and compiles it correctly once the
+local is annotated; the solver engine is right in both cases. `canonSort` is now annotated, and so
+are two other new locals that could generalize over an id (`least`, `StaleCheck.get`). The `subst`
+engine itself was left alone. Of the gates here, only the bootstrap builds the compiler with `subst`.
+
+**Found on the way, not caused by this step: a wrong direct call.** (Fixed 2026-12-23, "Correctness fixes as landed".) A recursive
+top-level function value with no parameters of its own (`f = let … in \k x -> … f k …`), applied
+partially inside its own body beside another function (`if c then f k else dec`), is given the
+lambda set {`dec`}, so a call of the chosen function always calls `dec`. The compiler before this
+step does the same; with lambda sets off, and on JavaScript, the result is right. Cause: inside
+the group `f` is a `TOpt.VarCycle`, which `Translate.translateCall` sends to
+`translateIndirectCall`; that writes `f`'s member on its first arrow only and does not apply
+`f`'s signature (whose result arrow is unknown), and an open set joined with {`dec`} is {`dec`}.
+The likely fix is to treat a `VarCycle` callee as `VarGlobal` is, or to apply the signature in
+`classifyRef`; either can change code everywhere, so it needs its own step and gates. The
+three `Ls20` to `Ls22` programs print wrong values for the same reason ("printed results equal"
+in the research was across seeds, never against Elm), so their inputs were made small enough not to
+run that branch, and `test/eco-elm/src/RecursiveFunctionValuePartialTest.elm` records the fault as
+an expected failure.
+
+**Gates (2026-12-23).** Logs are `/tmp/stable-ids/logs/p05-m1-<name>.txt`.
+
+| Gate | Result | Log name |
 |---|---|---|
-| a | Start from `order-free-3.patch` (already rebased; no conflicts) plus `picks-rebased.patch`, plus the two fixes of `fixpoint-check.patch` (`stale/`), and make the behaviour the default: bits 2, 4, 8, 16, 64, 128, 256, 65536, 262144 (value 328158). With 65536 on, check whether bit 64's join of numbers is still reachable and delete it if not. Delete what it makes dead: the harvest functions and the harvested table, the taint-sharer and dirty-reader tables of bit 1, the prototype's logging and dump bits (1024, 2048), and the annotation-id exclusion if nothing else uses it. The member tie-break uses one order whether or not `names.monoKeys` is on, so turning that on later renames nothing. Clean output changes, so bump the cache stamp token.  The test bits (4096 stale counters, 8192 dead-member pruning, 16384 and 131072 fault injection, the pick probes; the rejected reset fix 32768 is dropped) move to `test.*` flags and stay out of the cache stamp. `check-config-hash-coverage.py` does not see flags read in Monomorphize, MonoOpt or the pipeline (bit 256 is read there), so coverage of these flags is checked by hand until step M6 extends the script. | Self-compile and end-to-end output equal the prototype's. |
-| b | Invariants: amend LSS_010 (the stored type is the join over demands, open number joined with `Int` is `Int`), LSS_018 (the canonical member is the least stable token), MONO_028 (in the solver engine taint is per spec and nothing reads harvested taint; the substitution engine is unchanged), MONO_021 (a variable that only another spec's harvest would have marked as a number stays a boxed variable; this must be worded so it does not contradict MONO_002's ban on leftover number variables in output); add one for "the global phase's output does not depend on work order". Update the theory documents that describe taint harvest (`monomorphization.md`), part 03's header and the master plan, which still hand this to M7. | Review against the code. |
-| c | The three representative picks are settled by research (two by argument, one by bit 256). Remaining: give the three latent ties a stable fallback (`ownerSymbol` without symbol or mapping, equal owner symbols, equal group sort keys), check the picks on the JVM back end, and write the two arguments into the code as comments at the pick sites. | The permutation probes kept as test bits; end-to-end corpus and self-compile identical with each. |
-| d | Gate: `order-shuffle` shuffles the solver by default, seeds 1, 2 and 51, nothing tolerated, byte equality including operation order (part 04 C1 has landed), self-compile included (about 8 GB per seed, one at a time). The gate gives each run its own `ECO_HOME`, or the package-cache race is fixed first (see "Follow-up research"). The unit test `MonoJoinNumbersTest` joins the Elm tests. The seeds gain the adversarial orders 1001, 1002 and 1003. | The gate passes at 328158 (prototype evidence: 1,938 programs under seeds 0, 1, 2, 51 and 1003, and the self-compile under 0, 1 and 1003). |
-| e | Gates: Elm tests, full end-to-end, JVM, descriptor equality, names locality, bootstrap. One cold and one warm self-compile on a quiet machine. | All pass; time within noise of before. |
-| f | The stale-demand gates (see "What stays order-dependent"): two end-of-run counters from `stale-check.patch`, reported in the stats: stale contribution to reachable stored types, and reachable specs demanded only by superseded translations. The check is fixed in research (`fixpoint-check.patch`): discarded saturation passes count as superseded, a cycle-excluding candidate count is added, and positive controls fire each counter. The counterexample was built, so the two solver fixes of step a are required, not only a gate. Then: counters and candidates zero on the self-compile and every end-to-end program, unshuffled and under every shuffle seed, at value 328158; Cx6, Cx14 to Cx17 and the six Combinator programs kept as tests, each with one output across seeds. Still to do here: trace the one remaining re-translation (`List.cons`, a lambda-set join) and decide whether lambda-set joins can leave a stale part; re-check LSS_018's termination argument with bit 262144; give specs demanded only inside their own cycle a reference, or argue they need none; look at the 6 programs whose text MLIR does not parse. The gates also run in replay builds from M1 on, because replay's hits and misses supersede a different set of translations. If either is not zero, stop and design retraction before M0. Keep the dead-member pruning bit (8192) as a test probe in the gate: output with and without pruning must be identical. | The counters; pruning on equals pruning off. |
-| g | Fix the package-cache race in `refreshLocalPackageIfStale` (fingerprint-keyed directory, or stage and rename). Independent of the solver; can land separately. | The alternating-copies reproduction: 0 crashes. |
+| Elm tests | 23,340 and 918 passed, 0 failed, on the final source | `elm-tests-final` |
+| `full` | Every part passed, over two runs. The first had 4,077 of 4,077 programs (the wrong direct call as an expected failure) and 399 of 399 on JavaScript, then stopped at a compiler IO test that expected a linked package's old cache path; the test was corrected and the rest run with the same commands. The source was annotated afterwards; the rebuilt Stage 1 compiler is byte-identical to the one tested. | `full`, `full-tail` |
+| Bootstrap | Passed, JavaScript and native fixed points included. The first run crashed (above). | `bootstrap`, `bootstrap-run1-stage7a-segv` |
+| JVM (`full-jvm`) | 2,002 of 2,002 (13 skipped); stress 115 of 115. Corrected later: the new tests of this step were not in the JVM manifest and did not run ("Correctness fixes as landed") | `full-jvm` |
+| Descriptor equality | 97 of 97, 97 of 97, 19 of 19 and 62 of 62 equal. Two earlier runs failed on programs that must be rejected: varying progress lines, and GC statistics when run with a native `eco`. The gate now leaves out the "Verifying dependencies (n/m)" counter. | `type-descs-oracle-final`, `-stage1`, `type-descs-oracle` |
+| JIT locality, names locality | Passed; 6 of 6 fixtures | `jit-locality`, `names-locality` |
+| Order-shuffle | 1,948 programs and the self-compile under seeds 1, 2, 51, 1001, 1002, 1003 and the probes: 0 differences, every counter 0. 145 programs that do not compile in the gate's setup are not covered. | `order-shuffle` |
+
+**Time.** Self-compile to MLIR of the same source, both compilers bootstrapped, two rounds in the
+order old, new, new, old, started at load below 1:
+
+| | Before | After |
+|---|---|---|
+| Cold, wall | 67.1 s, 64.5 s | 65.5 s, 65.6 s |
+| Warm, wall | 44.2 s, 43.2 s | 45.2 s, 45.4 s |
+| Warm, CPU | 65.4 s, 64.4 s | 75.5 s, 74.0 s |
+
+The warm builds do 6 major collections instead of 4, with 2.6 to 2.8 times the background marking
+work, while allocating 1 % less; monomorphization takes 27.6 s and 27.9 s against 27.1 s and
+26.4 s. What keeps more data live, or moves the collection trigger, was not looked into.
 
 ## Identifiers
 
@@ -533,7 +709,7 @@ Step M4 is the decision and must not be skipped.
 
 | Step | Adds | Checked by |
 |---|---|---|
-| **M0** | Measurement only. (a) Sub-timers: the work loop, each settle pass, merge, naming, prune, each check, signature inference. (Graph load, id assignment and the pre-mono passes are already timed: part 04 C0.) (b) Time per item. (c) The table of run-wide state: who writes each piece, who reads it, whether order matters; as it stands after step M-1. (d) Read-set hashing without reuse, and predicted translation-record hits per edit over the edit corpus. (e) Per edit: the dirty units, the specs in them, and the closure of specs whose bodies they copy. This needs the monomorphization-keys dump to write reference lists instead of counts, and logging of inlining, constant-thunk and bytes-fusion copies. (f) Contribution size against node size, per decision. (g) The typed-IR decoder timed on data the size of the mono output. | **Go/no-go:** on a one-function edit and on a new instance of a library generic, the work loop, minus an assumed 25 % of it for replay, minus the measured cost of the keys and read-set hashing, minus the measured translation time and post-mono pass time of the specs counted in (e) and of the body-copy closure, minus modelled costs for the decisions on contributions, combined-slice hashing over every spec (part 04's slices alone cost 1.9 s) and record input and output, saves at least 8 s. The 8 s is a chosen bar (about a third of the 24.4 s), not a derived figure. |
+| **M0** (done 2026-12-23, except (g); see "M0 as measured") | Measurement only. (a) Sub-timers: the work loop, each settle pass, merge, naming, prune, each check, signature inference. (Graph load, id assignment and the pre-mono passes are already timed: part 04 C0.) (b) Time per item. (c) The table of run-wide state: who writes each piece, who reads it, whether order matters; as it stands after step M-1. (d) Read-set hashing without reuse, and predicted translation-record hits per edit over the edit corpus. (e) Per edit: the dirty units, the specs in them, and the closure of specs whose bodies they copy. This needs the monomorphization-keys dump to write reference lists instead of counts, and logging of inlining, constant-thunk and bytes-fusion copies. (f) Contribution size against node size, per decision. (g) The typed-IR decoder timed on data the size of the mono output. | **Go/no-go:** on a one-function edit and on a new instance of a library generic, the work loop, minus an assumed 25 % of it for replay, minus the measured cost of the keys and read-set hashing, minus the measured translation time and post-mono pass time of the specs counted in (e) and of the body-copy closure, minus modelled costs for the decisions on contributions, combined-slice hashing over every spec (part 04's slices alone cost 1.9 s) and record input and output, saves at least 8 s. The 8 s is a chosen bar (about a third of the 24.4 s), not a derived figure. |
 | **M1** | Replay prototype in one process: translate and record with ids in stable form , then (i) replay the same program from the records and compare, which tests the effect log; (ii) apply an edit in memory and replay the edited program from the first program's records, which tests the read set. Includes a record form for a re-translated spec, and an assertion that signature inference never mints a qualified member. | Replay cost against the loop (stop if over 25 %). **State equality:** after the loop, the run-wide state from replay equals the state from translation on reachable specs and live members, in stable form, after dropping unreachable nodes and pruning dead members (superseded translations and dead members vary with order and are not replayed). The stale-demand counters of step M-1 run under replay too. Output identical. The order-shuffle switch of part 03. For (ii), perturbation edits, one per read-set component (a new `Int` demand on a spec demanded at an open number, a new lambda in a recursive set, a new constructor, a kernel-alias change); the three non-monotone cases of "Follow-up research" (the `c|Box` program, a number-multi let instance, a kernel devirtualization that leaves a callee dead); a program that forces a join; a config change that must miss. A first prototype of the frozen translation mode belongs here too, so that M3 designs against something measured. |
 | **M2** | The signature cache. Optional, and last: after M6 every consulted signature is still inferred on every build, and M6's timers say whether that matters. | Verify mode: re-infer every hit and compare the stable forms. |
 | **M3** | **Design, written and reviewed, before any further code.** Start from the research reports under `design_docs/incremental-builds/stable-ids/` (`post-mono-stages-groundwork.md` and its four supporting files, `mono-type-variable-ids-and-taint.md`, `unit-sizes-and-dirty-units.md`) and doc 10 §3 and §4 where still valid. Contents: the combined slice, exactly; the contribution and consulted keys for each of the 13 decisions; the frozen translation mode and its two preconditions; the three latent ties left by M-1; the groundwork report's open items still open (2, 3, 5, 6, 9 to 14, 16; items 1, 4, 7, 8 and 15 are closed by part 03 and M-1); the 13 decisions recounted after M-1 (liveness now runs before the settles, and taint close is no longer whole-program); unit membership from the final graph and the descriptor pool (see "Dirty units"); the cost model, time per edit with dirty units included, against the fallback. | An adversarial review against the code. **Route decision:** take the preferred route only if the design is sound for every default-on step, contributions are well under node size, and its modelled time per edit beats the fallback's; otherwise take the fallback. |
@@ -543,8 +719,670 @@ Step M4 is the decision and must not be skipped.
 | **M7** | **Research stage, design first.** Skip replay for unchanged items by keeping the previous build's state and re-translating only what changed. Open problems: every run-wide table only grows, and all of them would need retraction (doc 04 §3: a warm build without retraction is sound but more widened than a cold one, so not byte-equal); and a seeded fixpoint must reset every fact derived from a changed fact before iterating, or it lands above the least fixpoint (see "Clean equals incremental"). Taint sharing, the member tie-break and the constructor-row fold are settled by step M-1. | A written design with an argument that the loop's result is a function of the demand set alone, reviewed, before any code. |
 | **M8** | **Deferred.** Caching id assignment and the pre-mono passes. Those passes read facts about callees (alias status, declared arity), so a per-module cache is not sound as it stands; it needs the same read-set treatment. | — |
 
+### M0 as measured (2026-12-23)
+
+Self-compile, warm, one run each, some with other load on the machine: read the times as sizes,
+not as benchmarks. The switches are `test.itemTimes` and `test.loopCheck` bit 8.
+
+**(a) Split.** Monomorphization takes 27.9 s:
+
+| Part | Time |
+|---|---|
+| set-up | 0.10 s |
+| **work loop** | **23.6 s** (56,599 specs, about 0.42 ms each) |
+| reachable set | 0.04 s |
+| five settle passes | 0.28, 0.29, 0.11, 0.33, 0.11 s |
+| merge | 0.42 s |
+| assemble | 0.15 s |
+| prune | 1.4 s |
+| naming | 1.0 s |
+| checks | 0.12 s |
+
+Around it: graph load 0.55 s, id assignment 3.7 s, pre-mono 0.35 s, representation 2.2 s, inlining
+and simplification 0.95 s, global optimization 1.8 s, code generation 11.3 s. Inferring every
+signature from nothing takes 2.1 s (it is inside the loop's time).
+
+**(b) Per item.** Time is spread out: 40,789 of 56,599 items take under 1 ms. The two slowest are
+`Terminal.Main.run` (1.6 s) and `Terminal.Main.diff` (0.8 s), 22 items take 64 ms or more.
+
+**(c) Run-wide state.** The table in section 1 of the M7 design was checked against the code. It
+holds as written with these corrections:
+
+| State | Correction |
+|---|---|
+| `superTable` | deleted by M-1 |
+| registry's stored type | was the first demand's; since R2 the key's canonical type (function of the key) |
+| `rootLamOf`, `firstMint` | were run-wide; since R2 emptied per item (`firstMint` only without a spec budget) |
+| `callMemo` | listed as a cache that returns what it would compute. **Wrong** for a call whose result type has an arrow: the entry depends on which caller came first (R2) |
+| `callMemo` hits | skip the enqueue; the demand log records them, so logged demands are complete edges |
+| member table after a completion join | the ids minted while stamping the completed type were thrown away, which could leave a type naming a member that does not exist; fixed in R2 (no output changed) |
+| members of dead specs | stay in the table; no step after the loop lets them reach output (`test.pruneDead`) |
+
+**(d) and (e) Per edit.** Base: 56,599 specs, 575 units, 43,997 specs after merging and inlining,
+20,878 body copies. A record is keyed by the spec and hits when the hashes of everything it reads
+are unchanged. No predicted hit had a different result (0 wrong hits in every edit).
+
+| Edit | Hits | New keys | Read set changed | Dirty units | Specs in them | With bodies they copy |
+|---|---|---|---|---|---|---|
+| e1 | 56,597 | 4 | 2 | 2 | 245 | 399 |
+| e2 | 56,597 | 3 | 2 | 2 | 234 | 382 |
+| e3 | 56,598 | 0 | 1 | 1 | 10 | 24 |
+| e4 | 56,598 | 5 | 1 | 5 | 645 | 683 |
+| e5 | 55,042 (97.3 %) | 1 | 1,557 | 3 | 141 | 227 |
+| e6 | 56,596 | 5 | 1 | 3 | 467 | 734 |
+
+e5 changes a type declaration; 1,554 of its 1,557 misses translate to the same result, so the
+declaration hash is coarser than it need be. The edits are the fixtures of
+`design_docs/incremental-builds/experiments/names-locality/fixtures`.
+
+**(f) Contributions against nodes.** 419,756 facts for the tables R3 covers (170,620 distinct),
+5.5 million characters as text, against 1,145,430 expressions in the nodes: about one fact for
+every 2.7 expressions. The decisions R3 does not cover are not measured.
+
+**(g) Typed-IR decoder.** (Settled in S6: "S5 to S7 as built".) Not timed on the mono output. The only figure is the typed graph load,
+10.2 MB in about 0.55 s.
+
+**The slower warm build of M-1** is garbage-collector pacing, not front-end work. The same binary
+does 4 major collections (44.0 s, about 67 s CPU) or 6 (45.2 to 45.4 s, 76 to 78 s CPU) depending
+on small changes of `major_gc_live_budget` (4.5, 4.8 and 5.2 give 4; 4.2 and 6.0 give 6). M-1
+allocates 1 % less and lands on the other side. No local fix in the front end exists; none was made.
+
+**Go or no-go: go, by the mark.** An edit retranslates 1 to 6 specs (about 1,560 for the
+declaration edit), so nearly all of the loop's 23.6 s is avoidable. The edge check, which includes
+a mark from the roots, takes 0.17 s, where a replay must visit all 56,599 records. The numbers
+therefore favour M7's route over M6's replay. What is not measured: reading and validating the
+records, and hashing read sets inside a real incremental build. After the loop, what an edit
+still pays is dominated by id assignment (3.7 s), the whole-program steps and the dirty units.
+
+### R1 to R3 as built (2026-12-23)
+
+`Solver/LoopCheck.elm` under `test.loopCheck` (1 edges, 2 alone, 4 contributions, 8 read sets), all
+off by default. Gate: `test/scripts/check-loop.sh` (target `loop-check`, local only) over the
+end-to-end corpus and the self-compile. `LoopCheckTest.elm` runs checks 1, 2 and 4 on the standard
+catalogue in the Elm tests. The three steps were developed as one change.
+
+**R1, edges.** One kind of edge is enough: a demand logged when a spec is asked for (`enqueueSpec`,
+`seedSpec`, and a `callMemo` hit) that the finished node still refers to. Marking from the roots
+along these gives the loop's live set. Demands of discarded passes are not edges: following every
+logged demand reaches 12 more specs on the self-compile, all dead.
+
+**R2, a spec depends only on its key.** Changed:
+- the registry stores the key's canonical type (`Mono.specKeyType`);
+- `rootLamOf` and `firstMint` are emptied per item;
+- the completion join keeps the members it mints. Three corpus specs differed alone before this.
+
+The first two and the third leave the self-compile's output byte-identical.
+
+**One dependence was left in the default build** (fixed 2026-12-23, "Correctness fixes as landed"; the flag named below no longer exists). `translateGlobalCallGroundMemo` keeps a call's
+callee type for later callers. When the result type has an arrow, that arrow's lambda set was read
+from the first caller's store. In the self-compile one spec of 57,207 is affected
+(`Compiler.Type.Type.termToCanType`, through `System.Crash.crash`). A small program shows that the
+live specs then differ between work orders, so MONO_039 is broken for it; no corpus program shows it.
+The program is `/tmp/stable-ids/impl/p05-r2/extra/repro/OrderFreeGroundCallResultTest.elm`, kept out
+of `test/eco-elm` because the order-shuffle gate would fail on it.
+Widening those arrows to ⊤ before the type is kept removes the dependence. No fix can keep the old
+bytes, since the old bytes depend on the order; this one changes a few names in the
+self-compile's bytecode, whose size stays the same. R2's rule is that default output does not change, so the fix sits
+behind **`test.groundCallTop`, default off**, and `loop-check` turns it on
+(`LOOP_GROUND_TOP=false` shows the fault). **To decide:** make it the default, then add the program
+to `test/eco-elm`. Reuse (M6 or M7) needs it on.
+
+**R3, contributions.** Recomputed from the live specs' facts and equal to the run's tables: members,
+lambda homes, constructor rows and cells, flex marks, `muTied`, ports, member facts (origins,
+blocked members), signatures, and the merge's partition and representatives. Taking specs out and
+putting them back restores every table.
+- Covered of the 13 decisions: the settles' inputs, merging, and the reachability half of liveness.
+- **Not covered** (step M5): the constructor shapes and number closing of prune, clash ranks, the
+  representation family, the inliner's recursion groups, liveness after inlining, AbiCloning's votes
+  and arities, hoist sharing, sret, psplit, thunks, hashed spines.
+- A flex mark is written by a caller about its callee, so it is stored on the edge.
+- The merge picks its representative by the text of the filing type; a record must hold that text,
+  or the rule must change to the least hash.
+
+**A compiler fault met on the way.** A local function passed partially applied to itself gets the
+wrong lambda set and calls the wrong function, silently. It is older than M-1.
+`/tmp/stable-ids/impl/p05-m0/extra/repro/LocalPapSelf.elm` prints 1099511629906 for 64. The
+new code avoids the pattern. (Fixed 2026-12-23, "Correctness fixes as landed".)
+
+**Gates (2026-12-23).** Logs are `/tmp/stable-ids/logs/p05-r3-<name>.txt`. All ran with
+`test.groundCallTop` off, except `loop-check` and `LoopCheckTest`, which turn it on.
+
+| Gate | Result | Log name |
+|---|---|---|
+| Elm tests | 23,512 and 918 passed, 0 failed | `elm-tests` |
+| `full` | Passed: 4,077 of 4,077, and 399 of 399 on JavaScript. The TLA+ canary warning in the log was there at M-1; no allocator file changed. | `full` |
+| `loop-check`, corpus | 1,948 programs under seeds 0, 1, 51, 1001, 1003: 0 differences; 145 that do not compile are not covered | `loop-check` |
+| `loop-check`, self-compile | the same seeds, every spec alone (286,035 translations): 0 differences | `loop-check-self` |
+| Order-shuffle, corpus and self-compile | 0 differences, every counter 0 | `order-shuffle` |
+| Default output against the M-1 compiler | 1,948 of 1,948 programs and the self-compile byte-identical | `corpus-identity` |
+| Bootstrap | Passed, both fixed points included | `bootstrap` |
+
+### Correctness fixes as landed (2026-12-23)
+
+Four fixes under the user's rulings R3 and R4: three older faults, and the order dependence R2
+found. All are on by default and none has a flag. New rule: **LSS_045**.
+
+**1. Text MLIR that does not parse.** `filterMapRegions` (`GenerateMlir/Functions.elm`) dropped its
+final context, so the result of `eco.list.filter_map` reused an SSA name from its own region. Of 95
+programs with the shape, 54 did not parse before and all parse now. Their bytecode is unchanged.
+
+**2. A miscompile in the `subst` engine.** A type variable of an enclosing local function has
+another id inside an inner definition, so the inner one read unboxed Ints as pointers.
+`bindEnclosingVars` binds those variables from the types of the locals in scope. Test:
+`SubstInnerLetUnboxedTest`, built with `subst` through the new directive `-- CONFIG: <json>`; it
+crashed before. **Known gap:** a variable whose type in the enclosing scope is itself still open is
+skipped, and so is a local still being copied per use.
+
+**3. The wrong function called (default engine).** Cause: the lambda set of a function value is
+trusted as complete, but some producers wrote nothing for an arrow they knew nothing about. Joined
+with a slot that held one known function, the set then named that function alone, and the call
+became a direct call of it. Now every producer writes its member or ⊤. The researcher's patch fixed
+the shape reported; generated programs compared with stock Elm found more, so three things
+were added to it:
+- ⊤ is written even when the slot already holds another value's member (`topProduced`);
+- a value's own type is sealed before it is joined with the type of its use;
+- a kernel call's result is joined with the call's type (`joinKernelResult`).
+
+About 1,900 generated programs (each producer of a function value beside each way of joining two)
+then agree with stock Elm. The recursive function value and the local function passed partially
+applied to itself (`LocalPapSelf`) are both cured by this one fix. Tests:
+`FunctionValueBesideParameterTest`, `LocalFunctionPartialSelfTest`; the expected-failure marks on
+`RecursiveFunctionValuePartialTest` are gone; the three `OrderFreeCompletedTypeCycle*` tests have
+their larger inputs back.
+
+Two Elm tests changed what they expect, because sets are read differently now, and were checked
+against the rule rather than only re-recorded:
+- `LssHonestSourcesPipelineTest` 3: one signature fact is now widened in each fixture (1/0, was 0/0).
+  Its tests 1 and 2, the soundness property, are unchanged.
+- `LssVarLambdaTest` 1b: a reference to a function that returns a lambda now takes that lambda's
+  member from the signature, as a call does. It is the raw member, not the one the closure carries,
+  so a call through it stays generic where it could be direct. **A small loss of precision, not
+  recovered here.**
+
+**4. The ground-call dependence.** `test.groundCallTop` is gone and its behaviour is
+unconditional: the callee type kept for a call with ground arguments is widened to ⊤ where the
+result has an arrow. The cache stamp moved from `v2` to `v3`. `OrderFreeGroundCallResultTest` is in
+`test/eco-elm`. It does not overlap with fix 3: the memo widens a type kept for later callers, fix 3
+writes slots of the item in hand, and `loop-check` and order-shuffle pass with both.
+
+**Found on the way, older than this step, not fixed: a parameter's set read too early.** Two
+shapes still call the wrong function, silently, before and after this step. In both, code reads
+the set of functions a *parameter* can hold before everything that adds to it has been translated:
+- a lambda in a tuple, record or list, or inside a `case` or `let`, between the functions it is
+  called with (`FunctionParameterSetReadEarlyTest`: prints 11 for 9). LSS_043 orders only lambdas
+  that are call arguments themselves.
+- a local function that calls itself, not in tail position, with another function
+  (`LocalRecursionFunctionArgumentTest`: prints 3 for 1). LSS_044 covers only tail calls.
+
+**Fixed since: "Parameter-set fix as landed" below.** Both were expected failures in `test/eco-elm`, skipped on the JVM. The likely fix is to record each
+parameter slot read as complete and translate the item again when one has grown. The second pass
+must then not mint members again (MONO_040), so it needs its own step.
+
+**The JVM gate was not running new tests.** `full-jvm` takes its programs from
+`test/jvm/manifest.tsv`, which nobody had regenerated since before M-1. So M-1's nine
+`OrderFree*` tests, `RecursiveFunctionValuePartialTest` and this step's six never ran there, and
+M-1's "one skipped for the wrong direct call" was not so. The manifest is regenerated
+(`python3 test/jvm/jvm_corpus.py manifest`; 21 rows added, none changed) and the 18 new end-to-end
+rows were run on their own. A new program needs this command; no gate checks it.
+
+**Gates (2026-12-23).** Logs are `/tmp/stable-ids/logs/p05-fix-<name>.txt`.
+
+| Gate | Result | Log name |
+|---|---|---|
+| Elm tests | 918 and 23,512 passed, 0 failed. This is the second run: the first (`elm-tests-run1-2-expectations`) had the two changed expectations above as its only failures; only those test files changed between the runs. | `elm-tests` |
+| `full` | Passed: 4,083 of 4,083 native (4,077 and the six new programs), 158 of 158 `eco run`, 399 of 399 on JavaScript. The TLA+ canary warning was there before. | `full` |
+| `full-jvm` | 2,002 of 2,002 (13 skipped), stress 115 of 115; the rows missing from the manifest, run separately: 16 of 16, 2 skipped (the two known faults) | `full-jvm`, `full-jvm-newrows` |
+| Bootstrap | Passed, both fixed points included | `bootstrap` |
+| Descriptor equality, Stage 1 compiler | JIT 97 of 97, native 97 of 97, host 19 of 19, JVM 62 of 62 | `type-descs-oracle` |
+| JIT locality, names locality | Passed; 6 of 6 fixtures | `jit-locality`, `names-locality` |
+| `loop-check`, corpus | 1,954 programs under five seeds, 881,500 specs alone: 0 differences; 145 do not compile and are not covered | `loop-check` |
+| `loop-check`, self-compile | the same seeds, 268,095 specs alone: 0 differences | `loop-check-self` |
+| Order-shuffle, corpus and self-compile | 0 differences, every counter 0 | `order-shuffle` |
+
+**Output change against the p05-r3 compiler.** Of the 1,948 programs both compile, 1,448 are
+byte-identical, 316 differ only in names and id numbers, and 184 differ in code (three of those
+because this step changed their input). Self-compile, both compilers on the same source:
+
+| | p05-r3 | now |
+|---|---|---|
+| Specs named | 56,312 | 52,676 |
+| Functions | 62,849 | 61,222 |
+| Operations (`eco`, `scf`, `arith`, `func`, `cf`) | 1,210,103 | 1,203,472 |
+
+**Time**, self-compile to MLIR, quiet machine, two rounds each, both compilers bootstrapped:
+
+| | p05-r3 | now | Change | Major GCs |
+|---|---|---|---|---|
+| Cold | 67.4, 67.3 s | 71.7, 72.5 s | +7 % | 8, now 9 |
+| Warm | 45.8, 44.8 s | 49.3, 50.1 s | +10 % (9.8) | 5, now 5 |
+
+**That is at the limit of about 10 % set for this step, and is accepted, not explained away.** It is work in
+the front end, not slower code in the compiler: two compilers built by the same older compiler,
+with and without fixes 2 to 4, differ by the same 5 s. The work loop takes about 3 s more and the merge
+1.5 s more (0.4 to 1.9 s).
+- About 2 s of the loop is `LssInfer.arrowPolarities` (6 of 90 stack samples), mostly from
+  `connectRefSignature`: it walks the whole type of every function reference, including large
+  records of parameters. Not descending into parts that hold no arrow would remove most of it
+  without changing output. **Worth doing next.**
+- The merge's cause is not established. One sample was in the rendering of filing keys
+  (`MemberNames.canonType`).
+
+Bootstrap Stage 5 (the `subst` engine on JavaScript) took 10:07 in the gate against 8:37 before. Repeated alone it took 8:47, so that was the run and not fix 2; natively, `subst` takes 49.0 s with fix 2 and 49.4 s without.
+
+### Parameter-set fix as landed (2026-12-23)
+
+**Rule (LSS_046): inside an item, a function body reads its parameters' lambda sets as ⊤; only the
+root of a global's definition reads them from its filing key.** Each key is still translated once
+(MONO_040): nothing is recorded, compared or translated again. The two known faults are fixed and
+their expected-failure and JVM skip marks are gone. The snapshot is `p05-slots` (before:
+`p05-slots-pre`, equal to `p05-s2`).
+
+A parameter's set is written by the function's callers, and an item is translated in one pass. So
+at the moment a lambda or local function is translated, the callers in the same item may still be
+to come, and the set read then looks complete and is not. Three mechanisms do this:
+
+| | What is read too early | Where it is widened now |
+|---|---|---|
+| 1 | The parameters of a lambda that is not the root, before a later sibling calls it; a use inside a scratch store is never seen at all | `Translate.classifyLambdaHead` |
+| 2 | The parameters of a local function, before a later call or its own non-tail call | `Translate.tailDefBindingTypes`, `Engine.recordLocalInstance` |
+| 3 | What a global call is filed with: functions it returns may be called later in the item, and what the callee passes on is known only from its signature, which leaves out an argument given to a callee that is not a plain name | `Translate.widenLate` (constructors are exempt: they call nothing) |
+
+LSS_043 and LSS_044 are now precision and not soundness for these reads.
+
+**What it costs in precision.** A call through a parameter inside an item is generic where it was
+direct. A local function is no longer split into instances by the functions passed to it, only by
+those it returns. Two Elm test files expected the old sets and were rewritten against the rule:
+`LssInstanceQualTest` 1 to 3 (their functions now return what they are given; new test 5 says that
+functions passed do not split instances) and `LssLetOverlayTest` 2.
+
+**The flow check is a test setting, not a gate.** `test.loopCheck` bit 32 (`Solver.FlowCheck`)
+compares the lambda sets of the finished specs with the flows between them. On the generated
+programs it missed 8 wrong modules and flagged 11 correct ones, so passing it proves little and
+failing it needs reading. The gate for soundness is the generator against stock Elm.
+
+**Generated programs against stock Elm**, with the bootstrapped compiler:
+
+| Family | Wrong before | Wrong now |
+|---|---|---|
+| 2,400 combinations of delivery and use | 506 | 0 |
+| 216 combinations around global calls | 100 | 0 |
+| Random programs, 5,214 lines | 57 | 34, all from the older faults below |
+
+They are in seven modules. `R1x0`, `R4x16` and `R4x19` abort on a boxed Int; `R1x8`, `R4x1` and `R4x17` do not compile (unbound variable); `R4x5` gets a wrong lambda set. Those are the four faults below. In an eighth, `R2x29`, no line is wrong: stock Elm itself stopped after 30 lines.
+
+**Tests.** `FunctionParameterSetShapesTest` (24 of the 506 combinations),
+`FunctionParameterUnnamedCalleeTest` (mechanism 3), and the two that were expected failures. Four
+older faults the generator met are on record and **not fixed**:
+
+| Test | What happens | Cause as far as known |
+|---|---|---|
+| `PolymorphicLocalBoxedIntTest` (XFAIL) | aborts, "a boxed Int was created" | How a generic local function is specialized; the same with lambda sets off |
+| `PolymorphicLocalBoxedIntChoiceTest` (XFAIL) | the same | the same |
+| `LocalMutualRecursionWrongFunctionTest` (XFAIL) | prints 0 for 70 | A false lambda set in mutually recursive locals; right with lambda sets off |
+| `LocalMutualRecursionUnboundTest` (`COMPILE-ERROR`) | the compiler stops: "lookupVar: unbound variable pg" | A captured variable is missing from a lifted loop; right with lambda sets off |
+
+**Gates.** Logs are `/tmp/stable-ids/logs/p05-slots-<name>.txt`.
+
+| Gate | Result |
+|---|---|
+| elm-tests | 23,518 passed |
+| `full` | native 4,090 of 4,090; `eco run` 158 of 158. Its first run failed on two of the new test files, not on the compiler: one had lost parentheses to elm-format, one needed `COMPILE-ERROR` in place of a skip |
+| `full-jvm` | E2E 2,024 passed, 16 skipped; stress 115 of 115 |
+| bootstrap | all fixed points |
+| read-set | PASS, trace check and perturbations |
+| loop-check | PASS: 1,960 programs optimized, 1,961 dev, and the self-compile, 5 orders each |
+| order-shuffle | PASS: no difference in 1,960 programs optimized (and the self-compile) and 1,961 dev |
+
+146 programs of the corpus do not compile (145 in dev mode), by design or because they are helper modules. In 12 of them, all ill-typed programs of `elm-bugs`, the type checker overflows its stack and the compiler aborts; it does so with p05-s2 as well.
+
+**Output change against p05-s2.** 88 of 1,962 E2E programs give other text and 19 of them other code: 10 of 26,714 direct calls (`eco.call`) are lost, in two programs, and there are 54 more `eco.papExtend`. In the self-compile named specs go from 52,820 to 52,732 and functions from 61,377 to 61,288; `eco.call` from 78,824 to 78,674 (there are fewer functions to hold them); closure calls to one known target from 27,861 to 27,744, and closure calls to an unknown one from 11,177 to 11,278.
+
+**Time**, self-compile to MLIR, quiet machine, two rounds:
+
+| | p05-s2 (major GCs) | This fix (major GCs) | Mean change |
+|---|---|---|---|
+| cold | 71.4 s (9) and 70.9 s (9) | 73.5 s (9) and 73.3 s (10) | +2.2 s |
+| warm | 47.6 s (5) and 47.8 s (5) | 50.4 s (5) and 50.6 s (5) | +2.8 s |
+
+The added time is in the work loop (26.1 to 27.3 s warm), the prune (1.5 to 2.0 s) and the
+representation pass (2.0 to 2.5 s). A compiler with this fix but built by p05-s2 took 50.9 and
+49.3 s warm, so most of the increase is work the fix makes the compiler do and little of it is the
+compiler's own code getting slower. Why the prune and the representation pass take longer was not
+traced.
+
+### Divergence from stock Elm on random programs (noted 2026-12-23, user ruling)
+
+After the parameter-set fix, the random generated set (about 110 programs, 5,214 output lines)
+still differs from stock Elm: five programs print different lines or abort (`R1x0` 10 of 48,
+`R4x19` 14 of 48, `R4x16` 8 of 48, `R4x5` 2 of 48, `R2x29` flagged) and three do not compile
+(`R1x8`, `R4x1`, `R4x17`). Before the fix the same set had 57 wrong lines.
+
+- **Ruling:** treated as divergence between eco and Elm, which is known to exist and may not be
+  a fault; noted, not pursued, and the plan carries on.
+- **Not established:** the cause of each difference, whether Z1 to Z4 (kept as expected-failure
+  tests) explain them, and whether any predates this plan's work.
+- **Direction:** stock Elm runs these programs to the end; eco is the side that aborts or refuses.
+- **Not the cache:** output with fragment reuse or the state file on is byte-identical to off.
+- **Where:** programs and scripts in `/tmp/stable-ids/slots/`, results in
+  `/tmp/stable-ids/impl/p05-slots/allgen-final.txt` (scratch; not kept in the repository).
+
+### M7 design and route decision (2026-12-23, coordinator, under the user's ruling to push on)
+
+Design: `design_docs/incremental-builds/stable-ids/m7-incremental-reachability-design.md`
+(research, nothing built). With step M-1's three fixes each spec is translated once from its
+key, so the loop's result is reachability from the roots over "translating key K demands keys
+D(K)". An edit then means: re-translate the records whose read set changed, translate new keys,
+and re-mark from the roots over stored edges (6 ms in Python on a 41,213-node proxy graph; no
+reference counts, which miss cycles). M7 so becomes tractable, and it replaces M6's replay walk
+instead of following it.
+
+- **Decision: exact, not relaxed.** A relaxed mode (accept a fixpoint above the least one) was
+  evaluated at the user's suggestion. After M-1 a stale demand can no longer widen a live spec;
+  it only leaves a dead spec, which the mark finds. Stale entries in signatures, the call, scheme
+  and alias memos, constructor shapes, ports and merge can give wrong code; a stale cloning
+  representative a link failure; the breadth and recursion limits a false compile failure.
+  Relaxing saves little (read sets, stable-form records and signatures are needed anyway) and
+  loses the byte-equality gate, the only one that sees an incomplete read set. Relaxed handling
+  stays a fallback for constructor rows, lambda homes, `muTied`, cloning votes and
+  representation meets, in development builds only, if exact updates prove slow.
+- **Decision: three no-reuse steps come first, after M-1 and M0, and serve M1, M6 and M7
+  alike.** None reuses anything, so none can miscompile. **R1 edges:** dump each spec's
+  references before merging, mark from the roots, compare with the loop's live set on the corpus
+  and the self-compile under every seed. **R2 key-only translation:** store the key's canonical
+  type, assert no demand contains `LPartial`, make `rootLamOf` and `firstMint` item-local, then
+  translate each spec alone in a fresh engine and compare nodes. **R3 contributions:** recompute
+  every run-wide table from the live specs' stored contributions and compare; remove one spec's
+  contributions, re-add them, compare. R2 is the proof-obligation row "translation depends only
+  on the key" turned into a gate; R3 is step M5's check.
+- **The three facts it rests on:** a translation depends only on its key and the program (tests
+  only: 212,382 item comparisons across orders, small programs); each record's read set is
+  complete (unproven, the largest risk; `kernelAliasArities` was found only by reading); records
+  compare across builds (false today: ids are numbered over the whole program; needs the stable
+  forms of "Identifiers").
+- **Also false today:** whether a build fails can depend on which caller came first
+  (`specParent`). Until fixed, an incremental failure triggers a clean build.
+- **Route after R1 to R3:** M0's numbers decide between replay (M6 as written) and the mark
+  (M7's route) for the reuse step; the records, read sets and contributions are common to both.
+
+### M3 design and M4 decision (2026-12-23, coordinator, under the user's ruling to push on)
+
+Design: `design_docs/incremental-builds/stable-ids/m3-global-phase-reuse-design.md` (written and
+re-read against the code by its author; nothing in it is built). It replaces M5 and M6 as written
+with the steps below; M1's replay prototype is replaced by R1 to R3.
+
+- **M0's read set is incomplete in four places**, two reproduced as a wrong hit (same key, same
+  read set, different result): the body hash omits whether a type variable is a `number`; and
+  direct-call rewriting reads the annotation of a global named only by a lambda-set member. Two
+  from reading: `kernelAliasArities` is not hashed; ids shared between a body and its annotations
+  are lost. Step S1 fixes these and adds a trace check (actual reads against recorded facts).
+- **The record.** Per live spec: filing key; static facts hashed once per definition; logged
+  facts for reads that depend on the key; demand edges; contributions; the keys whose decision
+  results it consulted; the offset of its item-end node. One canonical state file per entry
+  point, separate from part 04's store; clean and incremental builds write byte-identical state
+  files. A warm build compares about 18,000 fact hashes (estimate), not 56,599 records.
+- **Route: store nodes, decode only the needed ones**; a missing node is translated again.
+  Estimated warm build against 48.8 s today (sums of parts, optimized mode; decode speed and
+  decision cost are estimates): one-function body edit 10 s; new library instance 10 s; new
+  constructor on a widely used type 15 to 16 s. Decoding every node would give 22 to 26 s.
+- **M4 decision: keep both identities; no emitted name changes.** Ordinary edits changed no
+  settled rows; unifying would rename 55,645 specs and 40,592 lambdas for no measured gain.
+- **The plan's 13 decisions missed three:** the unit plan, the descriptor pool, the final
+  graph's recursion groups.
+- **Development mode has no gate coverage** (same solver, lambda sets off; every gate so far ran
+  with `--optimize`). Development-mode gates are added from step S1.
+
+| Step | Work | Expected warm build |
+|---|---|---|
+| S1 | **Done 2026-12-23** ("S0 to S2 as built"). Complete the read set; the trace check; development-mode gates | — |
+| S2 | **Done 2026-12-23.** Schedule specs only from finished nodes | — |
+| S3 | **Done 2026-12-23** (part 04, "C4 and C5 as built"). Part 04 C4: the store | — |
+| S4 | **Done 2026-12-23, off by default** (part 04, "C4 and C5 as built"). Part 04 C5: fragment reuse. **First skipped work** (code generation) | 48.8 to about 40 s expected; measured 52.6 to 48.5 s after e1 |
+| S5 | **Done 2026-12-24, off by default** ("S5 to S7 as built"). The state file, written and compared, no reuse; counts the representation and cloning facts. The design set a threshold here (over 3 million facts or 25 MB: stop after S9); **the user ruled on 2026-12-23 that it is not a hard limit**: S10 to S16 go ahead whatever the count, which informs how they are built, not whether | — |
+| S6 | **Done 2026-12-24.** The node codec | — |
+| S7 | **Done 2026-12-24, off by default.** The warm loop. **First skip in the global phase** | about 24 s expected; measured 51.9 to 35.0 s after e1, 30.0 s with S4 too |
+| S8 | Part 04 C6: garbage collection | — |
+| S9 | The signature cache | about 22 s |
+| S10 to S14 | The passes split to run from contributions: settles, merge, names, constructor shapes; representation; inliner; global optimization; code-generation tables | — |
+| S15 | Build the needed nodes only | about 10 s |
+| S16 | Part 04 C7; on by default | — |
+
+**Weakest points:** a fifth unrecorded read (the trace check cannot see id sharing; perturbation
+edits and verify mode can); decisions too costly from contributions (S5 counts; not a stopping rule, by the user's ruling); passes reading
+other nodes unlogged (from S10 each split pass also runs on a graph with the unneeded nodes
+removed).
+
+### S0 to S2 as built (2026-12-23)
+
+Snapshots `p05-s0`, `p05-s1`, `p05-s2`; copies of files they do not cover in
+`/tmp/stable-ids/impl/<step>/extra/`. No step changes output (1,954 of 1,954 programs and the self-compile byte-identical after each of the three, against the compiler of the correctness fixes).
+
+**S0, compile time.**
+- `LssInfer.arrowPolarities` no longer walks a part of a type that holds no arrow, and remembers
+  the expansion of an alias. Same results.
+- The merge was slow because its keys were hashed on the global alone, so all specs of one global
+  landed in one bucket. `Mono.SpecKeyMap` is now keyed by the hashes of the argument and result
+  types too: 1.9 s to 0.3 s.
+- Self-compile to MLIR of one frozen source, both compilers bootstrapped, quiet machine, two rounds
+  (the new compiler has S1 and S2 too):
+
+| | Correctness fixes | Now | Change | Before the fixes (p05-r3, measured earlier) |
+|---|---|---|---|---|
+| Cold | 72.9, 72.0 s | 70.4, 70.2 s | -3 % | 67.4, 67.3 s |
+| Warm | 50.5, 49.4 s | 46.7, 47.1 s | -6 % | 45.8, 44.8 s |
+| Major GCs, cold | 9, 8 | 9, 9 | | 8 |
+| Major GCs, warm | 5, 5 | 5, 5 | | 5 |
+
+  So about 3 s of the warm 4.6 s that the fixes cost is back, and 2 to 3 s cold of 5. The rest is
+  the fixes' own work in the loop.
+
+**S1, the read set.** `Solver/ReadSet.elm` computes it; `test.loopCheck` bit 8 dumps it. A record
+names these facts. The first four follow from the definition and are hashed once for it; the next
+three depend on the key, so the translation logs each as it reads it (`Engine.noteRead`).
+
+| Fact | Content | Against M0 |
+|---|---|---|
+| `body g` | node, own annotation and the annotations of the globals the body names, in one numbering of ids; the class of each type variable at its first occurrence | **changed**: class added (gap 1 of the task, 2 of the design); one numbering, so a shared id shows (gap 4) |
+| `iface h` | for `g` and each global the body names: node kind, declared arity, kernel alias, constructor or body; "no node" | as M0 |
+| `sig h` | for the same: the lambda-set signature | as M0 |
+| `karity k` | for each kernel the body names: the arity its aliases declare | **added** |
+| `union T` | the declaration of a type, or that there is none | was: every type of the program that the definition could mention |
+| `target h` | a global that a lambda-set member named and a call was made direct to: annotation in the numbering of `body g`, interface, signature | **added** |
+| `karity k`, by member | the same as `karity k`, for a kernel a lambda-set member named | **added** |
+| `entry` | the entry module; one for the program | **added** |
+
+The compiler and its configuration are the store's stamp (step S3 on), not a fact.
+
+- **Listed again from the code:** every table of `Env` is read through an accessor of `Engine`;
+  the two reads that are not are the read-back in `Store` (its variables were checked when their
+  types were loaded). Changing the readers of `lookupUnion` made eight helpers of `Translate`
+  into steps.
+- **Trace check** (`test.loopCheck` bit 16): each spec is translated alone with a guard built from
+  its record, and a read that the record does not name stops the compiler. The alone translation
+  starts with empty memos, so a read hidden by a memo in the loop is made again and seen.
+- **It found two faults in the record**, both fixed: (1) the memo of alias expansions in
+  `BodyHash` took an expansion to be closed when it met no *new* variable, so a definition that
+  met an open variable first inside a memoized alias did not have it numbered (self-compile,
+  `Terminal.Main.intro`); (2) a lambda-set member can name a global that has no node, and the
+  record dropped that fact (only the test catalogue's incomplete programs do this).
+- **Perturbation gate** (`test/scripts/check-read-set.py`, target `read-set`; edits in
+  `test/read-set/edits.json`): nine edits, at least one for each kind of fact, in both modes,
+  about 20 s. An edit must change the listed facts, change the read-set hash of exactly the specs
+  whose record names one of them, and leave the result of every spec with an unchanged read set
+  as it was. A control run with the log off must fail.
+- **Limits.** The guard sees which fact is read, not what its hash covers. Sharing of ids between
+  a body and an annotation has a unit test (`BodyHashTest`) and no edit.
+
+**Development mode** (the same solver, lambda sets off; `LOOP_MODE=dev`, `SHUFFLE_MODE=dev`,
+`check-read-set.py --mode dev`).
+- One fault found, in the check and not in the compiler: `enqueueSpec` did not log its demands
+  with lambda sets off, only `callMemo` hits did, so edges were reported missing (436,888 over
+  the corpus). It logs them now.
+- No unrecorded read (330,578 translations alone, seeds 0 and 1001), and no spec that translated
+  differently alone.
+- It has no `target`, `sig`-by-member or by-member `karity` facts: no lambda sets, no such reads.
+
+**S2, schedule from finished nodes** (MONO_041). `enqueueSpec` only files a spec;
+`finishNode` schedules what the finished node references (`Engine.scheduleReferenced`). Limits and
+the recursion check count there. Edges are now those references as they stand; `loop-check`
+check 1 also requires that every translated spec is live (`lcEdgeDead`).
+
+| Self-compile | S1 | S2 |
+|---|---|---|
+| Specs translated | 53,619 | 53,609 |
+| of which no finished node references (dead) | 10 | 0 |
+| Registry entries never translated | — | 2 |
+| Extra specs that a mark along every logged demand would reach | — | 0 |
+| Output | | byte-identical |
+
+Two demands of a discarded pass led to all ten. (R1 counted 12, before the correctness fixes.)
+On the corpus, optimized, seeds 0 and 1001, 6 of 352,600 translated specs were dead before.
+
+**S2 broke one kind of program at first; fixed the same day.** A generated program made the
+compiler stop with "1 specs with a node have no stable symbol" (NAME_001). No edge was missing. The
+spec filed last in the whole program had only a discarded demand, so it never got a node and the node
+array was one shorter than the registry; `CafHoist` numbers the constants it hoists from `nextId`
+but appends their nodes, so each landed one place too low. `dropUnreachable` now gives the
+array one entry for each registry entry, and `CafHoist.run` checks the lengths, as its comment
+always claimed.
+- **Why no gate saw it:** it takes a discarded demand that is the last one filed, and a hoisted
+  constant. The corpus had never-translated specs too (3 per seed) and no program that met both
+  conditions. `loop-check` compares specs and edges, which were right. The new length check does not
+  need the constant.
+- Test: `test/eco-elm/src/LastDemandDiscardedTest.elm` (crashes the first S2 build).
+- 231 generated programs of the same research: 226 give the bytes of the compiler of the
+  correctness fixes, and 5 crash both; `loop-check` on the 226 has 0 differences over 30,374
+  specs and 666 never-translated ones, so the edges hold on programs rich in discarded demands.
+
+**A test program in no JVM manifest row** now fails `check`, `full` and `check-jvm`
+(`jvm_corpus.py check-manifest`). It fired on the program just named before its row was added.
+
+**Gates.** Logs `/tmp/stable-ids/logs/p05-s2-<name>.txt`, and `p05-s2b-<name>.txt` for the runs on
+the final source, after the hoisting fault was fixed.
+
+| Gate | Result | Log name |
+|---|---|---|
+| Elm tests | 23,517 and 918 passed, 0 failed | `p05-s2b-elm-tests` |
+| `full` | Passed: 4,084 of 4,084 native, 158 of 158 `eco run`, 399 of 399 on JavaScript. The TLA+ canary warning was there before | `p05-s2b-full` |
+| Bootstrap | Passed, both fixed points included | `p05-s2b-bootstrap` |
+| JVM, the new row | 1 of 1. `full-jvm` was not run | `p05-s2b-full-jvm-newrows` |
+| `read-set`, both modes | 9 of 9 edits and the control, 0 wrong hits | `p05-s2b-read-set` |
+| `loop-check` with the trace check, corpus, five seeds | 1,954 programs, 881,485 specs alone: 0 differences, 0 unrecorded reads; 145 do not compile and are not covered | `p05-s2-loop-check` |
+| The same, development mode | 826,435 specs alone: 0 and 0 | `p05-s2-loop-check-dev` |
+| The same, self-compile | five seeds, 268,750 specs: 0 and 0; on the final source seeds 0 and 1001 | `p05-s2-loop-check-self`, `p05-s2b-loop-check-self` |
+| Order-shuffle, corpus and self-compile | 0 differences, every counter 0 | `p05-s2-order-shuffle` |
+| Order-shuffle, development mode, corpus | 0 differences, every counter 0 | `p05-s2-order-shuffle-dev` |
+| Output against the compiler of the correctness fixes | 1,954 of 1,954 programs identical on the final source; the self-compile (bytecode) too | — |
+
+The corpus runs of `loop-check` and order-shuffle were made before the hoisting fix. On the final
+source they ran on the new program only.
+
 Step M-1 (under "Order dependence of the global phase") comes first. After it, the order is M0, M1, M3 and M4 together (the design fixes the id forms, and the identity
 decision is part of it), M5, M6, then M2 if M6's measurements show signature inference matters.
+
+### S5 to S7 as built (2026-12-24)
+
+**A warm build now takes unchanged specs from disk instead of translating them, and its output is
+byte-identical to a build that translates everything.** It is **off by default**:
+`{ "names": { "specState": "on" } }` turns it on, `"verify"` translates everything and compares it
+with the file, `--no-cache` turns it off. The setting has no token in `Config.hash`, since it
+changes no output. Rule: **MONO_043**. Gate: `state-file` (`test/scripts/check-state-file.py`).
+
+The three steps landed as one: the codec's rows are what the state file is made of, and one file
+cannot be torn from another. So there is no tree with S5 and S6 only; the snapshot is `p05-s7`.
+
+**S5, the state file** (`Compiler.Monomorphize.Solver.SpecState`). One file per entry module, an
+entry of the fragment store (`Store.StateEntry`), under a stamp of the compiler, the configuration
+and the format. One record per live spec: its global and filing type; the hash of its read set
+(MONO_042) in two parts, what follows from the definition and what it logged; its node, completed
+type and writes to the run's tables; the specs it references. Types, lambda-set members and names
+are rows of a table, so no id of the run is in it. **A clean and an incremental build write the
+same bytes**, which is the strongest check the step has. On the self-compile: 55,283 records,
+408,797 rows, 44,418 strings, 18.9 MB (7.0 MB of it nodes).
+
+Counts for S10 to S16, on the self-compile's graph before the representation passes:
+
+| Facts | Count |
+|---|---|
+| Distinct types an expression of a spec has, summed over the specs | 394,095 (111,597 distinct in all) |
+| Representation meets: found / distinct per spec / distinct in all | 55,041 / 29,641 / 13,622 |
+| Closures (rows of the cloning index) | 48,022 |
+| Calls: in all / of a global / of a kernel / of a value (candidate callees) | 206,381 / 137,017 / 26,902 / 42,462 |
+
+About 0.7 million facts, under a quarter of the 3 million the design feared. Distinct meets are few, so
+the representation decisions can be taken over the whole set of facts in every build; what S10 to
+S14 must avoid is the walk over the nodes, not the decision.
+
+**S6, the codec** (`Compiler.Monomorphize.Solver.SpecCodec`). About 127 bytes per node. Verify mode
+reads every node back: on the self-compile 50,229 of 55,283 are equal as they stand, the other
+5,054 hold type variables and are equal up to their numbers, none differs. Source positions are
+not stored: they are in no hash either. **M0(g) is settled**: decoding is not a cost. Taking all
+55,283 records, decoding their nodes and scheduling their references is a work loop of 1.1 s
+(24.9 s when it translates).
+
+**S7, the warm loop** (`Monomorphize.stageWarmLoop`). The same worklist from the same roots; only
+the treatment of an item differs: a record that holds is installed, otherwise the spec is
+translated. So the mark of R5 is the loop itself. After e1 to e6, 5 to 10 specs of about 55,285 are
+translated.
+
+**Faults it found, all fixed:**
+
+- `Analysis` numbered a union's type parameters from the id of the first type variable, so an
+  argument that held that variable was replaced inside itself. A warm build ran out of memory; a
+  build from nothing escaped by luck of the order, except that the type descriptor of
+  `Bytes.Decode.Step`'s `Done` was wrong in one program of the corpus. **This is the only change of
+  default output**: 1 program of 1,960, in each mode. The parameters now have ids of their own
+  (`TypeIds.paramMVarId`).
+- `CafHoist` replaced an argument it had declined to hoist (an `elm/bytes` call reads it as
+  written) when it equalled a constant hoisted elsewhere, and the comparison sees source positions.
+  Nodes from the file have none, so one more argument matched. The second walk now skips what the
+  first skips.
+- `BodyHash` covered a dependency set and a home that the module cache does not keep, so a
+  definition hashed differently fresh and from the cache.
+- Two stored items shared a type variable; each item now gets its own.
+
+**Timings.** Self-compile to MLIR, the bootstrapped compiler of this step, quiet machine, strictly
+serial, two rounds; every warm build starts from the caches of the unedited program.
+
+| Seconds | Off | State file | State file and fragment cache |
+|---|---|---|---|
+| Cold | 77.3, 75.3 | 83.6, 86.0 | 85.4, 86.8 |
+| Warm, no edit | 51.0, 50.3 | 31.2, 31.3 | 25.5, 25.9 |
+| After e1 | 52.5, 51.3 | 35.1, 34.9 | 30.0, 30.0 |
+| After e2 | 53.1, 51.7 | 35.0, 35.0 | 29.9, 30.3 |
+| After e3 | 52.3, 51.7 | 34.9, 35.1 | 30.0, 30.0 |
+| After e4 | 52.4, 52.0 | 35.0, 35.1 | 30.0, 30.3 |
+| After e5 (a constructor added) | 57.7, 58.0 | 40.5, 40.6 | 38.1, 38.1 |
+| After e6 | 53.0, 52.1 | 34.8, 35.1 | 30.0, 30.3 |
+| Major GCs: cold / no edit / e1 | 9 / 5 / 6 | 9, 10 / 5 / 7 | 9 / 5 / 7 |
+| Peak memory, cold / e1 | 9.3 / 6.9 GB | 10.7 / 7.8 GB | 10.8 / 7.8 GB |
+
+A cold build that writes the file costs 6 to 11 s and up to 1.5 GB more. Where e1's time is:
+
+| Phase of e1, seconds | Off | State file | Both |
+|---|---|---|---|
+| Id assignment | 4.0 | 4.0 | 3.9 |
+| Monomorphization | 32.2 | 15.4 | 15.6 |
+| - signature inference | in the loop | 2.3 | 2.3 |
+| - load the file | | 5.4 | 5.6 |
+| - work loop | 28.0 | 1.2 | 1.2 |
+| - write the file | | 2.1 | 2.0 |
+| - prune | 1.4 | 1.4 | 1.4 |
+| Representation | 2.0 | 2.0 | 2.0 |
+| Global optimization | 1.4 | 1.3 | 1.3 |
+| Code generation | 8.8 | 8.7 | 3.6 |
+
+The design's 24 s is not reached: the load is dearer than it assumed.
+
+**Known limits.**
+
+- A build that used the file and fails in monomorphization is run again without it, for its
+  positions. The stage-arity check after global optimization is not: its message would name
+  position 0.
+- The file is off with a spec budget, a check or probe of `test` (the shuffle may be on), the
+  substitution engine, `names.monoKeys`, `names.dump`, and on a host without a hash of the compiler.
+- Loading costs 5.4 s of a warm self-compile, nearly all of it hashing the definitions to see
+  which records hold. S9 (the signature cache) reads the same definitions; keeping each module's
+  definition hashes beside its signatures would remove both.
 
 ## Fallback route: store the nodes
 
@@ -614,10 +1452,10 @@ All unmeasured unless marked.
 | 5 | Dirty units dominate even at 262 specs per unit, or the body-copy closure is large | M0(e) measures both; the remedy is reuse of individual functions inside a dirty unit |
 | 6 | Which specs a body requests is the result of translating it, so no summary can replace the loop's demand discovery | accepted: the effect log records it |
 | 7 | M7 may have no sound design that keeps clean equal to incremental | gated on a written design |
-| 8 | A stale-demand gate fails on some program. It did, at 478, on three hand-written programs (names only). With the two fixes every order tried gives one output, but this rests on evidence over a corpus, not on a proof: lambda-set joins can still re-translate. | Step M-1 (a, f): the two fixes, the adversarial seeds in the gate, and the lambda-set question traced before M0 |
+| 8 | A stale-demand gate fails on some program. It did, at 478, on three hand-written programs, and a second cause showed on four more; since step M-1 every known case gives one output and the counters are 0. What still rests on tests alone is marked in "Proof obligations". | The order-shuffle gate, which runs the counters under every seed |
 | 9 | Per-build cost of the new hashing: the monomorphization keys (+2.3 s, unoptimised, and no step yet turns them on by default), combined slices and contributions (part 04's slices cost 1.9 s) | M0 measures; M3's cost model |
 | 10 | The merged body is a choice among differing bodies (13 of 918) | order-free after M-1 bit 4; the choice is part of the merge decision's contribution |
-| 11 | The JVM path was not checked for the representative picks or dead members | M-1 step (c) |
-| 12 | Concurrent builds corrupt each other through the package-cache race | M-1 step (g) |
-| 13 | A stale `Int` justifies itself around a cycle of specs: the clean build's stored type then depends on work order and replay cannot reproduce it. Demonstrated on 2026-12-22 (Cx6 for the blind spot, Cx14, Cx16 and Cx17 for differing output). | Fixed in the prototype by bits 65536 and 262144; M-1 (a, f) |
-| 14 | Bit 262144 changes how recursion ties are recognised; LSS_018's termination has only test runs behind it. The two fixes change clean output in 72 end-to-end programs (31 in code). | M-1 (b, e, f): the argument re-checked, and the full gates run on the changed output |
+| 11 | The JVM path and the representative picks | Settled in step M-1 (c) |
+| 12 | Concurrent builds corrupted each other through the package-cache race | Fixed in step M-1 (g) |
+| 13 | A stale `Int` justified itself around a cycle of specs (Cx6, Cx14, Cx16, Cx17) | Fixed in step M-1; the programs are in the corpus |
+| 14 | Recursion ties are recognised in another way than before, and clean output changed in 78 end-to-end programs | LSS_018's termination argument re-checked and the full gates run on the new output (M-1 e, f) |

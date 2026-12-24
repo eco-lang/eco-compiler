@@ -7,10 +7,9 @@ module Compiler.GenerateMlir.Slices exposing
 
 {-| Fingerprints and slices for the fragment cache
 (plans/incremental-front-end-04-mlir-fragment-cache.md, "The reuse check:
-slices", step C3). Nothing is reused yet: the slices are computed, and written
-to the slice dump (`names.slicesDump`), only to measure what a cache keyed on
-them would regenerate, and to check that it would never reuse a stale
-fragment.
+slices", step C3). They key the fragment cache (`Compiler.GenerateMlir.Store`),
+which is off by default, and are written to the slice dump
+(`names.slicesDump`), to see what an edit regenerates and why.
 
 A spec's **slice hash** is a hash of everything its code generation can read,
 in the plan's components:
@@ -103,7 +102,10 @@ cacheFormatVersion =
 
 {-| Component 7: the compiler's build id (`Eco.Hash.executableHash`, empty on
 the JS and JVM hosts, where the cache is off), `Config.hash` (which covers the
-mode and every artifact-affecting setting), and the cache format version.
+mode and every artifact-affecting setting), and the cache format version. The
+seeds of the order-shuffle gate are left out of it: the output must not depend
+on them (MONO\_039), so a unit stored under one is the unit under another, and
+the gate can check just that.
 -}
 type alias Stamp =
     String
@@ -111,11 +113,16 @@ type alias Stamp =
 
 stamp : Config.EcoConfig -> Stamp
 stamp ecoConfig =
+    let
+        test : Config.TestConfig
+        test =
+            ecoConfig.test
+    in
     hashEncoders
         [ str "eco-mlir-cache"
         , int cacheFormatVersion
         , str Eco.Hash.executableHash
-        , str (Config.hash ecoConfig)
+        , str (Config.hash { ecoConfig | test = { test | shuffle = 0, shuffleSolver = False } })
         ]
 
 
@@ -185,8 +192,10 @@ type alias Shallow =
 
 
 {-| One unit's slices: its key and the dump rows of its specs, each
-`spec <unit> <symbol> <slice> <c1> <c2> <c3> <c4> <c5> <c5b>` (component 6 is
-part of every type's digest, so of 1, 3, 4 and 5).
+`spec <unit> <symbol> <slice> <c1> <c2> <c3> <c4> <c5> <c5b> <bodies>`
+(component 6 is part of every type's digest, so of 1, 3, 4 and 5). `bodies` is
+the symbols of the specs whose bodies code generation copies into this one:
+constant thunks it reaches and, with a `Bytes.encode` call, inlinable bodies.
 -}
 type alias UnitSlices =
     { key : String
@@ -195,10 +204,11 @@ type alias UnitSlices =
 
 
 {-| The slices of the specs `specs` of the unit `unit`, from the code
-generation context `ctx` as the tables left it.
+generation context `ctx` as the tables left it. Without `withRows`, `rows` is
+empty.
 -}
-unitSlices : Stamp -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( UnitSlices, Memo )
-unitSlices stampHash ctx unit specs memo0 =
+unitSlices : Bool -> Stamp -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( UnitSlices, Memo )
+unitSlices withRows stampHash ctx unit specs memo0 =
     let
         label =
             Units.unitLabel unit
@@ -211,7 +221,11 @@ unitSlices stampHash ctx unit specs memo0 =
                             specSlice stampHash ctx label specId node memo
                     in
                     ( ( s.symbol, s.slice ) :: accPairs
-                    , String.join "\t" [ "spec", label, s.symbol, s.slice, s.c1, s.c2, s.c3, s.c4, s.c5, s.c5b ] :: rows
+                    , if withRows then
+                        String.join "\t" [ "spec", label, s.symbol, s.slice, s.c1, s.c2, s.c3, s.c4, s.c5, s.c5b, String.join "," (List.map (StableNames.symbolOf ctx.registry) s.bodies) ] :: rows
+
+                      else
+                        rows
                     , memo1
                     )
                 )
@@ -241,6 +255,7 @@ type alias SpecSlice =
     , c4 : String
     , c5 : String
     , c5b : String
+    , bodies : List Int
     }
 
 
@@ -290,13 +305,14 @@ specSlice stampHash ctx label specId node memo0 =
         slice =
             hashEncoders (List.map str [ c1, c2, c3, c4, c5, c5b, stampHash ])
     in
-    ( { symbol = symbol, slice = slice, c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c5b = c5b }, cl.memo )
+    ( { symbol = symbol, slice = slice, c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c5b = c5b, bodies = cl.bodies }, cl.memo )
 
 
 type alias Closure =
     { direct : List String
     , copied : List String
     , lambdas : List String
+    , bodies : List Int
     , memo : Memo
     }
 
@@ -346,6 +362,12 @@ closure ctx bytesEncode direct memo0 =
                                     sh.hash :: acc.copied
                                 )
                                     |> (\c -> Maybe.withDefault c (Maybe.map (\i -> i.hash :: c) inl))
+                            , bodies =
+                                if inl /= Nothing || isConstThunk ctx ref then
+                                    ref :: acc.bodies
+
+                                else
+                                    acc.bodies
                             , lambdas = sh.lambdas ++ Maybe.withDefault [] (Maybe.map .lambdas inl) ++ acc.lambdas
                         }
 
@@ -355,9 +377,21 @@ closure ctx bytesEncode direct memo0 =
                 List.foldl visit ( Set.insert ref seen, acc1 ) next
 
         ( _, result ) =
-            Set.foldl visit ( Set.empty, { direct = [], copied = [], lambdas = [], memo = memo0 } ) direct
+            Set.foldl visit ( Set.empty, { direct = [], copied = [], lambdas = [], bodies = [], memo = memo0 } ) direct
     in
     { result | direct = List.sort result.direct, copied = List.sort result.copied }
+
+
+{-| Whether code generation emits the body of `ref` at each reference.
+-}
+isConstThunk : Ctx.Context -> Int -> Bool
+isConstThunk ctx ref =
+    case Kv.get ref ctx.arity0BySpec of
+        Just (Ctx.ConstThunkRef _) ->
+            True
+
+        _ ->
+            False
 
 
 {-| The shallow entry of `ref`, from the memo or computed: its symbol,

@@ -192,6 +192,7 @@ type alias GlobalOptStats =
 {-| Returns the graph after the six steps the module docstring lists, with the
 counters they collected.
 
+`reverseWalk` is AbiCloning's order probe (`test.permutePicks` bit 4).
 `census` turns on AbiCloning's per-site tallies and `report` the tallies the
 LSS report prints; neither changes a stamping decision. `stagingCensus` fills in `genCalls` with
 `Compiler.MonoOpt.GenCallCensus.census` of the annotated graph. `borrowCfg`
@@ -199,8 +200,8 @@ decides whether borrow inference runs. With `borrowCfg.enabled` on,
 `lssMemberOrigins` is kept through step 4.
 
 -}
-globalOptimizeWithStats : Bool -> Bool -> Bool -> Config.BorrowConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, GlobalOptStats )
-globalOptimizeWithStats census report stagingCensus borrowCfg graph0a =
+globalOptimizeWithStats : Bool -> Bool -> Bool -> Bool -> Config.BorrowConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, GlobalOptStats )
+globalOptimizeWithStats reverseWalk census report stagingCensus borrowCfg graph0a =
     let
         graph1 =
             wrapTopLevelCallables graph0a
@@ -212,7 +213,7 @@ globalOptimizeWithStats census report stagingCensus borrowCfg graph0a =
             LetGroup.orderGroupCaptures graph2
 
         ( graph4Full, abiStats ) =
-            AbiCloning.abiCloningPass census report graph3
+            AbiCloning.abiCloningPass reverseWalk census report graph3
 
         -- Read before `clearLssTables` empties `lssMemberOrigins`.
         arities =

@@ -44,7 +44,11 @@ computed once, on the graph `run` is given; a spec id outside it, such as a
 and nor is a call whose callee is a `Bytes` kernel.
 
 The second walk, top-down, replaces every subtree equal under `==` to one of
-the body's candidates and does not look inside a subtree it has replaced.
+the body's candidates and does not look inside a subtree it has replaced, nor
+where the first walk takes nothing (see data-only mode below). `==` compares
+source positions too, but no choice may rest on them: a node read from the state
+file has none (`Compiler.Monomorphize.Solver.SpecState`), so two equal
+expressions there can differ in a build that translated it.
 
 Candidates that contain no closure are shared across the whole graph: one
 whose body, with every source region set to `A.zero`, equals that of a spec
@@ -252,6 +256,25 @@ entries in `nodes` and `reverseMapping` only: the forward `mapping`,
 -}
 run : { minNodes : Int, maxHoists : Int, dataOnly : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
 run cfg (Mono.MonoGraph g) =
+    if Array.length g.nodes /= g.registry.nextId || Array.length g.registry.reverseMapping /= g.registry.nextId then
+        crash
+            ("CafHoist: "
+                ++ String.fromInt g.registry.nextId
+                ++ " specs, but "
+                ++ String.fromInt (Array.length g.nodes)
+                ++ " nodes and "
+                ++ String.fromInt (Array.length g.registry.reverseMapping)
+                ++ " registry entries"
+            )
+
+    else
+        runAligned cfg (Mono.MonoGraph g)
+
+
+{-| Does `run`, given that the arrays have one entry for each SpecId.
+-}
+runAligned : { minNodes : Int, maxHoists : Int, dataOnly : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
+runAligned cfg (Mono.MonoGraph g) =
     let
         ctx0 : Ctx
         ctx0 =
@@ -1164,7 +1187,13 @@ replaceChildren cands ctx expr =
                     go ctx func
 
                 ( args1, ctx2 ) =
-                    goList ctx1 args
+                    if callsBytesPackage ctx func then
+                        -- As in the first walk, which took no candidate from there: an argument
+                        -- equal to a candidate elsewhere in the body stays as written.
+                        ( args, ctx1 )
+
+                    else
+                        goList ctx1 args
             in
             ( Mono.MonoCall region func1 args1 ty callInfo, ctx2 )
 

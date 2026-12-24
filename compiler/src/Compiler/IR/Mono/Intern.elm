@@ -1,6 +1,6 @@
 module Compiler.IR.Mono.Intern exposing
     ( Intern, empty, disabled, readOnly, size, entries
-    , hashCons, widenSets
+    , hashCons, hashConsDeep, widenSets
     )
 
 {-| Monomorphization builds the same `MonoType` structures over and over, and
@@ -40,7 +40,7 @@ The table also memoises `widenSets`, the table-threading form of
 `Mono.widenSets`, on a live table only.
 
 @docs Intern, empty, disabled, readOnly, size, entries
-@docs hashCons, widenSets
+@docs hashCons, hashConsDeep, widenSets
 
 -}
 
@@ -222,6 +222,119 @@ probeRO mt m intern =
 
         Nothing ->
             ( mt, intern )
+
+
+{-| Returns the canonical copy of a type whose parts need not be canonical, such
+as one an annotation pass rebuilt, and the table to carry on with.
+
+A type the table holds comes back as its stored copy after one lookup. Of any
+other type the parts are made canonical first, then the type itself, so a new
+type shares every part the table already held. The result is `==` to the type
+given. A read-only view or a disabled table returns the type as given.
+
+-}
+hashConsDeep : MonoType -> Intern -> ( MonoType, Intern )
+hashConsDeep mt intern0 =
+    case intern0 of
+        Intern m _ ->
+            case mt of
+                Mono.MList inner ->
+                    case Kv.get (Mono.hashChild mt) m of
+                        Just canonical ->
+                            ( canonical, intern0 )
+
+                        Nothing ->
+                            let
+                                ( inner1, i1 ) =
+                                    hashConsDeep (Hash.value inner) intern0
+                            in
+                            hashCons (Mono.mList inner1) i1
+
+                Mono.MTuple elems ->
+                    case Kv.get (Mono.hashChild mt) m of
+                        Just canonical ->
+                            ( canonical, intern0 )
+
+                        Nothing ->
+                            let
+                                ( elems1, i1 ) =
+                                    Mono.tupleMapAccum (\t i -> hashConsDeep (Hash.value t) i) intern0 elems
+                            in
+                            hashCons (Mono.mTuple elems1) i1
+
+                Mono.MRecord fields ->
+                    case Kv.get (Mono.hashChild mt) m of
+                        Just canonical ->
+                            ( canonical, intern0 )
+
+                        Nothing ->
+                            let
+                                ( fields1, i1 ) =
+                                    Dict.foldl
+                                        (\k t ( acc, i ) ->
+                                            let
+                                                ( t1, i2 ) =
+                                                    hashConsDeep (Hash.value t) i
+                                            in
+                                            ( Dict.insert k t1 acc, i2 )
+                                        )
+                                        ( Dict.empty, intern0 )
+                                        fields
+                            in
+                            hashCons (Mono.mRecord fields1) i1
+
+                Mono.MCustom home name args ->
+                    case Kv.get (Mono.hashChild mt) m of
+                        Just canonical ->
+                            ( canonical, intern0 )
+
+                        Nothing ->
+                            let
+                                ( args1, i1 ) =
+                                    hashConsDeepList args intern0
+                            in
+                            hashCons (Mono.mCustom home name args1) i1
+
+                Mono.MFunction anno args result ->
+                    case Kv.get (Mono.hashChild mt) m of
+                        Just canonical ->
+                            ( canonical, intern0 )
+
+                        Nothing ->
+                            let
+                                ( args1, i1 ) =
+                                    hashConsDeepList args intern0
+
+                                ( result1, i2 ) =
+                                    hashConsDeep (Hash.value result) i1
+                            in
+                            hashCons (Mono.mFunction anno args1 result1) i2
+
+                _ ->
+                    ( mt, intern0 )
+
+        _ ->
+            ( mt, intern0 )
+
+
+{-| Makes each type of a list canonical with `hashConsDeep`, in order, threading
+the table.
+-}
+hashConsDeepList : List (Hashed MonoType) -> Intern -> ( List MonoType, Intern )
+hashConsDeepList types intern0 =
+    case types of
+        [] ->
+            ( [], intern0 )
+
+        t :: rest ->
+            let
+                ( t1, i1 ) =
+                    hashConsDeep (Hash.value t) intern0
+
+                ( rest1, i2 ) =
+                    hashConsDeepList rest i1
+            in
+            ( t1 :: rest1, i2 )
 
 
 {-| Returns the number of canonical structures plus the number of `widenSets`

@@ -1,7 +1,7 @@
 ---
 status: partial
-updated: 2026-12-22
-remaining: "C4 to C7 (the store, reuse, manifests and GC, bootstrap integration). C0 to C3 are done (2026-12-22, uncommitted, snapshots p04-c1, p04-c2, p04-c3); open from C3: G8 slice perturbation not run, and the slice cost (about 1.9 s, 120 % of node generation) is over D5's 15 % threshold, which the user accepted on 2026-12-22 (see 'C2 and C3 as built')."
+updated: 2026-12-24
+remaining: "C6 and C7 (manifests and GC, bootstrap integration, and the decision to turn the cache on by default). C0 to C5 are done (2026-12-23, uncommitted, snapshots p04-c1 to p04-c5); the cache is off by default (names.unitCache); G8 slice perturbation is not run"
 ---
 
 # Part 04: the MLIR fragment cache
@@ -194,8 +194,8 @@ Each step builds and is testable on its own.
 | **C1** (**done 2026-12-22** except the kernel table, deferred to C2; see "C0 and C1 as built") | The unit function (buckets by `StableHash` of the symbol; the 128-bit hash only arrives in C3), and canonical order, still one module: P1, P2, P4, P6, and the program-wide kernel table. A lambda found under two owners (the `lambdaDupOwners` census count) becomes a hard error: its name would come from a second spec's body, which no slice covers. Requires part 02 step T11 and part 03 steps B8a to B8c. | Shuffle test (G3); bootstrap fixed point, re-baselined once; `full`, `full-jvm` |
 | **C2** (**done 2026-12-22**, see "C2 and C3 as built"; descriptors in a pool, not per unit) | Fragments and the bundle: per-unit accumulators (P3), fresh encoder tables per unit, one module per unit, the link unit, the front end's duplicate check, the bundle writer, the loader in every reader listed above (and `eco-jit-link-bench`). Register the loader's file read in the JIT cache's list of read sites (`test/scripts/check-run-cache-env.py`, invariant JITC_002), or that lint fails. The merged module must not contain `eco.type_table`. | Loader equivalence (G7); bootstrap; `full`, `full-jvm`. Measure: bundle bytes against single-file bytes; the duplication factor of descriptors and declarations; whether re-queued lambda copies are equal; back-end parse and merge time. |
 | **C3** (**done 2026-12-22** except G8, see "C2 and C3 as built"; slice cost over the 15 % threshold) | Fingerprints and slices, **no reuse yet**: the stamp completion and build id, the hash kernel with its JS twin, the node encoder, the static slice, unit keys, a `slices.dump`. Copy the X1, X12 and X13 edits into `test/incremental/edits/` as patches against the current tree, refreshed when they stop applying: this is the **edit corpus** that G1, G2 and G4 use. | Cost against node generation (go/no-go: at most 15 %). Slice perturbation (G8). The dump over the edit corpus gives regenerated units per edit and the reason for each. |
-| **C4** | The store: one content store and one action cache under `mlir-cache/`, with a written format: an entry header with kind, key, sizes and checksums; self-identifying entries; one-file entries for fragments and packed entries for small records; its own atomic writer (write beside the target, then rename). Entry kinds are open-ended: unit key records and fragments now, spec records in part 05. No reuse yet: this step writes and reads back. | Round-trip tests; G5 poisoning on the store alone; cold-build write cost (the existing atomic writer syncs every file, and a cold build writes about 1,000: batch or skip the sync for cache files if it shows) |
-| **C5** | Reuse: lookup, skip generation on a hit, the verify mode, the cache setting (opt-in) | G1, G2, G5, G9. Warm one-edit MLIR-phase time against C0. |
+| **C4** (**done 2026-12-23**, see "C4 and C5 as built") | The store: one content store and one action cache under `mlir-cache/`, with a written format: an entry header with kind, key, sizes and checksums; self-identifying entries; one-file entries for fragments and packed entries for small records; its own atomic writer (write beside the target, then rename). Entry kinds are open-ended: unit key records and fragments now, spec records in part 05. No reuse yet: this step writes and reads back. | Round-trip tests; G5 poisoning on the store alone; cold-build write cost (the existing atomic writer syncs every file, and a cold build writes about 1,000: batch or skip the sync for cache files if it shows) |
+| **C5** (**done 2026-12-23**, off by default, see "C4 and C5 as built") | Reuse: lookup, skip generation on a hit, the verify mode, the cache setting (opt-in) | G1, G2, G5, G9. Warm one-edit MLIR-phase time against C0. |
 | **C6** | Manifests, garbage collection (mark and sweep from the last three manifests, with an age grace period), a size cap, stamp cleanup, cache counters in `--stats`. A hit refreshes its fragment's modification time, so the sweep cannot delete a fragment a build has just decided to use. Builds into one directory are already serialised by the build-directory lock. | A sweep test over several builds |
 | **C7** | The existing fixed-point stages run with the fragment cache off (with it on, a later stage could reuse an earlier stage's fragments and the fixed point would compare a bundle with itself). The bootstrap gains a separate incremental step: build, apply a fixed source edit, rebuild warm, and compare with a cold build of the edited tree. A fuzzed edit replay as a local gate. | G6 |
 | **C8** | Hand-off to the back end: moved to part 06. Keying JIT units from front-end hashes was planned here, but a review showed it cannot stand alone: unit modules are cut after the back end's whole lowering, which stamps facts and creates functions the front end has no hash for; the JIT cache's invariants define a unit's key as a digest of the module actually lowered; and the digest work it would save is small where it has been measured (0.19 s summed over threads of a 2.62 s warm run of the JIT plan's benchmark program). | — |
@@ -471,6 +471,142 @@ C5, where G2 can check it.
 
 **Garbage collection and deletes.** The sweep deletes cache files by exact path from a computed
 list, one at a time. It never deletes directories recursively.
+
+### C4 and C5 as built (2026-12-23)
+
+**A warm build now takes unchanged units from disk and generates only the others, and its output is
+byte-identical to a build without the cache.** It is **off by default** until C7:
+`{ "names": { "unitCache": "on" } }` turns it on, `"verify"` generates everything and compares it
+with the cache, `--no-cache` turns it off. The setting has no token in `Config.hash`, since it
+changes no output. Rule: **CGEN_118**. Snapshots: `p04-c4` (the store, `off` and `verify` only) and
+`p04-c5` (reuse).
+
+**C4, the store** (`Compiler.GenerateMlir.Store`, records in `Compiler.GenerateMlir.UnitRecord`).
+
+    eco-stuff/<ver>[/<builddir>][/dev]/mlir-cache/
+      FORMAT                              the layout's version, for people
+      <stamp>/key/<xx>/<unit key>.ecuk    an entry
+      <stamp>/frag/<xx>/<hash>.mlirbc     a fragment, its bytes and nothing else
+
+Since 2026-12-24 the store also keeps the solver's state file (part 05, S5 to S7), as an entry of
+a second kind (`Store.StateEntry`), one per entry module; the garbage collection of C6 must keep the
+one its build used.
+
+- **An entry** is `"ECUK"`, the layout version, its kind, the payload's length, the stamp, its own
+  key, the payload's 128-bit hash, and the payload. All of it is checked on read. A fragment is
+  named by the hash of its bytes, which is computed again on read. The hash is the checksum, so
+  there is no separate one.
+- **Nothing in the store can fail a build.** A file that is cut short, changed, or moved to
+  another's name is removed and counts as missing; a write that fails is ignored; if the directory
+  cannot be made, the build runs without a cache.
+- **Writing** is beside the target and then a rename, under a name no other process has, without a
+  flush to disk (`Utils.writeBytesAtomicUnsynced`). After a power failure the check on read finds
+  what is broken.
+- **Packed entries** (`Store.encodePack`): many small records in one entry, checked as a whole. For
+  part 05's records; nothing uses them yet, and only a round-trip test covers them.
+- **The key record** holds what generating the unit leaves behind for the rest of the build: the
+  symbols and lambda names, the kernel declarations with their hashes, the effect managers, and
+  the types its code names (layouts only). The record is a function of the unit alone, so two
+  builds write the same bytes. To make that so, code generation now empties the effect managers
+  between units as it did the kernel declarations.
+- **One key, one fragment (G9):** a unit generated although its key has a record must match the
+  record, or the compile stops and names both fragments.
+
+**C5, reuse** (`Backend.reuseUnit`). For every unit the loop computes the unit key, looks it up, and
+on a hit adds the stored fragment to the bundle and replays the record: the duplicate check, the
+types (so that the descriptor pool has their descriptors), the effect managers and the census. The
+descriptor pool (32 units) and the link unit are generated by every build and never stored.
+
+**When it stays off** (`Backend.unitCacheMode`): without a bundle; on JavaScript and the JVM, which
+have no executable to hash; with the constructor census, `test.inject`, `names.dump` or
+`names.unitsDump`; and for `--text-mlir`.
+
+**Decisions and deviations**
+- The order-shuffle seeds are left out of the stamp (`Slices.stamp`), so a build under one seed
+  can take units stored under another. That makes the shuffle gate test the cache.
+- A lambda that one unit takes from the cache and another generates is not compared by the front
+  end (MONO_019); the loader compares the two functions. It has not occurred in the self-compile,
+  where no lambda is in two units.
+- G4 has no component-level reason line. The slice dump has a new row, `cache <unit> <hit, miss,
+  damaged or no-fragment>`, next to the component hashes of every spec.
+- G8 (slice perturbation) is still not run. **The slices are as complete as the edits tried show;
+  they are not proven complete.** That is why the default is off.
+- Old stamps are never removed yet. Each new compiler build or configuration leaves about
+  32 MB behind for the compiler's own source. That is C6.
+
+**Gates.** Logs are `/tmp/stable-ids/logs/p04-c5-<name>.txt` and `p04-c4-<name>.txt`.
+
+The short tier (ruling R10) and the feature gates, on the final source of each step:
+
+| Gate | C4 | C5 |
+|---|---|---|
+| elm-tests | 23,526 passed | 23,526 passed |
+| loop-check, self-compile, 5 orders | PASS | PASS |
+| order-shuffle, self-compile, seeds 51 and 1001 | PASS | PASS |
+| the same with reuse on, from units an unshuffled build stored | — | PASS, 540 of 540 units reused |
+| read-set | PASS | PASS |
+| `unit-cache` (G5: cut short, garbled, swapped, removed; and verify), optimized and dev | PASS | PASS, and with reuse on after each read-set edit |
+| bootstrap with reuse on: three generations, the third taking all 540 units from the cache | — | equal bundles, equal executables |
+
+Run on a build whose source differs from the final one only in the formatting of `Store.elm` and
+`UnitRecord.elm`:
+
+| Gate | Result |
+|---|---|
+| G1 and G2, self-compile: the base and 27 edits, each built with reuse and then in verify mode | 28 of 28 equal, optimized and dev; no mismatch |
+| Every E2E program: off, on, on under seed 51 | equal in 1,960 programs optimized and 1,961 dev; the last build reused every unit |
+
+**Not run on C4 or C5** (R10): `full`, `full-jvm`, the ordinary bootstrap target, the corpus
+loop-check and the corpus order-shuffle. They last ran on the parameter-set fix.
+Of the 146 programs skipped in the optimized corpus run, 12 make the compiler abort (10) or
+segfault (2) with the cache off. All are ill-typed programs of `elm-bugs`, and all 12 crash in the
+same way with the p05-s2 compiler.
+
+G2's report names the unit and the two fragments, not the spec or the first differing op.
+
+**Time**, self-compile to MLIR, quiet machine, two rounds. Each warm build starts from a copy of the
+same warm project.
+
+| Build | Cache off (major GCs) | Cache on (major GCs) | Mean change | Units generated | MLIR phase, off to on |
+|---|---|---|---|---|---|
+| cold | 74.2 s (10) and 73.6 s (9) | 77.7 s (10) and 78.0 s (10) | +3.9 s | 540 of 540 | 8.8 to 12.3 s |
+| warm, no edit | 50.7 s (5) and 49.9 s (5) | 46.2 s (5) and 46.1 s (5) | -4.1 s | 0 of 540 | 8.7 to 4.2 s |
+| warm, after e1 | 52.5 s (7) and 52.6 s (7) | 49.0 s (7) and 48.0 s (7) | -4.1 s | 2 of 540 | 8.8 to 4.2 s |
+| warm, after e2 | 52.8 s (8) and 52.5 s (7) | 48.0 s (7) and 48.1 s (7) | -4.6 s | 2 of 540 | 8.9 to 4.3 s |
+| warm, after e3 | 52.6 s (7) and 52.6 s (8) | 48.5 s (7) and 48.3 s (8) | -4.2 s | 1 of 540 | 8.8 to 4.3 s |
+| warm, after e4 | 52.8 s (7) and 52.2 s (8) | 47.7 s (7) and 48.0 s (7) | -4.6 s | 5 of 540 | 8.8 to 4.3 s |
+| warm, after e5 | 57.7 s (9) and 58.2 s (9) | 56.1 s (8) and 55.8 s (10) | -2.0 s | 109 of 540 | 8.6 to 6.3 s |
+| warm, after e6 | 52.5 s (7) and 52.5 s (8) | 47.7 s (7) and 48.6 s (8) | -4.3 s | 3 of 540 | 8.8 to 4.4 s |
+
+Where the MLIR phase's time goes, in ms (mean of both rounds):
+
+| Part | off, after e1 | on, after e1 | on, cold |
+|---|---|---|---|
+| tables | 512 | 501 | 538 |
+| unit plan, context | 160 | 158 | 184 |
+| node generation | 1500 | 7 | 1450 |
+| lambda processing | 420 | 1 | 412 |
+| unit sorting | 74 | 1 | 72 |
+| trailer generation | 184 | 197 | 189 |
+| encoding | 5700 | 474 | 5850 |
+| slices | 0 | 2250 | 2400 |
+| cache lookup | 0 | 270 | 88 |
+| cache replay | 0 | 276 | 0 |
+| cache write | 0 | 3 | 855 |
+| bundle assembly | 3 | 2 | 2 |
+| write | 46 | 18 | 18 |
+
+**The saving is half of what was expected** (about 4.3 s on a warm build with a small edit, where
+the design expected 8.8 s), for two reasons. Computing the slices costs 2.3 s and is paid on every
+build, all units reused or not; it is now the largest part of the phase. And 1.6 s of the phase (tables,
+unit plan, trailer, the descriptor pool and link unit) is not per unit. The store's own cost on a
+warm build is about 0.55 s: 0.27 s to find, read and check, 0.28 s to put the records back. On a
+cold build it is 3.5 s in the phase, of which 2.4 s are slices and 0.9 s the write.
+
+**What it takes to get the rest:** part 05 names the changed specs, so slices need computing for
+those only (S10 on). An edit like e5, which regenerates 109 units, saves 2 s.
+
+All eight outputs, cache on, were byte-identical to those with it off.
 
 ### After the rebase onto master (2026-12-22/23)
 

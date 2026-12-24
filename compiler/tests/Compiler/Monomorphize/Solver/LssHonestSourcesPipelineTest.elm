@@ -45,8 +45,10 @@ The fixtures are three modules, each run with `Config.defaultLimits` and
     whose result can be either of two lambdas and which takes no function
     argument for a source to come from.
 
-Test 3 expects no mixed crossing in either mixed fixture, so these fixtures do
-not exercise the widening itself. Tests 1 and 2 check the property the rule
+Test 3 expects one signature fact widened in each mixed fixture and no mixed
+crossing on the demand side: since LSS\_045 (2026-12-23) a value of unknown
+origin flows into a signature through a deferred edge, and a fact that has a
+member beside such an edge is ⊤. Tests 1 and 2 check the property the rule
 protects, whichever way the solver reaches it. The rule is tested directly, on a
 hand-built store, in `Compiler.Monomorphize.Solver.LssHonestSourcesTest`.
 
@@ -58,7 +60,7 @@ What the tests establish:
   - 2: the same for `dl`, whose known member is a source lambda rather than a
     global.
   - 3: for both mixed fixtures a report is rendered, and its first line starting
-    `honestSources:` ends with the word `topMixedFlex=0/0`.
+    `honestSources:` ends with the word `topMixedFlex=1/0`.
   - 4: some annotation in some stored demand type of `mk2` is an `LSet` of
     exactly two members, so a rule that widened every set to ⊤ would fail here.
   - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues` (LSS\_001)
@@ -70,8 +72,8 @@ What the tests establish:
     `TestLogic.Monomorphize.LambdaSetWellFormedTest`; it is kept here because
     these fixtures run without the pre-monomorphization passes.
 
-Among what is not tested: a pipeline run in which a mixed crossing occurs and is
-widened; annotations of `d` and `dl` other than the one on the innermost
+Among what is not tested: a pipeline run in which the demand side meets a mixed
+crossing; annotations of `d` and `dl` other than the one on the innermost
 result arrow, beyond test 5's check that none is an empty set; and the
 generated code.
 
@@ -148,7 +150,7 @@ suite =
             \() ->
                 case ( runReport mixedSigModule, runReport mixedLambdaModule ) of
                     ( Ok ( _, r1 ), Ok ( _, r2 ) ) ->
-                        Expect.equal ( "topMixedFlex=0/0", "topMixedFlex=0/0" )
+                        Expect.equal ( "topMixedFlex=1/0", "topMixedFlex=1/0" )
                             ( lastWord (reportLine "honestSources:" r1)
                             , lastWord (reportLine "honestSources:" r2)
                             )

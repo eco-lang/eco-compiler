@@ -324,7 +324,7 @@ type alias Dump =
 
 keysOn : Config.NamesConfig
 keysOn =
-    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" }
+    { stable = True, typeDescs = False, monoKeys = True, monoKeysDump = "dump", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff }
 
 
 dumpOf : Src.Module -> Result String Dump
@@ -342,7 +342,7 @@ parseDump text =
                 [ "def", name, hash, positions ] ->
                     { d | defs = Dict.insert name ( hash, positions ) d.defs }
 
-                [ "spec", global, key, hash, _ ] ->
+                [ "spec", global, key, hash, _, _ ] ->
                     { d | specs = Dict.insert (global ++ " " ++ key) { global = global, key = key, hash = hash } d.specs }
 
                 _ ->

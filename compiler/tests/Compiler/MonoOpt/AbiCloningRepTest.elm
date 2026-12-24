@@ -102,7 +102,7 @@ node uid =
 -}
 run : Int -> Mono.MonoGraph
 run seed =
-    Tuple.first (AbiCloning.abiCloningPass False False (Shuffle.shuffleGraph seed graph))
+    Tuple.first (AbiCloning.abiCloningPass False False False (Shuffle.shuffleGraph seed graph))
 
 
 graph : Mono.MonoGraph

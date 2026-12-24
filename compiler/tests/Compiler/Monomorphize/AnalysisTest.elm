@@ -17,6 +17,10 @@ fields. The fixture declares `type Shape = Circle Point` and
     has neither.
   - A call whose `printType` is `Shape` (a Dynamic witness), in a node whose
     own types do not mention it, gives the shapes of both.
+  - A constructor field that is a type parameter has the type of its argument, also
+    when the argument is the type variable with the first id. (The parameters were
+    once numbered from that id, so the argument was replaced by the type of the
+    first parameter.)
   - Through the whole pipeline, an incoming port of `Shape` whose tagger never
     takes the value apart registers `Shape` as its payload type, and the
     graph's table has the shapes of `Point`.
@@ -28,8 +32,10 @@ field type whose declaration is missing (it is left out).
 
 import Array
 import Compiler.Core.Annotation as A
+import Compiler.Core.Id as Id
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Interface.Basic as Basic
+import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -44,7 +50,12 @@ import TestLogic.TestPipeline as Pipeline
 suite : Test
 suite =
     Test.describe "Analysis.computeCtorShapesForGraph: types reached only through constructor fields"
-        [ Test.test "a root's field types get their shapes too" <|
+        [ Test.test "a parameter's argument is not substituted into" <|
+            \_ ->
+                -- `type Step state a = Loop state | Done a`, at an argument that is the first type variable.
+                Analysis.instantiateCtorField [ "state", "a" ] [ Mono.mList Mono.MInt, Mono.MVar Id.first Mono.CEcoValue ] (Can.TVar "a")
+                    |> Expect.equal (Mono.MVar Id.first Mono.CEcoValue)
+        , Test.test "a root's field types get their shapes too" <|
             withTypeEnv declarations <|
                 \env ->
                     Analysis.computeCtorShapesForGraph env [ shape ] Array.empty

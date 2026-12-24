@@ -2,7 +2,7 @@ module Compiler.IR.Mono.Registry exposing
     ( KeyedHit(..)
     , emptyRegistry
     , getOrCreateSpecId
-    , getOrCreateSpecIdKeyed
+    , getOrCreateSpecIdExact, getOrCreateSpecIdKeyed, joinStored
     , lookupSpecKey, keyOf, foldlLive
     , updateRegistryType
     , breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
@@ -23,8 +23,9 @@ key seen before gets the `SpecId` it got the first time. Keys are compared as
 differ. `SpecId`s are handed out in order from zero, and nothing here reuses or
 renumbers one.
 
-Two ways of getting a `SpecId` exist. `getOrCreateSpecId` files a
-specialization under the type it records. `getOrCreateSpecIdKeyed` files it
+Two ways of getting a `SpecId` exist. `getOrCreateSpecId` and
+`getOrCreateSpecIdExact` file a specialization under the type they record.
+`getOrCreateSpecIdKeyed` files it
 under one type and records another, so that demands whose types differ only
 in their lambda-set annotations can share one specialization; it then has to
 keep the recorded type wide enough for all of them, and `KeyedHit` reports
@@ -43,7 +44,7 @@ built here. The limits are checked elsewhere.
 @docs KeyedHit
 @docs emptyRegistry
 @docs getOrCreateSpecId
-@docs getOrCreateSpecIdKeyed
+@docs getOrCreateSpecIdExact, getOrCreateSpecIdKeyed, joinStored
 @docs lookupSpecKey, keyOf, foldlLive
 @docs updateRegistryType
 
@@ -65,14 +66,15 @@ import System.Crash
 -- ====== REGISTRY OPERATIONS ======
 
 
-{-| What `getOrCreateSpecIdKeyed` found and did for one demand.
+{-| What `getOrCreateSpecIdExact` or `getOrCreateSpecIdKeyed` found and did for one demand.
 
 `CreatedNew` means the key was new, so a `SpecId` was allocated and the
 demand's type recorded for it.
 
 `HitIdentical` means the key was known and the recorded type is `==` to the
 demand's, so the registry is unchanged. It is also the answer when the key is
-known but its `SpecId` has no recorded entry.
+known but its `SpecId` has no recorded entry, and `getOrCreateSpecIdExact`'s
+answer for every known key.
 
 `HitNoopJoin` means the key was known and the recorded type already covers
 the demand's lambda-set annotations, so the registry is unchanged.
@@ -160,8 +162,8 @@ differing only in their lambda sets share one specialization, and the
 demand's own type as `storeType`. On a new key, `storeType` is recorded and
 one more creation counted for `global`.
 
-On a known key the recorded type becomes the annotation join
-(`Mono.joinAnnotationsChanged`) of itself and `storeType`. One translated
+On a known key the recorded type becomes the join (`joinStored`) of itself
+and `storeType`. One translated
 specialization serves every demand filed under the key, so the lambda sets on
 its recorded type must cover what each of those demands can pass; keeping
 only the first demand's would claim a narrower set than a later caller uses.
@@ -182,7 +184,7 @@ getOrCreateSpecIdKeyed global keyType storeType registry =
                         ( specId, registry, HitIdentical )
 
                     else
-                        case Mono.joinAnnotationsChanged storedType storeType of
+                        case joinStored storedType storeType of
                             ( False, _ ) ->
                                 ( specId, registry, HitNoopJoin )
 
@@ -212,6 +214,47 @@ getOrCreateSpecIdKeyed global keyType storeType registry =
               }
             , CreatedNew
             )
+
+
+{-| Returns the join of a demand into a stored type, and whether it differs from
+the stored type: `Mono.joinAnnotationsChanged`, and then
+`Mono.joinNumbersChanged`, so that an open number met by `Int` becomes `Int`
+whichever demand came first.
+-}
+joinStored : MonoType -> MonoType -> ( Bool, MonoType )
+joinStored storedType storeType =
+    let
+        ( annoChanged, joined ) =
+            Mono.joinAnnotationsChanged storedType storeType
+    in
+    case Mono.joinNumbersChanged joined storeType of
+        ( True, closed ) ->
+            ( True, closed )
+
+        ( False, _ ) ->
+            ( annoChanged, joined )
+
+
+{-| Files a specialization of `global` under `monoType`, or finds the one filed
+under the same key. The type recorded for a new one is the key's canonical type
+(`Mono.specKeyType`), not the demand's own: two demands with one key can differ in
+the ids of boxed variables and the provenance codes of ⊤s, and which came first
+must not show (MONO\_040). The recorded type of one that exists is left as it is, so a
+hit is always `HitIdentical`: what is identical is the key, the recorded type
+may have moved since (`updateRegistryType`). The solver's probe when it has no
+spec budget (`Engine.enqueueSpecKeyed`).
+-}
+getOrCreateSpecIdExact : Global -> MonoType -> SpecializationRegistry -> ( SpecId, SpecializationRegistry, KeyedHit )
+getOrCreateSpecIdExact global monoType registry =
+    let
+        ( specId, registry1 ) =
+            getOrCreateSpecId global monoType registry
+    in
+    if registry1.nextId > registry.nextId then
+        ( specId, updateRegistryType specId (Mono.specKeyType monoType) registry1, CreatedNew )
+
+    else
+        ( specId, registry1, HitIdentical )
 
 
 {-| Returns `global` as a reader would name it: `Module.name (author/project)`

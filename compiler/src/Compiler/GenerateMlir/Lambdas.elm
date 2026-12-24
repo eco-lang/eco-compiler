@@ -67,14 +67,19 @@ output unit (`Compiler.GenerateMlir.Units`), after the units before it:
 `prior` holds every lambda an earlier unit generated, by name, and a lambda
 queued again here is checked against that copy and not generated again. Returns
 the ops, the context, every lambda generated so far (`prior` included), and
-`requeued`, how many queued lambdas an earlier unit had generated.
+`requeued`, how many queued lambdas an earlier unit had generated. `own` is
+empty: only `processLambdasUnit` gives it.
 -}
 processLambdasAfter :
     Dict.Dict String Ctx.PendingLambda
     -> Ctx.Context
-    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int, own : List String }
 processLambdasAfter prior ctx =
-    processLambdaRounds prior prior 0 ctx
+    let
+        r =
+            processLambdaRounds prior prior 0 ctx
+    in
+    { ops = r.ops, ctx = r.ctx, generated = r.generated, requeued = r.requeued, own = [] }
 
 
 {-| Generates the lambdas pending in `ctx` as `processLambdas` does, for one
@@ -84,13 +89,13 @@ unit generated it too, so that the unit's fragment depends on its own specs
 only. `programWide` holds every lambda generated so far, by name; a lambda an
 earlier unit generated must be the same lambda (`sameLambda`), or the compile
 crashes (MONO\_019). Returns the ops, the context, `programWide` with this
-unit's lambdas added, and `requeued`, how many of this unit's lambdas an
-earlier unit had generated.
+unit's lambdas added, `requeued`, how many of this unit's lambdas an
+earlier unit had generated, and `own`, the names of this unit's lambdas.
 -}
 processLambdasUnit :
     Dict.Dict String Ctx.PendingLambda
     -> Ctx.Context
-    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int, own : List String }
 processLambdasUnit programWide ctx =
     let
         r =
@@ -117,7 +122,7 @@ processLambdasUnit programWide ctx =
                 ( programWide, 0 )
                 r.generated
     in
-    { ops = r.ops, ctx = r.ctx, generated = merged, requeued = requeued }
+    { ops = r.ops, ctx = r.ctx, generated = merged, requeued = requeued, own = Dict.keys r.generated }
 
 
 {-| Generates the pending lambdas of `ctx` round by round, as `processLambdas`

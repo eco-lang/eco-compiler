@@ -25,8 +25,7 @@ The catalogue includes, in `SourceIR.SpecializePolyTopCases`, the program
 since each specialization only receives lists of its own element type, and the
 check must pass on it. It once failed: the
 `List Int` spec's `number` binding of `count`'s annotation variable leaked into
-the solver's global super table (a self-recursive function is a `Cycle` node,
-whose annotation variables the harvest did not exclude), and Prune then closed
+a run-wide number table (since removed: MONO\_028), and Prune then closed
 the erased spec's element to `Int`.
 
 Among what is not tested: any MLIR op, including `eco.project.list_head`

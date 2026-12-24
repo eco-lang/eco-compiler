@@ -272,7 +272,7 @@ generateTypeTable ctx =
 
         byKey : List ( Int, Mono.MonoType )
         byKey =
-            ctx.typeRegistry.typeInfos
+            Ctx.typeInfosResolved ctx.typeRegistry
                 |> List.sortBy Tuple.first
 
         -- Key -> rank, with names.stable on.
@@ -1001,7 +1001,7 @@ generateTypeDescs ctx =
         ref monoType =
             SymbolRefAttr (StableNames.typeDescSymbol (pairOf (lookupTypeId registry.typeIds monoType)))
     in
-    registry.typeInfos
+    Ctx.typeInfosResolved registry
         |> List.map (\( typeId, monoType ) -> ( pairOf typeId, monoType ))
         |> List.sortBy Tuple.first
         |> List.map (typeDescOp registry ref)

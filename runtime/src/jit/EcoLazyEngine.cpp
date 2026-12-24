@@ -865,7 +865,12 @@ llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> LazyEngine::buildUnitModule(ui
     auto mod = sourceModule();
     if (!mod)
         return mod.takeError();
-    return buildUnitModuleFor(*mod, *facts_, plan_, unit);
+    // A code unit's clone from the frozen module, without the wait for a background load.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto m = buildUnitModuleFor(*mod, *facts_, plan_, unit);
+    if (options_.stats)
+        options_.stats->record("  unit module clone", std::chrono::steady_clock::now() - t0);
+    return m;
 }
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>

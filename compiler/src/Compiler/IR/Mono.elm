@@ -12,7 +12,7 @@ module Compiler.IR.Mono exposing
     , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
     , getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
     , portPayloadType, portLeafValueType, programFlagsType
-    , joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
+    , joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
     , hashChild, mCustom, mFunction
@@ -103,7 +103,7 @@ made.
 @docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
 @docs getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
 @docs portPayloadType, portLeafValueType, programFlagsType
-@docs joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
+@docs joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
 @docs hashChild, mCustom, mFunction
@@ -1166,20 +1166,45 @@ layoutSetSize =
 {-| A table keyed by `SpecKey`. Two keys are the same entry when their globals are
 `==` and their types have the same spec key, so two arrows that differ only in
 their lambda sets give different entries. It is opaque, built and read with the
-`specKeyMap*` functions only. It is a `KeyedTable` keyed by the global paired
-with `specKeyOf` of the type, which is `==` exactly when the globals are `==`
-and `eqKeySpec` holds between the types.
+`specKeyMap*` functions only. It is a `KeyedTable` keyed by the global with
+`specKeyOf` of the type, which is `==` exactly when the globals are `==`
+and `eqKeySpec` holds between the types. The key also names the parts of an
+arrow (`arrowParts`), which `specKeyOf` holds already.
 -}
 type SpecKeyMap v
-    = SpecKeyMap (KeyedTable ( Global, Hashed MonoType ) SpecKey v)
+    = SpecKeyMap (KeyedTable ( Global, List (Hashed MonoType), Hashed MonoType ) SpecKey v)
 
 
 {-| Returns the projected key of a `SpecKey`: its global and the spec key of
-its type.
+its type, with the parts of an arrow between them.
 -}
-specKeyKey : SpecKey -> ( Global, Hashed MonoType )
+specKeyKey : SpecKey -> ( Global, List (Hashed MonoType), Hashed MonoType )
 specKeyKey (SpecKey global monoType) =
-    ( global, specKeyOf monoType )
+    let
+        key : Hashed MonoType
+        key =
+            specKeyOf monoType
+    in
+    ( global, arrowParts key, key )
+
+
+{-| The result and arguments of an arrow, and nothing for any other type.
+
+A value's hash reads 256 items at most, and an arrow's lambda set comes before
+its arguments. So all the types of a function whose head arrow has a set of
+more members than that have one hash, and a table keyed by the type alone
+compares each with every other, set by set. Beside the type, the parts keep
+their hashes apart.
+
+-}
+arrowParts : Hashed MonoType -> List (Hashed MonoType)
+arrowParts t =
+    case Hash.value t of
+        MFunction _ args ret ->
+            ret :: args
+
+        _ ->
+            []
 
 
 {-| An empty map keyed by `SpecKey`.
@@ -2691,6 +2716,112 @@ joinAnnotationsChanged a b =
 
                 else
                     joinWidened a
+
+
+{-| Returns `a` with every open number of `a` closed to `Int` where `b` has
+`Int` at the same position, paired with whether anything changed
+(`Registry.joinStored`, reachable in the solver only with a spec budget).
+
+The spec key treats `MVar _ CNumber` as `MInt`, so one spec serves a demand
+with an open number and a demand with `Int` at the same position. The open
+number is closed to `Int` anyway (`resolveNumberType`), so `Int` is the more
+informed of the two, and this join keeps it: the stored type becomes a function
+of the set of demands, not of which came first. Only leaves are compared;
+everything else, annotations included, is `a`'s. The two types are meant to be
+key-equal; where their shapes differ, `a` is kept.
+
+-}
+joinNumbersChanged : MonoType -> MonoType -> ( Bool, MonoType )
+joinNumbersChanged a b =
+    case ( a, b ) of
+        ( MVar _ CNumber, MInt ) ->
+            ( True, MInt )
+
+        ( MFunction annoA argsA retA, MFunction _ argsB retB ) ->
+            if List.length argsA == List.length argsB then
+                case ( joinNumbersList argsA argsB, joinNumbersChanged (Hash.value retA) (Hash.value retB) ) of
+                    ( ( False, _ ), ( False, _ ) ) ->
+                        ( False, a )
+
+                    ( ( _, args ), ( _, ret ) ) ->
+                        ( True, mFunction annoA (List.map Hash.value args) ret )
+
+            else
+                ( False, a )
+
+        ( MList xa, MList xb ) ->
+            case joinNumbersChanged (Hash.value xa) (Hash.value xb) of
+                ( True, x ) ->
+                    ( True, mList x )
+
+                ( False, _ ) ->
+                    ( False, a )
+
+        ( MTuple xsa, MTuple xsb ) ->
+            case tupleMap2 (\x y -> joinNumbersChanged (Hash.value x) (Hash.value y)) xsa xsb of
+                Just results ->
+                    if List.any Tuple.first (tupleToList results) then
+                        ( True, mTuple (tupleMap Tuple.second results) )
+
+                    else
+                        ( False, a )
+
+                Nothing ->
+                    ( False, a )
+
+        ( MRecord fieldsA, MRecord fieldsB ) ->
+            let
+                step key ta ( changed, acc ) =
+                    case Dict.get key fieldsB of
+                        Just tb ->
+                            case joinNumbersChanged (Hash.value ta) (Hash.value tb) of
+                                ( True, t ) ->
+                                    ( True, Dict.insert key (hashChild t) acc )
+
+                                ( False, _ ) ->
+                                    ( changed, acc )
+
+                        Nothing ->
+                            ( changed, acc )
+            in
+            case Dict.foldl step ( False, fieldsA ) fieldsA of
+                ( True, fields ) ->
+                    ( True, mRecord (Dict.map (\_ t -> Hash.value t) fields) )
+
+                ( False, _ ) ->
+                    ( False, a )
+
+        ( MCustom homeA nameA argsA, MCustom homeB nameB argsB ) ->
+            if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
+                case joinNumbersList argsA argsB of
+                    ( True, args ) ->
+                        ( True, mCustom homeA nameA (List.map Hash.value args) )
+
+                    ( False, _ ) ->
+                        ( False, a )
+
+            else
+                ( False, a )
+
+        _ ->
+            ( False, a )
+
+
+{-| `joinNumbersChanged` pointwise over two lists of the same length.
+-}
+joinNumbersList : List (Hashed MonoType) -> List (Hashed MonoType) -> ( Bool, List (Hashed MonoType) )
+joinNumbersList xs ys =
+    List.foldr
+        (\( x, y ) ( changed, acc ) ->
+            case joinNumbersChanged (Hash.value x) (Hash.value y) of
+                ( True, t ) ->
+                    ( True, hashChild t :: acc )
+
+                ( False, _ ) ->
+                    ( changed, x :: acc )
+        )
+        ( False, [] )
+        (List.map2 Tuple.pair xs ys)
 
 
 {-| Returns `widenSets a`, paired with whether it differs from `a` under `==`.

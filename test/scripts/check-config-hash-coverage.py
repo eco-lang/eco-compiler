@@ -22,9 +22,19 @@ import sys
 # Paths read under GenerateMlir that change no emitted byte.
 NOT_OUTPUT = {
     "names": "passed whole to typeDescsOn and bundleOn, whose fields have tokens",
+    "hashedCensus": "counts for --stats only",
     "names.dump": "a report file (names dump)",
     "names.unitsDump": "a report file (unit dump)",
     "names.slicesDump": "a report file (slice dump)",
+    "names.unitCache": "the fragment cache itself: a unit from it is the unit code generation makes (check-unit-cache.py)",
+    "names.specState": "the solver's state file: a node from it is the node the solver makes (check-state-file.py)",
+    "test": "taken whole by Slices.stamp to leave the two shuffle settings out of Config.hash (the output must not depend on them); any other read needs its field's own entry",
+    "test.inject": "faults on purpose; the fragment cache is off with it",
+    "test.permutePicks": "a probe whose every value must give the same bytes (the order-shuffle gate checks it)",
+    "test.itemTimes": "times the solver's work items; the output is that of a run without it",
+    "test.loopCheck": "checks of the solver's loop; the output is that of a run without them (check-loop.sh compares it)",
+    "test.loopSample": "how many specs those checks take",
+    "test.loopDump": "where those checks write their rows",
 }
 
 # Covered paths that are too broad to cover their fields by prefix: `cfg.names`

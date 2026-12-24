@@ -1,5 +1,5 @@
 module Compiler.Core.TypeIds exposing
-    ( MVarPh, MVarId, firstMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+    ( MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
     , ArrowPh, ArrowId, firstArrowId, ArrowSlot(..)
     )
 
@@ -32,7 +32,7 @@ The module also defines `ArrowSlot`, the identity field carried by every
 `Can.TLambda`, because what identity an arrow has depends on how far the
 compiler has got.
 
-@docs MVarPh, MVarId, firstMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+@docs MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
 @docs ArrowPh, ArrowId, firstArrowId, ArrowSlot
 
 -}
@@ -61,6 +61,15 @@ type alias MVarId =
 firstMVarId : MVarId
 firstMVarId =
     Id.first
+
+
+{-| The first of a range of ids that no type variable of a program has: they are
+below `firstMVarId`. `Compiler.Monomorphize.Analysis` numbers the parameters of
+a union with them while it replaces them by type arguments.
+-}
+paramMVarId : MVarId
+paramMVarId =
+    Id.fromComparable -1000000
 
 
 {-| The phantom kind that marks an `Id` as a source lambda id. It has no other

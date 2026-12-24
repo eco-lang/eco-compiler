@@ -73,8 +73,11 @@ shuffledWith solver seed =
     let
         d =
             Pipeline.productionConfig
+
+        t =
+            d.test
     in
-    { d | test = { shuffle = seed, shuffleSolver = solver } }
+    { d | test = { t | shuffle = seed, shuffleSolver = solver } }
 
 
 {-| `test.shuffle` set to `seed`, the solver not shuffled.

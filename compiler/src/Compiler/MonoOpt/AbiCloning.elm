@@ -322,11 +322,17 @@ order; each layout group's representative is its instance with the least
 (plans/incremental-front-end-03-order-free-output.md B3). Members the graph
 lists as blocked are not added here.
 -}
-collectInstances : Mono.MonoGraph -> Dict Int MemberInfo
-collectInstances (Mono.MonoGraph record) =
+collectInstances : Bool -> Mono.MonoGraph -> Dict Int MemberInfo
+collectInstances reverseWalk (Mono.MonoGraph record) =
+    -- `reverseWalk` is a probe (test.permutePicks bit 4): the index must not depend on the walk order.
     Tuple.second
-        (Array.foldl
-            (\maybeNode ( specId, acc ) ->
+        ((if reverseWalk then
+            Array.foldr
+
+          else
+            Array.foldl
+         )
+            (\( specId, maybeNode ) ( _, acc ) ->
                 case maybeNode of
                     Just node ->
                         ( specId + 1
@@ -337,13 +343,62 @@ collectInstances (Mono.MonoGraph record) =
                         ( specId + 1, acc )
             )
             ( 0, Dict.empty )
-            record.nodes
+            (Array.indexedMap Tuple.pair record.nodes)
         )
+        |> Dict.map (\_ mi -> { mi | buckets = Dict.map (\_ gs -> sortGroups gs) mi.buckets })
+
+
+{-| The groups of a bucket in the order of their representatives
+(`compareInstances`), not of creation: `papScan` takes the first group that
+matches.
+-}
+sortGroups : List LayoutGroup -> List LayoutGroup
+sortGroups groups =
+    case groups of
+        _ :: _ :: _ ->
+            List.sortWith (\a b -> compareInstances a.rep b.rep) groups
+
+        _ ->
+            groups
+
+
+{-| The order in which a representative is elected: by `owner`, and between equal
+owners by the layouts of the parameter, return and capture types.
+
+Owners are equal only when two specs have one symbol, which `names.stable`
+makes a hard failure (NAME\_001), or when the registry does not know the specs,
+as in graphs built by hand. Instances still equal after the layouts are of one
+group and interchangeable for a stamp up to the checks `LayoutGroup` keeps.
+-}
+compareInstances : Instance -> Instance -> Order
+compareInstances a b =
+    case compare a.owner b.owner of
+        EQ ->
+            compare (instanceLayoutKey a) (instanceLayoutKey b)
+
+        order ->
+            order
+
+
+{-| Renders the layouts of an instance's return, parameter and capture types.
+-}
+instanceLayoutKey : Instance -> List String
+instanceLayoutKey inst =
+    List.map layoutString (inst.returnType :: inst.paramTypes ++ inst.captureTypes)
+
+
+{-| Renders the layout key of a type (`Mono.layoutKeyOf`) in full.
+-}
+layoutString : Mono.MonoType -> String
+layoutString t =
+    Mono.toComparableMonoType (Hash.value (Mono.layoutKeyOf t))
 
 
 {-| The spec symbol of `specId` (`StableNames.symbolOf`), the first part of an
-instance's `owner`. A SpecId the registry knows nothing of, as in graphs built by
-hand in tests, gets its number padded to ten digits, which sorts in SpecId order.
+instance's `owner`. A SpecId the registry knows nothing of gives `""`, never its
+number, so that no choice follows SpecIds: `assembleRawGraph` registers every
+node, so this happens only in graphs built by hand in tests, and there
+`compareInstances` decides by layout.
 -}
 ownerSymbol : Mono.SpecializationRegistry -> Mono.SpecId -> String
 ownerSymbol registry specId =
@@ -368,7 +423,7 @@ ownerSymbol registry specId =
         StableNames.symbolOf registry specId
 
     else
-        String.padLeft 10 '0' (String.fromInt specId)
+        ""
 
 
 {-| The state of `collectInstances` in one node: the index so far, the node's
@@ -641,7 +696,7 @@ Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
 hold, compares the instance's fingerprint with the representative's, computing
 the representative's and keeping it in `repFp` the first time it is needed.
 Lambda ids are unique in the graph, so a joining instance is never the
-representative itself. A joining instance with a lesser `owner` becomes the
+representative itself. A joining instance that is lesser (`compareInstances`) becomes the
 representative. The flags stay right: layout and capture-layout equality and
 equal fingerprints are equivalences, so "every instance agrees with `rep`"
 holds for the new `rep` when it held for the old; `charFree` is the new
@@ -694,7 +749,7 @@ joinGroup inst groups =
                             , count = g.count + 1
                         }
                 in
-                (if compare inst.owner g.rep.owner == LT then
+                (if compareInstances inst g.rep == LT then
                     { joined
                         | rep = inst
                         , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
@@ -828,14 +883,14 @@ Otherwise every node is walked, and a node with no singleton site is returned
 as it was.
 
 -}
-abiCloningPass : Bool -> Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
-abiCloningPass census report ((Mono.MonoGraph record) as graph) =
+abiCloningPass : Bool -> Bool -> Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
+abiCloningPass reverseWalk census report ((Mono.MonoGraph record) as graph) =
     let
         -- Members the graph lists as blocked replace whatever the walk found.
         index =
             Dict.foldl
                 (\m () acc -> Dict.insert m { blocked = True, blockedBy = Nothing, buckets = Dict.empty } acc)
-                (collectInstances graph)
+                (collectInstances reverseWalk graph)
                 record.lssBlockedMembers
     in
     if Dict.isEmpty index && Dict.isEmpty record.lssMemberOrigins then
@@ -935,7 +990,7 @@ abiCloningPass census report ((Mono.MonoGraph record) as graph) =
                       , specNodes = record.nodes
                       , specGlobals = record.registry.reverseMapping
                       , memberKinds = record.lssMemberKinds
-                      , forwarders = kernelForwarders record.registry record.nodes
+                      , forwarders = kernelForwarders reverseWalk record.registry record.nodes
                       , charOk = False
                       , srcIndex =
                             if census then
@@ -1082,13 +1137,18 @@ return types, keyed by the kernel's prefix, home and name. Each list is in ascen
 symbol (`ownerSymbol`), so the first match is the least symbol, whatever the SpecIds
 (plans/incremental-front-end-03-order-free-output.md B4).
 -}
-kernelForwarders : Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
-kernelForwarders registry nodes =
+kernelForwarders : Bool -> Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+kernelForwarders reverseWalk registry nodes =
     let
         found =
             Tuple.second
-                (Array.foldl
-                    (\maybeNode ( specId, acc ) ->
+                ((if reverseWalk then
+                    Array.foldr
+
+                  else
+                    Array.foldl
+                 )
+                    (\( specId, maybeNode ) ( _, acc ) ->
                         ( specId + 1
                         , case maybeNode of
                             Just (Mono.MonoDefine (Mono.MonoClosure info (Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name _) args ret _) _) _) ->
@@ -1103,10 +1163,18 @@ kernelForwarders registry nodes =
                         )
                     )
                     ( 0, Dict.empty )
-                    nodes
+                    (Array.indexedMap Tuple.pair nodes)
                 )
     in
-    Dict.map (\_ fs -> List.sortBy (\( specId, _, _ ) -> ownerSymbol registry specId) fs) found
+    Dict.map
+        (\_ fs ->
+            List.sortBy
+                (\( specId, params, ret ) ->
+                    ( ownerSymbol registry specId, List.map layoutString (ret :: params) )
+                )
+                fs
+        )
+        found
 
 
 {-| Returns the comparable key of the global that SpecId `specId` specializes, or

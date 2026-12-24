@@ -47,9 +47,14 @@ The tests establish:
     `LVar`, `LPartial` or empty `LSet` fails it.
   - Test 1b reads the same pairs and requires each to be two different
     singletons: on the parameter's arrow the member the graph's
-    `lssMemberOrigins` records as `mkAdder`, and on the returned function's
-    arrow the member of another closure in `mkAdder`'s body, its inner lambda.
-    Both members must be closure members of `mkAdder`'s specialization.
+    `lssMemberOrigins` records as `mkAdder`, which is also a closure member of
+    `mkAdder`'s specialization, and on the returned function's arrow a lambda's
+    member, one that `lssMemberOrigins` does not know. Since LSS\_045
+    (2026-12-23) a reference takes that member from `mkAdder`'s signature, as a
+    call does, so it is the inner lambda's raw member and not the
+    layout-qualified one its closure carries: a call through it finds no
+    instance and stays generic. Before, the reference wrote nothing there and
+    the settle pass filled in the closure's member.
 
 Among what is not tested: the write conditions above as the compiler applies
 them (the strict-cell rule of `varCellMerge` and the arity guard of
@@ -132,7 +137,7 @@ suite =
                                             /= inner
                                             && isGlobalMember "mkAdder" outer onG
                                             && List.member outer lambdaMembers
-                                            && List.member inner lambdaMembers
+                                            && isLambdaMember inner onG
 
                                     _ ->
                                         False
@@ -314,6 +319,14 @@ isGlobalMember name m (Mono.MonoGraph g) =
 
         _ ->
             False
+
+
+{-| Reports whether the graph knows no origin for the member `m`, which is so for
+lambdas only.
+-}
+isLambdaMember : Int -> Mono.MonoGraph -> Bool
+isLambdaMember m (Mono.MonoGraph g) =
+    not (Dict.member m g.lssMemberOrigins)
 
 
 {-| Reports whether an annotation is `LTop`, whatever its provenance code.

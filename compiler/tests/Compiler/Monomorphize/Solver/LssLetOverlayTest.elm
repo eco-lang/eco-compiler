@@ -20,7 +20,7 @@ with the annotations of the translated right-hand side, as
 `Mono.overlayAnnotations` describes, unless the binding takes the right-hand
 side's type whole. The local tail-def of the second fixture has one instance,
 and with LSS enabled takes them from the local's type unified with that
-instance's demanded type. The lambda-set annotations themselves are described
+instance's demanded type, widened to ⊤ at what its callers pass. The lambda-set annotations themselves are described
 with `Mono.LambdaSetAnno`.
 
 Each test builds a one-module program with `makeModuleWithTypedDefs`, runs it
@@ -34,8 +34,10 @@ components.
     `LTop tkClassLet`. The test does not require a set: a top of any other
     kind passes.
   - "2. TAIL-DEF" uses `tailDef`, where a local tail-recursive `go` passes its
-    callback parameter to `apply`. Every such annotation must be an `LSet`,
-    and an empty `LSet` passes.
+    callback parameter to `apply`. Every such annotation must be ⊤, of any
+    kind: the parameters of a local function are its callers' to write, and
+    callers may be translated later, so they are read as unknown (LSS\_046).
+    Before that rule the set of the one use, `inc`, was expected here.
 
 In both, a program in which no specialization of the callee has an arrow in
 its first parameter fails as a broken fixture.
@@ -82,9 +84,9 @@ suite =
         [ Test.test "1. PLAIN LET: the callee reads the RHS's annotation, not the classify's clsLet ⊤" <|
             \() ->
                 expectHead tupleLet "applyPair" (\a -> a /= Mono.LTop Mono.tkClassLet) "the RHS's annotation, not clsLet ⊤"
-        , Test.test "2. TAIL-DEF: a callback param of the local tail-def carries the single instance's demand set" <|
+        , Test.test "2. TAIL-DEF: a callback param of the local tail-def is unknown, whatever its one use passes" <|
             \() ->
-                expectHead tailDef "apply" (\a -> isSet a) "a set"
+                expectHead tailDef "apply" isTop "⊤"
         ]
 
 
@@ -274,13 +276,12 @@ firstArrowHead t =
             Nothing
 
 
-{-| Reports whether `anno` is an `LSet`, whatever its members, the empty list
-included.
+{-| Reports whether `anno` is ⊤, whatever its kind code.
 -}
-isSet : Mono.LambdaSetAnno -> Bool
-isSet anno =
+isTop : Mono.LambdaSetAnno -> Bool
+isTop anno =
     case anno of
-        Mono.LSet _ ->
+        Mono.LTop _ ->
             True
 
         _ ->

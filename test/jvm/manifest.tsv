@@ -13,6 +13,7 @@ eco-divergence	DecodeIntRangeTest		e2e	run
 eco-divergence	DecodeStringNegativeLengthTest		e2e	run		
 eco-divergence	DecodeStringStrictFusedTest		e2e	run		
 eco-divergence	DecodeStringStrictKernelTest		e2e	run		
+eco-divergence	DeepRecursion64MiBStackTest		e2e	run		
 eco-divergence	FlagsBytesNativeTest		e2e	run		
 eco-divergence	FlagsNativeTypesTest	G2	e2e	run		
 eco-divergence	FloatDivergenceTest	G2	e2e	run		
@@ -115,6 +116,10 @@ eco-elm	EqualityPapWithStringChainTest	G1	e2e	run
 eco-elm	EscapeRecordPapCaptureTest	G1	e2e	run		
 eco-elm	FnDevirtInlineTest		e2e	run		
 eco-elm	FoldPureAccumulatorTest	G1	e2e	run		
+eco-elm	FunctionParameterSetReadEarlyTest		e2e	run		
+eco-elm	FunctionParameterSetShapesTest		e2e	run		
+eco-elm	FunctionParameterUnnamedCalleeTest		e2e	run		
+eco-elm	FunctionValueBesideParameterTest		e2e	run		
 eco-elm	HeteroClosureBoxedUnboxedTest	G1	e2e	run		
 eco-elm	HofCaseKindsInlineTest	G1	e2e	run		
 eco-elm	HofCaseLoopGCTest	G1	e2e	run		
@@ -132,12 +137,17 @@ eco-elm	KernelLicenseDeclaredTest		e2e	run
 eco-elm	KernelLicenseTaskTest	G2	e2e	run		
 eco-elm	KernelLicenseTest	G1	e2e	run		
 eco-elm	KernelVariantSmokeTest	G1	e2e	run		
+eco-elm	LastDemandDiscardedTest		e2e	run		
 eco-elm	LetNumberFloatMulTest	G1	e2e	run		
 eco-elm	ListCursorEscapeTest	G1	e2e	run		
 eco-elm	ListMapTemplateCleanHofTest	G1	e2e	run		
 eco-elm	ListMapTemplateGlobalHofTaintTest	G1	e2e	run		
 eco-elm	ListMapTemplateKindsTest	G1	e2e	run		
 eco-elm	ListMapTemplateNestedTest	G1	e2e	run		
+eco-elm	LocalFunctionPartialSelfTest		e2e	run		
+eco-elm	LocalMutualRecursionUnboundTest		e2e	compile-error		
+eco-elm	LocalMutualRecursionWrongFunctionTest		e2e	run		
+eco-elm	LocalRecursionFunctionArgumentTest		e2e	run		
 eco-elm	LoopifyLastRoundCaptureTest	G1	e2e	run		
 eco-elm	LssGapAliasCombinator	G1	e2e	run		
 eco-elm	LssGapBranchSelect	G1	e2e	run		
@@ -179,6 +189,16 @@ eco-elm	NullConsDictEmptyTest	G1	e2e	run
 eco-elm	NullConsEnumRoundTripTest	G1	e2e	run		
 eco-elm	NullConsNormalUnionTest	G1	e2e	run		
 eco-elm	NullConsOrderTest	G1	e2e	run		
+eco-elm	OrderFreeCompletedTypeCycleArgTest		e2e	run		
+eco-elm	OrderFreeCompletedTypeCycleConstTest		e2e	run		
+eco-elm	OrderFreeCompletedTypeCycleSelfTest		e2e	run		
+eco-elm	OrderFreeCompletedTypeTest		e2e	run		
+eco-elm	OrderFreeGroundCallResultTest		e2e	run		
+eco-elm	OrderFreeStaleIntArrowTest		e2e	run		
+eco-elm	OrderFreeStaleIntDeadDemanderTest		e2e	run		
+eco-elm	OrderFreeStaleIntMutualRecursionTest		e2e	run		
+eco-elm	OrderFreeStaleIntNonTailCycleTest		e2e	run		
+eco-elm	OrderFreeStaleIntPassedOnTest		e2e	run		
 eco-elm	PapExtendArityTest	G1	e2e	run		
 eco-elm	PapFastStampTest	G1	e2e	run		
 eco-elm	PapSaturatePolyPipeMinimalTest	G1	e2e	run		
@@ -186,12 +206,15 @@ eco-elm	PapStampTest	G1	e2e	run
 eco-elm	PolyStepLoopIntResultTest	G1	e2e	run		
 eco-elm	PolyStepLoopMinimalDisagreeTest	G1	e2e	run		
 eco-elm	PolyStepLoopMultiSpecTest	G1	e2e	run		
+eco-elm	PolymorphicLocalBoxedIntChoiceTest		e2e	run		
+eco-elm	PolymorphicLocalBoxedIntTest		e2e	run		
 eco-elm	PortLeafRawFloatCharTest		e2e	run		
 eco-elm	PortLeafRawIntTest		e2e	run		
 eco-elm	PreMonoInlineTest	G1	e2e	run		
 eco-elm	ProgramIntMsgTest	G2	e2e	run		
 eco-elm	RaiseProbe	G1	e2e	run		
 eco-elm	RecordNarrow07UnboxedMixedTest	G1	e2e	run		
+eco-elm	RecursiveFunctionValuePartialTest		e2e	run		
 eco-elm	ReprDerefStressTest	G1	e2e	run		
 eco-elm	RootStackAppendLargeTest	G1	e2e	run		
 eco-elm	RootStackAppendTest	G1	e2e	run		
@@ -216,6 +239,7 @@ eco-elm	SpineStandalonePapTest	G1	e2e	run
 eco-elm	StagedFastDispatchTest	G1	e2e	run		
 eco-elm	StagedResultTest	G1	e2e	run		
 eco-elm	StringOrderIntrinsicTest	G1	e2e	run		
+eco-elm	SubstInnerLetUnboxedTest		e2e	run		
 eco-elm	TailRecFanOutSafepointTest	G1	e2e	run		
 eco-elm	TailRecWithLocalTailDefTest	G1	e2e	run		
 eco-elm	TupleProjectedClosureApplyTest	G1	e2e	run		
@@ -406,6 +430,9 @@ eco-mlir	StringRopeLeavesTest	G2	e2e	run
 eco-mlir	StringSpanSliceReverseTest	G2	e2e	run		
 eco-mlir	StringTemplateGcTest	G2	e2e	run		
 eco-mlir	StringTemplateTiersTest	G2	e2e	run		
+eco-run-probes	ProbeFlood		out	run	suite eco-run-probes is registered in no native runner (not in ELM_TEST_PACKAGES)	
+eco-run-probes	ProbeSleep		out	run	suite eco-run-probes is registered in no native runner (not in ELM_TEST_PACKAGES)	
+eco-run-probes	ProbeStreams		out	run	suite eco-run-probes is registered in no native runner (not in ELM_TEST_PACKAGES)	
 eco-system	ArgsTest		e2e	run		
 eco-system	DomDeepTest		e2e	run		
 eco-system	DomDifferentialTest		e2e	run		
@@ -422,6 +449,7 @@ eco-system	DynamicWitnessFunctionErrorTest		e2e	compile-error
 eco-system	DynamicWitnessVarErrorTest		e2e	compile-error		
 eco-system	EnvVarsTest		e2e	run		
 eco-system	EnvironmentStartTimeTest		e2e	run		
+eco-system	ExitCode125Test		e2e	run		
 eco-system	ExitWithCodeTest		e2e	run		
 eco-system	FileCopyMoveTest		e2e	run		
 eco-system	FileDirectoryTest		e2e	run		

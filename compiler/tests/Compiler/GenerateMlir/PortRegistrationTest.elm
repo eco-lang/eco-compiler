@@ -280,7 +280,7 @@ withTypeDescs on =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = on, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+    { d | names = { stable = True, typeDescs = on, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
 {-| Returns the MLIR module for a graph holding only an extern `Main.main`, with

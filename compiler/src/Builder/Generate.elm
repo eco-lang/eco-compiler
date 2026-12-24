@@ -78,6 +78,8 @@ import Compiler.GenerateJs.Mode as Mode
 import Compiler.GenerateMlir.Backend as MLIR
 import Compiler.GenerateMlir.Names as MLIRNames
 import Compiler.GenerateMlir.NamesDump as NamesDump
+import Compiler.GenerateMlir.Slices as Slices
+import Compiler.GenerateMlir.Store as Store
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Kernel.Chunk as Chunk
 import Compiler.IR.Mono as Mono
@@ -102,6 +104,7 @@ import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.Monomorphize.Diff as MonoDiff
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
+import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Nitpick.Debug as Nitpick
 import Compiler.Pipeline.Steps as Steps
@@ -115,6 +118,7 @@ import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import System.IO exposing (FilePath, MVar)
 import Task exposing (Task)
+import Time
 import Utils.Bytes.Decode as BD
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
@@ -825,7 +829,7 @@ buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages deta
                 |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
                 |> Task.andThen finalizeAndMergeTypedObjects
         )
-        |> Task.andThen (buildMonoGraphFromMerged debugPolicy ecoConfig stats artifacts.pkg roots)
+        |> Task.andThen (buildMonoGraphFromMerged debugPolicy ecoConfig stats (Stuff.unitCacheWithBuildDir root maybeBuildDir) artifacts.pkg roots)
 
 
 {-| Drops a cached module's interface MVar, and does nothing for a fresh module.
@@ -883,14 +887,15 @@ checkTypedDebugUses debugPolicy pkg graph =
 {-| Fails as `checkTypedDebugUses` describes, then adds the outside roots' typed graphs and type envs, assigns ids
 (`Compiler.Pipeline.Steps.prepareRoot`, entered from the first root module's
 `main`, keyed by `pkg` as the JavaScript path's `gatherMains` keys it), and runs
-the rest of the middle end on the result.
+the rest of the middle end on the result. `cacheRoot` is the directory of the
+MLIR fragment cache, which also holds the state file (`names.specState`).
 -}
-buildMonoGraphFromMerged : DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
-buildMonoGraphFromMerged debugPolicy ecoConfig stats pkg roots merged =
+buildMonoGraphFromMerged : DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> FilePath -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
+buildMonoGraphFromMerged debugPolicy ecoConfig stats cacheRoot pkg roots merged =
     FEStats.withPhaseLazy stats
         FEStats.PhaseIds
         (\() -> assignIds debugPolicy ecoConfig pkg roots merged)
-        |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats env a)
+        |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats cacheRoot env a)
 
 
 {-| The id-assignment part of `buildMonoGraphFromMerged`: the checked and
@@ -931,12 +936,12 @@ reports empty metrics, and the closed-lambda-argument census
 it, is taken of the graph after all three.
 
 -}
-runMonoOptPipeline : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
-runMonoOptPipeline ecoConfig stats globalTypeEnv assignedRaw =
+runMonoOptPipeline : Config.EcoConfig -> FEStats.Handle -> FilePath -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
+runMonoOptPipeline ecoConfig stats cacheRoot globalTypeEnv assignedRaw =
     FEStats.withPhaseLazy stats
         FEStats.PhasePreMono
         (\() -> runPreMono ecoConfig assignedRaw)
-        |> Task.andThen (monoPipelineFrom ecoConfig stats globalTypeEnv)
+        |> Task.andThen (monoPipelineFrom ecoConfig stats cacheRoot globalTypeEnv)
 
 
 {-| The pre-monomorphization part of `runMonoOptPipeline`: the passes, their
@@ -1028,61 +1033,13 @@ monomorphization and closure staging at the end. A failed check fails with
 `GenerateMonomorphizationError`.
 
 -}
-monoPipelineFrom : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
-monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
+monoPipelineFrom : Config.EcoConfig -> FEStats.Handle -> FilePath -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
+monoPipelineFrom ecoConfig stats cacheRoot globalTypeEnv assigned =
     FEStats.withPhaseLazy stats
         FEStats.PhaseMono
         (\() ->
-            case Steps.monomorphizeWithDump ecoConfig globalTypeEnv assigned of
-                Err err ->
-                    Task.throw (Exit.GenerateMonomorphizationError err)
-
-                Ok ( monoGraph0, maybeLssReport, dumps ) ->
-                    let
-                        maybeKeysDump =
-                            dumps.keys
-                    in
-                    (case maybeLssReport of
-                        Just report ->
-                            Task.io (System.IO.writeLn System.IO.stderr report)
-                                |> Task.map (\_ -> monoGraph0)
-
-                        Nothing ->
-                            Task.succeed monoGraph0
-                    )
-                        -- names.monoKeysDump (NAME_002): the stable monomorphization keys, one line per definition and spec.
-                        |> Task.andThen
-                            (\g ->
-                                case maybeKeysDump of
-                                    Just text ->
-                                        File.writeBinary Bytes.Encode.string ecoConfig.names.monoKeysDump text
-                                            |> Task.mapError never
-                                            |> Task.map (\_ -> g)
-
-                                    Nothing ->
-                                        Task.succeed g
-                            )
-                        -- Not behind mono.validate.
-                        |> Task.andThen validateStageArityLimit
-                        |> Task.andThen
-                            (\g ->
-                                case Steps.checkDynamic g |> Result.andThen Steps.checkPortTypes of
-                                    Ok g1 ->
-                                        Task.succeed g1
-
-                                    Err message ->
-                                        Task.throw (Exit.GenerateMonomorphizationError message)
-                            )
-                        |> Task.andThen
-                            (\g ->
-                                case Steps.checkLayout ecoConfig g of
-                                    Ok g1 ->
-                                        Task.succeed g1
-
-                                    Err message ->
-                                        Task.throw (Exit.GenerateMonomorphizationError message)
-                            )
-                        |> Task.map (\g -> ( g, dumps.names ))
+            Task.io (openStateFile ecoConfig cacheRoot assigned.entryHome)
+                |> Task.andThen (monomorphizeWithState ecoConfig stats globalTypeEnv assigned)
         )
         |> Task.andThen
             (\( g, namesRows ) ->
@@ -1105,6 +1062,315 @@ monoPipelineFrom ecoConfig stats globalTypeEnv assigned =
                     Err message ->
                         Task.throw (Exit.GenerateMonomorphizationError message)
             )
+
+
+{-| Runs the engine and its checks with the state file. A node taken from the
+file has no source positions, which the message of a failed check may name, so
+when a build that had the last build's file fails, it is run again without it.
+-}
+monomorphizeWithState : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> StateFile -> Task Exit.Generate ( Mono.MonoGraph, List String )
+monomorphizeWithState ecoConfig stats globalTypeEnv assigned stateFile =
+    let
+        input : SpecState.Input
+        input =
+            stateFile.input
+
+        run : SpecState.Input -> Task Exit.Generate ( Mono.MonoGraph, List String )
+        run state =
+            runMonoStages stats (Steps.monomorphizeStaged state ecoConfig globalTypeEnv assigned)
+                |> Task.andThen (writeStateFile stats stateFile)
+                |> Task.andThen (monoChecks ecoConfig stats)
+    in
+    case ( input.mode, input.bytes ) of
+        ( Config.CacheOn, Just _ ) ->
+            run input |> Task.onError (\_ -> run { input | bytes = Nothing })
+
+        _ ->
+            run input
+
+
+{-| The state file of the monomorphizer (`SpecState`) and where it is kept: an
+entry of the store of the MLIR fragment cache, under the hash of the entry
+module's name. `place` is `Nothing` when it is not used.
+-}
+type alias StateFile =
+    { input : SpecState.Input
+    , place : Maybe ( Store.Store, String )
+    }
+
+
+{-| Reads the state file of the last build, when `names.specState` is on. One
+that is missing or damaged is no file.
+-}
+openStateFile : Config.EcoConfig -> FilePath -> ModuleName.Canonical -> Task Never StateFile
+openStateFile ecoConfig cacheRoot (ModuleName.Canonical ( author, project ) moduleName) =
+    let
+        none : StateFile
+        none =
+            { input = SpecState.noInput, place = Nothing }
+
+        key : String
+        key =
+            Slices.hashBytes (Bytes.Encode.encode (Bytes.Encode.string (String.join " " [ "spec-state", author, project, moduleName ])))
+    in
+    case SpecState.modeFor ecoConfig of
+        Config.CacheOff ->
+            Task.succeed none
+
+        mode ->
+            Store.open cacheRoot (Slices.stamp ecoConfig)
+                |> Task.andThen
+                    (\maybeStore ->
+                        case maybeStore of
+                            Nothing ->
+                                Task.succeed none
+
+                            Just store ->
+                                Store.readEntry store Store.StateEntry key Just
+                                    |> Task.map
+                                        (\found ->
+                                            { input =
+                                                { mode = mode
+                                                , bytes =
+                                                    case found of
+                                                        Store.Found bytes ->
+                                                            Just bytes
+
+                                                        _ ->
+                                                            Nothing
+                                                }
+                                            , place = Just ( store, key )
+                                            }
+                                        )
+                    )
+
+
+{-| Writes the state file the monomorphizer made, if it made one, and under
+`--stats` its counts. A write that fails leaves the next build without it.
+-}
+writeStateFile : FEStats.Handle -> StateFile -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
+writeStateFile stats stateFile ( outcome, timings ) =
+    case ( outcome, stateFile.place ) of
+        ( Ok ( graph, report, dumps ), Just ( store, key ) ) ->
+            (case dumps.state.bytes of
+                Just bytes ->
+                    Task.io (Store.writeEntry store Store.StateEntry key bytes)
+
+                Nothing ->
+                    Task.succeed False
+            )
+                |> Task.andThen
+                    (\written ->
+                        if FEStats.isEnabled stats then
+                            Task.io
+                                (System.IO.writeLn System.IO.stderr
+                                    ("STATE "
+                                        ++ SpecState.outputLine dumps.state
+                                        ++ (if written then
+                                                " written=1"
+
+                                            else
+                                                " written=0"
+                                           )
+                                    )
+                                )
+
+                        else
+                            Task.succeed ()
+                    )
+                -- Without the file's bytes, which nothing after this needs.
+                |> Task.map (\_ -> ( Ok ( graph, report, { dumps | state = SpecState.noOutput } ), timings ))
+
+        _ ->
+            Task.succeed ( outcome, timings )
+
+
+{-| The rest of the monomorphization phase, after the engine: writes the census
+and the key dumps, and runs the checks that every build runs. `timings` are the
+engine's stages, to which the checks' times are added for `--stats`.
+-}
+monoChecks : Config.EcoConfig -> FEStats.Handle -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( Mono.MonoGraph, List String )
+monoChecks ecoConfig stats ( outcome, timings0 ) =
+    case outcome of
+        Err err ->
+            Task.throw (Exit.GenerateMonomorphizationError err)
+
+        Ok ( monoGraph0, maybeLssReport, dumps ) ->
+            (case maybeLssReport of
+                Just report ->
+                    Task.io (System.IO.writeLn System.IO.stderr report)
+
+                Nothing ->
+                    Task.succeed ()
+            )
+                -- names.monoKeysDump (NAME_002): the stable monomorphization keys, one line per definition and spec.
+                |> Task.andThen (\_ -> writeOptionalDump ecoConfig.names.monoKeysDump dumps.keys)
+                |> Task.andThen (\_ -> writeOptionalDump ecoConfig.test.loopDump dumps.loop)
+                -- Not behind mono.validate.
+                |> Task.andThen (\_ -> timedCheck stats "check: stage arity" Steps.checkStageArity ( monoGraph0, timings0 ))
+                |> Task.andThen (timedCheck stats "check: Dynamic" Steps.checkDynamic)
+                |> Task.andThen (timedCheck stats "check: port types" Steps.checkPortTypes)
+                |> Task.andThen (timedCheck stats "check: layout" (Steps.checkLayout ecoConfig))
+                |> Task.andThen
+                    (\( g, timings ) ->
+                        FEStats.recordDetails stats FEStats.PhaseMono timings
+                            |> Task.mapError never
+                            |> Task.map (\_ -> ( g, dumps.names ))
+                    )
+
+
+{-| Writes `text` to `path`, when there is one.
+-}
+writeOptionalDump : String -> Maybe String -> Task Exit.Generate ()
+writeOptionalDump path maybeText =
+    case maybeText of
+        Just text ->
+            File.writeBinary Bytes.Encode.string path text
+                |> Task.mapError never
+
+        Nothing ->
+            Task.succeed ()
+
+
+{-| Runs one check of the monomorphized graph, adding its time to the list under
+`--stats`. A failed check fails with `GenerateMonomorphizationError`.
+-}
+timedCheck : FEStats.Handle -> String -> (Mono.MonoGraph -> Result String Mono.MonoGraph) -> ( Mono.MonoGraph, List ( String, Int ) ) -> Task Exit.Generate ( Mono.MonoGraph, List ( String, Int ) )
+timedCheck stats label check ( g, timings ) =
+    if FEStats.isEnabled stats then
+        Task.io Time.now
+            |> Task.andThen
+                (\t0 ->
+                    case check g of
+                        Ok g1 ->
+                            Task.io Time.now
+                                |> Task.map (\t1 -> ( g1, timings ++ [ ( label, Time.posixToMillis t1 - Time.posixToMillis t0 ) ] ))
+
+                        Err message ->
+                            Task.throw (Exit.GenerateMonomorphizationError message)
+                )
+
+    else
+        case check g of
+            Ok g1 ->
+                Task.succeed ( g1, timings )
+
+            Err message ->
+                Task.throw (Exit.GenerateMonomorphizationError message)
+
+
+{-| Runs the stages of the monomorphizer (`MonoSolver.Staged`) and returns its
+outcome with, under `--stats`, the milliseconds of each stage in order. The
+work items `test.itemTimes` makes stages of are summed up (`itemLines`).
+-}
+runMonoStages : FEStats.Handle -> MonoSolver.Staged -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
+runMonoStages stats staged =
+    if FEStats.isEnabled stats then
+        Task.io Time.now
+            |> Task.andThen (\t0 -> runMonoStagesTimed { stages = [], items = Dict.empty, histogram = Dict.empty } (Time.posixToMillis t0) staged)
+
+    else
+        Task.succeed () |> Task.map (\_ -> ( MonoSolver.runStaged staged, [] ))
+
+
+{-| What `runMonoStagesTimed` gathers: the stages, newest first; the count, sum
+and maximum of the milliseconds of the work items of each global; and the count
+and sum of the items by the power of two their milliseconds are below.
+-}
+type alias StageTimes =
+    { stages : List ( String, Int )
+    , items : Dict String ( Int, Int, Int )
+    , histogram : Dict Int ( Int, Int )
+    }
+
+
+runMonoStagesTimed : StageTimes -> Int -> MonoSolver.Staged -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
+runMonoStagesTimed acc before staged =
+    case staged of
+        MonoSolver.Finished outcome ->
+            Task.succeed ( outcome, List.reverse acc.stages ++ itemLines acc )
+
+        MonoSolver.Stage label work ->
+            Task.succeed ()
+                |> Task.map work
+                |> Task.andThen
+                    (\next ->
+                        Task.io Time.now
+                            |> Task.andThen
+                                (\t1 ->
+                                    let
+                                        after : Int
+                                        after =
+                                            Time.posixToMillis t1
+                                    in
+                                    runMonoStagesTimed (addStageTime label (after - before) acc) after next
+                                )
+                    )
+
+
+addStageTime : String -> Int -> StageTimes -> StageTimes
+addStageTime label ms acc =
+    if String.startsWith "item " label then
+        { acc
+            | items =
+                Dict.update label
+                    (\v ->
+                        case v of
+                            Just ( n, total, most ) ->
+                                Just ( n + 1, total + ms, max most ms )
+
+                            Nothing ->
+                                Just ( 1, ms, ms )
+                    )
+                    acc.items
+            , histogram =
+                Dict.update (powerAbove 1 ms)
+                    (\v ->
+                        case v of
+                            Just ( n, total ) ->
+                                Just ( n + 1, total + ms )
+
+                            Nothing ->
+                                Just ( 1, ms )
+                    )
+                    acc.histogram
+        }
+
+    else
+        { acc | stages = ( label, ms ) :: acc.stages }
+
+
+{-| The least power of two above `ms`, starting from `p`.
+-}
+powerAbove : Int -> Int -> Int
+powerAbove p ms =
+    if ms < p then
+        p
+
+    else
+        powerAbove (p * 2) ms
+
+
+{-| The detail lines of the timed work items: their total, the histogram and the
+40 globals whose items took longest. The clock counts whole milliseconds, so a
+single short item reads 0 or 1; the sums are right on average.
+-}
+itemLines : StageTimes -> List ( String, Int )
+itemLines acc =
+    if Dict.isEmpty acc.items then
+        []
+
+    else
+        let
+            totals : ( Int, Int )
+            totals =
+                Dict.foldl (\_ ( n, ms, _ ) ( n0, ms0 ) -> ( n0 + n, ms0 + ms )) ( 0, 0 ) acc.items
+        in
+        ( "items: " ++ String.fromInt (Tuple.first totals) ++ " of " ++ String.fromInt (Dict.size acc.items) ++ " globals", Tuple.second totals )
+            :: List.map (\( p, ( n, ms ) ) -> ( "items under " ++ String.fromInt p ++ " ms: " ++ String.fromInt n, ms )) (Dict.toList acc.histogram)
+            ++ List.map
+                (\( label, ( n, ms, most ) ) -> ( label ++ " n=" ++ String.fromInt n ++ " max=" ++ String.fromInt most, ms ))
+                (List.take 40 (List.sortBy (\( _, ( _, ms, _ ) ) -> 0 - ms) (Dict.toList acc.items)))
 
 
 {-| Runs the representation passes (`Compiler.Pipeline.Steps.representation`)
@@ -1171,10 +1437,28 @@ runInlineSimplifyPhase ecoConfig stats monoGraph0 =
              else
                 Task.succeed ()
             )
+                |> Task.andThen (\_ -> writeOptionalDump (ecoConfig.test.loopDump ++ ".copies") (copiesDump ecoConfig inlinedGraph inlineMetrics))
                 |> Task.map (\_ -> ( inlinedGraph, inlineMetrics ))
                 |> Task.andThen (pruneAndReportInline ecoConfig)
         )
         |> Task.andThen (runGlobalOptPhase ecoConfig ecoConfig.mono.lss.report ecoConfig.list.report ecoConfig.borrow ecoConfig.cafMemo ecoConfig.cse stats)
+
+
+{-| With `test.loopCheck` bit 8 and a `test.loopDump`, one row for each spec
+whose body the inliner copied into another: `copy <into> <from>`, by their
+symbols.
+-}
+copiesDump : Config.EcoConfig -> Mono.MonoGraph -> MonoInlineSimplify.Metrics -> Maybe String
+copiesDump ecoConfig (Mono.MonoGraph g) metrics =
+    if ecoConfig.test.loopDump /= "" && modBy 2 (ecoConfig.test.loopCheck // 8) == 1 then
+        Dict.keys metrics.copies
+            |> List.map (\( into, from ) -> "copy\t" ++ StableNames.symbolOf g.registry into ++ "\t" ++ StableNames.symbolOf g.registry from ++ "\n")
+            |> List.sort
+            |> String.concat
+            |> Just
+
+    else
+        Nothing
 
 
 {-| Under `inline.pruneDead`, removes the specializations the inliner left
@@ -2278,7 +2562,7 @@ writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir lo
                             FEStats.withPhaseLazy stats
                                 FEStats.PhaseMlir
                                 (\() ->
-                                    MLIR.streamMlirBytecode ecoConfig monoGraph target
+                                    MLIR.streamMlirBytecode ecoConfig monoGraph (Stuff.unitCacheWithBuildDir root maybeBuildDir) target
                                         |> Task.mapError never
                                 )
                                 |> Task.andThen (writeCodegenReports ecoConfig stats)
@@ -2307,7 +2591,8 @@ postOptCensus ecoConfig stats monoGraph =
 
 
 {-| After code generation: records its step times as the MLIR phase's detail
-lines and writes the `UNITS` line under `--stats`
+lines and writes the `UNITS` line under `--stats`, and the `CACHE` line with the
+fragment cache on
 (plans/incremental-front-end-04-mlir-fragment-cache.md C0, C1), and writes the
 unit dump when `names.unitsDump` is set, and the slice dump when
 `names.slicesDump` is set (and the bundle is on); passes the census on.
@@ -2318,7 +2603,18 @@ writeCodegenReports ecoConfig stats census =
         |> Task.andThen
             (\_ ->
                 if FEStats.isEnabled stats then
-                    Task.io (System.IO.writeLn System.IO.stderr ("UNITS " ++ census.unitsLine))
+                    Task.io
+                        (System.IO.writeLn System.IO.stderr
+                            ("UNITS "
+                                ++ census.unitsLine
+                                ++ (if String.isEmpty census.cacheLine then
+                                        ""
+
+                                    else
+                                        "\nCACHE " ++ census.cacheLine
+                                   )
+                            )
+                        )
 
                 else
                     Task.succeed ()
@@ -2443,6 +2739,8 @@ writeNamesCensus namesLine typeCensus =
                         ++ String.fromInt typeCensus.typeKeys
                         ++ " typeKeyCollisions="
                         ++ String.fromInt typeCensus.typeKeyCollisions
+                        ++ " repSwaps="
+                        ++ String.fromInt typeCensus.repSwaps
                     )
                 )
 

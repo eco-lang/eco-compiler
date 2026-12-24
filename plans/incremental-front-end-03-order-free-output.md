@@ -37,9 +37,9 @@ The two groups touch different code and can be worked on in parallel.
 | B1 | **Done 2026-12-22** | `test.shuffle` (Config `TestConfig`, hash token `shuf=<seed>`), `Compiler/Monomorphize/Shuffle.elm`, the `order-shuffle` target (`test/scripts/check-order-shuffle.sh`, `order-shuffle-compare.py`), `ShuffleTest`. Baseline below. |
 | B2 | **Done 2026-12-22** | Self-compile under seeds 1 and 2: 0 B2-class differences (seed 1: from 17,147). Two order bugs the switch found are fixed (below). `InlineSimplifyNamesTest`. |
 | B3 | **Done 2026-12-22** | Self-compile: 0 B3-class differences (seed 1: from 143). `AbiCloningRepTest`. What remains is B4's (below). |
-| B4 | **Done 2026-12-22** | Design below (under B4). Self-compile and E2E: 0 B4-class differences (seed 1: from 20 and 73). Ports are registered in key order. The solver probe (`test.shuffleSolver`) finds the solver's own order dependences, left to part 05 M7 (below). `PostSettleDevirtTest`, `CafDedupeTest`, `ShuffleTest`. |
+| B4 | **Done 2026-12-22** | Design below (under B4). Self-compile and E2E: 0 B4-class differences (seed 1: from 20 and 73). Ports are registered in key order. The solver probe (`test.shuffleSolver`) found the solver's own order dependences; part 05 step M-1 removed them the same day (below). `PostSettleDevirtTest`, `CafDedupeTest`, `ShuffleTest`. |
 | B5 | **Done 2026-12-22** | Struct-return promotion is a worklist and parameter-split promotion has no cap; the self-compile output is unchanged by them. Hoists are named by content (257 renamed); a budget overrun is an error. `CafHoistTest`. |
-| B6 | **Done 2026-12-22** | Five census paths are hard failures; none fires on the self-compile or E2E. The merge census fires: 13 of 918 merged bodies differ in lambda-set annotations (part 05 M7). |
+| B6 | **Done 2026-12-22** | Five census paths are hard failures; none fires on the self-compile or E2E. The merge census fires: 13 of 918 merged bodies differ in lambda-set annotations; the kept body is chosen by a stable key since part 05 step M-1. |
 | B7 | **Done 2026-12-22** | `__eco_str_<xxh3_128>` shared by literals and patterns, counters gone; CGEN_116; `test/codegen/string_literal_names.mlir`, `EcoSplitUnitModuleTest` (one added literal changes one unit). Object locality below. |
 | B8 | **Done 2026-12-22** (a to d) | Hash-bucket data slices, name-ordered unit modules, zero-length array declarations, sole-caller trees; CGEN_106 amended; `unit_plan_sole_caller.mlir`, `EcoSplitUnitModuleTest`; the object-level locality gate `jit-locality` (`test/scripts/check-jit-locality.{sh,py}`). Details under "B7 and B8 as built". |
 | B9 | Not started (optional; part 03 is done without it) | Left as written: decide after part 04's slices dump. |
@@ -51,8 +51,9 @@ lambda round. Since B4, `test.shuffleSolver` (token `shufs`; `SHUFFLE_SOLVER=1` 
 script) makes the same seed reach the solver: work items are taken in a drawn order
 (`Monomorphize.pickShuffled`) and each flush round's dirty specs are put back in a drawn order, so
 member ids, discovery SpecIds, the `$ka` counter, the mu-tie's candidates and the spec
-`mergeConvergedSpecs` keeps all change with the seed. The solver's result depends on that order
-(below), so this part is a probe for part 05 step M7, not part of the gate.
+`mergeConvergedSpecs` keeps all change with the seed. When this part landed the solver's result
+depended on that order (below), so the solver switch was a probe and not part of the gate. Part 05
+step M-1 made the result order-free, and the gate now sets it by default.
 
 **B1 baseline** (eco-b1, whose default output equals sid-t11 byte for byte; 71,134 top-level ops
 in the self-compile's text output, the same symbols under every seed). Self-compile, seed 0
@@ -137,9 +138,9 @@ What the solver probe (`test.shuffleSolver`) found on the self-compile (seed 0 a
   differs: under seed 1 the settled row holds more holders. `settleCtorRows` folds the non-commutative
   `enrichAnnotations` over the constructor rows in SpecId order, so which rows join first is
   discovery order. A probe compiler with the settle switched off gives 0 differences between seeds
-  0 and 1. This is order-dependent in meaning (the row's content, not only its name), the open
-  problem part 05 step M7 already lists; it was not forced here. `order-shuffle-compare.py` names
-  the class `M7:ctor-row` (an op on one side only, whose body is one `eco.construct.custom`, with a
+  0 and 1. This is order-dependent in meaning (the row's content, not only its name); it was not
+  forced here and part 05 step M-1 fixed it. `order-shuffle-compare.py` names
+  the class `ctor-row` (an op on one side only, whose body is one `eco.construct.custom`, with a
   twin on the other side that differs only in the symbol's hash).
 
 On E2E (1,935 programs, seeds 1, 2 and 3) the probe finds more, in 40 programs: 154 ops of other
@@ -155,9 +156,9 @@ was before that fix). Five differ in substance, not in names:
   spec or the kernel);
 - another fold (`DebugToStringTest`: `Array_fromListHelp` projects a tuple or has the constant 32).
 
-So the solver's result is not a function of its demand set alone. That is the open question of
-part 05 step M7, and it is left there rather than forced here. The gate (`order-shuffle`) runs
-without the probe and tolerates nothing.
+So the solver's result was not a function of its demand set alone. That was left to part 05,
+whose step M-1 settled it (2026-12-22): the gate (`order-shuffle`) now runs with the solver
+shuffled and tolerates nothing.
 
 `ShuffleTest` gains a check that runs the catalogue under seed 0 and under seed 7 with
 `shuffleSolver`, and requires the same spec symbols. New tests: `PostSettleDevirtTest` (two forwarders whose symbols sort against
@@ -211,7 +212,7 @@ each is now a hard failure:
   constructor specs whose function fields name different single members (`LSet [50407]` against
   `LSet [50284]`), and one define with a nested `LVar` where the merged spec has an `LSet`. So
   the assertion would fire, and the choice of the smallest SpecId stays. Which body is right is
-  the solver's order again, left to part 05 step M7 with the constructor-row settle; the census is
+  the solver's order again, settled with the constructor-row settle in part 05 step M-1; the census is
   not a failure.
   Default output equals B5's byte for byte.
 
@@ -351,16 +352,9 @@ differences); `jit-locality` PASS (the table above, unchanged); `bootstrap` PASS
 (Stage 4b), native fixed point (Stage 8c), Stage 9b, `eco-run-cli` 23/23 (handover-state passes).
 This bootstrap covers part 04 C0/C1 too. Logs `/tmp/stable-ids/logs/b8-fix-*.txt`.
 
-**Remaining order dependences after B6**, and their owners:
-- the solver's result as a whole (specializations, representations, devirtualization and folds
-  differ under the solver probe in 5 E2E programs): part 05 M7;
-- the constructor-row settle (`settleCtorRows`), the only difference on the self-compile under
-  the probe: part 05 M7;
-- the merged-spec body (`mergeConvergedSpecs`, 13 differing bodies): part 05 M7;
-- the mu-tie's smallest member id when `names.monoKeys` is off: part 05 M7 (no stable member key
-  during the solve); `tieChoice=0` on the self-compile;
-- member interning and the order of the solve (76,359 against 76,363 members): part 05 M7; no
-  output difference;
+**Remaining order dependences after B6**, and their owners. The solver's own (its result as a
+whole, the constructor-row settle, the merged-spec body, the mu-tie's smallest member id, member
+interning) are gone since part 05 step M-1. What remains:
 - a hoist that is not constant data (full hoisting, off by default) keeps its owner-based name;
 - a new sharer can still flip the AbiCloning representative: B9;
 - back-end numbering (strings, JIT units, data slices): B7 and B8 (done, below).
@@ -490,7 +484,7 @@ first show up in part 04.
   member id. No stable member key exists at that point: tokens are computed after
   monomorphization, and raw member keys hold run-wide ids. This needs a design first: either
   tokens computed during the solve, or a tie-break on (holder name, ordinal within the holder).
-  Medium size. It is not needed by part 04; part 05 step M7 depends on it.
+  Medium size. It is not needed by part 04; part 05 depends on it.
 - The hashed-worker template (`$hashed`) is built from the first call site found: build it from
   the least symbol, or show that the choice does not reach output.
 - Closure kind ids for members without a stable hash take a counter: part 01 step N10.
@@ -505,7 +499,7 @@ first show up in part 04.
   | `NullableMaybe` dropped candidate | the cycle member the walk enters first, in `LayoutMap` insertion (SpecId) order | candidates walked in layout-key order (`Mono.toComparableLayoutType`) |
   | μ-tie (LSS_018) | smallest member id among the qualified ids the demand carries for one lambda key | under `names.monoKeys`, the least K4 member key (`MonoKeys.memberKey`, a stable key computed during the solve: option 1 above). Default (`names.monoKeys` off): no stable member key exists during the solve (member keys hold family numbers and types that hold member ids), so it stays the smallest id, and the new census `tieChoice` counts the items where there is a choice at all |
   | `$hashed` template | first call site reached, reverse node order | unchanged: shown not to reach output. The template contributes a region (no location reaches MLIR, NAME_002), a `Hash.hashed` kernel reference whose type differs between sites only in its lambda-set annotation (kernel calls are lowered by ABI type), and a `CallInfo` (a kernel call's staging is a function of the kernel's type). Under every shuffle seed no `$hashed` worker differs |
-  | `mergeConvergedSpecs` kept body | smallest SpecId | unchanged here. B6 measures whether the choice can matter (it can: 13 of 906 merged bodies differ, see B6), which leaves it to part 05 step M7 |
+  | `mergeConvergedSpecs` kept body | smallest SpecId | unchanged here. B6 measures whether the choice can matter (it can: 13 of 906 merged bodies differ, see B6), which left it to part 05 step M-1 (done: least stable key) |
 
   The member key alternative "(holder name, ordinal within the holder)" does not work for the μ-tie:
   every candidate id of one lambda key comes from the same source lambda, so all share holder and

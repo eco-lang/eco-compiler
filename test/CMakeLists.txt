@@ -720,15 +720,16 @@ if(ECO_NATIVE_BACKEND AND NOT WIN32)
 endif()
 
 # The order-shuffle gate (test/scripts/check-order-shuffle.sh; plans/incremental-front-end-03-order-free-
-# output.md, B1): every E2E program compiled to MLIR text under test.shuffle 0 and two other seeds, the
-# outputs compared order-free. Local only, not part of check or full. SHUFFLE_ECO (a native eco; Stage 1
-# otherwise), SHUFFLE_SEEDS, SHUFFLE_FILTER, SHUFFLE_SELF, SHUFFLE_ALLOW, SHUFFLE_SOLVER and JOBS pass through.
+# output.md, B1, and -05-skip-global-phase.md, M-1): every E2E program compiled to MLIR text by default and with
+# the ids and the solver's work order shuffled by six seeds, the outputs compared byte for byte. Local only, not
+# part of check or full. SHUFFLE_ECO (a native eco; Stage 1 otherwise), SHUFFLE_SEEDS, SHUFFLE_FILTER,
+# SHUFFLE_SELF, SHUFFLE_ALLOW, SHUFFLE_SOLVER, SHUFFLE_PROBES, SHUFFLE_MODE and JOBS pass through.
 if(NOT WIN32)
     add_custom_target(order-shuffle
         COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-order-shuffle.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
-        COMMENT "Running the order-shuffle gate (test.shuffle 0 against other seeds)"
+        COMMENT "Running the order-shuffle gate (default order against shuffled orders)"
     )
     function(_eco_order_shuffle_deps)
         if(TARGET guida)
@@ -736,6 +737,67 @@ if(NOT WIN32)
         endif()
     endfunction()
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_order_shuffle_deps)
+endif()
+
+# The gate of the solver's work loop (test/scripts/check-loop.sh; plans/incremental-front-end-05-skip-global-
+# phase.md, R1 to R3 and S1): every E2E program compiled with `test.loopCheck`, which marks the live specs along the
+# logged demands, translates each spec again on its own, stopping at a read of the program that the spec's record does not name,
+# and rebuilds the run-wide tables from each spec's part.
+# Local only, not part of check or full. Needs LOOP_ECO (a native eco); LOOP_SEEDS, LOOP_CHECKS, LOOP_FILTER,
+# LOOP_SELF, LOOP_SAMPLE, LOOP_MODE and JOBS pass through.
+if(NOT WIN32)
+    add_custom_target(loop-check
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-loop.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the work-loop gate (demand edges, specs translated alone, contributions)"
+    )
+endif()
+
+# The gate of what each spec's translation read (test/scripts/check-read-set.py; the same plan, S1): one edit of
+# the program below test/read-set for each kind of fact, which must change that fact and the read-set hash of the
+# specs whose record names it, and of no other; in optimized and in development mode. Local only, seconds. Needs
+# LOOP_ECO (a native eco), as loop-check does.
+if(NOT WIN32)
+    set(_read_set ${CMAKE_SOURCE_DIR}/test/scripts/check-read-set.py --eco $$LOOP_ECO --out ${CMAKE_BINARY_DIR}/test/read-set)
+    add_custom_target(read-set
+        COMMAND ${_read_set} --mode optimized
+        COMMAND ${_read_set} --mode dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the read-set gate (an edit for each kind of fact)"
+    )
+endif()
+
+# The gate of the MLIR fragment cache on disk (test/scripts/check-unit-cache.py; plans/incremental-front-end-04-
+# mlir-fragment-cache.md, C4 and C5): programs compiled with the cache cold, warm and with its files damaged, whose output must
+# be that of a build without the cache, and a program edited with a warm cache; in optimized and in development mode. Local only. Needs CACHE_ECO (a native eco).
+if(NOT WIN32)
+    set(_unit_cache ${CMAKE_SOURCE_DIR}/test/scripts/check-unit-cache.py --eco $$CACHE_ECO)
+    add_custom_target(unit-cache
+        COMMAND ${_unit_cache} --mode verify --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-optimized
+        COMMAND ${_unit_cache} --mode verify --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-dev
+        COMMAND ${_unit_cache} --mode on --edits --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-optimized
+        COMMAND ${_unit_cache} --mode on --edits --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the MLIR fragment cache gate"
+    )
+endif()
+
+# The gate of the solver's state file (test/scripts/check-state-file.py; plans/incremental-front-end-05-skip-global-phase.md,
+# S5 to S7): programs compiled with the file missing, whole and damaged, and with a shuffled work order, whose output must be
+# that of a build without it, and a program edited with a state file from before the edit; in optimized and in
+# development mode. Local only. Needs STATE_ECO (a native eco).
+if(NOT WIN32)
+    set(_state_file ${CMAKE_SOURCE_DIR}/test/scripts/check-state-file.py --eco $$STATE_ECO --edits)
+    add_custom_target(state-file
+        COMMAND ${_state_file} --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/optimized
+        COMMAND ${_state_file} --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the solver state file gate"
+    )
 endif()
 
 # The object-level locality gate (test/scripts/check-jit-locality.sh; plans/incremental-front-end-03-

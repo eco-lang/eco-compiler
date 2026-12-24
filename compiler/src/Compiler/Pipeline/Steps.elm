@@ -1,7 +1,7 @@
 module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
-    , monomorphize, monomorphizeEntry, monomorphizeWithDump, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+    , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkLayout
     , representation
     , inline, knownCtorCase, prune, checkPruned
     , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging
@@ -45,7 +45,7 @@ under `mono.validate`.
 
 # Monomorphization
 
-@docs monomorphize, monomorphizeEntry, monomorphizeWithDump, checkStageArity, checkDynamic, checkPortTypes, checkLayout
+@docs monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkLayout
 
 
 # Representation
@@ -65,6 +65,7 @@ under `mono.validate`.
 -}
 
 import Array
+import Bitwise
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
@@ -93,6 +94,7 @@ import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Shuffle as Shuffle
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
+import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
 import Compiler.Monomorphize.DynamicTypes as DynamicTypes
@@ -315,42 +317,59 @@ monomorphizeWithDump ecoConfig globalTypeEnv assigned =
     monomorphizeEntryWithKeys ecoConfig "main" globalTypeEnv assigned
 
 
+{-| `monomorphizeWithDump` cut into the stages of the solver engine
+(`MonoSolver.Staged`), so that the caller can time them. Another engine is one
+stage. `state` is the state file of the last build (`names.specState`), which
+only the solver engine reads.
+-}
+monomorphizeStaged : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> MonoSolver.Staged
+monomorphizeStaged state ecoConfig globalTypeEnv assigned =
+    monomorphizeEntryStaged state ecoConfig "main" globalTypeEnv assigned
+        -- test.shuffle (plans/incremental-front-end-03-order-free-output.md B1): renumber SpecIds and closures.
+        |> MonoSolver.mapStaged (Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps )))
+
+
+{-| `monomorphizeStaged` run to its end: the graph, and what the run gives back
+about the state file.
+-}
+monomorphizeWithState : SpecState.Input -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, SpecState.Output )
+monomorphizeWithState state ecoConfig globalTypeEnv assigned =
+    MonoSolver.runStaged (monomorphizeStaged state ecoConfig globalTypeEnv assigned)
+        |> Result.map (\( g, _, dumps ) -> ( g, dumps.state ))
+
+
 monomorphizeEntryWithKeys : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
 monomorphizeEntryWithKeys ecoConfig entry globalTypeEnv assigned =
-    -- test.shuffle (plans/incremental-front-end-03-order-free-output.md B1): renumber SpecIds and closures.
-    monomorphizeEntryUnshuffled ecoConfig entry globalTypeEnv assigned
+    MonoSolver.runStaged (monomorphizeEntryStaged SpecState.noInput ecoConfig entry globalTypeEnv assigned)
         |> Result.map (\( g, report, dumps ) -> ( Shuffle.shuffleGraph ecoConfig.test.shuffle g, report, dumps ))
 
 
-monomorphizeEntryUnshuffled : Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps )
-monomorphizeEntryUnshuffled ecoConfig entry globalTypeEnv assigned =
+monomorphizeEntryStaged : SpecState.Input -> Config.EcoConfig -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> MonoSolver.Staged
+monomorphizeEntryStaged state ecoConfig entry globalTypeEnv assigned =
     if ecoConfig.names.monoKeys && not ecoConfig.names.stable then
-        Err "names.monoKeys requires names.stable (NAME_002)"
+        MonoSolver.Finished (Err "names.monoKeys requires names.stable (NAME_002)")
 
     else
         case ecoConfig.mono.engine of
             Config.EngineSubst ->
-                Result.map (\g -> ( g, Nothing, noDumps )) (Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.names.stable ecoConfig.mono.limits entry globalTypeEnv assigned)
+                singleStage (\() -> Monomorphize.monomorphizeWithLimitsAssigned ecoConfig.names.stable ecoConfig.mono.limits entry globalTypeEnv assigned)
 
             Config.EngineSolver ->
-                let
-                    -- test.shuffleSolver (plans/incremental-front-end-03-order-free-output.md B4)
-                    solverSeed =
-                        if ecoConfig.test.shuffleSolver then
-                            ecoConfig.test.shuffle
-
-                        else
-                            0
-                in
-                MonoSolver.monomorphizeShuffled solverSeed ecoConfig.names ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
+                -- test.shuffleSolver and the solver's checks and probes are read there.
+                MonoSolver.monomorphizeStaged state ecoConfig.test ecoConfig.names ecoConfig.mono.lss ecoConfig.mono.limits entry globalTypeEnv assigned
 
             Config.EngineDiff ->
-                Result.map (\g -> ( g, Nothing, noDumps )) (MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
+                singleStage (\() -> MonoDiff.runAssigned ecoConfig.names.stable ecoConfig.mono.diffDump entry globalTypeEnv assigned)
+
+
+singleStage : (() -> Result String Mono.MonoGraph) -> MonoSolver.Staged
+singleStage run =
+    MonoSolver.Stage "monomorphization" (\() -> MonoSolver.Finished (Result.map (\g -> ( g, Nothing, noDumps )) (run ())))
 
 
 noDumps : MonoSolver.Dumps
 noDumps =
-    { keys = Nothing, names = [] }
+    { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput }
 
 
 {-| Returns the graph unchanged, or `Err` with a `STAGE ARITY LIMIT` message
@@ -777,6 +796,11 @@ inline ecoConfig monoGraph0 =
                             ecoConfig.inline
                     in
                     { cfg | blacklist = cfg.blacklist ++ extra }
+
+        -- The report counts also list the bodies copied (`Metrics.copies`), which step M0's
+        -- measurement of dirty units reads.
+        reportedConfig =
+            { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 }
     in
     -- Float max / min / clamp get IEEE 754-2019 bodies first (CGEN_086), so inlined copies carry them.
     let
@@ -784,7 +808,7 @@ inline ecoConfig monoGraph0 =
             FloatMinMax.rewrite monoGraph0
     in
     if ecoConfig.inline.postMono then
-        MonoInlineSimplify.optimize effectiveInlineConfig monoGraph1
+        MonoInlineSimplify.optimize reportedConfig monoGraph1
 
     else
         ( monoGraph1, MonoInlineSimplify.emptyMetrics )
@@ -930,6 +954,7 @@ settings.
 globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
 globalOptCore ecoConfig simplifiedGraph =
     MonoGlobalOptimize.globalOptimizeWithStats
+        (Bitwise.and ecoConfig.test.permutePicks 4 /= 0)
         ecoConfig.mono.lss.stamp.census
         ecoConfig.mono.lss.report
         ecoConfig.mono.stagingReport

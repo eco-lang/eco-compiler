@@ -2,7 +2,7 @@ module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
     , initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
     , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
-    , getOrCreateTypeIdForMonoType, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
+    , getOrCreateTypeIdForMonoType, collectUsedTypes, usedTypes, typeInfosResolved, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
     , buildSignatures, signatureOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
@@ -66,7 +66,7 @@ descriptor symbol (`typeDescSymbolOf`, `typeIdAttr`).
 
 # Type graph and kernel calls
 
-@docs getOrCreateTypeIdForMonoType, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
+@docs getOrCreateTypeIdForMonoType, collectUsedTypes, usedTypes, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
 
 
 # Signatures
@@ -91,6 +91,7 @@ descriptor symbol (`typeDescSymbolOf`, `typeIdAttr`).
 -}
 
 import Array exposing (Array)
+import Bitwise
 import Compiler.Config as Config
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
@@ -377,6 +378,11 @@ erasure, and the types it erased. The debug type graph describes a type by
 (`CallInfo.printType`) is described in full, and an erased type as a wrapper.
 Neither is used for heap layout, which reads `ctorShapes` only.
 
+`used`, when it is `Just`, collects the types asked for since it was last
+emptied, by TypeId: the types one output unit names, for its key record in the
+fragment cache (`Compiler.GenerateMlir.UnitRecord`). It is `Nothing`, and costs
+nothing, when the cache is off.
+
 -}
 type alias TypeRegistry =
     { nextTypeId : Int
@@ -392,7 +398,52 @@ type alias TypeRegistry =
     , erasable : EraseWrappers.Erasable
     , nullable : Mono.LayoutMap Mono.NullableInfo
     , tagged : Mono.LayoutMap (List ( Name.Name, Mono.TagForm ))
+    , repOverride : Dict.Dict Int Mono.MonoType -- test.permutePicks bit 2 only: the last-seen member of each class
+    , repSwaps : Int -- test.permutePicks bit 2 only: times a later member differing from the representative was seen
+    , used : Maybe (Dict.Dict Int Mono.MonoType)
     }
+
+
+{-| The registered types, each with its representative: the first registered,
+or under the probe `test.permutePicks` bit 2 the last seen.
+
+Which member of a class is taken cannot reach the output. A class is one layout
+(`Mono.eqLayout`), and every reader of a representative (`TypeTable`) hashes its
+layout key or reads only its shape, field names and ABI, which the members of a
+class share; what they differ in, lambda sets and boxed variables' ids, no
+reader looks at. The probe swaps the representative and the gate compares.
+-}
+typeInfosResolved : TypeRegistry -> List ( Int, Mono.MonoType )
+typeInfosResolved reg =
+    if Dict.isEmpty reg.repOverride then
+        reg.typeInfos
+
+    else
+        List.map (\( tid, mt ) -> ( tid, Dict.get tid reg.repOverride |> Maybe.withDefault mt )) reg.typeInfos
+
+
+{-| Under the probe `test.permutePicks` bit 2, makes `mt` the representative of
+its (already registered) class `typeId`, counting a swap when it differs from
+the current one.
+-}
+noteRepresentative : Mono.MonoType -> Int -> Context -> Context
+noteRepresentative mt typeId c =
+    if Bitwise.and c.ecoConfig.test.permutePicks 2 == 0 then
+        c
+
+    else
+        let
+            reg =
+                c.typeRegistry
+
+            current =
+                Dict.get typeId reg.repOverride
+        in
+        if current == Just mt then
+            c
+
+        else
+            { c | typeRegistry = { reg | repOverride = Dict.insert typeId mt reg.repOverride, repSwaps = reg.repSwaps + 1 } }
 
 
 {-| A lambda whose body is to be generated later as a function of its own.
@@ -538,6 +589,9 @@ emptyTypeRegistry =
     , printShapes = Mono.layoutMapEmpty
     , erasedKeys = Mono.layoutMapEmpty
     , erasable = EraseWrappers.erasableFromList []
+    , repOverride = Dict.empty
+    , repSwaps = 0
+    , used = Nothing
     , nullable = Mono.layoutMapEmpty
     , tagged = Mono.layoutMapEmpty
     }
@@ -845,6 +899,12 @@ getOrCreateTypeIdForMonoType monoType ctx =
                         | nextTypeId = reg.nextTypeId + 1
                         , typeIds = Mono.layoutMapInsert mt typeId reg.typeIds
                         , typeInfos = ( typeId, mt ) :: reg.typeInfos
+                        , repOverride =
+                            if Bitwise.and c.ecoConfig.test.permutePicks 2 /= 0 then
+                                Dict.insert typeId mt reg.repOverride
+
+                            else
+                                reg.repOverride
                         , typeKeysUsed = keysUsed
                         , typeKeyCollisions = collisions
                         , typeDescPairs =
@@ -875,7 +935,7 @@ getOrCreateTypeIdForMonoType monoType ctx =
 
                 current :: rest ->
                     if Mono.layoutMapMember current c.typeRegistry.typeIds then
-                        processWorklist rest toRegister queued c
+                        processWorklist rest toRegister queued (noteRepresentative current (Mono.layoutMapGet current c.typeRegistry.typeIds |> Maybe.withDefault -1) c)
 
                     else if Mono.layoutMapMember current queued then
                         processWorklist rest toRegister queued c
@@ -892,7 +952,7 @@ getOrCreateTypeIdForMonoType monoType ctx =
     in
     case Mono.layoutMapGet monoType ctx.typeRegistry.typeIds of
         Just typeId ->
-            ( typeId, ctx )
+            ( typeId, noteUsed monoType typeId (noteRepresentative monoType typeId ctx) )
 
         Nothing ->
             let
@@ -902,10 +962,56 @@ getOrCreateTypeIdForMonoType monoType ctx =
             -- monoType was not registered, so processWorklist registered it.
             case Mono.layoutMapGet monoType finalCtx.typeRegistry.typeIds of
                 Just typeId ->
-                    ( typeId, finalCtx )
+                    ( typeId, noteUsed monoType typeId finalCtx )
 
                 Nothing ->
                     crash "Context.getOrCreateTypeIdForMonoType: a type was not registered by its own registration"
+
+
+{-| Adds `monoType`, whose TypeId is `typeId`, to the types asked for
+(`TypeRegistry.used`), when they are collected.
+-}
+noteUsed : Mono.MonoType -> Int -> Context -> Context
+noteUsed monoType typeId ctx =
+    case ctx.typeRegistry.used of
+        Nothing ->
+            ctx
+
+        Just used ->
+            if Dict.member typeId used then
+                ctx
+
+            else
+                let
+                    reg =
+                        ctx.typeRegistry
+                in
+                { ctx | typeRegistry = { reg | used = Just (Dict.insert typeId monoType used) } }
+
+
+{-| `ctx` with the types asked for (`TypeRegistry.used`) collected from here on,
+starting from none.
+-}
+collectUsedTypes : Context -> Context
+collectUsedTypes ctx =
+    let
+        reg =
+            ctx.typeRegistry
+    in
+    { ctx | typeRegistry = { reg | used = Just Dict.empty } }
+
+
+{-| The types asked for since `collectUsedTypes`, in the order of their
+descriptor keys, which does not depend on what else the build registered. Needs
+`names.typeDescs`.
+-}
+usedTypes : Context -> List Mono.MonoType
+usedTypes ctx =
+    ctx.typeRegistry.used
+        |> Maybe.withDefault Dict.empty
+        |> Dict.foldl (\typeId t acc -> ( Dict.get typeId ctx.typeRegistry.typeDescPairs |> Maybe.withDefault ( 0, 0 ), t ) :: acc) []
+        |> List.sortBy Tuple.first
+        |> List.map Tuple.second
 
 
 {-| Whether code generation writes type descriptors (`names.typeDescs` with

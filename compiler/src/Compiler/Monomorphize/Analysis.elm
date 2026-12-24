@@ -84,7 +84,7 @@ collectCustomTypesFromMonoType monoType acc =
 
             else
                 List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
-                    (Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc)
+                    (Mono.layoutMapInsert monoType ( home, name, List.map (\a -> Mono.widenSets (Hash.value a)) args ) acc)
                     args
 
         Mono.MList elem ->
@@ -471,6 +471,18 @@ buildCompleteCtorShapes home env vars monoArgs alts =
     ( List.reverse revShapes, finalEnv )
 
 
+{-| The environment the parameters of a union are numbered from: ids below every
+type variable's (`TypeIds.paramMVarId`). The type arguments may hold variables,
+and `TypeSubst.applySubstPure` resolves a binding under the whole substitution,
+so a parameter with the id of a variable in an argument would be replaced inside
+that argument. The variable every boxed one of a filing type is written as
+(`Mono.specKeyType`) has the first id, so numbering from there did that.
+-}
+paramEnv : MVarEnv
+paramEnv =
+    State.initMVarEnv TypeIds.paramMVarId Dict.empty
+
+
 {-| Gives each of a custom type's parameters `vars` a fresh variable from `env`,
 in order, and returns the name-to-id map, the substitution binding each
 parameter's id to its argument in `monoArgs`, and the advanced `env`. When
@@ -532,7 +544,7 @@ buildCtorShapeFromUnion home env subst nameToId (Can.Ctor ctorData) =
 A type variable missing from `nameToId` crashes the compiler. A record
 extension variable missing from it is dropped, leaving a closed record. Inside
 an alias, the alias's own parameters are not looked up in `nameToId`: each
-formal gets its own id by position (`TypeIds.firstMVarId`, then the next ...),
+formal gets its own id by position (`TypeIds.paramMVarId`, then the next ...),
 used both as its parameter id in the argument list and in the body. These ids
 may coincide with ids in `nameToId`; that is safe because an alias body
 mentions only its own formals and the arguments are converted with the outer
@@ -582,7 +594,7 @@ convertCanTypeNameToMVarId nameToId canType =
                 formalIds =
                     List.foldl
                         (\( n, _ ) ( acc, nextId ) -> ( ( n, nextId ) :: acc, Id.succ nextId ))
-                        ( [], TypeIds.firstMVarId )
+                        ( [], TypeIds.paramMVarId )
                         args
                         |> Tuple.first
                         |> List.reverse
@@ -637,7 +649,7 @@ computeCtorShapesForGraph globalTypeEnv roots nodes =
             lookupUnion globalTypeEnv canonical typeName
                 |> Maybe.map
                     (\(Can.Union unionData) ->
-                        Tuple.first (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars monoArgs unionData.alts)
+                        Tuple.first (buildCompleteCtorShapes canonical paramEnv unionData.vars monoArgs unionData.alts)
                     )
 
         processCustomType monoType customType ( acc, fieldTypes ) =
@@ -718,7 +730,7 @@ ctorShapesOf globalTypeEnv monoType =
                 Just (Can.Union unionData) ->
                     Just
                         (Tuple.first
-                            (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars (List.map Hash.value monoArgs) unionData.alts)
+                            (buildCompleteCtorShapes canonical paramEnv unionData.vars (List.map Hash.value monoArgs) unionData.alts)
                         )
 
                 Nothing ->
@@ -735,6 +747,6 @@ instantiateCtorField : List Name -> List Mono.MonoType -> Can.Type Name -> Mono.
 instantiateCtorField vars typeArgs fieldType =
     let
         ( nameToId, subst, env ) =
-            bindTypeParams (State.initMVarEnv TypeIds.firstMVarId Dict.empty) vars typeArgs
+            bindTypeParams paramEnv vars typeArgs
     in
     TypeSubst.applySubstPure env subst (convertCanTypeNameToMVarId nameToId fieldType)

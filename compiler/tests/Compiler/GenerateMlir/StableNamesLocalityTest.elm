@@ -373,7 +373,7 @@ namesOff =
         d =
             Config.default
     in
-    { d | names = { stable = False, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+    { d | names = { stable = False, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
 {-| `names.stable` on and `names.typeDescs` off: type keys and one type table.
@@ -384,7 +384,7 @@ stableOnly =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+    { d | names = { stable = True, typeDescs = False, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
 {-| `names.typeDescs` on, as it is by default; spelled out so that the test
@@ -396,7 +396,7 @@ typeDescsOn =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "" } }
+    { d | names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff } }
 
 
 {-| The text of each top-level op of the module text `mlir`: each starts on a

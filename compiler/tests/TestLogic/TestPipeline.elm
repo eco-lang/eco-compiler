@@ -17,6 +17,7 @@ module TestLogic.TestPipeline exposing
     , interfacesTypeEnv
     , productionConfig
     , runSolverMonoKeys
+    , runSolverWithState
     , runSolverMonoWithLimits
     , runSolverMonoWithLimitsNoPreMono
     , runSolverMonoWithReport
@@ -146,6 +147,7 @@ import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Error as MainError
 import Compiler.LocalOpt.Typed.Module as TypedOptimize
+import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Nitpick.PatternMatches as PatternMatches
 import Compiler.Pipeline.Steps as Steps
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -946,6 +948,24 @@ runSolverMonoKeys names srcModule =
                 in
                 Steps.monomorphizeWithDump ecoConfig (buildGlobalTypeEnv canonical) assigned
                     |> Result.map (\( g, _, dumps ) -> ( g, dumps.keys ))
+            )
+
+
+{-| Runs the solver engine with the state file `state` of an earlier run
+(`names.specState`), and returns the graph and what the run gives back about the
+file.
+-}
+runSolverWithState : SpecState.Input -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverWithState state srcModule =
+    runToTypedOpt srcModule
+        |> Result.andThen
+            (\{ canonical, localGraph } ->
+                let
+                    assigned : EntryPrep.Assigned
+                    assigned =
+                        (Steps.preMono productionConfig (Steps.prepareRoot productionConfig (moduleHome canonical) (localGraphToGlobalGraph localGraph))).assigned
+                in
+                Steps.monomorphizeWithState state productionConfig (buildGlobalTypeEnv canonical) assigned
             )
 
 

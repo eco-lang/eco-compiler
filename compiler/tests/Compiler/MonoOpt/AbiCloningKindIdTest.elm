@@ -169,7 +169,7 @@ kinds (Mono.MonoGraph g) =
 
 run : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 run hashes nodes =
-    Tuple.first (AbiCloning.abiCloningPass False False (graph hashes nodes))
+    Tuple.first (AbiCloning.abiCloningPass False False False (graph hashes nodes))
 
 
 graph : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph

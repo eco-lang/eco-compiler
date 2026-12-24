@@ -2,6 +2,7 @@ module Compiler.Monomorphize.Solver.MemberNames exposing
     ( Census, emptyCensus, censusToDict
     , nameSpecs, nameSpecsWithoutMembers
     , dumpRows
+    , Canon, canonInit, canonType, canonMember
     )
 
 {-| The stable symbols of specializations (NAME\_001, steps S2a to S2c of the
@@ -47,6 +48,7 @@ closing of residual number variables could merge two of them.
 @docs Census, emptyCensus, censusToDict
 @docs nameSpecs, nameSpecsWithoutMembers
 @docs dumpRows
+@docs Canon, canonInit, canonType, canonMember
 
 -}
 
@@ -936,3 +938,127 @@ keyInputs tables key memo =
 
         _ ->
             ( Set.empty, memo )
+
+
+
+-- ====== CANONICAL TYPE STRINGS ======
+
+
+{-| The tables and memo `canonType` and `canonMember` work from.
+-}
+type alias Canon =
+    { tables : Tables
+    , memo : Memo
+    }
+
+
+{-| A `Canon` over the member table and registry as they stand.
+-}
+canonInit : Dict Int String -> Engine.LssMemberTable -> Mono.SpecializationRegistry -> Canon
+canonInit holders table registry =
+    { tables = buildTables holders table registry
+    , memo = { members = Dict.empty, families = Dict.empty, types = Kv.empty, visiting = Set.empty, census = emptyCensus }
+    }
+
+
+{-| A rendering of a type that does not read member ids or type-variable ids:
+every member is written by its token (`memberToken`), each set sorted by token,
+and every annotation in full (set, partial, variable number, ⊤ code), so that
+two types that differ only in the order the run met their members render
+alike, and two types that differ in anything else render differently, except
+for the ids of boxed variables and the provenance codes of ⊤s. The solver sorts
+and elects by it where a SpecId would follow the work order (MONO\_039).
+-}
+canonType : Mono.MonoType -> Canon -> ( String, Canon )
+canonType t canon =
+    let
+        ( parts, memo1 ) =
+            canonFrags canon.tables t ( [], canon.memo )
+    in
+    ( String.concat (List.reverse parts), { canon | memo = memo1 } )
+
+
+canonFrags : Tables -> Mono.MonoType -> ( List String, Memo ) -> ( List String, Memo )
+canonFrags tables t ( acc, memo ) =
+    let
+        child h a =
+            canonFrags tables (Hash.value h) a
+
+        many hs a =
+            List.foldl (\h ( ac, m ) -> child h ( "," :: ac, m )) a hs
+    in
+    case t of
+        Mono.MInt ->
+            ( "I" :: acc, memo )
+
+        Mono.MFloat ->
+            ( "F" :: acc, memo )
+
+        Mono.MBool ->
+            ( "B" :: acc, memo )
+
+        Mono.MChar ->
+            ( "C" :: acc, memo )
+
+        Mono.MString ->
+            ( "S" :: acc, memo )
+
+        Mono.MUnit ->
+            ( "U" :: acc, memo )
+
+        Mono.MVar _ Mono.CNumber ->
+            ( "N" :: acc, memo )
+
+        Mono.MVar _ Mono.CEcoValue ->
+            ( "V" :: acc, memo )
+
+        Mono.MList x ->
+            child x ( "L(" :: acc, memo ) |> Tuple.mapFirst ((::) ")")
+
+        Mono.MTuple shape ->
+            many (Mono.tupleToList shape) ( "T(" :: acc, memo ) |> Tuple.mapFirst ((::) ")")
+
+        Mono.MRecord fields ->
+            Dict.foldl (\k h ( ac, m ) -> child h ( (k ++ ":") :: ac, m )) ( "R{" :: acc, memo ) fields |> Tuple.mapFirst ((::) "}")
+
+        Mono.MCustom home name args ->
+            many args ( ("X" ++ Mono.toComparableGlobal (Mono.Global home name) ++ "(") :: acc, memo ) |> Tuple.mapFirst ((::) ")")
+
+        Mono.MFunction anno args ret ->
+            let
+                ( annoStr, memo1 ) =
+                    canonAnno tables anno memo
+            in
+            child ret (many args ( ("A" ++ annoStr ++ "(") :: acc, memo1 ) |> Tuple.mapFirst ((::) "->")) |> Tuple.mapFirst ((::) ")")
+
+
+canonAnno : Tables -> Mono.LambdaSetAnno -> Memo -> ( String, Memo )
+canonAnno tables anno memo =
+    let
+        toks ms m0 =
+            List.foldl (\mid ( ts, m ) -> Tuple.mapFirst (\tok -> tok :: ts) (memberToken tables mid m)) ( [], m0 ) ms
+                |> Tuple.mapFirst (List.sort >> String.join " ")
+    in
+    case anno of
+        Mono.LTop _ ->
+            -- The provenance code is left out: it is for counting only.
+            ( "T", memo )
+
+        Mono.LVar n ->
+            ( "v" ++ String.fromInt n, memo )
+
+        Mono.LSet ms ->
+            toks ms memo |> Tuple.mapFirst (\x -> "S[" ++ x ++ "]")
+
+        Mono.LPartial ms ->
+            toks ms memo |> Tuple.mapFirst (\x -> "P[" ++ x ++ "]")
+
+
+{-| The stable token of member `mid` (`memberToken`): a function of its member
+key tree, not of its id. The μ-tie breaks ties by it (LSS\_018).
+-}
+canonMember : Int -> Canon -> ( String, Canon )
+canonMember mid canon =
+    case memberToken canon.tables mid canon.memo of
+        ( tok, memo1 ) ->
+            ( tok, { canon | memo = memo1 } )

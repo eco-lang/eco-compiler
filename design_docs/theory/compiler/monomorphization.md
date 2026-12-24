@@ -92,17 +92,18 @@ drain s:
     specializeNodeSaturating         -- load annotation, unify strictly with type,
                                      -- translate body; every global reference
                                      -- calls Engine.enqueueSpec (global, zonked type)
-    harvestSuperTableExcept; ResolveAccessorValues.rewriteNode; finishNode
+    ResolveAccessorValues.rewriteNode; finishNode
   itemAux.pendingFailure set (watchdog trip) -> stop with it
   else drain
 
 enqueueSpec (keyed path) on key K:
   miss                               -> new SpecId, check watchdogs, push on worklist
-  hit, join leaves stored type alone -> return the id
+  hit                                -> return the id; the spec is not touched
+  past a spec budget only:
   hit, join changes stored type      -> markDirty (re-run in a drain-end round)
 ```
 
-Pseudocode of `drain` and `processItem` in `compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm`, with the enqueue in `MonoSolver/Engine.elm` and the interning in `Monomorphize/Registry.elm`. Notice three things. The reset replaces all per-item state, so nothing typed in one item survives into the next. A repeated demand never re-translates on the spot: a specialization whose stored type widens is marked and re-run in whole rounds once the list is empty. And a watchdog trip is acted on only between items.
+Pseudocode of `drain` and `processItem` in `compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm`, with the enqueue in `MonoSolver/Engine.elm` and the interning in `Monomorphize/Registry.elm`. Notice four things. The reset replaces all per-item state, so nothing typed in one item survives into the next. The demanded type is filed with its open numbers closed to Int, and the item reads exactly that type back, so what an item demands depends on its key and the program and on nothing the pass learned elsewhere. A repeated demand therefore has nothing to add: each specialization is translated once, and the set of specializations is the closure of the seeds under demand, whatever order the list is worked in (MONO_039, MONO_040). Only past a per-global budget on specializations (`maxSpecsPerGlobal`, off by default) do different demands share a key; then a specialization whose stored type widens is marked and re-run in whole rounds once the list is empty. And a watchdog trip is acted on only between items.
 
 ## When the consumer decides the type
 
@@ -112,13 +113,13 @@ A value's layout must be a pure function of its recorded type. The pass emits it
 
 ## `number` stays open until the prune
 
-`number` is decided in exactly one place, the prune that runs once the demand list is empty. As the prune copies the live specializations, it turns every open number into Int, and also every boxed variable that the final number table marks as a number. It then recomputes the constructor shapes from the closed types. A number that survives the close is a crash; a genuinely boxed variable may survive, and stays boxed.
+`number` is decided in exactly one place, the prune that runs once the demand list is empty. As the prune copies the live specializations, it turns every open number into Int, and also every boxed variable that the type checker's number table marks as a number. It then recomputes the constructor shapes from the closed types. A number that survives the close is a crash; a genuinely boxed variable may survive, and stays boxed.
 
-Deciding at the end is what makes Float uses come out right. A Float use typically appears late, at a consumer, so a guess of Int made early is wrong exactly where it matters, and every early guess needs a layer of repair to undo it. Deciding when a point is read back is too early as well. A merge discovered while typing one item can show that a variable another item already read back as boxed is really a number, and only the final, program-wide table holds that fact.
+Deciding at the end is what makes Float uses come out right. A Float use typically appears late, at a consumer, so a guess of Int made early is wrong exactly where it matters, and every early guess needs a layer of repair to undo it. Deciding when a point is read back is too early as well, because a later merge in the same item can still make it a number.
 
 When a number meets a boxed variable, the number wins. In `Debug.log "x" (10 + 3)` a number flows into a slot typed for any value. Unifying it toward the boxed variable would type an unboxed integer as a pointer, so the boxed variable is marked as a number instead, and the prune closes it with the rest.
 
-The number facts live in two tables, kept apart on purpose. A static table, built from what the type checker solved, is read when a variable is loaded. The harvested table, gathered from what items learn, is read only when reading back, keying and pruning. An item's harvested fact must never be visible when another item loads its variables, because it would block a unification there that the type checker allows. For the same reason a definition's own annotation variables stay out of the harvest, and kernel signatures whose variables are preserved get fresh variable numbers in each item. Either kind of leak closes something to Int that is not a number: an erased `List a` becomes `List Int`, or a Debug kernel type is closed to Int and crashes when called at Float.
+Whether a variable is a number is a fact of one item's store. A static table, built from what the type checker solved, is read when a variable is loaded and never changes; everything else an item learns stays in its store and goes when the store is reset. There used to be a second, program-wide table gathered from what items learned. It was wrong twice over: what it held depended on the order the items had run in, and a number learned for one use of a definition closed another use's boxed variable to Int, so that an erased `List a` became `List Int`. So the same source variable may be a number in one specialization and stay boxed in another (MONO_021, MONO_028).
 
 Closing works by position: it rewrites types in place. It cannot work out a kernel's calling convention again or undo a call that translation made direct. Any decision during translation that commits to a layout must therefore decline when its type still holds an open number. A direct kernel call on a list of open numbers, for example, would declare an integer signature for a list that may turn out to hold Floats.
 
@@ -200,7 +201,8 @@ A change fits when it adds an equality to an item's store, a demand to the list 
 - Defaulting a `number` anywhere before the prune, or committing to a layout on a type that still holds an open number. A Float found later in another item cannot then be honored, and the prune's positional close cannot undo the decision. Keep the number open and have the decision decline.
 - Comparing or interning types with the key's equality where exact equality is meant. The key folds open numbers into Int and erases variable numbers, so two different types would be treated as one. Use exact equality outside the registry.
 - Changing the key to tell apart things the prune merges, such as two boxed variables, or an open number and Int. That splits specializations that compile to identical code. The key is identity up to what code generation can see.
-- Harvesting a definition's own annotation variables into the program-wide number table, or letting one item's number fact reach another item's loading. Either closes non-numbers to Int. Load from the static table and read the harvested table only at read-back, keying and pruning.
+- Letting one item's number fact reach another item, through a table or through a stored type. It closes non-numbers to Int, and the result depends on which item ran first. Load from the static table and keep the rest in the item's store.
+- Deciding anything by the first, last or smallest specialization, lambda or member number, or reading a table that grows during the pass where the answer changes as it grows. Those numbers follow the work order, and the output may not (MONO_039). Order by a stable key, as `MemberNames` renders it.
 - Adding boxing or unboxing shims in the MLIR patterns to repair a layout disagreement. No emitted code is correct under the disagreement, and the shim hides the engine bug. Make every view of the value agree inside the engine.
 - Making a best-effort connection strict, which crashes on erased kernel signatures the checker accepted, or making the strict root unification lax, which hides registry bugs. Keep each where its reason applies.
 - Falling back to the substitution engine on a hard case. The solver engine has no fallback so that an unhandled construct is a loud error; handle the construct in the solver engine.
@@ -219,7 +221,8 @@ Code:
 - `compiler/src/Compiler/Pipeline/Steps.elm`: preparation, the pre-pass rewrites, the pass, its checks, inlining and pruning; `checkMinted`.
 - `compiler/src/Compiler/Config.elm`: `MonoConfig`, `LssConfig`, `Config.default` (`EngineSolver`) and `monoDecoder`, whose `D.optionalField "engine" D.string "subst"` makes a `mono` object without `engine` select `EngineSubst`. `compiler/src/Builder/Eco/Config.elm`: the `ECO_MONO_ENGINE=subst|solver|diff` override.
 - `compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm`: the driver (seeds, `drain`, `processItem`, `specializeNodeSaturating`, assembly).
-- `compiler/src/Compiler/Monomorphize/Solver/Engine.elm`: engine state `S`, `resetItem`, `enqueueSpec`, the watchdog check, `harvestSuperTableExcept`, the field-cap comments.
+- `compiler/src/Compiler/Monomorphize/Solver/Engine.elm`: engine state `S`, `resetItem`, `enqueueSpec`, the watchdog check, the field-cap comments.
+- `compiler/src/Compiler/Monomorphize/Solver/MemberNames.elm`: the stable text of a type or lambda-set member, by which the passes after the drain order and compare. `compiler/src/Compiler/Monomorphize/Solver/StaleCheck.elm`: the test-only check that no demand is stale.
 - `compiler/src/Compiler/Monomorphize/Solver/Store.elm`: loading, `unifyStrictS`, `unifyBestEffortS`, `zonkToMono`.
 - `compiler/src/Compiler/Monomorphize/Solver/Zonk.elm`: classifying a canonical type into a `MonoType` without a store.
 - `compiler/src/Compiler/Monomorphize/Solver/Translate.elm`: translation, `connectTypes`, `demandUnifyRoot`, number and local splitting, kernel signatures, `kernelDevirtShapeOk`.

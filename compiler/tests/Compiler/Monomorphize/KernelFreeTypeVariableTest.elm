@@ -24,8 +24,8 @@ erased message.
 Before the fix the solver engine gave `taggerFunction` the specs `(Int -> Int)`
 (both cases of the number use) and `(Int -> Msg)`, and `eventDecoder` no erased
 spec: the number use's item instantiated the two callees' schemes, its store
-made their type variables `number`, and `Engine.harvestSuperTableExcept`
-recorded those callee annotation variables as `number` for the whole run, so
+made their type variables `number`, and those callee annotation variables were
+recorded as `number` for the whole run (a harvest since removed: MONO\_028), so
 every later read of them as an erased variable gave `number`, closed to `Int`.
 In the program `test/elm-explorations/src/TestHtmlEventMixedMsgTest.elm` the
 custom-message site then received a tagger lambda with an `Int` parameter.

@@ -346,6 +346,7 @@ statsWithSwitches : Bool -> List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsWithSwitches report exprs =
     Tuple.second
         (AbiCloning.abiCloningPass
+            False
             True
             report
             (Mono.MonoGraph

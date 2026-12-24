@@ -9,6 +9,8 @@ Driven by test/scripts/jvm-compile-corpus.sh (plans/jvm-backend-02-profile-and-c
   jvm_corpus.py analyse           write test/jvm/manifest.tsv and test/jvm/census/*.tsv
   jvm_corpus.py manifest          rewrite test/jvm/manifest.tsv (v2) from the suites' registration,
                                   keeping each test's G1/G2 gate from the current manifest
+  jvm_corpus.py check-manifest    fail when a test program is in no row of the manifest, or a row
+                                  names no test program (part of check, full and check-jvm)
   jvm_corpus.py suites            print the suites of test/CMakeLists.txt ELM_TEST_PACKAGES
 
 Manifest v2 (plans/jvm-phase2-03-runner.md step 1), one row per test of every test/<suite>/src:
@@ -944,8 +946,25 @@ def write_manifest_v2(gates):
     print('manifest: %d rows (%s) -> %s' % (len(rows), ', '.join('%s/%s %d' % (k[0], k[1], n) for k, n in sorted(by.items())), MANIFEST))
 
 
+def check_manifest():
+    """Every program the suites discover has a row (a row of tier `out` is the skip list: it gives
+    the reason), and every row a program."""
+    listed = set(current_gates())
+    found = {(suite, t) for suite, _, _ in test_suites() for t in discover(suite)}
+    for what, keys in (('is in no row of', found - listed), ('is no test program but has a row in', listed - found)):
+        for suite, t in sorted(keys):
+            print('jvm manifest: FAIL: %s/%s %s test/jvm/manifest.tsv' % (suite, t, what))
+    if found != listed:
+        print('jvm manifest: run `python3 test/jvm/jvm_corpus.py manifest`')
+        return 1
+    print('jvm manifest: %d test programs, each with a row' % len(found))
+    return 0
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'check-manifest':
+        sys.exit(check_manifest())
     if cmd == 'manifest':
         write_manifest_v2(current_gates())
         return

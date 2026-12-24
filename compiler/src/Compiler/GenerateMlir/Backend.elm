@@ -75,8 +75,10 @@ import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.Lambdas as Lambdas
 import Compiler.GenerateMlir.NamesDump as NamesDump
 import Compiler.GenerateMlir.Slices as Slices
+import Compiler.GenerateMlir.Store as Store
 import Compiler.GenerateMlir.TypeTable as TypeTable
 import Compiler.GenerateMlir.Types as Types
+import Compiler.GenerateMlir.UnitRecord as UnitRecord exposing (UnitRecord)
 import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
@@ -86,6 +88,7 @@ import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Data.NonEmptyList as NE
 import Dict
+import Eco.Hash
 import Hash
 import Kv exposing (Kv)
 import Mlir.Bytecode.StreamEncode as StreamEncode
@@ -464,17 +467,20 @@ order, after one `module <home> <buckets>` row per home module); and with
 (`Compiler.GenerateMlir.Slices`, plans/incremental-front-end-04-mlir-fragment-cache.md
 C3): per unit `unit <unit> <key> <ops>`, `op <unit> <symbol> <hash>` per
 top-level op, the `spec` rows of its specs, and `frag <unit> <hash>` with the
-hash of its fragment's bytes.
+hash of its fragment's bytes, and with the fragment cache on `cache <unit> <what
+was found>`. `cacheLine` holds the counts of the fragment cache, empty when it is off.
 
 -}
 type alias TypeCensus =
     { typeKeys : Int
     , typeKeyCollisions : Int
+    , repSwaps : Int -- test.permutePicks bit 2
     , dumpRows : List String
     , timings : List ( String, Int )
     , unitsLine : String
     , unitsDump : List String
     , slicesDump : List String
+    , cacheLine : String
     }
 
 
@@ -539,6 +545,7 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
     , typeCensus =
         { typeKeys = ctxTyped.typeRegistry.nextTypeId
         , typeKeyCollisions = ctxTyped.typeRegistry.typeKeyCollisions
+        , repSwaps = ctxTyped.typeRegistry.repSwaps
         , dumpRows =
             if String.isEmpty ctxTyped.ecoConfig.names.dump then
                 []
@@ -549,6 +556,7 @@ generateTail main ports flagsDecoder flagsType lambdaSymbols finalCtx =
         , unitsLine = ""
         , unitsDump = []
         , slicesDump = []
+        , cacheLine = ""
         }
     }
 
@@ -585,8 +593,17 @@ streamMlirToWriter :
     -> Task Never TypeCensus
 streamMlirToWriter ecoConfig monoGraph0 writeChunk =
     writeChunk Pretty.ppModuleHeader
-        |> Task.andThen (\_ -> streamUnits ecoConfig monoGraph0 (\u () -> writeOps u.fresh writeChunk) ())
+        |> Task.andThen (\_ -> streamUnits ecoConfig monoGraph0 Nothing (textWriter writeChunk) ())
         |> Task.andThen (\( (), census ) -> writeChunk Pretty.ppModuleFooter |> Task.map (\_ -> census))
+
+
+{-| The writer of `streamMlirToWriter`. It makes no fragments. -}
+textWriter : (String -> Task Never ()) -> Writer ()
+textWriter writeChunk =
+    { emit = \u () -> writeOps u.fresh writeChunk
+    , reuse = \_ () -> ()
+    , last = \_ -> Nothing
+    }
 
 
 {-| Writes the printed text of `ops` as one chunk, or writes nothing when there
@@ -615,26 +632,41 @@ C2) each unit is encoded as a module of its own, a _fragment_, with fresh
 encoder tables, and the file is a bundle of the fragments
 (`Compiler.GenerateMlir.Bundle`). Otherwise it is one module.
 
+`cacheRoot` is the directory of the fragment cache (`Compiler.GenerateMlir.Store`),
+which `names.unitCache` turns on.
+
 -}
 streamMlirBytecode :
     Config.EcoConfig
     -> Mono.MonoGraph
     -> String
+    -> String
     -> Task Never TypeCensus
-streamMlirBytecode ecoConfig monoGraph0 target =
+streamMlirBytecode ecoConfig monoGraph0 cacheRoot target =
     if Config.bundleOn ecoConfig.names then
-        streamUnits ecoConfig
-            monoGraph0
-            (\u frags -> Task.succeed (Bundle.encodeFragment u.unit u.ops :: frags))
-            []
+        openCache ecoConfig cacheRoot
+            |> Task.andThen (\cache -> streamUnits ecoConfig monoGraph0 cache bundleWriter [])
             |> Task.andThen (finishBundle target)
 
     else
         streamUnits ecoConfig
             monoGraph0
-            (\u tables -> Task.succeed (StreamEncode.collectAndEncodeOps u.ops tables))
+            Nothing
+            { emit = \u tables -> Task.succeed (StreamEncode.collectAndEncodeOps u.ops tables)
+            , reuse = \_ tables -> tables
+            , last = \_ -> Nothing
+            }
             StreamEncode.emptyStreamTables
             |> Task.andThen (finishBytecode target)
+
+
+{-| The writer that makes a fragment of each unit, newest first. -}
+bundleWriter : Writer (List Bundle.Fragment)
+bundleWriter =
+    { emit = \u frags -> Task.succeed (Bundle.encodeFragment u.unit u.ops :: frags)
+    , reuse = (::)
+    , last = List.head
+    }
 
 
 {-| Assembles the bytecode module from the encoder's tables and writes it to
@@ -685,6 +717,18 @@ writeOutput target census ( bytes, assembled ) =
             )
 
 
+{-| What the unit loop writes units with: `emit` adds a unit to the writer's
+state, `reuse` adds a unit's fragment from the cache (only `bundleWriter` is ever
+given one), and `last` is the fragment made of the unit added last, for a writer that
+makes fragments.
+-}
+type alias Writer s =
+    { emit : UnitOut -> s -> Task Never s
+    , reuse : Bundle.Fragment -> s -> s
+    , last : s -> Maybe Bundle.Fragment
+    }
+
+
 {-| One unit's output as the unit loop hands it to a writer: its top-level ops
 sorted by symbol (`ops`), and those of them no earlier unit emitted (`fresh`).
 They differ only with `Config.bundleOn`, where a kernel declaration, type
@@ -699,14 +743,14 @@ type alias UnitOut =
 
 {-| What the unit loop knows about the ops emitted so far, for the front end's
 duplicate check (plans/incremental-front-end-04-mlir-fragment-cache.md C2):
-every symbol emitted, the first copy of each kernel declaration and type
-descriptor (a later copy must be equal to it), and how many copies of each kind
+every symbol emitted, the hash (`Slices.opHash`) of the first copy of each kernel
+declaration and type descriptor (a later copy must have the same), and how many copies of each kind
 were emitted in all, for the duplication factor `--stats` reports.
 -}
 type alias Shared =
     { emitted : Set.Set String
-    , firstDecls : Dict.Dict String MlirOp
-    , firstDescs : Dict.Dict String MlirOp
+    , firstDecls : Dict.Dict String String
+    , firstDescs : Dict.Dict String String
     , declCopies : Int
     , descCopies : Int
     , lambdaCopies : Int
@@ -722,6 +766,8 @@ emptyShared =
 generated so far (`Lambdas.processLambdasAfter`, `Lambdas.processLambdasUnit`);
 `out` is the writer's state; the four `Ms` fields add up the time of each step
 over the units, and `unitEmitMs` lists each unit's encoding time.
+`reusedLambdas` are the names of the lambdas in the units taken from the cache.
+`managers` are the eco/system effect managers the units reached; `ctx` holds one unit's.
 -}
 type alias Loop s =
     { ctx : Ctx.Context
@@ -740,11 +786,14 @@ type alias Loop s =
     , dumpRows : List String
     , shared : Shared
     , slices : Maybe SliceState
+    , cache : Maybe CacheState
+    , managers : Set.Set String
+    , reusedLambdas : Set.Set String
     }
 
 
 {-| The slice computation's state across units, when `names.slicesDump` is
-set (with `Config.bundleOn`): the stamp, the memo of type layouts, the dump
+set or the fragment cache is on (with `Config.bundleOn`): the stamp, the memo of type layouts, the dump
 rows so far (newest first) and the time spent on slices and on op hashes.
 -}
 type alias SliceState =
@@ -762,6 +811,308 @@ are fragments of their own.
 slicesOn : Config.EcoConfig -> Bool
 slicesOn ecoConfig =
     Config.bundleOn ecoConfig.names && not (String.isEmpty ecoConfig.names.slicesDump)
+
+
+{-| The fragment cache in use (plans/incremental-front-end-04-mlir-fragment-cache.md
+C4, C5): the open store and what came of the units so far. A unit is a `hit` when
+its record and fragment were both read, `noFragment` when only its record was,
+`damaged` when either failed its check and a miss when it has no record;
+`unwritten` counts the units that could not be written, and `unread` those that
+could not be read back. `replayMs` is the time spent on what follows a unit that
+is taken from the cache (`reuseUnit`).
+-}
+type alias CacheState =
+    { mode : Config.UnitCache
+    , store : Store.Store
+    , hits : Int
+    , misses : Int
+    , damaged : Int
+    , noFragment : Int
+    , written : Int
+    , unwritten : Int
+    , unread : Int
+    , lookupMs : Int
+    , replayMs : Int
+    , writeMs : Int
+    }
+
+
+{-| What the cache has for one unit: its record, with the hash of the record's
+bytes, and its fragment's bytes; `state` is `hit`, `miss`, `damaged` or
+`no-fragment`.
+-}
+type alias Lookup =
+    { record : Maybe ( UnitRecord, String )
+    , fragment : Maybe Bytes.Bytes
+    , state : String
+    }
+
+
+{-| What the fragment cache does in this build: `names.unitCache`, but nothing
+where a unit's key does not cover its output, or where the reuse check has
+nothing to go on:
+
+  - without a bundle (stable names, type descriptors), a unit has no fragment;
+  - on a host with no executable to hash (JS, the JVM) the stamp does not name
+    the compiler;
+  - with the constructor census, code generation numbers every constructor of the
+    program by position;
+  - with `test.inject` the output can be wrong on purpose;
+  - with `names.dump` or `names.unitsDump`, rows are written that only
+    generating a unit gives.
+
+-}
+unitCacheMode : Config.EcoConfig -> Config.UnitCache
+unitCacheMode ecoConfig =
+    if
+        Config.bundleOn ecoConfig.names
+            && (Eco.Hash.executableHash /= "")
+            && (ecoConfig.repr.census == Nothing)
+            && (ecoConfig.test.inject == 0)
+            && String.isEmpty ecoConfig.names.dump
+            && String.isEmpty ecoConfig.names.unitsDump
+    then
+        ecoConfig.names.unitCache
+
+    else
+        Config.CacheOff
+
+
+{-| Opens the fragment cache in the directory `root`, or gives `Nothing` when it is
+off (`unitCacheMode`) or its directory cannot be made.
+-}
+openCache : Config.EcoConfig -> String -> Task Never (Maybe CacheState)
+openCache ecoConfig root =
+    case unitCacheMode ecoConfig of
+        Config.CacheOff ->
+            Task.succeed Nothing
+
+        mode ->
+            Store.open root (Slices.stamp ecoConfig)
+                |> Task.map
+                    (Maybe.map
+                        (\store ->
+                            { mode = mode
+                            , store = store
+                            , hits = 0
+                            , misses = 0
+                            , damaged = 0
+                            , noFragment = 0
+                            , written = 0
+                            , unwritten = 0
+                            , unread = 0
+                            , lookupMs = 0
+                            , replayMs = 0
+                            , writeMs = 0
+                            }
+                        )
+                    )
+
+
+{-| Reads the record and the fragment stored under the unit key `key`. A record of
+another unit than `unit` counts as damaged.
+-}
+lookupUnit : Store.Store -> Units.UnitId -> String -> Task Never Lookup
+lookupUnit store unit key =
+    let
+        decodeRecord : Bytes.Bytes -> Maybe ( UnitRecord, String )
+        decodeRecord payload =
+            UnitRecord.decode payload
+                |> Maybe.andThen
+                    (\r ->
+                        if r.unit == Units.unitLabel unit then
+                            Just ( r, Slices.hashBytes payload )
+
+                        else
+                            Nothing
+                    )
+    in
+    Store.readEntry store Store.UnitEntry key decodeRecord
+        |> Task.andThen
+            (\found ->
+                case found of
+                    Store.Missing ->
+                        Task.succeed { record = Nothing, fragment = Nothing, state = "miss" }
+
+                    Store.Damaged ->
+                        Task.succeed { record = Nothing, fragment = Nothing, state = "damaged" }
+
+                    Store.Found ( record, recordHash ) ->
+                        Store.readFragment store record.fragment
+                            |> Task.map
+                                (\foundFragment ->
+                                    case foundFragment of
+                                        Store.Found bytes ->
+                                            { record = Just ( record, recordHash ), fragment = Just bytes, state = "hit" }
+
+                                        Store.Missing ->
+                                            { record = Just ( record, recordHash ), fragment = Nothing, state = "no-fragment" }
+
+                                        Store.Damaged ->
+                                            { record = Just ( record, recordHash ), fragment = Nothing, state = "damaged" }
+                                )
+            )
+
+
+{-| Looks the unit up under its key, when the cache is on, and counts and times it.
+-}
+cacheLookupStep : Maybe CacheState -> Units.UnitId -> Maybe String -> Task Never ( Maybe CacheState, Maybe Lookup )
+cacheLookupStep maybeCache unit maybeKey =
+    case ( maybeCache, maybeKey ) of
+        ( Just cache, Just key ) ->
+            timeTask (\() -> lookupUnit cache.store unit key)
+                |> Task.map
+                    (\( found, ms ) ->
+                        let
+                            count state =
+                                if found.state == state then
+                                    1
+
+                                else
+                                    0
+                        in
+                        ( Just
+                            { cache
+                                | hits = cache.hits + count "hit"
+                                , misses = cache.misses + count "miss"
+                                , damaged = cache.damaged + count "damaged"
+                                , noFragment = cache.noFragment + count "no-fragment"
+                                , lookupMs = cache.lookupMs + ms
+                            }
+                        , Just found
+                        )
+                    )
+
+        _ ->
+            Task.succeed ( maybeCache, Nothing )
+
+
+{-| After a unit was generated with the cache on: compares it with what was found
+under its key, writes it unless it was found whole, and with `CacheVerify`
+reads back what was written.
+
+A record found under the key must be the one this build makes, fragment hash
+included, or the compile crashes: one key names one fragment (gate G9), and two
+mean that code generation reads something the unit's slices do not cover. Both
+fragments are left in the store.
+
+-}
+cacheStoreStep : Maybe CacheState -> Units.UnitId -> Maybe String -> Maybe Lookup -> Maybe ( UnitRecord, Bundle.Fragment ) -> Task Never (Maybe CacheState)
+cacheStoreStep maybeCache unit maybeKey maybeLookup made =
+    case Maybe.map4 (\cache key found m -> { cache = cache, key = key, found = found, record = Tuple.first m, fragment = Tuple.second m }) maybeCache maybeKey maybeLookup made of
+        Nothing ->
+            Task.succeed maybeCache
+
+        Just { cache, key, found, record, fragment } ->
+            timeTask
+                (\() ->
+                    let
+                        payload =
+                            UnitRecord.encode record
+
+                        write () =
+                            Store.writeFragment cache.store fragment.hash fragment.bytes
+                                |> Task.andThen
+                                    (\ok ->
+                                        if ok then
+                                            Store.writeEntry cache.store Store.UnitEntry key payload
+
+                                        else
+                                            Task.succeed False
+                                    )
+
+                        readBack ok =
+                            if ok && cache.mode == Config.CacheVerify then
+                                lookupUnit cache.store unit key
+                                    |> Task.map
+                                        (\again ->
+                                            { cache
+                                                | written = cache.written + 1
+                                                , unread =
+                                                    if again.state == "hit" && Maybe.map Tuple.second again.record == Just (Slices.hashBytes payload) then
+                                                        cache.unread
+
+                                                    else
+                                                        cache.unread + 1
+                                            }
+                                        )
+
+                            else if ok then
+                                Task.succeed { cache | written = cache.written + 1 }
+
+                            else
+                                Task.succeed { cache | unwritten = cache.unwritten + 1 }
+                    in
+                    case found.record of
+                        Just ( stored, storedHash ) ->
+                            if storedHash /= Slices.hashBytes payload then
+                                write ()
+                                    |> Task.map (\_ -> crash (cacheMismatch cache.store unit key stored record))
+
+                            else if found.fragment == Nothing then
+                                write () |> Task.andThen readBack
+
+                            else
+                                Task.succeed cache
+
+                        Nothing ->
+                            write () |> Task.andThen readBack
+                )
+                |> Task.map (\( cache1, ms ) -> Just { cache1 | writeMs = cache1.writeMs + ms })
+
+
+{-| The message of the crash on two results under one unit key. -}
+cacheMismatch : Store.Store -> Units.UnitId -> String -> UnitRecord -> UnitRecord -> String
+cacheMismatch store unit key stored made =
+    let
+        differing : List String
+        differing =
+            List.filterMap identity
+                [ ifDiffers "fragment" (stored.fragment /= made.fragment)
+                , ifDiffers "symbols" (stored.symbols /= made.symbols || stored.ops /= made.ops)
+                , ifDiffers "lambdas" (stored.lambdas /= made.lambdas)
+                , ifDiffers "kernel declarations" (stored.decls /= made.decls)
+                , ifDiffers "effect managers" (stored.managers /= made.managers)
+                , ifDiffers "types" (List.length stored.types /= List.length made.types)
+                ]
+
+        ifDiffers what differs =
+            if differs then
+                Just what
+
+            else
+                Nothing
+    in
+    String.concat
+        [ "fragment cache: the unit "
+        , Units.unitLabel unit
+        , " has two results under the key "
+        , key
+        , " (they differ in: "
+        , String.join ", " differing
+        , "). Stored fragment "
+        , stored.fragment
+        , ", generated "
+        , made.fragment
+        , ", both in "
+        , store.dir
+        , "/frag. Code generation read something the unit's slices do not cover (plans/incremental-front-end-04-mlir-fragment-cache.md, G9)"
+        ]
+
+
+{-| The counts of the cache, as `--stats` prints them. -}
+renderCache : CacheState -> String
+renderCache c =
+    [ ( "hits", c.hits )
+    , ( "misses", c.misses )
+    , ( "damaged", c.damaged )
+    , ( "noFragment", c.noFragment )
+    , ( "written", c.written )
+    , ( "unwritten", c.unwritten )
+    , ( "unread", c.unread )
+    ]
+        |> List.map (\( name, n ) -> name ++ "=" ++ String.fromInt n)
+        |> String.join " "
 
 
 {-| The dump rows of one unit's ops (`op <unit> <symbol> <hash>`) and its
@@ -796,9 +1147,13 @@ emptied between units (`Ctx.resetUnitAccumulators`), so a unit's ops depend on
 its own specs only. Otherwise the kernel declarations and type information of
 the whole program are emitted once, as the shared unit, before the link unit.
 
+With `cache`, each unit is looked up in the fragment cache by its unit key and
+written to it (C4); with `CacheOn` one that is there is taken from it and not
+generated (C5).
+
 -}
-streamUnits : Config.EcoConfig -> Mono.MonoGraph -> (UnitOut -> s -> Task Never s) -> s -> Task Never ( s, TypeCensus )
-streamUnits ecoConfig monoGraph0 emit s0 =
+streamUnits : Config.EcoConfig -> Mono.MonoGraph -> Maybe CacheState -> Writer s -> s -> Task Never ( s, TypeCensus )
+streamUnits ecoConfig monoGraph0 cache writer s0 =
     let
         (Mono.MonoGraph { main, ports, flagsDecoder, flagsType }) =
             monoGraph0
@@ -812,8 +1167,13 @@ streamUnits ecoConfig monoGraph0 emit s0 =
                         List.reverse prepared.timings
                 in
                 unitLoop ecoConfig
-                    emit
-                    { ctx = prepared.ctx
+                    writer
+                    { ctx =
+                        if cache == Nothing then
+                            prepared.ctx
+
+                        else
+                            Ctx.collectUsedTypes prepared.ctx
                     , remaining = prepared.plan.units
                     , plan = { units = [], unitOf = prepared.plan.unitOf, buckets = prepared.plan.buckets }
                     , owners = prepared.owners
@@ -829,86 +1189,269 @@ streamUnits ecoConfig monoGraph0 emit s0 =
                     , dumpRows = []
                     , shared = emptyShared
                     , slices =
-                        if slicesOn ecoConfig then
+                        if slicesOn ecoConfig || cache /= Nothing then
                             Just { stamp = Slices.stamp ecoConfig, memo = Slices.emptyMemo, rows = [], slicesMs = 0, opHashMs = 0 }
 
                         else
                             Nothing
+                    , cache = cache
+                    , managers = Set.empty
+                    , reusedLambdas = Set.empty
                     }
                     |> Task.map (\loop -> ( loop, tableTimes ))
             )
-        |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType emit)
+        |> Task.andThen (finishUnits ecoConfig main ports flagsDecoder flagsType writer.emit)
 
 
 {-| Generates and emits the units left in `st.remaining`, one per Task step. -}
-unitLoop : Config.EcoConfig -> (UnitOut -> s -> Task Never s) -> Loop s -> Task Never (Loop s)
-unitLoop ecoConfig emit st =
+unitLoop : Config.EcoConfig -> Writer s -> Loop s -> Task Never (Loop s)
+unitLoop ecoConfig writer st =
     case st.remaining of
         [] ->
             Task.succeed st
 
         ( unit, specs ) :: rest ->
-            timeTask (\() -> Task.succeed (generateUnitNodes st.ctx specs))
+            unitSliceStep ecoConfig st.slices st.ctx unit specs
                 |> Task.andThen
-                    (\( ( chunks, ctxNodes ), nodesMs ) ->
-                        timeTask (\() -> Task.succeed (unitLambdas ecoConfig st.generated ctxNodes))
+                    (\( slices, maybeKey ) ->
+                        cacheLookupStep st.cache unit maybeKey
                             |> Task.andThen
-                                (\( lam, lambdasMs ) ->
-                                    timeTask (\() -> Task.succeed (unitOutput ecoConfig st unit (List.concatMap Tuple.second chunks ++ lam.ops) lam.ctx))
-                                        |> Task.andThen
-                                            (\( uo, sortMs ) ->
-                                                timeTask (\() -> emit uo.out st.out)
-                                                    |> Task.andThen
-                                                        (\( out, emitMs ) ->
-                                                            unitSliceStep st.slices st.ctx unit specs uo.out.ops
-                                                                |> Task.andThen
-                                                                    (\slices ->
-                                                                        unitLoop ecoConfig
-                                                                            emit
-                                                                            (afterUnit ecoConfig { st | slices = slices } unit rest chunks lam uo out nodesMs lambdasMs sortMs emitMs)
-                                                                    )
-                                                        )
-                                            )
+                                (\( cache, maybeLookup ) ->
+                                    let
+                                        st1 =
+                                            { st | slices = noteLookup ecoConfig unit maybeLookup slices, cache = cache }
+                                    in
+                                    case reusable cache maybeLookup of
+                                        Just ( record, bytes ) ->
+                                            timeTask (\() -> Task.succeed (reuseUnit ecoConfig writer st1 unit rest record bytes))
+                                                |> Task.map
+                                                    (\( st2, ms ) ->
+                                                        { st2 | cache = Maybe.map (\c -> { c | replayMs = c.replayMs + ms }) st2.cache }
+                                                    )
+
+                                        Nothing ->
+                                            generateUnit ecoConfig writer st1 unit specs rest maybeKey maybeLookup
                                 )
                     )
+                |> Task.andThen (unitLoop ecoConfig writer)
 
 
-{-| With slices on, computes the slices of the unit's specs and the hashes of
-its ops (`ops`), timing each, and adds their dump rows.
+{-| The unit's record and fragment, when the cache has both and is there to be
+used (`CacheOn`).
 -}
-unitSliceStep : Maybe SliceState -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> List MlirOp -> Task Never (Maybe SliceState)
-unitSliceStep maybeState ctx unit specs ops =
+reusable : Maybe CacheState -> Maybe Lookup -> Maybe ( UnitRecord, Bytes.Bytes )
+reusable maybeCache maybeLookup =
+    case ( Maybe.map .mode maybeCache, maybeLookup ) of
+        ( Just Config.CacheOn, Just found ) ->
+            Maybe.map2 (\( record, _ ) bytes -> ( record, bytes )) found.record found.fragment
+
+        _ ->
+            Nothing
+
+
+{-| Takes the unit `unit` from the cache in place of generating it (C5): adds its
+fragment to the output, and does what generating it does for the rest of the
+build, from its record `record`:
+
+  - the duplicate check over its symbols and kernel declarations;
+  - the types its code names are registered, so that the descriptor pool, which
+    every build generates, has their descriptors;
+  - the effect managers it reaches, for the main entry;
+  - its row of the census.
+
+A lambda that is generated in this build in one unit and taken from the cache in
+another is not compared here (MONO\_019): the loader compares the two functions
+(`eco::loadProgramModule`).
+
+-}
+reuseUnit :
+    Config.EcoConfig
+    -> Writer s
+    -> Loop s
+    -> Units.UnitId
+    -> List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
+    -> UnitRecord
+    -> Bytes.Bytes
+    -> Loop s
+reuseUnit ecoConfig writer st unit rest record bytes =
+    let
+        shared : Shared
+        shared =
+            noteSymbols (isLambdaOf st) unit record.decls [] (List.map Tuple.first record.decls ++ record.symbols) st.shared
+
+        ctx : Ctx.Context
+        ctx =
+            List.foldl (\t c -> Tuple.second (Ctx.getOrCreateTypeIdForMonoType t c)) st.ctx record.types
+
+        isForeign : String -> Bool
+        isForeign name =
+            case Dict.get name st.owners of
+                Just owner ->
+                    Units.unitOfSymbol st.plan owner /= unit
+
+                Nothing ->
+                    False
+    in
+    { st
+        | ctx = nextUnitContext ecoConfig ctx
+        , remaining = rest
+        , out = writer.reuse { unit = unit, bytes = bytes, hash = record.fragment } st.out
+        , census =
+            Units.addUnitCensus
+                { specs = record.specs
+                , ops = record.ops
+                , foreign = List.length (List.filter isForeign record.lambdas)
+                , requeued = List.length (List.filter (isLambdaOf st) record.lambdas)
+                }
+                st.census
+        , shared = shared
+        , managers = List.foldl Set.insert st.managers record.managers
+        , reusedLambdas = List.foldl Set.insert st.reusedLambdas record.lambdas
+    }
+
+
+{-| Whether a unit before this one has a lambda of the name `name`, generated or
+from the cache.
+-}
+isLambdaOf : Loop s -> String -> Bool
+isLambdaOf st name =
+    Dict.member name st.generated || Set.member name st.reusedLambdas
+
+
+{-| Generates and emits the unit `unit` and writes it to the cache, and returns the
+loop's state after it, with `rest` left to do.
+-}
+generateUnit :
+    Config.EcoConfig
+    -> Writer s
+    -> Loop s
+    -> Units.UnitId
+    -> List ( Int, Mono.MonoNode )
+    -> List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
+    -> Maybe String
+    -> Maybe Lookup
+    -> Task Never (Loop s)
+generateUnit ecoConfig writer st unit specs rest maybeKey maybeLookup =
+    timeTask (\() -> Task.succeed (generateUnitNodes st.ctx specs))
+        |> Task.andThen
+            (\( ( chunks, ctxNodes ), nodesMs ) ->
+                timeTask (\() -> Task.succeed (unitLambdas ecoConfig st.generated ctxNodes))
+                    |> Task.andThen
+                        (\( lam, lambdasMs ) ->
+                            timeTask (\() -> Task.succeed (unitOutput ecoConfig st unit (List.concatMap Tuple.second chunks ++ lam.ops) lam.ctx))
+                                |> Task.andThen
+                                    (\( uo, sortMs ) ->
+                                        timeTask (\() -> writer.emit uo.out st.out)
+                                            |> Task.andThen
+                                                (\( out, emitMs ) ->
+                                                    unitOpHashStep ecoConfig st.slices unit maybeKey uo.out.ops
+                                                        |> Task.andThen
+                                                            (\slices ->
+                                                                writer.last out
+                                                                    |> Maybe.map (\fragment -> ( unitRecordOf unit chunks lam uo fragment, fragment ))
+                                                                    |> cacheStoreStep st.cache unit maybeKey maybeLookup
+                                                                    |> Task.map
+                                                                        (\cache ->
+                                                                            afterUnit ecoConfig { st | slices = slices, cache = cache } unit rest chunks lam uo out nodesMs lambdasMs sortMs emitMs
+                                                                        )
+                                                            )
+                                                )
+                                    )
+                        )
+            )
+
+
+{-| The key record of a generated unit. -}
+unitRecordOf : Units.UnitId -> List ( String, List MlirOp ) -> UnitLambdas -> UnitResult -> Bundle.Fragment -> UnitRecord
+unitRecordOf unit chunks lam uo fragment =
+    let
+        declSymbols : Set.Set String
+        declSymbols =
+            Set.fromList (List.map Tuple.first uo.declHashes)
+    in
+    { unit = Units.unitLabel unit
+    , fragment = fragment.hash
+    , specs = List.length chunks
+    , ops = List.length uo.out.ops
+    , symbols = List.map Units.opSymbol uo.out.ops |> List.filter (\sym -> not (Set.member sym declSymbols))
+    , lambdas = lam.own
+    , decls = uo.declHashes
+    , managers = Set.toList lam.ctx.ecoSystemManagers
+    , types = Ctx.usedTypes lam.ctx
+    }
+
+
+{-| With slices on, computes the slices of the unit's specs, timing it, and returns
+the unit's key. With `names.slicesDump` set it adds their dump rows.
+-}
+unitSliceStep : Config.EcoConfig -> Maybe SliceState -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Task Never ( Maybe SliceState, Maybe String )
+unitSliceStep ecoConfig maybeState ctx unit specs =
     case maybeState of
         Nothing ->
-            Task.succeed Nothing
+            Task.succeed ( Nothing, Nothing )
 
         Just ss ->
-            timeTask (\() -> Task.succeed (Slices.unitSlices ss.stamp ctx unit specs ss.memo))
-                |> Task.andThen
+            timeTask (\() -> Task.succeed (Slices.unitSlices (slicesOn ecoConfig) ss.stamp ctx unit specs ss.memo))
+                |> Task.map
                     (\( ( us, memo ), slicesMs ) ->
-                        timeTask (\() -> Task.succeed (opHashesOf ops))
-                            |> Task.map
-                                (\( hashes, opHashMs ) ->
-                                    Just
-                                        { ss
-                                            | memo = memo
-                                            , rows = List.reverse us.rows ++ unitOpRows unit us.key hashes ss.rows
-                                            , slicesMs = ss.slicesMs + slicesMs
-                                            , opHashMs = ss.opHashMs + opHashMs
-                                        }
-                                )
+                        ( Just
+                            { ss
+                                | memo = memo
+                                , rows = List.reverse us.rows ++ ss.rows
+                                , slicesMs = ss.slicesMs + slicesMs
+                            }
+                        , Just us.key
+                        )
                     )
+
+
+{-| With `names.slicesDump` set, hashes the unit's ops `ops`, timing it, and adds
+their dump rows and the unit's.
+-}
+unitOpHashStep : Config.EcoConfig -> Maybe SliceState -> Units.UnitId -> Maybe String -> List MlirOp -> Task Never (Maybe SliceState)
+unitOpHashStep ecoConfig maybeState unit maybeKey ops =
+    case ( maybeState, slicesOn ecoConfig ) of
+        ( Just ss, True ) ->
+            timeTask (\() -> Task.succeed (opHashesOf ops))
+                |> Task.map
+                    (\( hashes, opHashMs ) ->
+                        Just { ss | rows = unitOpRows unit (Maybe.withDefault "" maybeKey) hashes ss.rows, opHashMs = ss.opHashMs + opHashMs }
+                    )
+
+        _ ->
+            Task.succeed maybeState
+
+
+{-| With `names.slicesDump` set, adds the row `cache <unit> <what was found>`. -}
+noteLookup : Config.EcoConfig -> Units.UnitId -> Maybe Lookup -> Maybe SliceState -> Maybe SliceState
+noteLookup ecoConfig unit maybeLookup maybeState =
+    case ( maybeLookup, maybeState, slicesOn ecoConfig ) of
+        ( Just found, Just ss, True ) ->
+            Just { ss | rows = String.join "\t" [ "cache", Units.unitLabel unit, found.state ] :: ss.rows }
+
+        _ ->
+            maybeState
+
+
+{-| The lambdas one unit generated, as `Lambdas.processLambdasUnit` returns them.
+-}
+type alias UnitLambdas =
+    { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int, own : List String }
+
+
+{-| One unit's output (`unitOutput`): the ops for the writer, the duplicate
+check's state after it, its kernel declarations, and with `Config.bundleOn` the
+hash of each of those under its symbol.
+-}
+type alias UnitResult =
+    { out : UnitOut, shared : Shared, sharedOps : List MlirOp, declHashes : List ( String, String ) }
 
 
 {-| The lambdas one unit's nodes queued: with `Config.bundleOn` all of them
 (`Lambdas.processLambdasUnit`), otherwise those no earlier unit generated
 (`Lambdas.processLambdasAfter`).
 -}
-unitLambdas :
-    Config.EcoConfig
-    -> Dict.Dict String Ctx.PendingLambda
-    -> Ctx.Context
-    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
+unitLambdas : Config.EcoConfig -> Dict.Dict String Ctx.PendingLambda -> Ctx.Context -> UnitLambdas
 unitLambdas ecoConfig generated ctx =
     if Config.bundleOn ecoConfig.names then
         Lambdas.processLambdasUnit generated ctx
@@ -928,45 +1471,59 @@ unitOutput :
     -> Units.UnitId
     -> List MlirOp
     -> Ctx.Context
-    -> { out : UnitOut, shared : Shared, sharedOps : List MlirOp }
+    -> UnitResult
 unitOutput ecoConfig st unit codeOps ctx =
     if Config.bundleOn ecoConfig.names then
         let
             declOps =
                 kernelDeclOpsOf ctx
 
+            declHashes =
+                opHashesOf declOps
+
             ops =
                 Units.sortOps (codeOps ++ declOps)
 
             ( shared, fresh ) =
-                checkShared st.generated unit declOps [] ops st.shared
+                checkShared (isLambdaOf st) unit declHashes [] ops st.shared
         in
-        { out = { unit = unit, ops = ops, fresh = fresh }, shared = shared, sharedOps = declOps }
+        { out = { unit = unit, ops = ops, fresh = fresh }, shared = shared, sharedOps = declOps, declHashes = declHashes }
 
     else
         let
             ops =
                 Units.sortOps codeOps
         in
-        { out = { unit = unit, ops = ops, fresh = ops }, shared = st.shared, sharedOps = [] }
+        { out = { unit = unit, ops = ops, fresh = ops }, shared = st.shared, sharedOps = [], declHashes = [] }
 
 
 {-| The front end's duplicate check over one unit's ops `ops`, of which
-`declOps` are its kernel declarations and `descOps` its type descriptors
+`decls` are its kernel declarations and `descs` its type descriptors, each with
+the hash of the op
 (plans/incremental-front-end-04-mlir-fragment-cache.md C2): a symbol an
 earlier unit emitted must be a kernel declaration or a type descriptor equal to
-the earlier copy, or a lambda an earlier unit generated (`generated`, already
+the earlier copy, or a lambda an earlier unit has (`isLambda`, on its name; already
 checked to be the same lambda by `Lambdas.processLambdasUnit`); anything else
 crashes the compile. Returns the state with the unit's ops added and the ops no
 earlier unit emitted.
 -}
-checkShared : Dict.Dict String Ctx.PendingLambda -> Units.UnitId -> List MlirOp -> List MlirOp -> List MlirOp -> Shared -> ( Shared, List MlirOp )
-checkShared generated unit declOps descOps ops shared0 =
+checkShared : (String -> Bool) -> Units.UnitId -> List ( String, String ) -> List ( String, String ) -> List MlirOp -> Shared -> ( Shared, List MlirOp )
+checkShared isLambda unit decls descs ops shared0 =
+    ( noteSymbols isLambda unit decls descs (List.map Units.opSymbol ops) shared0
+    , List.filter (\op -> not (Units.opSymbol op /= "" && Set.member (Units.opSymbol op) shared0.emitted)) ops
+    )
+
+
+{-| The duplicate check of `checkShared` over the symbols `syms` of a unit's ops,
+and the state with them added.
+-}
+noteSymbols : (String -> Bool) -> Units.UnitId -> List ( String, String ) -> List ( String, String ) -> List String -> Shared -> Shared
+noteSymbols isLambda unit decls descs syms shared0 =
     let
-        firstCopy kind sym op firsts =
+        firstCopy kind ( sym, opHash ) firsts =
             case Dict.get sym firsts of
                 Just first ->
-                    if first == op then
+                    if first == opHash then
                         firsts
 
                     else
@@ -981,59 +1538,42 @@ checkShared generated unit declOps descOps ops shared0 =
                             )
 
                 Nothing ->
-                    Dict.insert sym op firsts
+                    Dict.insert sym opHash firsts
 
         firstDecls =
-            List.foldl (\op acc -> firstCopy "kernel declarations" (Units.opSymbol op) op acc) shared0.firstDecls declOps
+            List.foldl (firstCopy "kernel declarations") shared0.firstDecls decls
 
         firstDescs =
-            List.foldl (\op acc -> firstCopy "type descriptors" (Units.opSymbol op) op acc) shared0.firstDescs descOps
+            List.foldl (firstCopy "type descriptors") shared0.firstDescs descs
 
-        isRepeat op =
-            let
-                sym =
-                    Units.opSymbol op
-            in
-            sym /= "" && Set.member sym shared0.emitted
-
-        ( revFresh, lambdaRepeats ) =
+        lambdaRepeats =
             List.foldl
-                (\op ( acc, n ) ->
-                    if isRepeat op then
-                        let
-                            sym =
-                                Units.opSymbol op
-                        in
-                        if Dict.member sym firstDecls || Dict.member sym firstDescs then
-                            ( acc, n )
+                (\sym n ->
+                    if sym == "" || not (Set.member sym shared0.emitted) || Dict.member sym firstDecls || Dict.member sym firstDescs then
+                        n
 
-                        else if Dict.member (dropCapSuffix sym) generated then
-                            ( acc, n + 1 )
-
-                        else
-                            crash
-                                ("output units: the symbol "
-                                    ++ sym
-                                    ++ " is emitted by two units (the second "
-                                    ++ Units.unitLabel unit
-                                    ++ "), and it is no kernel declaration, type descriptor or lambda (NAME_001)"
-                                )
+                    else if isLambda (dropCapSuffix sym) then
+                        n + 1
 
                     else
-                        ( op :: acc, n )
+                        crash
+                            ("output units: the symbol "
+                                ++ sym
+                                ++ " is emitted by two units (the second "
+                                ++ Units.unitLabel unit
+                                ++ "), and it is no kernel declaration, type descriptor or lambda (NAME_001)"
+                            )
                 )
-                ( [], 0 )
-                ops
+                0
+                syms
     in
-    ( { emitted = List.foldl (\op acc -> Set.insert (Units.opSymbol op) acc) shared0.emitted ops
-      , firstDecls = firstDecls
-      , firstDescs = firstDescs
-      , declCopies = shared0.declCopies + List.length declOps
-      , descCopies = shared0.descCopies + List.length descOps
-      , lambdaCopies = shared0.lambdaCopies + lambdaRepeats
-      }
-    , List.reverse revFresh
-    )
+    { emitted = List.foldl Set.insert shared0.emitted syms
+    , firstDecls = firstDecls
+    , firstDescs = firstDescs
+    , declCopies = shared0.declCopies + List.length decls
+    , descCopies = shared0.descCopies + List.length descs
+    , lambdaCopies = shared0.lambdaCopies + lambdaRepeats
+    }
 
 
 {-| Generates the nodes `specs` of one unit, in order, and returns each one's
@@ -1060,8 +1600,9 @@ generateUnitNodes ctx0 specs =
 {-| The context for the next unit: `ctx` with every function-local field
 emptied, so that nothing one unit's last function recorded reaches the next
 unit's first, and with `Config.bundleOn` the unit's kernel declarations
-emptied too, so that the next unit records only those its own code uses. The
-registered types are kept: their descriptors go to the descriptor pool
+and effect managers emptied too, so that the next unit records only those its own
+code uses (`Loop.managers` has every unit's), as are the types asked for when
+they are collected. The registered types are kept: their descriptors go to the descriptor pool
 (`Units.typeDescUnit`), and a type's descriptor symbol does not depend on when
 it was registered.
 -}
@@ -1084,11 +1625,14 @@ nextUnitContext ecoConfig lctx =
                 , sretTailCtor = Nothing
             }
     in
-    if Config.bundleOn ecoConfig.names then
-        { cleared | kernelDecls = Dict.empty }
+    if not (Config.bundleOn ecoConfig.names) then
+        cleared
+
+    else if cleared.typeRegistry.used == Nothing then
+        { cleared | kernelDecls = Dict.empty, ecoSystemManagers = Set.empty }
 
     else
-        cleared
+        Ctx.collectUsedTypes { cleared | kernelDecls = Dict.empty, ecoSystemManagers = Set.empty }
 
 
 {-| The loop state after one unit: the next unit's context (`nextUnitContext`);
@@ -1100,8 +1644,8 @@ afterUnit :
     -> Units.UnitId
     -> List ( Units.UnitId, List ( Int, Mono.MonoNode ) )
     -> List ( String, List MlirOp )
-    -> { ops : List MlirOp, ctx : Ctx.Context, generated : Dict.Dict String Ctx.PendingLambda, requeued : Int }
-    -> { out : UnitOut, shared : Shared, sharedOps : List MlirOp }
+    -> UnitLambdas
+    -> UnitResult
     -> s
     -> Int
     -> Int
@@ -1174,6 +1718,7 @@ afterUnit ecoConfig st unit rest chunks lam uo out nodesMs lambdasMs sortMs emit
                 lambdaSyms ++ st.lambdaSymbols
         , dumpRows = List.reverse dumpRows ++ st.dumpRows
         , shared = uo.shared
+        , managers = Set.union lctx.ecoSystemManagers st.managers
     }
 
 
@@ -1207,8 +1752,14 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
     let
         bundle =
             Config.bundleOn ecoConfig.names
+
+        unitsCtx =
+            st.ctx
+
+        tailCtx =
+            { unitsCtx | ecoSystemManagers = Set.union st.managers unitsCtx.ecoSystemManagers }
     in
-    timeTask (\() -> Task.succeed (generateTail main ports flagsDecoder flagsType st.lambdaSymbols st.ctx))
+    timeTask (\() -> Task.succeed (generateTail main ports flagsDecoder flagsType st.lambdaSymbols tailCtx))
         |> Task.andThen
             (\( tail, tailMs ) ->
                 let
@@ -1219,7 +1770,7 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                     Units.sortOps (tail.mainOps ++ tail.kernelDeclOps)
 
                                 ( shared, fresh ) =
-                                    checkShared st.generated Units.linkUnit tail.kernelDeclOps [] ops st.shared
+                                    checkShared (isLambdaOf st) Units.linkUnit (opHashesOf tail.kernelDeclOps) [] ops st.shared
                             in
                             ( { unit = Units.linkUnit, ops = ops, fresh = fresh }, shared )
 
@@ -1272,8 +1823,11 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                     tail.typeCensus
 
                                 ( slicesRows, sliceTimes ) =
-                                    case st.slices of
-                                        Just ss ->
+                                    case ( st.slices, slicesOn ecoConfig ) of
+                                        ( Just ss, False ) ->
+                                            ( [], [ ( "slices", ss.slicesMs ) ] )
+
+                                        ( Just ss, True ) ->
                                             let
                                                 contentRows u acc =
                                                     let
@@ -1286,8 +1840,16 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                             , [ ( "slices", ss.slicesMs ), ( "op hashes", ss.opHashMs ) ]
                                             )
 
-                                        Nothing ->
+                                        ( Nothing, _ ) ->
                                             ( [], [] )
+
+                                cacheTimes =
+                                    case st.cache of
+                                        Just cache ->
+                                            [ ( "cache lookup", cache.lookupMs ), ( "cache replay", cache.replayMs ), ( "cache write", cache.writeMs ) ]
+
+                                        Nothing ->
+                                            []
 
                                 fragmentsInfo =
                                     if bundle then
@@ -1322,9 +1884,11 @@ finishUnits ecoConfig main ports flagsDecoder flagsType emit ( st, tableTimes ) 
                                            , ( "encoding", st.emitMs + emitTailMs )
                                            ]
                                         ++ sliceTimes
+                                        ++ cacheTimes
                                 , slicesDump = slicesRows
                                 , unitsLine = Units.renderSizes st.census ++ fragmentsInfo
                                 , unitsDump = unitsDump
+                                , cacheLine = Maybe.withDefault "" (Maybe.map renderCache st.cache)
                               }
                             )
                         )
